@@ -235,6 +235,7 @@ class PluginModelService internal constructor(
                         provider.completeStream(system, messages, definitions, options.reasoning).takeWhile { chunk ->
                             stream.owner.checkCurrent(); checkGrant(stream.owner)
                             when (chunk) {
+                                is AIStreamChunk.RequestQueued, AIStreamChunk.RequestStarted -> Unit
                                 is AIStreamChunk.TextDelta -> emitText(stream, "text", chunk.text)
                                 is AIStreamChunk.ReasoningDelta -> emitText(stream, "reasoning", chunk.text)
                                 is AIStreamChunk.ToolCallDeclared -> emit(stream, buildJsonObject { put("type", "toolCall"); put("name", chunk.name.take(128)) })
@@ -265,7 +266,11 @@ class PluginModelService internal constructor(
                     finish(stream, "error", null, buildJsonObject { put("code", code); put("message", "Model request failed") })
                     synchronized(lock) { handles.remove(handle.id, handle) }
                 } finally {
-                    synchronized(lock) { stream.job = null }
+                    try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { provider.close() } }
+                    } finally {
+                        synchronized(lock) { stream.job = null }
+                    }
                 }
             }
             stream.job = job

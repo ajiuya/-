@@ -10,8 +10,11 @@ import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.identityCheckedRead
 import java.io.File
+import java.nio.file.Files
 import java.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -78,14 +81,19 @@ internal fun AgentAttachment.toPendingAttachment(): PendingUploadAttachment {
         val file = File(localPath)
         if (file.exists() && file.isFile && file.length() > 0) {
             try {
-                val (mime, base64) = ImageDownscaler.downscaleToBase64(
-                    file.readBytes(), mimeType.ifBlank { "image/jpeg" }
-                )
-                AgentImage(
-                    mimeType = mime,
-                    base64Data = base64,
-                    path = containerPath
-                )
+                ImageDownscaler.downscaleFileToBase64(
+                    file, mimeType.ifBlank { "image/jpeg" },
+                    maxFallbackBytes = MAX_IMAGE_SOURCE_BYTES,
+                    maxSourceBytes = MAX_IMAGE_SOURCE_BYTES
+                )?.let { (mime, base64) ->
+                    AgentImage(
+                        mimeType = mime,
+                        base64Data = base64,
+                        path = containerPath
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 null
             }
@@ -200,9 +208,9 @@ internal suspend fun copyUriToWorkspace(
             fileMimeType(context, uri, fileName)
         }
 
-        // 原图要整份读进内存再缩小，这里只拦会顶爆堆的超大文件；发给模型的副本在缩小后再按上限校验。
         if (includeImageData) {
             val declared = context.contentSize(uri)
+            checkUpload()
             if (declared != null && declared > MAX_IMAGE_SOURCE_BYTES) error(imageLimitError(context, MAX_IMAGE_SOURCE_BYTES))
         }
         checkUpload()
@@ -210,21 +218,52 @@ internal suspend fun copyUriToWorkspace(
         val sizeBytes: Long
         val image: AgentImage?
         if (includeImageData) {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: error(unreadableFileMessage(context))
-            checkUpload()
-            if (bytes.size > MAX_IMAGE_SOURCE_BYTES) error(imageLimitError(context, MAX_IMAGE_SOURCE_BYTES))
-            val scaled = ImageDownscaler.downscale(bytes, mimeType)
-            if (scaled.bytes.size > MAX_IMAGE_UPLOAD_BYTES) error(imageLimitError(context, MAX_IMAGE_UPLOAD_BYTES))
-            checkUpload()
-            fileAccess.writeBytes(containerPath, bytes, overwrite = true)
-            checkUpload()
-            sizeBytes = bytes.size.toLong()
-            image = AgentImage(
-                mimeType = scaled.mimeType,
-                base64Data = Base64.getEncoder().encodeToString(scaled.bytes),
-                path = containerPath
-            )
+            val tempDirectory = Files.createTempDirectory(context.cacheDir.toPath(), "aicode-img-").toFile()
+            val tempFile = File(tempDirectory, "source.upload")
+            try {
+                checkUpload()
+                sizeBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                    checkUpload()
+                    tempFile.outputStream().use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            checkUpload()
+                            val length = minOf(buffer.size.toLong(), MAX_IMAGE_SOURCE_BYTES - total + 1).toInt()
+                            val count = input.read(buffer, 0, length)
+                            checkUpload()
+                            if (count < 0) break
+                            if (count == 0) error(unreadableFileMessage(context))
+                            total += count
+                            if (total > MAX_IMAGE_SOURCE_BYTES) error(imageLimitError(context, MAX_IMAGE_SOURCE_BYTES))
+                            output.write(buffer, 0, count)
+                        }
+                        total
+                    }
+                } ?: error(unreadableFileMessage(context))
+                checkUpload()
+                val scaled = ImageDownscaler.downscaleFile(
+                    tempFile, mimeType,
+                    maxFallbackBytes = MAX_IMAGE_UPLOAD_BYTES,
+                    maxSourceBytes = MAX_IMAGE_SOURCE_BYTES,
+                    checkActive = ::checkUpload
+                ) ?: error(imageLimitError(context, MAX_IMAGE_UPLOAD_BYTES))
+                checkUpload()
+                if (scaled.bytes.size > MAX_IMAGE_UPLOAD_BYTES) error(imageLimitError(context, MAX_IMAGE_UPLOAD_BYTES))
+                identityCheckedRead(tempFile.inputStream(), ::checkUpload).use { input ->
+                    fileAccess.writeStream(containerPath, input, overwrite = true)
+                }
+                checkUpload()
+                image = AgentImage(
+                    mimeType = scaled.mimeType,
+                    base64Data = Base64.getEncoder().encodeToString(scaled.bytes),
+                    path = containerPath
+                )
+                checkUpload()
+            } finally {
+                tempFile.delete()
+                tempDirectory.delete()
+            }
         } else {
             // 普通附件流式落盘：不再整份读进内存，于是文件多大都不会顶爆堆
             sizeBytes = context.contentResolver.openInputStream(uri)?.use { input ->

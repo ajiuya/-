@@ -69,7 +69,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "entry"],
-      "description": "进程运行时。声明了 tools / hooks / sessionSources / 带 handler 的 uiEntries 时必须提供。",
+      "description": "进程运行时。声明 tools / hooks / sessionSources / executionBackends / workflows / sessions / 带 handler 的 uiEntries 时必须提供。",
       "properties": {
         "type": { "enum": ["javascript", "python"] },
         "entry": { "$ref": "#/$defs/packagePath" },
@@ -95,11 +95,26 @@
       }
     },
     "configPage": { "$ref": "#/$defs/packagePath" },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modelAccess": { "$ref": "#/$defs/permissionPurposeRef" },
+        "shizuku": { "$ref": "#/$defs/permissionPurposeRef" },
+        "overlay": { "$ref": "#/$defs/permissionPurposeRef" },
+        "backup": { "$ref": "#/$defs/permissionPurposeRef" },
+        "httpTransform": { "$ref": "#/$defs/permissionPurposeRef" },
+        "autostart": { "$ref": "#/$defs/permissionPurposeRef" }
+      }
+    },
     "contributes": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "configPage": { "$ref": "#/$defs/packagePath" },
+        "executionBackends": { "$ref": "#/$defs/executionBackends" },
+        "workflows": { "$ref": "#/$defs/workflows" },
+        "sessions": { "$ref": "#/$defs/sessions" },
         "skills": {
           "type": "array",
           "maxItems": 64,
@@ -227,6 +242,7 @@
               "handlers": {
                 "type": "object",
                 "additionalProperties": false,
+                "required": ["listSessions", "readSession"],
                 "properties": {
                   "listSessions": { "$ref": "#/$defs/handlerName" },
                   "readSession": { "$ref": "#/$defs/handlerName" },
@@ -270,7 +286,166 @@
       }
     }
   },
+  "allOf": [{
+    "if": {
+      "properties": { "contributes": { "anyOf": [
+        { "required": ["executionBackends"], "properties": { "executionBackends": { "minItems": 1 } } },
+        { "required": ["workflows"], "properties": { "workflows": { "minItems": 1 } } },
+        { "required": ["sessions"], "properties": { "sessions": { "minItems": 1 } } }
+      ] } }
+    },
+    "then": { "required": ["runtime"] }
+  }],
   "$defs": {
+    "executionBackends": {
+      "description": "插件执行后端及工作区发现能力。",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "handlers"],
+        "allOf": [
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["filesystem"], "properties": { "filesystem": { "const": false } } } } },
+            "else": { "properties": { "handlers": { "required": ["fs"] } } }
+          },
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["command"], "properties": { "command": { "const": false } } } } },
+            "else": { "properties": { "handlers": { "required": ["exec"] } } }
+          },
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["terminal"], "properties": { "terminal": { "const": true } } } } },
+            "then": { "properties": { "handlers": { "required": ["terminal"] } } }
+          },
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["projectConfigLocation"], "properties": { "projectConfigLocation": { "const": "workspaceDir" } } } } },
+            "then": { "properties": { "capabilities": { "required": ["isRemoteEnvironment"], "properties": { "isRemoteEnvironment": { "const": false } } } } }
+          }
+        ],
+        "properties": {
+          "id": { "$ref": "#/$defs/localId" },
+          "title": { "$ref": "#/$defs/localizedText80" },
+          "description": { "$ref": "#/$defs/localizedText600" },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "filesystem": { "type": "boolean", "default": true },
+              "command": { "type": "boolean", "default": true },
+              "terminal": { "type": "boolean", "default": false },
+              "fileWatch": { "const": false, "default": false },
+              "portForward": { "const": false, "default": false },
+              "isRemoteEnvironment": { "type": "boolean", "default": true },
+              "workspaceDiscovery": { "enum": ["scan", "register", "hybrid"], "default": "scan" },
+              "projectConfigLocation": { "enum": ["workspaceDir", "appPrivateDir"], "default": "appPrivateDir" }
+            }
+          },
+          "handlers": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "fs": { "$ref": "#/$defs/handlerName" },
+              "exec": { "$ref": "#/$defs/handlerName" },
+              "execStream": { "$ref": "#/$defs/handlerName" },
+              "execHealth": { "$ref": "#/$defs/handlerName" },
+              "terminal": { "$ref": "#/$defs/handlerName" },
+              "workspaceList": { "$ref": "#/$defs/handlerName" },
+              "workspaceCreate": { "$ref": "#/$defs/handlerName" },
+              "workspaceDelete": { "$ref": "#/$defs/handlerName" },
+              "workspaceSelect": { "$ref": "#/$defs/handlerName" }
+            }
+          }
+        }
+      }
+    },
+    "workflows": {
+      "description": "插件工作流声明。",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "handlers"],
+        "allOf": [
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["compaction"], "properties": { "compaction": { "const": true } } } } },
+            "then": { "properties": { "handlers": { "required": ["compact"] } } }
+          },
+          {
+            "if": { "required": ["capabilities"], "properties": { "capabilities": { "required": ["titleGeneration"], "properties": { "titleGeneration": { "const": true } } } } },
+            "then": { "properties": { "handlers": { "required": ["generateTitle"] } } }
+          }
+        ],
+        "properties": {
+          "id": { "$ref": "#/$defs/localId" },
+          "title": { "$ref": "#/$defs/localizedText80" },
+          "description": { "$ref": "#/$defs/localizedText600" },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "streaming": { "type": "boolean" },
+              "tools": { "type": "boolean" },
+              "compaction": { "type": "boolean" },
+              "titleGeneration": { "type": "boolean" }
+            }
+          },
+          "handlers": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["startTurn", "cancelTurn"],
+            "properties": {
+              "startTurn": { "$ref": "#/$defs/handlerName" },
+              "cancelTurn": { "$ref": "#/$defs/handlerName" },
+              "compact": { "$ref": "#/$defs/handlerName" },
+              "generateTitle": { "$ref": "#/$defs/handlerName" }
+            }
+          }
+        }
+      }
+    },
+    "sessions": {
+      "description": "插件外部会话源声明。",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "handlers"],
+        "properties": {
+          "id": { "$ref": "#/$defs/localId" },
+          "title": { "$ref": "#/$defs/localizedText80" },
+          "description": { "$ref": "#/$defs/localizedText600" },
+          "handlers": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["readMessages"],
+            "properties": {
+              "refresh": { "$ref": "#/$defs/handlerName" },
+              "readMessages": { "$ref": "#/$defs/handlerName" },
+              "createSession": { "$ref": "#/$defs/handlerName" },
+              "deleteSession": { "$ref": "#/$defs/handlerName" },
+              "renameSession": { "$ref": "#/$defs/handlerName" },
+              "pinSession": { "$ref": "#/$defs/handlerName" }
+            }
+          }
+        }
+      }
+    },
+    "permissionPurposeRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["purpose"],
+      "properties": {
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(?![\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        }
+      }
+    },
     "localId": {
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$",

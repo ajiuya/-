@@ -9,6 +9,9 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.domain.command.SlashCommandContext
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
 import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.model.AgentContext
@@ -29,6 +32,12 @@ import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -36,10 +45,12 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.verify
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -90,6 +101,9 @@ class RecoveryViewModelTest {
     private val backendRuns = Channel<BackendRun>(Channel.UNLIMITED)
     private val backendCalls = CopyOnWriteArrayList<BackendRun>()
     private val environmentChanges = MutableSharedFlow<Unit>(replay = 1)
+    private val associatedWorkspaceRef = WorkspaceRef.nativeLocal("test", WORKSPACE)
+    private val workspaceSelection = MutableStateFlow(WorkspaceRepository.Selection(null))
+    private val remoteTransport = MutableStateFlow<RemoteConnectionIdentity?>(null)
     private lateinit var fixture: SubAgentViewModelQueueFixture
     private lateinit var repository: RecoveryRepository
     private lateinit var context: Context
@@ -674,10 +688,12 @@ class RecoveryViewModelTest {
     fun sessionSwitchAndRemoteEnvironmentCannotResumeAnotherSessionsLocalRequest() = runTest(dispatcher, timeout = 15.seconds) {
         val local = seedInterrupted("local")
         val remoteIdentity = ProjectMemoryIdentity("remote_ssh", "example.invalid", 22, "tester", WORKSPACE)
+        bindSessionWorkspace(OTHER, remoteIdentity)
         val remote = seedInterrupted("remote", sessionId = OTHER, identity = remoteIdentity)
         val originalLocal = ledger.messages.getValue(local.request.inputMessageId)
         val localBubble = snapshot(local.request.id)
         assertTrue(localBubble.items.single().environmentMatches)
+        selectAssociatedSource(OTHER, remoteIdentity)
         vm.selectSession(OTHER)
         val mismatched = snapshot(remote.request.id, scopeId = OTHER)
         assertFalse(mismatched.items.single().environmentMatches)
@@ -1692,11 +1708,94 @@ class RecoveryViewModelTest {
 
     private fun openViewModel() {
         repository = RecoveryRepository(ledger.dao)
-        fixture = SubAgentViewModelQueueFixture(context, recovery = repository)
-        fixture.sessionRows[OTHER] = fixture.sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other")
-        fixture.sessionRows.values.forEach { if (it.id !in ledger.sessions) ledger.putSession(it) }
+        workspaceSelection.value = WorkspaceRepository.Selection(Workspace("Recovery", WORKSPACE, ref = associatedWorkspaceRef))
+        remoteTransport.value = null
+        val workspaces = mockk<WorkspaceRepository>()
+        every { workspaces.selection } returns workspaceSelection
+        every { workspaces.currentWorkspaceRef() } answers { workspaceSelection.value.workspace?.ref }
+        val connection = mockk<RemoteSshConnection>()
+        every { connection.identityState } returns remoteTransport
+        every { connection.captureIdentity() } answers {
+            remoteTransport.value ?: throw CancellationException("No remote source is selected")
+        }
+        every { connection.checkIdentity(any()) } answers {
+            if (firstArg<RemoteConnectionIdentity>() !== remoteTransport.value ||
+                fixture.executionModeHolder.currentMode() != ExecutionMode.REMOTE_SSH) {
+                throw CancellationException("Remote recovery source changed")
+            }
+        }
+        fixture = SubAgentViewModelQueueFixture(context, recovery = repository,
+            dependencyOverrides = { original ->
+                spyk(original).also { injected ->
+                    every { injected.workspaceRepository } returns workspaces
+                    every { injected.remoteSshConnection } returns connection
+                }
+            }, configureBeforeStart = {
+                sessionRows.keys.toList().forEach { id -> sessionRows[id] = associatedSession(sessionRows.getValue(id)) }
+                sessionRows[OTHER] = associatedSession(sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other"))
+                fun rows(ref: WorkspaceRef, rootsOnly: Boolean = false): List<ChatSessionEntity> = sessionRows.values
+                    .filter { it.workspaceRef == ref && (!rootsOnly || it.parentId == null) }
+                    .sortedWith(compareByDescending<ChatSessionEntity> { it.isPinned }.thenByDescending { it.updatedAt })
+                every { chatSessions.getRootSessionsByWorkspace(any<String>()) } answers {
+                    val path = firstArg<String>()
+                    flow { emit(sessionRows.values.filter {
+                        it.workspacePath == path && it.backendInstanceId == null && it.workspaceId == null && it.parentId == null
+                    }) }
+                }
+                every { chatSessions.getAllSessionsByWorkspace(any<String>()) } answers {
+                    val path = firstArg<String>()
+                    flow { emit(sessionRows.values.filter {
+                        it.workspacePath == path && it.backendInstanceId == null && it.workspaceId == null
+                    }) }
+                }
+                every { chatSessions.getRootSessionsByWorkspaceRef(any(), any()) } answers {
+                    val ref = WorkspaceRef(firstArg(), secondArg())
+                    flow { emit(rows(ref, rootsOnly = true)) }
+                }
+                every { chatSessions.getAllSessionsByWorkspaceRef(any(), any()) } answers {
+                    val ref = WorkspaceRef(firstArg(), secondArg())
+                    flow { emit(rows(ref)) }
+                }
+                every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>()) } answers {
+                    val ref = firstArg<WorkspaceRef>()
+                    flow { emit(rows(ref, rootsOnly = true)) }
+                }
+                coEvery { sessions.getSessionById(any(), any<WorkspaceRef>()) } coAnswers {
+                    sessionRows[firstArg<String>()]?.takeIf { it.workspaceRef == secondArg<WorkspaceRef>() }
+                }
+                coEvery { sessions.getFirstSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
+                    rows(firstArg(), rootsOnly = true).firstOrNull()
+                }
+                coEvery { sessions.getMostRecentSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
+                    rows(firstArg(), rootsOnly = true).maxByOrNull { it.updatedAt }
+                }
+                coEvery { sessions.getEmptySessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
+                    rows(firstArg(), rootsOnly = true).firstOrNull { row ->
+                        row.autoDispatchBlockedReason == null && ledger.messages.values.none { it.sessionId == row.id } &&
+                            ledger.requests.values.none { it.sessionId == row.id && it.generation == row.executionGeneration &&
+                                it.status !in setOf("COMPLETED", "ABANDONED") }
+                    }
+                }
+                coEvery { executionFactory.freeze(any(), any(), any()) } coAnswers {
+                    firstArg<ProjectMemoryCapture?>()?.assertCurrent()
+                    val owner = secondArg<RuntimeOwner?>()
+                    val checkSource = thirdArg<(() -> Unit)?>()
+                    val selected = workspaceSelection.value
+                    val mode = executionModeHolder.currentMode()
+                    val revision = executionModeHolder.modeSelectionRevision
+                    checkSource?.invoke()
+                    WorkspaceExecutionContext(mode, "recovery-fixture", browseFileAccess, null, null, runtimeOwner = owner,
+                        workspaceRef = selected.workspace?.ref, workspacePath = selected.workspace?.path) {
+                        checkSource?.invoke()
+                        if (workspaceSelection.value !== selected || executionModeHolder.currentMode() != mode ||
+                            executionModeHolder.modeSelectionRevision != revision) {
+                            throw CancellationException("Recovery execution source changed")
+                        }
+                    }
+                }
+            })
+        fixture.sessionRows.values.forEach(ledger::putSession)
         every { fixture.projectIdentityResolver.environmentChanges } returns environmentChanges
-        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(WORKSPACE) } returns fixture.sessionRows.getValue(PARENT)
         coEvery { fixture.sessions.isSessionEmpty(any()) } returns true
         coEvery { fixture.sessions.updateGoalStatus(any(), any()) } answers {
             val sessionId = firstArg<String>()
@@ -1755,15 +1854,45 @@ class RecoveryViewModelTest {
                 }
             }
         }
-        vm.setWorkspace(WORKSPACE)
+        vm.setWorkspace(WORKSPACE, workspaceSelection.value.id, associatedWorkspaceRef)
         dispatcher.scheduler.runCurrent()
         vm.selectSession(PARENT)
         dispatcher.scheduler.runCurrent()
     }
 
+    private fun associatedSession(
+        session: ChatSessionEntity,
+        ref: WorkspaceRef = WorkspaceRef(session.backendInstanceId ?: associatedWorkspaceRef.backendInstanceId, session.workspacePath)
+    ): ChatSessionEntity {
+        val gate = ledger.sessions[session.id]
+        return session.copy(backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId,
+            executionGeneration = gate?.executionGeneration ?: session.executionGeneration,
+            autoDispatchBlockedReason = if (gate == null) session.autoDispatchBlockedReason else gate.autoDispatchBlockedReason)
+    }
+
+    private fun bindSessionWorkspace(sessionId: String, identity: ProjectMemoryIdentity) {
+        val session = fixture.sessionRows.getValue(sessionId)
+        val ref = WorkspaceRef.nativeSsh(identity.host, identity.port, identity.username, session.workspacePath)
+        val bound = associatedSession(session, ref)
+        fixture.sessionRows[sessionId] = bound
+        ledger.putSession(bound)
+    }
+
+    private fun selectAssociatedSource(sessionId: String, identity: ProjectMemoryIdentity) {
+        val session = fixture.sessionRows.getValue(sessionId)
+        val ref = WorkspaceRef.nativeSsh(identity.host, identity.port, identity.username, session.workspacePath)
+        check(session.workspaceRef == ref)
+        remoteTransport.value = RemoteConnectionIdentity(mockk(), "/home/${identity.username}")
+        fixture.executionModeHolder.setMode(ExecutionMode.REMOTE_SSH)
+        workspaceSelection.value = WorkspaceRepository.Selection(Workspace("Recovery SSH", session.workspacePath, WorkspaceType.REMOTE, ref = ref))
+        vm.setWorkspace(session.workspacePath, workspaceSelection.value.id, ref)
+        dispatcher.scheduler.runCurrent()
+    }
+
     private fun putSession(session: ChatSessionEntity) {
-        fixture.sessionRows[session.id] = session
-        ledger.putSession(session)
+        val associated = associatedSession(session)
+        fixture.sessionRows[session.id] = associated
+        ledger.putSession(associated)
     }
 
     private suspend fun seedPending(

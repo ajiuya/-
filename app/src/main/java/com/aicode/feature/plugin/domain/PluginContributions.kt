@@ -53,6 +53,63 @@ data class PluginSessionSourceHandlersRef(
     val refresh: String? = null
 )
 data class PluginSessionSourceRef(val id: String, val title: LocalizedText, val handlers: PluginSessionSourceHandlersRef)
+data class PluginExecutionBackendCapabilitiesRef(
+    val filesystem: Boolean = true,
+    val command: Boolean = true,
+    val terminal: Boolean = false,
+    val fileWatch: Boolean = false,
+    val portForward: Boolean = false,
+    val isRemoteEnvironment: Boolean = true,
+    val workspaceDiscovery: String = "scan",
+    val projectConfigLocation: String = "appPrivateDir"
+)
+data class PluginExecutionBackendHandlersRef(
+    val fs: String? = null, val exec: String? = null, val execStream: String? = null,
+    val execHealth: String? = null, val terminal: String? = null, val workspaceList: String? = null,
+    val workspaceCreate: String? = null, val workspaceDelete: String? = null, val workspaceSelect: String? = null
+)
+data class PluginExecutionBackendRef(
+    val id: String, val title: LocalizedText, val description: LocalizedText = LocalizedText.single(""),
+    val capabilities: PluginExecutionBackendCapabilitiesRef = PluginExecutionBackendCapabilitiesRef(),
+    val handlers: PluginExecutionBackendHandlersRef
+)
+data class PluginWorkflowCapabilitiesRef(
+    val streaming: Boolean = true, val tools: Boolean = true,
+    val compaction: Boolean = false, val titleGeneration: Boolean = false
+)
+data class PluginWorkflowHandlersRef(
+    val startTurn: String, val cancelTurn: String, val compact: String? = null, val generateTitle: String? = null
+)
+data class PluginWorkflowRef(
+    val id: String, val title: LocalizedText, val description: LocalizedText = LocalizedText.single(""),
+    val capabilities: PluginWorkflowCapabilitiesRef = PluginWorkflowCapabilitiesRef(), val handlers: PluginWorkflowHandlersRef
+)
+data class PluginExternalSessionHandlersRef(
+    val readMessages: String, val refresh: String? = null, val createSession: String? = null,
+    val deleteSession: String? = null, val renameSession: String? = null, val pinSession: String? = null
+)
+data class PluginExternalSessionRef(
+    val id: String, val title: LocalizedText, val description: LocalizedText = LocalizedText.single(""),
+    val handlers: PluginExternalSessionHandlersRef
+)
+data class PluginExecutionBackendDefinition(
+    val pluginId: String, val localId: String, val title: LocalizedText,
+    val description: LocalizedText, val capabilities: PluginExecutionBackendCapabilitiesRef,
+    val handlers: PluginExecutionBackendHandlersRef, val runtime: PluginRuntime, val pluginVersion: String
+) {
+    val key: String get() = pluginContributionName(pluginId, localId)
+    val name: LocalizedText get() = title
+}
+data class PluginWorkflowDefinition(
+    val pluginId: String, val localId: String, val title: LocalizedText,
+    val description: LocalizedText, val capabilities: PluginWorkflowCapabilitiesRef,
+    val handlers: PluginWorkflowHandlersRef, val runtime: PluginRuntime, val pluginVersion: String
+) { val key: String get() = pluginContributionName(pluginId, localId) }
+data class PluginExternalSessionDefinition(
+    val pluginId: String, val localId: String, val title: LocalizedText,
+    val description: LocalizedText, val handlers: PluginExternalSessionHandlersRef,
+    val runtime: PluginRuntime, val pluginVersion: String
+) { val key: String get() = pluginContributionName(pluginId, localId) }
 data class PluginShizukuRef(val purpose: String)
 data class PluginBackupRef(val purpose: String)
 data class PluginModelAccessRef(val purpose: String)

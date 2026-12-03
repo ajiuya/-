@@ -18,7 +18,7 @@ class RecoveryMigrationParseTest {
             "ALTER TABLE agent_messages ADD COLUMN modelInputSnapshotJson TEXT"
         ), statements.filter { it.startsWith("ALTER TABLE") })
         assertTrue(File("src/main/java/com/aicode/feature/agent/data/local/database/AgentDatabase.kt")
-            .readText().contains("const val SCHEMA_VERSION = 71"))
+            .readText().contains("const val SCHEMA_VERSION = 74"))
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.aicode.R
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
@@ -321,6 +322,189 @@ class ToolPermissionPolicyEngineTest {
 
                 assertEquals("$toolName: $command", Verdict.ALLOW, result.verdict)
                 assertNull(result.sessionGrant)
+            }
+        }
+    }
+
+    @Test
+    fun dataArguments_allowSearchAndPrintWithoutTreatingPatternsAsCommands() = runTest {
+        val commands = listOf(
+            "grep -rn 'rm -rf' \$(git ls-files)",
+            "rg -- '-delete' \$(git ls-files)",
+            "(printf '%s' 'rm -rf /system/x')",
+            "grep -rn ' rm -rf ' \$(git ls-files)",
+            "(printf '%s' ' rm -rf /system/x')",
+            "(echo rm -rf /etc)",
+            "egrep ' rm -rf ' \$(git ls-files)",
+            "fgrep -- '-delete' \$(git ls-files)",
+            "/usr/bin/grep rm \$(git ls-files)",
+            "PATTERN=rm grep rm \$(git ls-files)",
+            "(printf '%s' ' dd if=input of=output'; echo -delete)",
+            "find . -delete"
+        )
+        val evaluator = engine()
+
+        for (mode in listOf(ExecutionMode.LOCAL_PROOT, ExecutionMode.REMOTE_SSH)) {
+            modes.setMode(mode)
+            for (toolName in listOf("Bash", "terminal")) {
+                for (command in commands) {
+                    val result = evaluator.evaluate(toolName, commandArgs(command, toolName), "s1")
+
+                    assertEquals("$mode $toolName: $command", Verdict.ALLOW, result.verdict)
+                    assertEquals(mode, result.permissionSource?.mode)
+                    assertNull(result.denyReason)
+                    assertNull(result.sessionGrant)
+                }
+            }
+            val send = evaluator.evaluate("terminal", mapOf(
+                "action" to JsonPrimitive("send"),
+                "input" to JsonPrimitive("rg -- '-delete' \$(git ls-files)")
+            ), "s1")
+            assertEquals(mode.toString(), Verdict.ALLOW, send.verdict)
+            assertNull(send.sessionGrant)
+        }
+        coVerify(exactly = 0) { rootManager.accessSnapshot() }
+    }
+
+    @Test
+    fun dataArguments_doNotHideNestedCommandsOrFileOutput() = runTest {
+        val commands = listOf(
+            "grep rm \$(rm -rf /etc)",
+            "echo \$(find . -delete)",
+            "find \$(pwd) -exec rm -rf {} \\;",
+            "sh -c 'rm -rf /etc'",
+            "(rg rm .)>result.txt",
+            "echo \$(date)>../outside",
+            "grep rm `rm -rf /etc`",
+            "echo \$(echo \$(rm -rf /etc))",
+            "echo \$(printf '%s' ' rm -rf ')",
+            "(echo '\$(rm -rf build)')",
+            "grep rm \$(cat >result.txt)"
+        )
+        val evaluator = engine()
+
+        for (mode in listOf(ExecutionMode.LOCAL_PROOT, ExecutionMode.REMOTE_SSH)) {
+            modes.setMode(mode)
+            for (toolName in listOf("Bash", "terminal")) {
+                for (command in commands) {
+                    val label = "$mode $toolName: $command"
+                    val denied = evaluator.evaluate(toolName, commandArgs(command, toolName), "s1")
+                    assertEquals(label, Verdict.DENY, denied.verdict)
+                    assertEquals(label, "resource:${R.string.tool_safety_denied_with_elevation}", denied.denyReason)
+                    assertNull(denied.sessionGrant)
+
+                    val elevated = evaluator.evaluate(toolName, commandArgs(command, toolName, elevate = true), "s1")
+                    assertEquals(label, Verdict.ASK, elevated.verdict)
+                    assertEquals(label, "resource:${R.string.tool_elevation_confirmation_title}", elevated.askTitle)
+                    assertEquals(label, "resource:${R.string.tool_elevation_confirmation_reason}", elevated.approvalNote)
+                    assertNull(elevated.denyReason)
+                    if (mode == ExecutionMode.LOCAL_PROOT) assertCommandGrant(elevated, command)
+                    else assertNull(elevated.sessionGrant)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun dataArguments_preserveDangerChecksForOtherProgramsAndIncompleteSyntax() = runTest {
+        val commands = listOf(
+            "(printf '%s\\n' ' rm -rf build') | sh",
+            "pre=--pre; rg \"\$pre\" rm needle file.txt",
+            "echo \$(pwd) # '\nrm -rf build\n# '",
+            "empty=; sh \$empty <<'EOF'\nrm -rf build\nEOF",
+            "if true; then printf '%s' ' rm -rf build'; fi",
+            "xargs rm -rf \$(pwd)",
+            "eval ' rm -rf ' \$(pwd)",
+            "awk 'BEGIN { system(\" rm -rf build\") }' \$(pwd)",
+            "python -c 'import os; os.system(\" rm -rf build\")' \$(pwd)",
+            "unknown-tool ' rm -rf ' \$(pwd)",
+            "env printf '%s' ' rm -rf ' \$(pwd)",
+            "busybox echo ' rm -rf ' \$(pwd)",
+            "sh -c 'echo rm -rf /etc' \$(pwd)",
+            "rg --pre ' rm -rf ' \$(git ls-files)",
+            "rg --hostname-bin=' rm -rf ' \$(git ls-files)",
+            "(printf '%s' ' -delete'",
+            "grep rm \$(pwd",
+            "grep rm `pwd",
+            "printf '%s' ' -delete' ; (printf '%s' missing",
+            "printf '%s' ' -delete'\\",
+            "printf '%s' ' -delete",
+            "(printf '%s' ' -delete'))"
+        )
+        val evaluator = engine()
+
+        for (mode in listOf(ExecutionMode.LOCAL_PROOT, ExecutionMode.REMOTE_SSH)) {
+            modes.setMode(mode)
+            for (toolName in listOf("Bash", "terminal")) {
+                for (command in commands) {
+                    val label = "$mode $toolName: $command"
+                    val result = evaluator.evaluate(toolName, commandArgs(command, toolName), "s1")
+
+                    assertEquals(label, Verdict.DENY, result.verdict)
+                    assertEquals(label, "resource:${R.string.tool_safety_denied_with_elevation}", result.denyReason)
+                    assertNull(result.sessionGrant)
+                    val elevated = evaluator.evaluate(toolName, commandArgs(command, toolName, elevate = true), "s1")
+                    assertEquals(label, Verdict.ASK, elevated.verdict)
+                    assertEquals(label, "resource:${R.string.tool_elevation_confirmation_title}", elevated.askTitle)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun dataArguments_preserveSessionExactCommandAndElevationRequirements() = runTest {
+        val evaluator = engine()
+        val pairs = listOf(
+            "grep rm \$(rm -rf /etc)" to "grep rm \$(rm -rf /usr)",
+            "(printf '%s\\n' ' rm -rf build') | sh" to "(printf '%s\\n' ' rm -rf build-other') | sh",
+            "pre=--pre; rg \"\$pre\" rm needle file.txt" to "pre=--pre; rg \"\$pre\" rm needle other.txt",
+            "echo \$(pwd) # '\nrm -rf build\n# '" to "echo \$(pwd) # '\nrm -rf build-other\n# '",
+            "empty=; sh \$empty <<'EOF'\nrm -rf build\nEOF" to "empty=; sh \$empty <<'EOF'\nrm -rf build-other\nEOF"
+        )
+        for ((command, otherCommand) in pairs) {
+            val approval = evaluator.evaluate("Bash", commandArgs(command, elevate = true), "s1")
+            assertEquals(command, Verdict.ASK, approval.verdict)
+            assertCommandGrant(approval, command)
+            coEvery { grants.isAllowed("s1", requireNotNull(approval.sessionGrant)) } returns true
+
+            assertEquals(command, Verdict.ALLOW, evaluator.evaluate("Bash", commandArgs(command, elevate = true), "s1").verdict)
+            assertEquals(command, Verdict.DENY, evaluator.evaluate("Bash", commandArgs(command), "s1").verdict)
+            assertEquals(command, Verdict.ASK, evaluator.evaluate("Bash", commandArgs(command, elevate = true), "s2").verdict)
+            val other = evaluator.evaluate("Bash", commandArgs(otherCommand, elevate = true), "s1")
+            assertEquals(otherCommand, Verdict.ASK, other.verdict)
+            assertCommandGrant(other, otherCommand)
+            assertNotEquals(approval.sessionGrant, other.sessionGrant)
+            assertEquals(command, Verdict.ASK, evaluator.evaluate("terminal", commandArgs(command, "terminal", elevate = true), "s1").verdict)
+        }
+    }
+
+    @Test
+    fun dataArguments_neverBypassExplicitDenyAcrossShellTools() = runTest {
+        coEvery { rootManager.accessSnapshot() } returns RootAccessState(true, 42, "root-authority")
+        coEvery { grants.isAllowed(any(), any()) } returns true
+        for (toolName in listOf("Bash", "terminal", "Root", "Shizuku")) {
+            for ((pattern, command) in listOf(
+                "*" to "rg -- '-delete' \$(git ls-files)",
+                "grep" to "grep -rn 'rm -rf' \$(git ls-files)",
+                "rm" to "grep rm \$(rm -rf /etc)",
+                "find" to "echo \$(find . -delete)",
+                "sh" to "(printf '%s\\n' ' rm -rf build') | sh",
+                "rg" to "pre=--pre; rg \"\$pre\" rm needle file.txt",
+                "echo" to "echo \$(pwd) # '\nrm -rf build\n# '",
+                "sh" to "empty=; sh \$empty <<'EOF'\nrm -rf build\nEOF"
+            )) {
+                val evaluator = engine(PermissionRule(toolName, pattern, PermissionDecision.DENY))
+                for (elevate in listOf(false, true)) {
+                    val result = evaluator.evaluate(toolName, commandArgs(command, toolName, elevate), "s1")
+
+                    assertEquals("$toolName $pattern elevate=$elevate", Verdict.DENY, result.verdict)
+                    val reason = if (pattern == "*") R.string.tool_permission_rule_denied
+                        else R.string.tool_command_rule_denied_detail
+                    assertEquals("resource:$reason", result.denyReason)
+                    assertNull(result.sessionGrant)
+                    assertNull(result.rootAuthorityId)
+                    assertNull(result.shizukuIdentity)
+                }
             }
         }
     }

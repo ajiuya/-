@@ -17,6 +17,83 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PluginRuntimeOwnerContractTest {
+    @get:org.junit.Rule val temporary = org.junit.rules.TemporaryFolder()
+
+    private fun ipcIdentity(file: java.io.File) = PluginIpcFileIdentity(1L, file.absolutePath.hashCode().toLong(), 10001, 10001, 16832)
+
+    private fun ipc(root: java.io.File) = PluginIpcConfig.create(root, readIdentity = ::ipcIdentity) { socket ->
+        "/root/.aicode/plugins/.ipc/${socket.parentFile.name}/s"
+    }
+
+    @Test fun ipcGenerationsUseOnlyTheMappedPluginsDirectoryAndPrivatePermissions() {
+        val root = temporary.newFolder("plugins")
+        val first = ipc(root)
+        val second = ipc(root)
+        try {
+            assertNotEquals(first.containerSocketPath, second.containerSocketPath)
+            assertTrue(first.containerSocketPath.matches(Regex("/root/\\.aicode/plugins/\\.ipc/[a-f0-9]{12}/s")))
+            assertTrue(first.containerSocketPath.toByteArray().size < 108)
+            assertTrue(first.token.matches(Regex("[a-f0-9]{64}")))
+            assertNotEquals(first.token, second.token)
+            val parent = java.io.File(root, ".ipc")
+            assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"), java.nio.file.Files.getPosixFilePermissions(parent.toPath()))
+            assertEquals(2, parent.listFiles()!!.size)
+            parent.listFiles()!!.forEach { directory ->
+                assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"), java.nio.file.Files.getPosixFilePermissions(directory.toPath()))
+            }
+            assertTrue(first.cleanup())
+            assertEquals(1, parent.listFiles()!!.size)
+        } finally { second.cleanup() }
+    }
+
+    @Test fun ipcRejectsSymlinkedParentAndNeverWritesToItsTarget() {
+        val root = temporary.newFolder("plugins")
+        val outside = temporary.newFolder("outside")
+        java.nio.file.Files.createSymbolicLink(java.io.File(root, ".ipc").toPath(), outside.toPath())
+        assertThrows(Exception::class.java) { ipc(root) }
+        assertTrue(outside.listFiles()!!.isEmpty())
+    }
+
+    @Test fun ipcCleanupRefusesAReplacedGenerationAndLeavesOtherGenerationsAlone() {
+        val root = temporary.newFolder("plugins")
+        val config = ipc(root)
+        val directory = java.io.File(java.io.File(root, ".ipc"), config.containerSocketPath.split('/').dropLast(1).last())
+        val old = java.io.File(directory.parentFile, "retained-original")
+        java.nio.file.Files.move(directory.toPath(), old.toPath())
+        directory.mkdir()
+        val sentinel = java.io.File(directory, "other-owner").apply { writeText("preserve") }
+        assertFalse(config.cleanup())
+        assertEquals("preserve", sentinel.readText())
+        assertTrue(old.isDirectory)
+    }
+
+    @Test fun ipcPathLengthAndDirectoryPermissionsAreValidatedWithoutNewMounts() {
+        val root = temporary.newFolder("plugins")
+        assertThrows(PluginProcessException::class.java) {
+            PluginIpcConfig.create(root, readIdentity = ::ipcIdentity) { "/root/.aicode/plugins/.ipc/" + "x".repeat(100) + "/s" }
+        }
+        val parent = java.io.File(root, ".ipc")
+        assertTrue(parent.listFiles()!!.isEmpty())
+        java.nio.file.Files.setPosixFilePermissions(parent.toPath(), java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"))
+        assertThrows(PluginProcessException::class.java) { ipc(root) }
+        assertTrue(parent.listFiles()!!.isEmpty())
+    }
+
+    @Test fun ipcRejectsTheWrongSocketOwnerGroupAndModeBeforeOpeningAnAndroidSocket() = runTest {
+        for ((uid, gid, mode) in listOf(Triple(0, 10001, 49536), Triple(10001, 0, 49536), Triple(10001, 10001, 49590))) {
+            val root = temporary.newFolder()
+            val config = PluginIpcConfig.create(root, readIdentity = { file ->
+                if (file.name == "s") PluginIpcFileIdentity(1, 20, uid, gid, mode) else ipcIdentity(file)
+            }) { socket -> "/root/.aicode/plugins/.ipc/${socket.parentFile.name}/s" }
+            try {
+                config.connector.connect()
+                fail("Expected a socket ownership failure before LocalSocket is constructed")
+            } catch (error: PluginProcessException) {
+                assertEquals("PLUGIN_IPC_PATH_INVALID", error.code)
+            } finally { assertTrue(config.cleanup()) }
+        }
+    }
+
     private val instance = ChrootInstance("instance", 1, 2, 3)
     private val profile = ContainerProfile.BUILTIN_ALPINE.copy(id = "phone", localRuntime = LocalContainerRuntime.CHROOT,
         chrootInstance = instance)

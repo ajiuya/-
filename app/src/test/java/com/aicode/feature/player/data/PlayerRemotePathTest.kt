@@ -3,6 +3,7 @@ package com.aicode.feature.player.data
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
 import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -18,7 +19,6 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.sync.Mutex
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.RemoteFile
@@ -42,6 +42,7 @@ class PlayerRemotePathTest {
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
     private val channel = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val file = mockk<RemoteFile>(relaxed = true)
     private val attributes = mockk<FileAttributes>()
     private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
@@ -56,9 +57,10 @@ class PlayerRemotePathTest {
         every { connection.checkIdentity(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed fixture connection")
         }
-        every { connection.sftpOperationMutex } returns Mutex()
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
         every { workspace.currentPath() } answers { root }
-        coEvery { connection.sftp() } returns channel
+        coEvery { connection.acquireSftp(any()) } returns lease
         coEvery { connection.openReadChannel(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed fixture connection")
             channel
@@ -108,7 +110,7 @@ class PlayerRemotePathTest {
         verify(exactly = 1) { channel.open("/projects/one/media/clip.mp4") }
         verify(exactly = 0) { channel.open("/projects/one/alias.mp4") }
         coVerify(exactly = 1) { connection.openReadChannel(captured) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         verify(exactly = 1) { channel.close() }
         verify(exactly = 1) { file.close() }
     }
@@ -143,6 +145,7 @@ class PlayerRemotePathTest {
 
     @Test fun realFrozenBindingCopiesRemoteMediaDuringItsLiveOwnerJobAndClosesEveryChannel() {
         val channels = CopyOnWriteArrayList<SFTPClient>()
+        val leases = CopyOnWriteArrayList<SftpChannelPool.Lease>()
         val metadata = mockk<FileAttributes>()
         every { metadata.type } returns FileMode.Type.REGULAR
         every { metadata.size } returns 10L
@@ -159,6 +162,17 @@ class PlayerRemotePathTest {
                 val count = minOf(arg<Int>(3), expectedBytes.size - offset)
                 expectedBytes.copyInto(secondArg(), thirdArg(), offset, offset + count)
                 count
+            }
+        }
+        every { channel.statExistence(any()) } returns metadata
+        every { channel.ls("/projects/one") } returns listOf(info)
+        coEvery { connection.acquireSftp(any()) } answers {
+            val captured = firstArg<RemoteConnectionIdentity>()
+            if (captured !== identity) throw CancellationException("Changed fixture connection")
+            mockk<SftpChannelPool.Lease>(relaxed = true).also { borrowed ->
+                every { borrowed.client } returns channel
+                every { borrowed.identity } returns captured
+                leases += borrowed
             }
         }
         coEvery { connection.openReadChannel(any()) } answers {
@@ -191,7 +205,12 @@ class PlayerRemotePathTest {
             assertTrue(channels.isNotEmpty())
             channels.forEach { owned -> verify(exactly = 1) { owned.close() } }
             verify(exactly = 1) { file.close() }
-            coVerify(exactly = 0) { connection.sftp() }
+            coVerify(exactly = leases.size) { connection.acquireSftp(source.identity) }
+            assertTrue(leases.isNotEmpty())
+            leases.forEach { borrowed ->
+                verify(exactly = 1) { borrowed.close() }
+                verify(exactly = 0) { borrowed.invalidate() }
+            }
             library.close()
             assertFalse(ownedCopy.exists())
         } finally { library.close(); owner.cancel() }
@@ -215,7 +234,7 @@ class PlayerRemotePathTest {
             reading.get(2, TimeUnit.SECONDS)
             verify(exactly = 1) { channel.close() }
             verify(exactly = 1) { file.close() }
-            coVerify(exactly = 0) { connection.invalidateSftp() }
+            verify(exactly = 0) { lease.invalidate() }
         } finally { input.close(); released.countDown(); pool.shutdownNow() }
     }
 }

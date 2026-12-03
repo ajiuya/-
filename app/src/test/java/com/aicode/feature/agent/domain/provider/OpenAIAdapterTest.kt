@@ -12,6 +12,10 @@ import com.aicode.feature.agent.data.remote.openai.OpenAIToolCall
 import com.aicode.feature.agent.data.remote.openai.PromptTokensDetails
 import com.aicode.feature.agent.data.remote.openai.Usage
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.SpeedTier
+import com.google.gson.Gson
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import io.mockk.coEvery
@@ -616,5 +620,92 @@ class OpenAIAdapterTest {
 
         val text = chunks.filterIsInstance<AIStreamChunk.TextDelta>().joinToString("") { it.text }
         assertEquals("前后", text)
+    }
+
+    @Test
+    fun keyEndpointSwitch_reappliesHostPolicyAndRetainsChosenTierAcrossNetworkRetry() = runTest {
+        for (responses in listOf(false, true)) for (streaming in listOf(false, true)) {
+            val api = api()
+            val bodies = mutableListOf<Any>()
+            val urls = mutableListOf<String>()
+            var preference = SpeedTier.ULTRAFAST
+            var reads = 0
+            fun record(url: String, body: Any) {
+                urls += url
+                bodies += body
+                when (bodies.size) {
+                    1 -> throw retrofit2.HttpException(Response.error<Any>(401, "rejected".toResponseBody()))
+                    2 -> throw IOException("temporary connection failure")
+                }
+            }
+            coEvery { api.createChatCompletion(any(), any(), any(), any()) } answers {
+                record(arg(0), arg<ChatCompletionRequest>(3)); response()
+            }
+            every { api.streamChatCompletion(any(), any(), any(), any()) } answers {
+                record(arg(0), arg<ChatCompletionRequest>(3)); sseCall("data: [DONE]")
+            }
+            coEvery { api.createResponses(any(), any(), any(), any()) } answers {
+                record(arg(0), arg<Any>(3)); com.google.gson.JsonObject()
+            }
+            every { api.streamResponses(any(), any(), any(), any()) } answers {
+                record(arg(0), arg<Any>(3)); sseCall("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}")
+            }
+            val provider = adapter(api).apply {
+                baseUrl = "https://api.x.ai/"
+                providerId = "custom-routing-provider"
+                model = if (responses) "gpt-6-astra" else "grok-4"
+                useResponseApi = responses
+                maxNetworkRetries = 1
+                speedTierSource = { reads++; preference }
+                keySwitcher = { error, _, _ ->
+                    assertTrue(error.isKeySwitchFailure())
+                    preference = SpeedTier.STANDARD
+                    KeySwitchOutcome("synthetic-next", 2, 2, "https://ordinary.example.test/channel/")
+                }
+            }
+            if (streaming) provider.completeStream("", emptyList()).toList()
+            else provider.complete("", emptyList())
+            assertEquals(3, bodies.size)
+            assertEquals(1, reads)
+            assertTrue(urls[0].startsWith("https://api.x.ai/"))
+            assertTrue(urls.drop(1).all { it.startsWith("https://ordinary.example.test/channel/") })
+            val json = bodies.map { Gson().toJsonTree(it).asJsonObject }
+            assertEquals("priority", json[0]["service_tier"].asString)
+            if (responses) assertEquals(listOf("ultrafast", "ultrafast"), json.drop(1).map { it["service_tier"].asString })
+            else assertTrue(json.drop(1).all { !it.has("service_tier") })
+            org.junit.Assert.assertSame(bodies[1], bodies[2])
+            if (streaming) provider.completeStream("", emptyList()).toList()
+            else provider.complete("", emptyList())
+            assertEquals(2, reads)
+            assertTrue(!Gson().toJsonTree(bodies.last()).asJsonObject.has("service_tier"))
+        }
+    }
+
+    @Test
+    fun cancellation_neverSwitchesKeyOrEndpointAcrossProtocolsAndStreamModes() = runTest {
+        for (responses in listOf(false, true)) for (streaming in listOf(false, true)) {
+            val api = api()
+            val cancellation = CancellationException("caller cancelled")
+            coEvery { api.createChatCompletion(any(), any(), any(), any()) } throws cancellation
+            coEvery { api.createResponses(any(), any(), any(), any()) } throws cancellation
+            every { api.streamChatCompletion(any(), any(), any(), any()) } throws cancellation
+            every { api.streamResponses(any(), any(), any(), any()) } throws cancellation
+            var switches = 0
+            val provider = adapter(api).apply {
+                baseUrl = "https://original.example.test/"
+                useResponseApi = responses
+                keySwitcher = { _, _, _ ->
+                    switches++
+                    KeySwitchOutcome("synthetic-next", 2, 2, "https://other.example.test/")
+                }
+            }
+            val error = runCatching {
+                if (streaming) provider.completeStream("", emptyList()).toList()
+                else provider.complete("", emptyList())
+            }.exceptionOrNull()
+            assertTrue(error is CancellationException)
+            assertEquals(0, switches)
+            assertEquals("https://original.example.test/", provider.baseUrl)
+        }
     }
 }

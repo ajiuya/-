@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -12,10 +13,12 @@ import io.mockk.unmockkConstructor
 import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -43,7 +46,10 @@ import javax.net.SocketFactory
 class RemoteSshForwardingClientTest {
     private val hostVerifier = mockk<SshHostKeyVerifier>()
     private val privateKeys = mockk<SshPrivateKeyStore>()
-    private val connection = RemoteSshConnection(mockk(), hostVerifier, privateKeys, mockk())
+    private val settings = mockk<GeneralSettingsRepository> {
+        every { sftpChannelLimitFlow } returns flowOf(3)
+    }
+    private val connection = RemoteSshConnection(mockk(), hostVerifier, privateKeys, mockk(), settings)
     private val sharedClient = mockk<SSHClient>(relaxed = true)
     private val identity = RemoteConnectionIdentity(sharedClient, "/home/fixture")
     private val config = RemoteConnectionConfig("fixture.invalid", username = "fixture",
@@ -77,8 +83,14 @@ class RemoteSshForwardingClientTest {
     }
 
     @After fun release() {
-        unmockkConstructor(SSHClient::class)
-        unmockkObject(FileLogger)
+        try {
+            runBlocking { connection.disconnect() }
+        } finally {
+            (connection.javaClass.getDeclaredField("sftpScope").apply { isAccessible = true }
+                .get(connection) as CoroutineScope).cancel()
+            unmockkConstructor(SSHClient::class)
+            unmockkObject(FileLogger)
+        }
     }
 
     private fun field(name: String, value: Any?) {

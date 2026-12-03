@@ -57,7 +57,6 @@ class TerminalTaskHistoryToolTest {
     private lateinit var provider: TerminalSessionProvider
     private lateinit var history: TerminalTaskHistoryRepository
     private lateinit var resolver: TerminalTaskScopeResolver
-    private lateinit var tool: TerminalSessionTool
 
     @Before
     fun setUp() {
@@ -66,7 +65,6 @@ class TerminalTaskHistoryToolTest {
         history = mockk()
         resolver = mockk()
         coEvery { resolver.capture() } returns scope
-        tool = TerminalSessionTool(provider, history, resolver)
     }
 
     @After
@@ -567,13 +565,16 @@ class TerminalTaskHistoryToolTest {
         entry: EntryPoint,
         args: Map<String, JsonElement>,
         context: AgentContext = context()
-    ): ToolResult = when (entry) {
-        EntryPoint.CONTEXT -> tool.executeWithContext(args, context)
-        EntryPoint.STREAM -> {
-            val events = tool.executeStream(args, context).toList()
-            assertEquals("Read-only requests must emit exactly one final event", 1, events.size)
-            assertTrue(events.single() is ToolStreamEvent.Completed)
-            (events.single() as ToolStreamEvent.Completed).result
+    ): ToolResult {
+        val tool = TerminalSessionTool(provider, history, resolver, TerminalOutputCursor(), mockk())
+        return when (entry) {
+            EntryPoint.CONTEXT -> tool.executeWithContext(args, context)
+            EntryPoint.STREAM -> {
+                val events = tool.executeStream(args, context).toList()
+                assertEquals("Read-only requests must emit exactly one final event", 1, events.size)
+                assertTrue(events.single() is ToolStreamEvent.Completed)
+                (events.single() as ToolStreamEvent.Completed).result
+            }
         }
     }
 

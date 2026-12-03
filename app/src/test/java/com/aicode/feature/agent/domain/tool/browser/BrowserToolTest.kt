@@ -5,6 +5,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -37,6 +38,9 @@ class BrowserToolTest {
         every { FileLogger.i(any(), any()) } returns Unit
         every { FileLogger.e(any(), any(), any()) } returns Unit
         browserManager = mockk()
+        coEvery { browserManager.withAutomation<ToolResult>(any()) } coAnswers {
+            firstArg<suspend () -> ToolResult>().invoke()
+        }
         val fileAccess: FileAccessProvider = mockk()
         val context: Context = mockk()
         tool = BrowserTool(browserManager, fileAccess, context)
@@ -103,6 +107,29 @@ class BrowserToolTest {
         val result = tool.execute(args)
 
         assertEquals(ToolResult.Error("Invalid script", "INVALID_ARGUMENT"), result)
+    }
+
+    @Test
+    fun executeRendererFailureHasADistinctErrorCode() = runTest {
+        coEvery { browserManager.evaluateJavaScript("1 + 1", null) } throws
+            BrowserRenderProcessGoneException("synthetic renderer exit")
+
+        assertEquals(
+            ToolResult.Error("synthetic renderer exit", "BROWSER_RENDER_PROCESS_GONE"),
+            tool.execute(args)
+        )
+        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any()) }
+    }
+
+    @Test
+    fun actionValidationRunsInsideAutomationButMissingActionDoesNotAcquireIt() = runTest {
+        assertEquals(ToolResult.Error("缺少必需参数：action", "MISSING_ACTION"), tool.execute(emptyMap()))
+        coVerify(exactly = 0) { browserManager.withAutomation<ToolResult>(any()) }
+        assertEquals(
+            ToolResult.Error("click 缺少必需参数：selector", "MISSING_SELECTOR"),
+            tool.execute(mapOf("action" to JsonPrimitive("click")))
+        )
+        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any()) }
     }
 
     @Test

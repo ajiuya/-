@@ -1,6 +1,9 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.plugin.data.PluginRecord
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
+import java.io.IOException
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.domain.PluginCapture
@@ -62,6 +65,7 @@ class PluginTerminalRunnerTest {
         val tabs = ConcurrentHashMap<String, Tab>()
         val entered = CompletableDeferred<Unit>()
         var startGate: CompletableDeferred<Unit>? = null
+        var startFailure: Throwable? = null
         var closeGate: CompletableDeferred<Unit>? = null
         val closing = CompletableDeferred<Unit>()
         var index = 0
@@ -70,6 +74,7 @@ class PluginTerminalRunnerTest {
         override val tabFinishedEvents = MutableSharedFlow<TabFinishedEvent>()
         override suspend fun startPluginCommand(command: String, title: String?, owner: TerminalResourceOwner, onOutput: (ByteArray) -> Unit): String {
             entered.complete(Unit)
+            startFailure?.let { throw it }
             startGate?.let { withContext(NonCancellable) { it.await() } }
             val id = "actual-${++index}"
             tabs[id] = Tab(owner, onOutput, runtimeOwner = WorkspaceExecutionContext.current()?.runtimeOwner)
@@ -101,6 +106,50 @@ class PluginTerminalRunnerTest {
     @After fun release() { Dispatchers.resetMain() }
     private suspend fun notOwned(block: suspend () -> Unit) {
         try { block(); fail("Expected owner rejection") } catch (failure: PluginHostException) { assertEquals("TAB_NOT_FOUND", failure.code) }
+    }
+
+    @Test fun missingContainerNeverPublishesAHandleOrRetainsFailedResourceSlots() = runBlocking<Unit> {
+        val provider = Provider().apply { startFailure = ContainerNotInitializedException() }
+        val runner = PluginTerminalRunner(provider)
+        val owner = context()
+        repeat(6) {
+            try { runner.start(owner, "must-not-run", null); fail("Expected initialization error") }
+            catch (failure: PluginHostException) { assertEquals("CONTAINER_NOT_INITIALIZED", failure.code) }
+            assertTrue(provider.tabs.isEmpty())
+            assertEquals(0, provider.index)
+            assertEquals(0, runner.list(owner).size)
+        }
+        assertEquals(0, provider.closeCount)
+        provider.startFailure = null
+        val id = runner.start(owner, "ready", null).getValue("tabId").jsonPrimitive.content
+        assertEquals(1, runner.list(owner).size)
+        assertTrue(runner.close(owner, id))
+        assertTrue(provider.tabs.isEmpty())
+    }
+
+    @Test fun cancellationAndOtherBackendFailuresKeepTheirIdentityWithoutLeakingTabs() = runBlocking<Unit> {
+        val provider = Provider()
+        val runner = PluginTerminalRunner(provider)
+        val owner = context()
+        for (failure in listOf(
+            CancellationException("Source changed or Root closed"),
+            LocalRuntimeAuthorizationRequired(),
+            IOException("SSH network failure"),
+            IllegalStateException("CHROOT instance invalid"),
+            PluginProcessException("PLUGIN_RUNTIME_MISSING", "node is missing"),
+            PluginHostException("RUNTIME_UNAVAILABLE", "Execution environment unavailable")
+        )) {
+            provider.startFailure = failure
+            val actual = requireNotNull(runCatching { runner.start(owner, "must-not-run", null) }.exceptionOrNull())
+            assertEquals(failure.javaClass, actual.javaClass)
+            assertEquals(failure.message, actual.message)
+            if (failure is PluginHostException) assertEquals(failure.code, (actual as PluginHostException).code)
+            if (failure is PluginProcessException) assertEquals(failure.code, (actual as PluginProcessException).code)
+            assertTrue(provider.tabs.isEmpty())
+            assertEquals(0, runner.list(owner).size)
+        }
+        assertEquals(0, provider.index)
+        assertEquals(0, provider.closeCount)
     }
 
     @Test fun rawBytesArriveBeforeStartReturnsAndFinishedStatusUsesRealBackend() = runBlocking<Unit> {

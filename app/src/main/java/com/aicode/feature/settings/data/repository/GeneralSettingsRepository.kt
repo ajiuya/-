@@ -44,6 +44,10 @@ class GeneralSettingsRepository @Inject constructor(
     @param:ApplicationContext private val context: Context
 ) {
     companion object {
+        const val DEFAULT_SFTP_CHANNEL_LIMIT = 3
+        const val MIN_SFTP_CHANNEL_LIMIT = 1
+        const val MAX_SFTP_CHANNEL_LIMIT = 20
+        private val SFTP_CHANNEL_LIMIT_KEY = intPreferencesKey("sftp_channel_limit")
         const val DEFAULT_TYPEWRITER_CHARS_PER_SECOND = 30
         const val MIN_TYPEWRITER_CHARS_PER_SECOND = 30
         const val MAX_TYPEWRITER_CHARS_PER_SECOND = 350
@@ -84,6 +88,17 @@ class GeneralSettingsRepository @Inject constructor(
 
         /** goal 自主循环 token 预算默认 500k（按输入+输出累计）。 */
         private const val DEFAULT_GOAL_MAX_TOKENS = 500_000
+    }
+
+    val sftpChannelLimitFlow: Flow<Int> = context.generalDataStore.data.map {
+        (it[SFTP_CHANNEL_LIMIT_KEY] ?: DEFAULT_SFTP_CHANNEL_LIMIT)
+            .coerceIn(MIN_SFTP_CHANNEL_LIMIT, MAX_SFTP_CHANNEL_LIMIT)
+    }
+
+    suspend fun setSftpChannelLimit(limit: Int) {
+        context.generalDataStore.edit {
+            it[SFTP_CHANNEL_LIMIT_KEY] = limit.coerceIn(MIN_SFTP_CHANNEL_LIMIT, MAX_SFTP_CHANNEL_LIMIT)
+        }
     }
 
     val typewriterCharsPerSecondFlow: Flow<Int> = context.generalDataStore.data.map {

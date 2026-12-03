@@ -165,6 +165,13 @@ class RecoveryRepository @Inject constructor(
     suspend fun restartStream(runId: String, step: RecoveryStep): RecoveryStep? =
         recoveryDao.restartRecoveryStream(runId, ownerFence, step, System.currentTimeMillis())
 
+    suspend fun clearThinkingSnapshots(
+        runId: String,
+        sessionId: String,
+        step: RecoveryStep,
+        messageIds: List<String>
+    ): Boolean = recoveryDao.clearRecoveryThinkingSnapshots(runId, ownerFence, sessionId, step, messageIds)
+
     suspend fun saveDraft(runId: String, step: RecoveryStep, text: String, force: Boolean = false): Boolean =
         recoveryDao.saveRecoveryDraft(
             runId, ownerFence, step, capDraftText(text),

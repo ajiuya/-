@@ -187,6 +187,8 @@ class ReasoningPreferencesUiTest {
                             onSetStreamIdleTimeoutSec = { ui.otherChanges += "streamIdleTimeoutSec:$it" },
                             maxNetworkRetries = 6,
                             onSetMaxNetworkRetries = { ui.otherChanges += "maxNetworkRetries:$it" },
+                            sftpChannelLimit = 3,
+                            onSetSftpChannelLimit = { ui.otherChanges += "sftpChannelLimit:$it" },
                             enterToSend = false,
                             onToggleEnterToSend = { ui.otherChanges += "enterToSend:$it" },
                             autoExpandReasoning = ui.autoExpandReasoning,

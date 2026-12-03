@@ -1,6 +1,6 @@
 import { readFileSync } from 'fs';
 import path from 'path';
-import { definePlugin, emit, hostCall, log, type PluginArgs, type PluginHandler } from '@jieapi/plugin-sdk';
+import { definePlugin, hostCall, log, type PluginArgs, type PluginHandler } from '@jieapi/plugin-sdk';
 
 const DATA_DIR =
   process.env.AICODE_DATA_DIR ||
@@ -193,14 +193,6 @@ function publicServers(): PublicServer[] {
   return readServers().map(publicServer);
 }
 
-function emitStatus(serverId: string, status: string, error?: unknown): void {
-  emit('ssh.status', {
-    serverId,
-    status,
-    error: error ? String(error).slice(0, 300) : null
-  });
-}
-
 function buildConnectionConfig(server: ServerConfig): ConnectionConfig {
   const config: ConnectionConfig = {
     host: String(server.host || ''),
@@ -239,7 +231,6 @@ function connectServer(server: ServerConfig): Promise<Connection> {
   try {
     Client = getSsh2().Client;
   } catch (error) {
-    emitStatus(serverId, 'offline', errorMessage(error));
     return Promise.reject(error);
   }
 
@@ -254,7 +245,6 @@ function connectServer(server: ServerConfig): Promise<Connection> {
     closed: false
   };
   connections.set(serverId, conn);
-  emitStatus(serverId, 'connecting');
 
   const pending = new Promise<Connection>((resolve, reject) => {
     let settled = false;
@@ -279,12 +269,10 @@ function connectServer(server: ServerConfig): Promise<Connection> {
       if (error) {
         conn.status = 'offline';
         conn.error = errorMessage(error).slice(0, 300);
-        emitStatus(serverId, 'offline', conn.error);
         reject(error);
       } else {
         conn.status = 'online';
         conn.error = null;
-        emitStatus(serverId, 'online');
         resolve(conn);
       }
     }
@@ -293,10 +281,8 @@ function connectServer(server: ServerConfig): Promise<Connection> {
     client.on('error', (error: Error) => finish(error));
     client.on('close', () => {
       if (conn.closed || connections.get(serverId) !== conn) return;
-      const wasOnline = conn.status === 'online';
       conn.status = 'offline';
       conn.pending = null;
-      if (wasOnline) emitStatus(serverId, 'offline', conn.error);
     });
 
     try {
@@ -321,7 +307,6 @@ function closeServer(serverId: string): void {
     // ignore
   }
   connections.delete(serverId);
-  emitStatus(serverId, 'offline');
 }
 
 function bootstrap(): void {

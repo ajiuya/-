@@ -47,6 +47,13 @@ export default defineConfig({
               items: [
                 { text: 'AI Vendors & Models', link: '/en/guide/providers' }
               ]
+            },
+            {
+              text: 'Help & About',
+              items: [
+                { text: 'Support upstream AiCode', link: '/en/guide/sponsor' },
+                { text: 'About & Star Reminders', link: '/en/guide/about' }
+              ]
             }
           ]
         },
@@ -116,6 +123,7 @@ export default defineConfig({
           text: '核心工作流',
           items: [
             { text: '聊天界面导览', link: '/guide/chat' },
+            { text: '会话管理', link: '/guide/session-management' },
             { text: '会话目标（Goal）', link: '/guide/goal' },
             { text: '检查点与撤销', link: '/guide/checkpoint' },
             { text: '终端', link: '/guide/terminal' },
@@ -169,6 +177,7 @@ export default defineConfig({
             { text: '存储空间', link: '/guide/storage' },
             { text: '备份与还原', link: '/guide/backup' },
             { text: '关于与更新', link: '/guide/about' },
+            { text: '支持上游 AiCode', link: '/guide/sponsor' },
             { text: '用户协议', link: '/terms' },
             { text: '隐私政策', link: '/privacy' }
           ]
@@ -199,7 +208,10 @@ export default defineConfig({
         {
           text: '扩展开发',
           items: [
-            { text: '自定义面板', link: '/advanced/dashboard-cards' }
+            { text: '自定义面板', link: '/advanced/dashboard-cards' },
+            { text: '插件开发', link: '/advanced/plugin/index' },
+            { text: '清单与能力声明', link: '/advanced/plugin/manifest' },
+            { text: '工具与运行时', link: '/advanced/plugin/tools-runtime' }
           ]
         }
       ]

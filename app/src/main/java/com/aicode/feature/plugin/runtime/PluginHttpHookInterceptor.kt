@@ -1,5 +1,6 @@
 package com.aicode.feature.plugin.runtime
 
+import com.aicode.core.network.HttpRequestBodyTransformed
 import com.aicode.feature.plugin.domain.PluginJson
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -92,7 +93,9 @@ class PluginHttpHookInterceptor @Inject constructor(
             val headers = PluginHttpHeaders.merge(request.url.toString(), originalHeaders, result.headers.orEmpty(), target.toString())
             val rebuilt = request.newBuilder().url(target).headers(Headers.Builder().apply {
                 headers.forEach { (name, value) -> if (!name.equals("content-length", true) && !name.equals("transfer-encoding", true)) add(name, value) }
-            }.build()).method(request.method, finalBody.toRequestBody(media)).build()
+            }.build()).method(request.method, finalBody.toRequestBody(media)).apply {
+                if (finalBody != text) tag(HttpRequestBodyTransformed::class.java, HttpRequestBodyTransformed)
+            }.build()
             result.checkCurrent()
             if (call.isCanceled()) throw IOException("Canceled")
             rebuilt

@@ -72,6 +72,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -90,6 +91,8 @@ import com.aicode.core.ui.SwipeToDeleteRow
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -124,6 +127,62 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ExecutionBackendSelector(
+    backends: List<ExecutionBackend>,
+    active: ExecutionBackend?,
+    revision: Long,
+    nativeMode: ExecutionMode,
+    error: Int?,
+    onSelect: (ExecutionBackend, Long) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Pair<ExecutionBackend, Long>?>(null) }
+    val nativeId = if (nativeMode == ExecutionMode.REMOTE_SSH) ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID else ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+    val choices = backends.filter { !it.id.startsWith("builtin:") || it.id == nativeId }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm)) {
+        ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+            AppTextField(
+                value = active?.displayName ?: stringResource(R.string.execution_backend_unavailable),
+                onValueChange = {},
+                readOnly = true,
+                label = stringResource(R.string.execution_backend_label),
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
+                modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).testTag("execution-backend-selector")
+            )
+            ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                choices.forEach { backend ->
+                    DropdownMenuItem(
+                        text = { Text(backend.displayName) },
+                        modifier = Modifier.testTag("execution-backend-${backend.id}"),
+                        onClick = { expanded = false; if (active !== backend) pending = backend to revision }
+                    )
+                }
+            }
+        }
+        if (active != null && !active.id.startsWith("builtin:")) {
+            Text(
+                stringResource(if (active.capabilities.isRemoteEnvironment) R.string.execution_backend_plugin_remote else R.string.execution_backend_plugin_local),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(stringResource(R.string.execution_backend_runtime_local), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    }
+    pending?.let { (target, expectedRevision) ->
+        val current = expectedRevision == revision && backends.any { it === target }
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text(stringResource(R.string.execution_backend_label)) },
+            text = { Text(stringResource(if (current) R.string.execution_backend_switch_confirm else R.string.execution_backend_changed, target.displayName)) },
+            confirmButton = { TextButton(enabled = current, onClick = { pending = null; onSelect(target, expectedRevision) }) { Text(stringResource(R.string.common_switch)) } },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text(stringResource(R.string.common_cancel)) } }
+        )
+    }
+}
 
 /**
  * 容器镜像二级页：所有容器（含内置 Alpine）统一管理——列表单选切换、编辑、重置、左滑删除；
@@ -160,7 +219,13 @@ internal fun ContainerSection(
     onCancelAddition: () -> Unit = {},
     onClearAdditionResult: () -> Unit = {},
     /** 长按拖拽排序落库（顺序即列表存储顺序）。 */
-    onReorder: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> }
+    onReorder: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
+    backends: List<ExecutionBackend> = emptyList(),
+    activeBackend: ExecutionBackend? = null,
+    backendRevision: Long = 0L,
+    nativeMode: ExecutionMode = ExecutionMode.LOCAL_PROOT,
+    backendError: Int? = null,
+    onSelectBackend: (ExecutionBackend, Long) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     // 长按拖拽排序的触感反馈（与「供应商」页一致：进入拖拽与松手各一次）
@@ -173,6 +238,7 @@ internal fun ContainerSection(
     var pendingReset by remember { mutableStateOf<ContainerProfile?>(null) }
 
     Column(Modifier.fillMaxSize()) {
+        ExecutionBackendSelector(backends, activeBackend, backendRevision, nativeMode, backendError, onSelectBackend)
         ContainerAdditionFeedback(chrootUiState.addition, onCancelAddition, onClearAdditionResult)
         if (profiles.isEmpty()) {
             Column(
@@ -246,7 +312,7 @@ internal fun ContainerSection(
                         ) {
                             ContainerRow(
                                 profile = profile,
-                                active = profile.id == activeProfileId,
+                                active = profile.id == activeProfileId && (activeBackend == null || activeBackend.id.startsWith("builtin:")),
                                 defaultContainerId = defaultContainerId,
                                 osId = osMap[profile.id],
                                 subtitle = if (profile.isChroot) context.getString(chrootStatusResource(
@@ -255,7 +321,7 @@ internal fun ContainerSection(
                                 )) else profileSubtitle(context, profile, remoteConnections),
                                 deleteEnabled = chrootUiState.workingProfileId == null && (!profile.isChroot ||
                                     removalAction.isAvailable(profile, chrootState, chrootUiState.rootState)),
-                                onSelect = { if (chrootUiState.workingProfileId == null && profile.id != activeProfileId) pendingSwitch = profile },
+                                onSelect = { if (chrootUiState.workingProfileId == null && (profile.id != activeProfileId || activeBackend?.id?.startsWith("builtin:") == false)) pendingSwitch = profile },
                                 onEdit = { if (chrootUiState.workingProfileId == null) editingProfile = profile },
                                 onDelete = {
                                     if (profile.isChroot) onChrootInstanceAction(profile.id, removalAction)

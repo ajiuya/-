@@ -52,6 +52,14 @@ The management page has three sections:
 
 **Key list**: each key is a collapsible card — collapsed it shows the index and a masked preview, tap to expand. Expanded you can edit that key and set its **weight**. Swipe a card left to delete it; long-press the card header and drag to reorder (the order survives restart). The eye icon toggles plaintext/masked display per key.
 
+Each key can have a **custom Base URL**. Leave it blank to use the provider URL. Switching keys also switches addresses; switching to a key without an override restores the provider URL. Enter a valid absolute HTTP or HTTPS address. Invalid input keeps the current edits and does not overwrite the saved configuration.
+
+All keys share the provider's API format, models, custom headers and **Full URL** option. When Full URL is enabled, each override must be a complete request endpoint. Do not mix incompatible protocols in one key list.
+
+Chat selects a key using the pickup strategy. Vision and image generation use the address belonging to the key selected for that request. Standalone vision returns an error when no key can be scheduled; check candidate weights or wait for cooldown to end. Model discovery and connectivity tests use the first usable key in the list; the dashboard uses the current active key without advancing chat rotation. Key placeholders in custom headers follow the same selected key.
+
+Existing keys, weights and ordering remain readable. Older app versions are not guaranteed to read a key list saved by this version; keep a backup made before upgrading if you need to roll back.
+
 **Scheduling weight**: each key carries its own weight, default `1`, max `1,000,000`; `≤ 0` keeps the key but excludes it from scheduling. Weight only affects the **round robin** strategy — a higher value means new sessions land on that key more often (smooth proportional distribution, e.g. `1:3` is roughly a one-to-three split).
 
 **Pickup strategy**:
@@ -63,10 +71,10 @@ To protect server-side prompt caching and keep a session consistent, **one key i
 
 **Failover**:
 
-- `Switch threshold`: how many consecutive failures of the same key trigger a switch, default 2.
+- `Switch status codes`: switch immediately when a response matches one of these HTTP codes, default `401,402,403,429`; leave blank to use the defaults.
 - `Cooldown`: how long a switched-away key waits before re-joining the candidate pool, default 5 minutes; can also be disabled.
 
-Only errors that indicate **the key itself is the problem** count as failures — auth failure, insufficient permission, rate limiting, or exhausted balance/quota. Server 5xx, timeouts and network issues can't be fixed by switching keys, so they don't consume the failure count or wrongly put a healthy key into cooldown. When a switch actually happens, the error message ends with "Switched to key N/M, retry".
+Only errors indicating **an unavailable key** trigger a switch: authentication failure, insufficient permission, rate limiting, or exhausted balance/quota. Server 5xx, timeouts and network issues retain the existing network retry behavior. A key switch updates the address too. If a streaming reply has already produced content, a key-related failure does not replay that reply; the new key is used for later requests.
 
 After an app restart, key selection returns to the first key and cooldown records are cleared.
 
@@ -78,6 +86,16 @@ The "Options" in the edit page lets you switch to a vendor's newer protocol:
 - **Upstream format Gemini**: optionally enable the "Interactions API".
 
 Keep them off by default. Enable only when you've confirmed the official direct service or relay you're using supports the corresponding new protocol.
+
+### Responses API WebSocket
+
+With **OpenAI** selected and **Responses API** enabled, the provider options show a **Responses API WebSocket** switch. It is off by default. Enable it only when the server and proxy support WebSocket connections. Turning it off restores the existing HTTP streaming path. This switch is not shown for Gemini or Anthropic.
+
+When enabled, model and tool exchanges within a turn can reuse a connection and send only new context while the confirmed history and connection remain consistent. Edited or compacted history and a new connection start with full context. Local history remains authoritative. Connectivity tests and non-streaming requests continue to use HTTP.
+
+If a connection drops or times out after a generation request was sent, the server may already have produced a result. The app reports an unconfirmed outcome and stops automatic retries. Check the server result before deciding whether to send again. Connection failures before a generation request is sent still follow the network settings. Stopping a task releases its connection.
+
+When an active plugin handles model HTTP request hooks, the request uses the existing HTTP streaming path so the plugin keeps processing it. The switch is included in provider backups; an older backup without the field restores it as off. Turning Responses API off hides the switch without clearing its saved choice.
 
 ## Other Options
 

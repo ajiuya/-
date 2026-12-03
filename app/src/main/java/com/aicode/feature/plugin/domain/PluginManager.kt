@@ -51,12 +51,21 @@ class PluginManager internal constructor(
     val events: SharedFlow<PluginLifecycleEvent> = mutableEvents.asSharedFlow()
     @Volatile private var lifecycleSink: (suspend (PluginLifecycleEvent) -> Unit)? = null
     private val revocationListeners = CopyOnWriteArrayList<(String) -> Unit>()
+    private val runtimeQuiescence = CopyOnWriteArrayList<suspend (String) -> Boolean>()
+
+    internal fun registerRuntimeQuiescence(check: suspend (String) -> Boolean): AutoCloseable {
+        runtimeQuiescence += check
+        return AutoCloseable { runtimeQuiescence.remove(check) }
+    }
     private val cleanupLeases = HashMap<String, Pair<PluginRecord, Long>>()
 
     fun registerLifecycleSink(sink: suspend (PluginLifecycleEvent) -> Unit) {
         synchronized(stateLock) { check(lifecycleSink == null); lifecycleSink = sink }
     }
-    internal fun registerRevocationListener(listener: (String) -> Unit) { revocationListeners += listener }
+    internal fun registerRevocationListener(listener: (String) -> Unit): AutoCloseable {
+        revocationListeners += listener
+        return AutoCloseable { revocationListeners.remove(listener) }
+    }
     private val operationMutex = Mutex()
     private val stateLock = Any()
     private val mutableSnapshot = MutableStateFlow(PluginSnapshot())
@@ -429,6 +438,9 @@ class PluginManager internal constructor(
             }
             if (prepared != PluginOperationResult.Success) return@withContext prepared
             cleanup?.let { dispatchCleanup(PluginLifecycleKind.UNINSTALLED, it) }
+            if (deleteData && runtimeQuiescence.any { check -> runCatching { check(id) }.getOrDefault(false).not() }) {
+                return@withContext operationFailure(PluginErrorCode.STORAGE_FAILED)
+            }
             operationMutex.withLock {
                 val record = requireNotNull(selected)
                 if (currentRecord(id)?.let { sameIdentity(record, it) } != true) return@withLock operationFailure(PluginErrorCode.STALE_CAPTURE)
@@ -458,22 +470,55 @@ class PluginManager internal constructor(
     }
     fun dependencyDirectory(capture: PluginCapture): File {
         capture.checkCurrent()
-        return File(dataDirectory(capture.id), "dependencies/${capture.installRevision}").also { PluginFiles.ensureDirectory(it) }
+        val binding = dependencyBindingHash(capture)
+        return File(dataDirectory(capture.id), if (binding == null) "dependencies/${capture.installRevision}"
+            else "dependencies/bindings/$binding").also {
+            if (binding == null) PluginFiles.ensureDirectory(it)
+            else PluginFiles.checkDirectoryChain(it.absoluteFile.toPath().normalize())
+        }
+    }
+    internal fun dependencyCacheDirectory(capture: PluginCapture): File {
+        capture.checkCurrent()
+        return File(dataDirectory(capture.id), "dependencies").also { PluginFiles.ensureDirectory(it) }
+    }
+    internal fun dependencyBindingHash(capture: PluginCapture): String? {
+        capture.checkCurrent()
+        return synchronized(stateLock) { currentRecord(capture.id)?.dependencyBindingHash }
     }
     fun areDependenciesPrepared(capture: PluginCapture): Boolean {
         capture.checkCurrent()
         val dependency = capture.content.runtime?.dependencies ?: return true
-        return synchronized(stateLock) { currentRecord(capture.id)?.let { it.dependenciesReady && it.dependenciesHash == dependency.sha256 } == true }
+        return synchronized(stateLock) { currentRecord(capture.id)?.let {
+            it.dependenciesReady && it.dependenciesHash == dependency.sha256 && it.dependencyBindingHash != null
+        } == true }
     }
-    suspend fun markDependenciesPrepared(capture: PluginCapture, hash: String = capture.content.runtime?.dependencies?.sha256.orEmpty()): PluginOperationResult = withContext(Dispatchers.IO) {
+    suspend fun markDependenciesPrepared(
+        capture: PluginCapture,
+        hash: String = capture.content.runtime?.dependencies?.sha256.orEmpty(),
+        bindingHash: String? = null,
+        checkBinding: () -> Unit = {}
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
         operationMutex.withLock {
             try {
                 capture.checkCurrent()
                 val dependency = capture.content.runtime?.dependencies ?: return@withLock operationFailure(PluginErrorCode.FIELD_INVALID)
                 if (hash != dependency.sha256) return@withLock operationFailure(PluginErrorCode.CONTENT_CHANGED)
-                val record = requireNotNull(currentRecord(capture.id)).copy(dependenciesReady = true, dependenciesHash = hash)
+                if (bindingHash == null || !PluginRegistryStore.isHash(bindingHash)) return@withLock operationFailure(PluginErrorCode.CONTENT_CHANGED)
+                val bindingRoot = File(dependencyCacheDirectory(capture), "bindings/$bindingHash")
+                if (PluginFiles.sha256(PluginFiles.readRegular(bindingRoot, "dependency-binding.json", 16 * 1024)) != bindingHash) {
+                    return@withLock operationFailure(PluginErrorCode.CONTENT_CHANGED)
+                }
+                checkBinding()
+                val record = requireNotNull(currentRecord(capture.id)).copy(dependenciesReady = true, dependenciesHash = hash,
+                    dependencyBindingHash = bindingHash)
                 registry.save(snapshot.value.plugins.map { if (it.record.id == capture.id) record else it.record })
-                capture.checkCurrent()
+                try {
+                    capture.checkCurrent()
+                    checkBinding()
+                } catch (error: Exception) {
+                    registry.save(snapshot.value.plugins.map { it.record })
+                    throw error
+                }
                 val accepted = synchronized(stateLock) {
                     if (currentRecord(capture.id)?.let { sameIdentity(capture.record, it) && it.enabled } != true) false else {
                         publishLocked(snapshot.value.plugins.map { if (it.record.id == capture.id) it.copy(record = record) else it })
@@ -504,6 +549,9 @@ class PluginManager internal constructor(
     fun mcpServers(): List<PluginContribution<PluginMcpServer>> = contributions { it.mcp }
     fun providers(): List<PluginContribution<PluginProviderDefinition>> = contributions { it.providers }
     fun sessionSources(): List<PluginContribution<PluginSessionSourceDefinition>> = contributions { it.sessionSources }
+    fun executionBackends(): List<PluginContribution<PluginExecutionBackendDefinition>> = contributions { it.executionBackends }
+    fun workflows(): List<PluginContribution<PluginWorkflowDefinition>> = contributions { it.workflows }
+    fun externalSessions(): List<PluginContribution<PluginExternalSessionDefinition>> = contributions { it.externalSessions }
     fun shizuku(): List<PluginContribution<PluginShizukuDefinition>> = contributions { listOfNotNull(it.shizuku) }
     fun overlays(): List<PluginContribution<PluginOverlayDefinition>> = contributions { listOfNotNull(it.overlay) }
     fun backup(): List<PluginContribution<PluginBackupDefinition>> = contributions { listOfNotNull(it.backup) }
@@ -663,7 +711,7 @@ class PluginManager internal constructor(
         manifest.configPage != null || manifest.workspaceTools.isNotEmpty() || manifest.uiEntries.any { it.page != null },
         manifest.tools.isNotEmpty(), manifest.skills.isNotEmpty(), manifest.agents.isNotEmpty(),
         manifest.hooks.isNotEmpty(), manifest.mcp.isNotEmpty(), manifest.providers.isNotEmpty(),
-        manifest.sessionSources.isNotEmpty(), java.util.Collections.unmodifiableSet(PluginCapability.entries.filter {
+        manifest.sessionSources.isNotEmpty() || manifest.sessions.isNotEmpty(), java.util.Collections.unmodifiableSet(PluginCapability.entries.filter {
             manifest.capabilityPurpose(it) != null
         }.toSet()))
     @OptIn(InternalCoroutinesApi::class)

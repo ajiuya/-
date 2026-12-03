@@ -106,11 +106,15 @@ class BrowserTool @Inject constructor(
         val tabId = args["tabId"]?.jsonPrimitive?.contentOrNull?.trim()
 
         return try {
-            executeAction(action, tabId, args)
+            browserManager.withAutomation {
+                executeAction(action, tabId, args)
+            }
         } catch (e: TimeoutCancellationException) {
             ToolResult.Error("操作超时：$action", "TIMEOUT")
         } catch (e: CancellationException) {
             throw e
+        } catch (e: BrowserRenderProcessGoneException) {
+            ToolResult.Error(e.message ?: appContext.getString(R.string.browser_render_process_gone), "BROWSER_RENDER_PROCESS_GONE")
         } catch (e: IllegalStateException) {
             FileLogger.e(TAG, "浏览器操作失败: $action", e)
             ToolResult.Error(e.message ?: "浏览器未初始化", "BROWSER_NOT_READY")
@@ -276,6 +280,8 @@ class BrowserTool @Inject constructor(
                     try {
                         val bytes = Base64.decode(image.base64Data, Base64.DEFAULT)
                         fileAccess.writeBytes(savePath, bytes, overwrite = true)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         FileLogger.e(TAG, "保存截图到文件失败: $savePath", e)
                     }

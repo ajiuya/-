@@ -66,6 +66,25 @@ class AILoggerRedactTest {
     }
 
     @Test
+    fun redactsNamedMediaBelowTheUnstructuredFallbackThreshold() {
+        val data = bigBase64(300)
+        val out = AILogger.redactToJson(mapOf("source" to mapOf("data" to data), "text" to data))
+
+        assertTrue(out.contains("\"data\": \"[base64 omitted: 300 chars]\""))
+        assertTrue(out.contains("\"text\": \"$data\""))
+    }
+
+    @Test
+    fun redactsDataUrlsInArraysAndKeepsAdjacentRawText() {
+        val data = bigBase64(300)
+        val out = AILogger.redactToJson(listOf("data:image/png;base64,$data", "event: keep raw text"))
+
+        assertFalse(out.contains(data))
+        assertTrue(out.contains("[base64 omitted:"))
+        assertTrue(out.contains("event: keep raw text"))
+    }
+
+    @Test
     fun keepsNormalTextIntact() {
         val out = AILogger.redactToJson(mapOf("text" to "hello world，这是一段正常文本，不应被改动。"))
 

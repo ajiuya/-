@@ -292,6 +292,16 @@ object AgentModule {
 
     @Provides
     @Singleton
+    @Named("OpenAIResponsesWebSocket")
+    fun provideResponsesWebSocketClient(client: OkHttpClient): OkHttpClient = client.newBuilder()
+        .proxySelector(com.aicode.core.net.AppProxy.selector)
+        .proxyAuthenticator(com.aicode.core.net.AppProxy.okHttpAuthenticator)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    @Provides
+    @Singleton
     @Named("OpenAI")
     fun provideOpenAIRetrofit(client: OkHttpClient): Retrofit {
         return Retrofit.Builder()
@@ -469,9 +479,10 @@ object AgentModule {
         shizukuManager: com.aicode.feature.agent.domain.shizuku.ShizukuManager,
         recoveryRepository: com.aicode.feature.agent.domain.recovery.RecoveryRepository,
         workspaceExecutionContextFactory: com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory,
-        pluginHooks: com.aicode.feature.plugin.runtime.PluginHookDispatcher
+        pluginHooks: com.aicode.feature.plugin.runtime.PluginHookDispatcher,
+        workflowRegistry: com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
     ): AgentWorkflow {
-        return StatefulAgentWorkflow(
+        val builtin = StatefulAgentWorkflow(
             toolRegistry,
             aiProviderRepository,
             providerFactory,
@@ -499,5 +510,6 @@ object AgentModule {
             workspaceExecutionContextFactory,
             pluginHooks
         )
+        return com.aicode.feature.agent.domain.workflow.DelegatingAgentWorkflow(builtin, workflowRegistry)
     }
 }

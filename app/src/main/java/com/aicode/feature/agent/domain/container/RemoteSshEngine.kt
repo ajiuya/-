@@ -295,13 +295,11 @@ class RemoteSshEngine @Inject constructor(
     }
 
     private fun gitCredentialEnvPrefix(): String {
-        val root = connection.gitCredentialWorkspaceRoot ?: return ""
-        // gitdir 条件是 glob，工作区名称中的通配字符必须按字面匹配。
-        val pattern = root.replace("\\", "\\\\").replace("*", "\\*")
-            .replace("?", "\\?").replace("[", "\\[").replace("]", "\\]")
-        val key = shellQuote("includeIf.gitdir:$pattern/.path")
-        return "export GIT_CONFIG_COUNT=1; " +
-            "export GIT_CONFIG_KEY_0=$key; " +
-            "export GIT_CONFIG_VALUE_0=\"\${HOME}/.aicode/gitconfig.credential\"; "
+        val execution = WorkspaceExecutionContext.current()
+        execution?.requireMode(ExecutionMode.REMOTE_SSH)
+        val identity = execution?.let {
+            it.remoteSource?.identity ?: throw CancellationException("Remote execution identity missing")
+        }
+        return connection.gitCredentialEnvironmentPrefix(identity)
     }
 }

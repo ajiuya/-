@@ -19,6 +19,7 @@ internal class KeyedDeferredCache<K : Any, V>(
     private val lock = Any()
     private val completed = WeightedLruCache(maxEntries, maxWeight, weigh)
     private val flights = HashMap<K, Flight<V>>()
+    private var generation = 0L
 
     fun peek(key: K): V? = synchronized(lock) { completed[key] }
 
@@ -43,13 +44,14 @@ internal class KeyedDeferredCache<K : Any, V>(
     }
 
     private fun createFlight(key: K, load: suspend () -> V): Flight<V> {
+        val startedGeneration = generation
         lateinit var flight: Flight<V>
         val task = scope.async(start = CoroutineStart.LAZY) {
             val result = load()
             currentCoroutineContext().ensureActive()
             synchronized(lock) {
                 // 最后一个消费者可能在不可中断的解码/解析返回前离开。
-                if (flights[key] === flight && flight.consumers > 0 && retain(result)) {
+                if (generation == startedGeneration && flights[key] === flight && flight.consumers > 0 && retain(result)) {
                     completed.put(key, result)
                 }
             }
@@ -63,6 +65,11 @@ internal class KeyedDeferredCache<K : Any, V>(
             }
         }
         return flight
+    }
+
+    fun trim(clearAll: Boolean) = synchronized(lock) {
+        generation++
+        completed.trimToWeight(if (clearAll) 0L else completed.stats().weight / 2)
     }
 
     data class Stats(val entries: Int, val completedWeight: Long, val inFlight: Int, val consumers: Int)

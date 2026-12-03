@@ -29,8 +29,13 @@ sealed class AgentEvent {
         val persisted: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
         val contextUsage: ContextUsage? = null,
         val contextBreakdown: com.aicode.feature.agent.domain.model.ContextUsageBreakdown? = null,
-        val recoveryStep: com.aicode.feature.agent.domain.recovery.RecoveryStep? = null
+        val recoveryStep: com.aicode.feature.agent.domain.recovery.RecoveryStep? = null,
+        val ttfbMillis: Int? = null,
+        val generationWindowMillis: Int? = null
     ) : AgentEvent()
+
+    data class RequestQueued(val requestsAhead: Int) : AgentEvent()
+    data object RequestStarted : AgentEvent()
 
     object GenerationStarted : AgentEvent()
     data class GenerationSpeed(val tokensPerSecond: Double, val estimated: Boolean) : AgentEvent()
@@ -147,6 +152,9 @@ interface AgentWorkflow {
      * 生成失败或取不到标题时返回 null（调用方保留临时标题）。
      */
     suspend fun generateTitle(sessionId: String, request: String): String?
+
+    suspend fun generateTitle(context: AgentContext, request: String): String? =
+        generateTitle(requireNotNull(context.sessionId), request)
 
     /**
      * 根据 Git 差异文本生成符合 Conventional Commits 规范的提交信息。

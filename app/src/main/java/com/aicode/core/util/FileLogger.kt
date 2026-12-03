@@ -3,12 +3,21 @@ package com.aicode.core.util
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
 import java.io.PrintWriter
 import java.io.StringWriter
-
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * 日志等级，由低到高。[NONE] 用作阈值时关闭一切输出（没有任何等级 ≥ NONE）。
@@ -40,6 +49,7 @@ object FileLogger {
     private const val MAX_FILE_BYTES = 5 * 1024 * 1024 // 单个日志文件上限 5MB（VERBOSE 下增长较快）
     /** 合并 flush 的延迟：一批日志写完静默这么久即落盘。ERROR 级不等延迟，立即落。 */
     private const val FLUSH_DELAY_MS = 500L
+    private val LOG_FILE_NAME_REGEX = Regex("log-\\d{4}-\\d{2}-\\d{2}\\.txt")
 
     /** 单线程串行执行全部落盘动作，同时用作延迟合并 flush 的调度器。 */
     private val ioExecutor = ScheduledThreadPoolExecutor(1) { r ->
@@ -77,7 +87,7 @@ object FileLogger {
         if (logDir != null) return
         // 优先外部私有目录，便于用户用文件管理器查看；不可用时回退内部存储。
         val base = context.getExternalFilesDir(null) ?: context.filesDir
-        val dir = File(base, "logs").apply { mkdirs() }
+        val dir = File(base, "logs")
         logDir = dir
         // 默认等级按构建类型兜底：release 不开全量 VERBOSE（AI 高频工具日志会持续刷盘）。
         // 仅当从未设置过时生效——用户/持久化设置随后经 setMinLevel 覆盖，永远优先。
@@ -85,7 +95,12 @@ object FileLogger {
         if (minLevel == LogLevel.VERBOSE) {
             minLevel = if (debuggable) LogLevel.VERBOSE else LogLevel.INFO
         }
-        ioExecutor.execute { cleanupOldLogs(dir) }
+        ioExecutor.execute {
+            runCatching {
+                LoggerFiles.createDirectory(dir)
+                cleanupOldLogs(dir)
+            }.onFailure { Log.e(TAG, "初始化日志目录失败", it) }
+        }
         i(TAG, "FileLogger 初始化完成，日志目录: ${dir.absolutePath}")
     }
 
@@ -143,9 +158,60 @@ object FileLogger {
     /** 返回当前所有日志文件，按文件名（即日期）排序，供"查看日志"等界面使用。 */
     fun listLogFiles(): List<File> {
         val dir = logDir ?: return emptyList()
-        return dir.listFiles { f -> f.isFile && f.name.startsWith("log-") }
-            ?.sortedBy { it.name }
-            ?: emptyList()
+        return LoggerFiles.list(dir, ::isLogFileName).sortedBy { it.name }
+    }
+
+    fun listCrashTraceFiles(): List<File> {
+        val dir = crashTraceDirectory() ?: return emptyList()
+        return LoggerFiles.list(dir).sortedByDescending {
+            LoggerFiles.regularFile(it.toPath())?.lastModifiedTime()?.toMillis() ?: 0L
+        }
+    }
+
+    fun writeCrashTrace(fileName: String, bytes: ByteArray, maxFiles: Int): File? {
+        if (!LoggerFiles.isLeafName(fileName)) throw IOException("无效的崩溃追踪文件名: $fileName")
+        require(maxFiles > 0) { "崩溃追踪保留数量必须为正数" }
+        return LoggerFiles.await(ioExecutor) {
+            val root = logDir ?: return@await null
+            LoggerFiles.directory(root) ?: throw NoSuchFileException(root.path)
+            val dir = File(root, "crash-traces")
+            LoggerFiles.createDirectory(dir)
+            val target = File(dir, fileName)
+            LoggerFiles.regularFile(target.toPath())
+            Files.write(
+                target.toPath(), bytes, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING, NOFOLLOW_LINKS
+            )
+            LoggerFiles.list(dir).sortedWith(
+                compareByDescending<File> {
+                    LoggerFiles.regularFile(it.toPath())?.lastModifiedTime()?.toMillis() ?: 0L
+                }.thenBy { it.name != fileName }.thenBy { it.name }
+            ).drop(maxFiles).forEach { LoggerFiles.delete(dir, it.name) }
+            LoggerFiles.regularFile(target.toPath()) ?: throw NoSuchFileException(target.path)
+            target
+        }
+    }
+
+    fun deleteLogFile(fileName: String): Boolean {
+        if (!isLogFileName(fileName)) throw IOException("无效的应用日志文件名: $fileName")
+        return LoggerFiles.await(ioExecutor) {
+            val dir = logDir ?: return@await false
+            if (writerDate?.let { "log-$it.txt" } == fileName) closeWriter()
+            LoggerFiles.delete(dir, fileName) != null
+        }
+    }
+
+    fun deleteCrashTraceFile(fileName: String): Boolean {
+        if (!LoggerFiles.isLeafName(fileName)) throw IOException("无效的崩溃追踪文件名: $fileName")
+        return LoggerFiles.await(ioExecutor) {
+            val dir = crashTraceDirectory() ?: return@await false
+            LoggerFiles.delete(dir, fileName) != null
+        }
+    }
+
+    fun clearCrashTraces(): Long = LoggerFiles.await(ioExecutor) {
+        val dir = crashTraceDirectory() ?: return@await 0L
+        LoggerFiles.clear(dir)
     }
 
     /**
@@ -154,25 +220,27 @@ object FileLogger {
      * 删除动作必须排到 [ioExecutor] 上：当天的文件正被 [writer] 持有句柄，不先关闭并清掉日期标记，
      * 后续写入会继续落进已删除的 inode，日志静默丢失直到跨天换文件。
      */
-    fun clearLogs(): Long {
-        val dir = logDir ?: return 0L
-        val freed = java.util.concurrent.atomic.AtomicLong(0)
-        val latch = java.util.concurrent.CountDownLatch(1)
-        ioExecutor.execute {
-            runCatching {
-                writer?.close()
-                writer = null
-                writerDate = null
-                flushScheduled = false
-                dir.listFiles { f -> f.isFile && f.name.startsWith("log-") }?.forEach { file ->
-                    val size = file.length()
-                    if (file.delete()) freed.addAndGet(size)
-                }
-            }.onFailure { Log.e(TAG, "清空日志失败", it) }
-            latch.countDown()
-        }
-        runCatching { latch.await(5, java.util.concurrent.TimeUnit.SECONDS) }
-        return freed.get()
+    fun clearLogs(): Long = LoggerFiles.await(ioExecutor) {
+        val dir = logDir ?: return@await 0L
+        closeWriter()
+        LoggerFiles.clear(dir, ::isLogFileName)
+    }
+
+    private fun isLogFileName(name: String): Boolean =
+        LoggerFiles.isLeafName(name) && LOG_FILE_NAME_REGEX.matches(name)
+
+    private fun crashTraceDirectory(): File? {
+        val dir = logDir ?: return null
+        LoggerFiles.directory(dir) ?: return null
+        return File(dir, "crash-traces")
+    }
+
+    private fun closeWriter() {
+        val previous = writer
+        writer = null
+        writerDate = null
+        flushScheduled = false
+        previous?.close()
     }
 
     private fun write(level: String, tag: String, message: String, throwable: Throwable?) {
@@ -191,16 +259,22 @@ object FileLogger {
                 }
                 val date = fileNameFormat.format(now)
                 val file = File(dir, "log-$date.txt")
+                LoggerFiles.directory(dir) ?: throw NoSuchFileException(dir.path)
+                val size = LoggerFiles.regularFile(file.toPath())?.size() ?: 0L
                 // 跨天换文件；单文件超上限则重置重开。writer 仅本线程访问。
                 // 一律追加打开：进程重启、同一天二次启动都不能清掉已写下的日志。
                 if (writerDate != date) {
-                    writer?.close()
-                    writer = FileOutputStream(file, true).bufferedWriter()
+                    closeWriter()
+                    writer = LoggerFiles.appendWriter(file)
                     writerDate = date
-                } else if (file.length() > MAX_FILE_BYTES) {
-                    writer?.close()
-                    file.writeText("--- 日志文件超过 ${MAX_FILE_BYTES / 1024 / 1024}MB 已重置 ---\n")
-                    writer = FileOutputStream(file, true).bufferedWriter()
+                } else if (size > MAX_FILE_BYTES) {
+                    closeWriter()
+                    Files.newBufferedWriter(
+                        file.toPath(), Charsets.UTF_8, StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING, NOFOLLOW_LINKS
+                    ).use { it.write("--- 日志文件超过 ${MAX_FILE_BYTES / 1024 / 1024}MB 已重置 ---\n") }
+                    writer = LoggerFiles.appendWriter(file)
+                    writerDate = date
                 }
                 writer?.append(line)
                 // ERROR 立即落盘；其余合并到 FLUSH_DELAY_MS 后统一 flush。
@@ -245,10 +319,88 @@ object FileLogger {
     /** 删除超过 [MAX_AGE_DAYS] 天的日志文件。 */
     private fun cleanupOldLogs(dir: File) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_DAYS * 24L * 60 * 60 * 1000
-        dir.listFiles { f -> f.isFile && f.name.startsWith("log-") }?.forEach { file ->
-            if (file.lastModified() < cutoff) {
-                runCatching { file.delete() }
-            }
+        LoggerFiles.list(dir, ::isLogFileName).forEach { file ->
+            val modified = LoggerFiles.regularFile(file.toPath())?.lastModifiedTime()?.toMillis() ?: return@forEach
+            if (modified < cutoff) LoggerFiles.delete(dir, file.name)
         }
+    }
+}
+
+internal object LoggerFiles {
+    fun isLeafName(name: String): Boolean =
+        name.isNotEmpty() && name != "." && name != ".." &&
+            name.none { it == '/' || it == '\\' || it == '\u0000' }
+
+    fun directory(dir: File): Path? {
+        val path = dir.toPath()
+        val attributes = attributes(path) ?: return null
+        if (!attributes.isDirectory) throw IOException("日志目录不是普通目录: $dir")
+        return path
+    }
+
+    fun createDirectory(dir: File) {
+        if (directory(dir) != null) return
+        try {
+            Files.createDirectory(dir.toPath())
+        } catch (error: java.nio.file.FileAlreadyExistsException) {
+            directory(dir) ?: throw error
+        }
+    }
+
+    fun regularFile(path: Path): BasicFileAttributes? {
+        val attributes = attributes(path) ?: return null
+        if (!attributes.isRegularFile) throw IOException("日志文件不是普通文件: $path")
+        return attributes
+    }
+
+    fun list(dir: File, accepts: (String) -> Boolean = ::isLeafName): List<File> {
+        val path = directory(dir) ?: return emptyList()
+        return Files.newDirectoryStream(path).use { entries ->
+            entries.filter { accepts(it.fileName.toString()) && attributes(it)?.isRegularFile == true }
+                .map { it.toFile() }
+        }
+    }
+
+    fun delete(dir: File, name: String): Long? {
+        require(isLeafName(name))
+        val path = directory(dir)?.resolve(name) ?: return null
+        val attributes = regularFile(path) ?: return null
+        return try {
+            Files.delete(path)
+            attributes.size()
+        } catch (_: NoSuchFileException) {
+            null
+        }
+    }
+
+    fun clear(dir: File, accepts: (String) -> Boolean = ::isLeafName): Long =
+        list(dir, accepts).sumOf { delete(dir, it.name) ?: 0L }
+
+    fun appendWriter(file: File): java.io.BufferedWriter =
+        Files.newBufferedWriter(
+            file.toPath(), Charsets.UTF_8, StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE, StandardOpenOption.APPEND, NOFOLLOW_LINKS
+        )
+
+    fun <T> await(executor: ExecutorService, action: () -> T): T {
+        val task = executor.submit(Callable { action() })
+        try {
+            return task.get(5, TimeUnit.SECONDS)
+        } catch (error: TimeoutException) {
+            task.cancel(false)
+            throw IOException("等待日志文件操作超时", error)
+        } catch (error: InterruptedException) {
+            task.cancel(false)
+            Thread.currentThread().interrupt()
+            throw IOException("等待日志文件操作被中断", error)
+        } catch (error: ExecutionException) {
+            throw error.cause ?: error
+        }
+    }
+
+    private fun attributes(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
     }
 }

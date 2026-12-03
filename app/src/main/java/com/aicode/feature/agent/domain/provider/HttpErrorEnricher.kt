@@ -2,7 +2,9 @@ package com.aicode.feature.agent.domain.provider
 
 import com.aicode.core.util.UpstreamErrorBodyCarrier
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
+import java.util.WeakHashMap
 
 /**
  * [enrichWithHttpErrorBody] 产出的异常：`message` 为「HTTP <code>: <detail>」可读文案，
@@ -23,7 +25,7 @@ class EnrichedHttpException(
  * 不会被读出，用户只看到一句没用的状态码。这里把 errorBody 读出来拼到 message 里，
  * 原异常作为 cause 保留，并让产出异常携带原始响应体原文供日志完整记录。
  *
- * 注意：errorBody 只能读一次，调用后即被消费。
+ * 错误体按异常弱引用缓存，重复提取与丰富化共享同一次读取。
  */
 fun Throwable.enrichWithHttpErrorBody(): Throwable {
     if (this !is HttpException) return this
@@ -37,17 +39,23 @@ fun Throwable.enrichWithHttpErrorBody(): Throwable {
     return EnrichedHttpException(composed, code(), raw, this)
 }
 
-/**
- * 读取并返回 [HttpException] 的 errorBody 原文（trim 后），非 [HttpException] 或为空返回 null。
- *
- * **注意：errorBody 只能读一次**——调用后该响应体即被消费，后续再读只会得到空串。
- * 因此仅在「即将丢弃该异常」的场景（如重试日志）使用，不要用在异常仍需向上抛出的路径上。
- */
+private val rawErrorBodies = WeakHashMap<HttpException, String?>()
+
 internal fun Throwable.extractRawErrorBody(): String? {
+    if (this is UpstreamErrorBodyCarrier) return upstreamErrorBody
     if (this !is HttpException) return null
-    return runCatching { response()?.errorBody()?.string()?.trim() }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
+    return synchronized(rawErrorBodies) {
+        if (rawErrorBodies.containsKey(this)) return@synchronized rawErrorBodies[this]
+        val raw = try {
+            response()?.errorBody()?.string()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        rawErrorBodies[this] = raw
+        raw
+    }
 }
 
 /**

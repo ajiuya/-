@@ -9,6 +9,7 @@ import com.aicode.feature.agent.domain.model.ReasoningWire
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.modelToolResultText
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
 import com.google.gson.JsonParser
 import com.google.gson.JsonObject
 import javax.inject.Inject
@@ -19,6 +20,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
@@ -35,6 +38,8 @@ class GeminiAdapter @Inject constructor(
     override var useResponseApi = false
     override var model = "gemini-1.5-flash"
     override var providerId = ""
+    override var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter? = null
+    override var maxConcurrentRequests: Int = DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
     override var logSessionId: String? = null
     override var firstByteTimeoutMs: Long = FIRST_BYTE_TIMEOUT_MS
     override var streamIdleTimeoutMs: Long = 0L
@@ -50,27 +55,46 @@ class GeminiAdapter @Inject constructor(
     override var reasoningCapability: ReasoningCapability? = null
 
     /** 服务端 400 学到的档位优先于元数据：它反映的是该渠道真实接受的白名单。 */
-    private fun effectiveReasoningCapability(): ReasoningCapability? =
-        ReasoningLearning.recall(providerId, model) ?: reasoningCapability
+    private fun effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
+        ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
 
     // 原生 generateContent 不发 generationConfig.temperature：Gemini 2.0 起服务端默认就是 1.0，与推荐值一致。
     override var temperature: Float? = null
 
-    private fun extraHeaders(): Map<String, String> =
-        resolveCustomHeaders(customHeaders, logSessionId, apiKey)
+    private fun extraHeaders(key: String): Map<String, String> =
+        resolveCustomHeaders(customHeaders, logSessionId, key)
+
+    private fun resolveGenerateContentUrl(endpoint: String, stream: Boolean): String {
+        if (useFullUrl) return endpoint
+        val action = if (stream) ":streamGenerateContent?alt=sse" else ":generateContent"
+        return if (endpoint.trimEnd('/').endsWith(model)) {
+            endpoint.trimEnd('/') + action
+        } else {
+            joinUrl(endpoint, "v1beta/models/$model$action")
+        }
+    }
 
     /**
      * Interactions API 的目标端点。与 generateContent 的两点不同：
      * 模型名在请求体里（故没有「baseUrl 末尾是模型名」那种特例），流式与非流式**同一个端点**，
      * 靠 `?alt=sse` + 请求体 `stream: true` 切换。useFullUrl 时直接用用户填的完整 baseUrl。
      */
-    private fun resolveInteractionsUrl(stream: Boolean): String {
-        if (useFullUrl) return baseUrl
-        val url = joinUrl(baseUrl, "v1beta/interactions")
+    private fun resolveInteractionsUrl(endpoint: String, stream: Boolean): String {
+        if (useFullUrl) return endpoint
+        val url = joinUrl(endpoint, "v1beta/interactions")
         return if (stream) "$url?alt=sse" else url
     }
 
     override suspend fun complete(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?
+    ): AIResponse = withRequestPermit {
+        completeRequest(systemPrompt, messages, tools, reasoningEffort)
+    }
+
+    private suspend fun completeRequest(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
@@ -80,18 +104,10 @@ class GeminiAdapter @Inject constructor(
             return completeViaInteractions(systemPrompt, messages, tools, reasoningEffort)
         }
 
-        val request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort)
-
-        val url = if (useFullUrl) {
-            baseUrl
-        } else {
-            val path = if (baseUrl.trimEnd('/').endsWith(model)) {
-                baseUrl.trimEnd('/') + ":generateContent"
-            } else {
-                joinUrl(baseUrl, "v1beta/models/$model:generateContent")
-            }
-            path
-        }
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        var request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort, requestBaseUrl)
+        val url = resolveGenerateContentUrl(requestBaseUrl, stream = false)
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
 
         val triedKeys = mutableSetOf(apiKey)
@@ -100,7 +116,14 @@ class GeminiAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.generateContent(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
+                val endpoint = baseUrl
+                val key = apiKey
+                attemptBaseUrl = endpoint
+                if (endpoint != requestBaseUrl) {
+                    request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort, endpoint)
+                    requestBaseUrl = endpoint
+                }
+                api.generateContent(url = resolveGenerateContentUrl(endpoint, stream = false), apiKey = key, extraHeaders = extraHeaders(key), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -108,7 +131,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Gemini", response, seq)
@@ -192,25 +215,31 @@ class GeminiAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?
+    ): Flow<AIStreamChunk> = flow {
+        withRequestPermit(
+            onQueued = { emit(AIStreamChunk.RequestQueued(it)) },
+            onAdmitted = { emit(AIStreamChunk.RequestStarted) }
+        ) {
+            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort))
+        }
+    }
+
+    private fun completeStreamRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?
     ): Flow<AIStreamChunk> = channelFlow {
         if (useResponseApi) {
             streamViaInteractions(systemPrompt, messages, tools, reasoningEffort)
             return@channelFlow
         }
 
-        val request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort)
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        var request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort, requestBaseUrl)
+        val url = resolveGenerateContentUrl(requestBaseUrl, stream = true)
 
-        val url = if (useFullUrl) {
-            baseUrl
-        } else {
-            val path = if (baseUrl.trimEnd('/').endsWith(model)) {
-                baseUrl.trimEnd('/') + ":streamGenerateContent?alt=sse"
-            } else {
-                joinUrl(baseUrl, "v1beta/models/$model:streamGenerateContent?alt=sse")
-            }
-            path
-        }
-        
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
         val sseLog = AILogger.beginRawSse(logSessionId, "Gemini", seq)
 
@@ -226,6 +255,13 @@ class GeminiAdapter @Inject constructor(
                     } else false
                 },
                 attemptOnce = { onContent ->
+                    val endpoint = baseUrl
+                    val key = apiKey
+                    attemptBaseUrl = endpoint
+                    if (endpoint != requestBaseUrl) {
+                        request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort, endpoint)
+                        requestBaseUrl = endpoint
+                    }
                     withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
                 val textBuilder = StringBuilder()
                 val budget = StreamBudget()
@@ -239,7 +275,7 @@ class GeminiAdapter @Inject constructor(
                 var streamOutputTokens = 0
                 var streamCachedInputTokens = 0
 
-                val body = firstContent.awaitBody(api.streamGenerateContent(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request))
+                val body = firstContent.awaitBody(api.streamGenerateContent(url = resolveGenerateContentUrl(endpoint, stream = true), apiKey = key, extraHeaders = extraHeaders(key), request = request))
 
                 body.use { rb ->
                     firstContent.attach { rb.close() }
@@ -336,7 +372,7 @@ class GeminiAdapter @Inject constructor(
                 }
 
                 val requestDurationMillis = firstContent.requestDurationMillis()
-                send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = currentFinishReason, thinkingBlocksJson = snapshotOf(snapshotParts), inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, images = images), requestDurationMillis))
+                send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = currentFinishReason, thinkingBlocksJson = snapshotOf(snapshotParts), inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, images = images), requestDurationMillis, firstContent.firstContentLatencyMillis()))
                     }
                 },
                 onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
@@ -348,7 +384,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         } finally {
             sseLog.finish()
@@ -371,7 +407,8 @@ class GeminiAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?,
-        stream: Boolean
+        stream: Boolean,
+        endpoint: String
     ): Map<String, Any?> {
         val request = mutableMapOf<String, Any?>(
             "model" to model,
@@ -384,7 +421,7 @@ class GeminiAdapter @Inject constructor(
 
         val generationConfig = mutableMapOf<String, Any>()
         maxOutputTokens?.takeIf { it > 0 }?.let { generationConfig["max_output_tokens"] = it }
-        interactionsThinkingLevel(reasoningEffort)?.let {
+        interactionsThinkingLevel(reasoningEffort, endpoint)?.let {
             generationConfig["thinking_level"] = it
             // 不显式要摘要就只能拿到思考签名、拿不到可展示的思考文本，UI 的思考区会一直空着。
             // 与 thinking_level 绑在一起发：不思考的模型（gemma / 图像 / 音乐）不该收到这两个字段。
@@ -398,8 +435,8 @@ class GeminiAdapter @Inject constructor(
      * 思考强度 → Interactions 的 `thinking_level`。档位集合与降级规则见 [ReasoningResolver]；
      * Interactions 只认档位、没有预算字段，因此预算型模型（2.5 系）在这里不发思考配置。
      */
-    private fun interactionsThinkingLevel(reasoningEffort: String?): String? {
-        val plan = ReasoningResolver.plan(ReasoningProtocol.GEMINI, model, reasoningEffort, effectiveReasoningCapability())
+    private fun interactionsThinkingLevel(reasoningEffort: String?, endpoint: String): String? {
+        val plan = ReasoningResolver.plan(ReasoningProtocol.GEMINI, model, reasoningEffort, effectiveReasoningCapability(endpoint))
         return (plan.wire as? ReasoningWire.Effort)?.value
     }
 
@@ -414,8 +451,10 @@ class GeminiAdapter @Inject constructor(
         tools: List<AgentTool>,
         reasoningEffort: String?
     ): AIResponse {
-        val url = resolveInteractionsUrl(stream = false)
-        val request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, stream = false)
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        val url = resolveInteractionsUrl(requestBaseUrl, stream = false)
+        var request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, false, requestBaseUrl)
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
 
         val triedKeys = mutableSetOf(apiKey)
@@ -424,7 +463,14 @@ class GeminiAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createInteraction(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
+                val endpoint = baseUrl
+                val key = apiKey
+                attemptBaseUrl = endpoint
+                if (endpoint != requestBaseUrl) {
+                    request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, false, endpoint)
+                    requestBaseUrl = endpoint
+                }
+                api.createInteraction(url = resolveInteractionsUrl(endpoint, stream = false), apiKey = key, extraHeaders = extraHeaders(key), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -432,7 +478,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Gemini", response, seq)
@@ -470,8 +516,10 @@ class GeminiAdapter @Inject constructor(
         tools: List<AgentTool>,
         reasoningEffort: String?
     ) {
-        val url = resolveInteractionsUrl(stream = true)
-        val request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, stream = true)
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        val url = resolveInteractionsUrl(requestBaseUrl, stream = true)
+        var request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, true, requestBaseUrl)
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "Gemini", seq)
@@ -487,13 +535,20 @@ class GeminiAdapter @Inject constructor(
                     } else false
                 },
                 attemptOnce = { onContent ->
+                    val endpoint = baseUrl
+                    val key = apiKey
+                    attemptBaseUrl = endpoint
+                    if (endpoint != requestBaseUrl) {
+                        request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, true, endpoint)
+                        requestBaseUrl = endpoint
+                    }
                     withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
                     val acc = GeminiInteractionsStreamAccumulator()
 
                     val body = firstContent.awaitBody(api.streamInteraction(
-                        url = url,
-                        apiKey = apiKey,
-                        extraHeaders = extraHeaders(),
+                        url = resolveInteractionsUrl(endpoint, stream = true),
+                        apiKey = key,
+                        extraHeaders = extraHeaders(key),
                         request = request
                     ))
 
@@ -562,7 +617,7 @@ class GeminiAdapter @Inject constructor(
 
                     val requestDurationMillis = firstContent.requestDurationMillis()
                     acc.argumentPreviews(force = true).forEach { send(it) }
-                    send(AIStreamChunk.Final(acc.toResponse(), requestDurationMillis))
+                    send(AIStreamChunk.Final(acc.toResponse(), requestDurationMillis, firstContent.firstContentLatencyMillis()))
                     }
                 },
                 onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
@@ -574,7 +629,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         } finally {
             sseLog.finish()
@@ -589,7 +644,8 @@ class GeminiAdapter @Inject constructor(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        endpoint: String
     ): MutableMap<String, Any> {
         val request = mutableMapOf<String, Any>(
             "contents" to convertToGeminiContents(messages)
@@ -609,7 +665,7 @@ class GeminiAdapter @Inject constructor(
         }?.let { request["tools"] = listOf(mapOf("functionDeclarations" to it)) }
 
         val generationConfig = mutableMapOf<String, Any>()
-        buildThinkingConfig(reasoningEffort)?.let { generationConfig["thinkingConfig"] = it }
+        buildThinkingConfig(reasoningEffort, endpoint)?.let { generationConfig["thinkingConfig"] = it }
         maxOutputTokens?.takeIf { it > 0 }?.let { generationConfig["maxOutputTokens"] = it }
         if (generationConfig.isNotEmpty()) request["generationConfig"] = generationConfig
         return request
@@ -689,8 +745,8 @@ class GeminiAdapter @Inject constructor(
      * 显式带上 `includeThoughts` 以返回思考内容；预算 0 除外——Gemini 拒绝
      * `thinkingBudget=0` 与 `includeThoughts=true` 同时出现（invalid argument，请求硬失败）。
      */
-    private fun buildThinkingConfig(reasoningEffort: String?): Map<String, Any>? {
-        val plan = ReasoningResolver.plan(ReasoningProtocol.GEMINI, model, reasoningEffort, effectiveReasoningCapability())
+    private fun buildThinkingConfig(reasoningEffort: String?, endpoint: String): Map<String, Any>? {
+        val plan = ReasoningResolver.plan(ReasoningProtocol.GEMINI, model, reasoningEffort, effectiveReasoningCapability(endpoint))
         return when (val wire = plan.wire) {
             is ReasoningWire.Effort -> mapOf("thinkingLevel" to wire.value, "includeThoughts" to true)
             is ReasoningWire.Budget ->

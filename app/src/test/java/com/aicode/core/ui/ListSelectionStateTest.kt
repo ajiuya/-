@@ -1,5 +1,6 @@
 package com.aicode.core.ui
 
+import androidx.compose.runtime.saveable.SaverScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,6 +75,37 @@ class ListSelectionStateTest {
         state.clear()
         assertTrue(state.isActive)
         assertEquals(0, state.selectedCount)
+    }
+
+    @Test
+    fun `enterWith 替换旧选区并只选中长按的条目`() {
+        val state = ListSelectionState()
+        state.enter()
+        state.replaceAll(listOf("old-a", "old-b"))
+        state.enterWith("new")
+        assertTrue(state.isActive)
+        assertEquals(listOf("new"), state.selectedKeys)
+    }
+
+    @Test
+    fun `Saver 同时恢复模式和选区并可裁剪失效会话`() {
+        val state = ListSelectionState()
+        state.enterWith("root")
+        state.toggle("child")
+        val scope = object : SaverScope {
+            override fun canBeSaved(value: Any): Boolean = true
+        }
+        val saved = with(ListSelectionState.Saver) { requireNotNull(scope.save(state)) }
+        val restored = requireNotNull(ListSelectionState.Saver.restore(saved))
+        assertTrue(restored.isActive)
+        assertEquals(listOf("root", "child"), restored.selectedKeys)
+        restored.retainOnly(setOf("child"))
+        assertEquals(listOf("child"), restored.selectedKeys)
+        restored.exit()
+        val inactive = with(ListSelectionState.Saver) { requireNotNull(scope.save(restored)) }
+        val inactiveRestored = requireNotNull(ListSelectionState.Saver.restore(inactive))
+        assertFalse(inactiveRestored.isActive)
+        assertTrue(inactiveRestored.selectedKeys.isEmpty())
     }
 
     @Test

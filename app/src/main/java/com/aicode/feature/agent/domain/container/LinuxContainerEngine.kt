@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -100,8 +101,20 @@ class LinuxContainerEngine @Inject constructor(
      */
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 当前在途的初始化 job（受 [initMutex] 保护），完成后置 null。 */
-    private var initJob: Job? = null
+    private data class InitOwner(val profile: ContainerProfile, val snapshot: ContainerProfileSnapshot) {
+        fun matches(other: InitOwner): Boolean = profile == other.profile &&
+            snapshot.repositoryIdentity === other.snapshot.repositoryIdentity &&
+            snapshot.selectionRevision == other.snapshot.selectionRevision &&
+            snapshot.configurationRevision == other.snapshot.configurationRevision
+    }
+
+    private class InitTask(val owner: InitOwner) {
+        lateinit var job: Job
+        @Volatile var failure: Exception? = null
+    }
+
+    private var initTask: InitTask? = null
+    private val initStateLock = Any()
 
     @Volatile
     private var currentProfile: ContainerProfile = ContainerProfile.BUILTIN_ALPINE
@@ -109,9 +122,18 @@ class LinuxContainerEngine @Inject constructor(
     private var currentProfileSnapshot: ContainerProfileSnapshot? = null
 
     init {
+        containerSettingsRepository.registerConfigurationRevocation {
+            synchronized(initStateLock) {
+                pathHomeResolver.containerHome = null
+                _initProgress.value = ContainerInitState.Idle
+            }
+        }
         CoroutineScope(Dispatchers.IO).launch {
-            containerSettingsRepository.activeProfileFlow.collect {
-                val snapshot = containerSettingsRepository.captureProfileSnapshot()
+            combine(
+                containerSettingsRepository.activeProfileFlow,
+                containerSettingsRepository.activeProfileSelectionRevisions,
+                containerSettingsRepository.profileConfigurationRevisions
+            ) { _, _, _ -> containerSettingsRepository.captureProfileSnapshot() }.collect { snapshot ->
                 val selected = snapshot.profiles.firstOrNull { it.id == snapshot.selectedProfileId }
                     ?: ContainerProfile.BUILTIN_ALPINE.takeIf { snapshot.selectedProfileId == it.id }
                 if (selected != null) currentProfile = selected
@@ -221,12 +243,7 @@ class LinuxContainerEngine @Inject constructor(
             emitAll(localRuntime.execStream(runtimeCapture(profile), command, projectPath, timeoutMs))
             return@flow
         }
-        // 未就绪（rootfs 未解压或基础包未配置）时不自动初始化，直接提示用户去终端页完成初始化。
-        notReadyHint()?.let {
-            emit(CommandEvent.Line(it))
-            emit(CommandEvent.Exit(null))
-            return@flow
-        }
+        requireInitializedFor(profile)
         emitAll(streamExecNoInstall(command, projectPath, timeoutMs))
     }.flowOn(Dispatchers.IO)
     /**
@@ -319,8 +336,7 @@ class LinuxContainerEngine @Inject constructor(
     ): String = withContext(Dispatchers.IO) {
         val profile = executionProfile()
         if (profile.isChroot) return@withContext localRuntime.exec(runtimeCapture(profile), command, projectPath, timeoutMs).output
-        // 未就绪时不自动初始化，直接返回引导文案，由用户去终端页完成初始化。
-        notReadyHint()?.let { return@withContext it }
+        requireInitializedFor(profile)
         execCaptured(command, projectPath, timeoutMs).output
     }
 
@@ -335,8 +351,7 @@ class LinuxContainerEngine @Inject constructor(
     ): CommandResult = withContext(Dispatchers.IO) {
         val profile = executionProfile()
         if (profile.isChroot) return@withContext localRuntime.exec(runtimeCapture(profile), command, projectPath, timeoutMs)
-        // 未就绪时不自动初始化，直接返回引导文案，由用户去终端页完成初始化。
-        notReadyHint()?.let { return@withContext CommandResult(it, null) }
+        requireInitializedFor(profile)
         val r = execCaptured(command, projectPath, timeoutMs)
         CommandResult(r.output, r.exitCode, r.truncated)
     }
@@ -369,7 +384,7 @@ class LinuxContainerEngine @Inject constructor(
     ): CommandResult = withContext(Dispatchers.IO) {
         val profile = executionProfile()
         if (profile.isChroot) return@withContext localRuntime.exec(runtimeCapture(profile), command, projectPath, timeoutMs, unbounded = true)
-        notReadyHint()?.let { return@withContext CommandResult(it, null) }
+        requireInitializedFor(profile)
         val r = execCaptured(command, projectPath, timeoutMs, unbounded = true)
         CommandResult(r.output, r.exitCode, r.truncated)
     }
@@ -386,12 +401,13 @@ class LinuxContainerEngine @Inject constructor(
         command: String,
         projectPath: String?,
         timeoutMs: Long,
-        unbounded: Boolean = false
+        unbounded: Boolean = false,
+        profile: ContainerProfile? = null
     ): ExecResult = withContext(Dispatchers.IO) {
         try {
             val effectiveTimeout = timeoutMs.coerceIn(1L, MAX_TIMEOUT_MS)
             FileLogger.d(TAG, "执行命令(同步) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
-            val process = startContainerProcess(command, projectPath)
+            val process = startContainerProcess(command, projectPath, profile ?: executionProfile())
             val timedOut = AtomicBoolean(false)
             val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                 if (cause is CancellationException && process.isAlive) {
@@ -438,6 +454,8 @@ class LinuxContainerEngine @Inject constructor(
                 ExecResult(output.build(), exitCode, output.truncated)
             }
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: ContainerNotInitializedException) {
             throw e
         } catch (e: Exception) {
             FileLogger.e(TAG, "执行命令异常: ${sanitizeCommandForLog(command)}", e)
@@ -489,27 +507,40 @@ class LinuxContainerEngine @Inject constructor(
     private fun timeoutNotice(timeoutMs: Long): String =
         "[命令执行超时：超过 ${timeoutMs}ms 已被强制终止]"
 
-    /**
-     * 启动进程。rootfs/proot 安装就绪则用 PRoot 进入容器；
-     * 否则回退到 Android 原生 shell（rootfs 缺失时的兜底）。
-     */
-    private fun startContainerProcess(command: String, projectPath: String?): Process {
-        val profile = executionProfile()
+    /** 启动已初始化的 PRoot 容器进程。 */
+    private fun startContainerProcess(
+        command: String,
+        projectPath: String?,
+        profile: ContainerProfile = executionProfile()
+    ): Process {
+        if (executionProfile() != profile) throw CancellationException("Local command profile changed")
         check(!profile.isChroot) { "CHROOT tasks require an authorized runtime capture" }
-        val useProot = containerInstaller.isInstalledFor(profile)
-
-        val processBuilder = if (useProot) {
-            buildProcessBuilder(buildProotInvocation(command, projectPath, profile))
-        } else {
-            FileLogger.w(TAG, "PRoot 未安装，回退到原生 shell")
-            buildNativeProcess(command, projectPath)
-        }
+        requireInitializedFor(profile)
+        val processBuilder = buildProcessBuilder(buildProotInvocation(command, projectPath, profile))
 
         // Redirect stderr to stdout so we capture everything in one stream
         processBuilder.redirectErrorStream(true)
         processBuilder.redirectInput(STDIN_FROM_DEV_NULL)
         WorkspaceExecutionContext.current()?.checkCurrent()
         return processBuilder.start()
+    }
+
+    fun requireInitialized() {
+        val profile = executionProfile()
+        if (profile.isChroot) {
+            runtimeCapture(profile).checkCurrent()
+            return
+        }
+        requireInitializedFor(profile)
+    }
+
+    private fun requireInitializedFor(profile: ContainerProfile) {
+        check(profile.mode == ExecutionMode.LOCAL_PROOT && !profile.isChroot) { "A PRoot execution profile is required" }
+        val execution = WorkspaceExecutionContext.current()
+        execution?.checkCurrent()
+        val installed = containerInstaller.isInstalledFor(profile)
+        execution?.checkCurrent()
+        if (!installed) throw ContainerNotInitializedException(context.getString(R.string.common_container_not_initialized))
     }
 
     /** 容器是否已安装就绪（按当前 profile）。 */
@@ -577,54 +608,89 @@ class LinuxContainerEngine @Inject constructor(
             _initProgress.value = ContainerInitState.Ready
             return
         }
-        val startedAt = System.currentTimeMillis()
-        FileLogger.i(
-            TAG,
-            "ensureInstalled 开始：profile=${profile.id}(${profile.name}) mode=${profile.mode} " +
-                "已安装=${containerInstaller.isInstalledFor(profile)}"
-        )
-        // 每次进入终端页前确保提取最新的内置文档
-        containerInstaller.extractDocs()
-        if (containerInstaller.isInstalledFor(profile)) {
-            // 旧 rootfs（如已导入的 Ubuntu 26.04）不会重新解压，这里兜底巡检修复已知兼容性问题
-            containerInstaller.repairRootfsCompatibility(containerInstaller.rootfsDirFor(profile))
-            _initProgress.value = ContainerInitState.Ready
-            refreshContainerHome()
-            detectAndCacheOsIfNeeded(profile)
-            FileLogger.i(TAG, "ensureInstalled 完成（快路径，耗时 ${System.currentTimeMillis() - startedAt}ms）")
-            logContainerDiagnostics("ensureInstalled 快路径")
-            return
-        }
-        // 启动或复用后台初始化 job；initMutex 只保护 job 的创建/复用，真正的耗时工作在 initScope 里跑。
-        val job = initMutex.withLock {
-            val existing = initJob
-            if (existing == null || !existing.isActive) {
-                FileLogger.i(TAG, "创建后台初始化任务：profile=${profile.id}")
-                initJob = initScope.launch { doInit(profile) }
-            } else {
-                FileLogger.i(TAG, "复用进行中的后台初始化任务：profile=${profile.id}")
-            }
-            initJob!!
-        }
-        // 后台 job 内部抛出的异常不会由 join 重新抛出，这里挂完成回调记录下来，
-        // 避免“日志断在开始安装”后就没了下文。
-        job.invokeOnCompletion { cause ->
-            if (cause != null) FileLogger.e(TAG, "后台初始化任务异常结束：profile=${profile.id}", cause)
-        }
-        // 等待完成；若调用方（终端页）被取消，join 抛 CancellationException，但后台 job 继续执行。
-        job.join()
-        if (containerInstaller.isInstalledFor(profile)) {
-            _initProgress.value = ContainerInitState.Ready
-            refreshContainerHome()
-            detectAndCacheOsIfNeeded(profile)
-            FileLogger.i(TAG, "ensureInstalled 完成（耗时 ${System.currentTimeMillis() - startedAt}ms）")
-            logContainerDiagnostics("ensureInstalled 完成后")
+        check(profile.mode == ExecutionMode.LOCAL_PROOT) { "A local execution profile is required" }
+        val execution = WorkspaceExecutionContext.current()
+        val snapshot = if (execution != null) {
+            execution.checkCurrent()
+            execution.profileSnapshot ?: throw CancellationException("Local initialization profile snapshot missing")
         } else {
-            val reason = "容器未安装（缺少 rootfs/proot）"
-            FileLogger.e(TAG, "ensureInstalled 失败：$reason（profile=${profile.id}）")
-            logContainerDiagnostics("ensureInstalled 失败")
-            _initProgress.value = ContainerInitState.Failed(reason)
-            throw IllegalStateException(reason)
+            containerSettingsRepository.captureProfileSnapshot()
+        }
+        val owner = InitOwner(profile, snapshot)
+        val checkSource = { checkInitOwner(owner); execution?.checkCurrent(); Unit }
+        checkSource()
+        val startedAt = System.currentTimeMillis()
+        FileLogger.i(TAG, "ensureInstalled 开始：profile=${profile.id}(${profile.name}) mode=${profile.mode}")
+        containerInstaller.extractDocs()
+        while (true) {
+            val task = initMutex.withLock {
+                val existing = initTask
+                if (existing != null && !existing.job.isCompleted) {
+                    existing
+                } else {
+                    checkSource()
+                    if (containerInstaller.isInstalledFor(profile)) {
+                        null
+                    } else {
+                        InitTask(owner).also { created ->
+                            created.job = initScope.launch {
+                                try {
+                                    doInit(owner)
+                                } catch (e: CancellationException) {
+                                    created.failure = e
+                                } catch (e: Exception) {
+                                    created.failure = e
+                                    publishInitProgress(owner, ContainerInitState.Failed(e.message ?: e.javaClass.simpleName))
+                                    FileLogger.e(TAG, "后台初始化任务异常结束：profile=${profile.id}", e)
+                                }
+                            }
+                            initTask = created
+                        }
+                    }
+                }
+            }
+            if (task != null) {
+                task.job.join()
+                checkSource()
+                if (!task.owner.matches(owner)) continue
+                task.failure?.let { failure ->
+                    if (failure is CancellationException) throw failure
+                    publishInitProgress(owner, ContainerInitState.Failed(failure.message ?: failure.javaClass.simpleName))
+                    throw failure
+                }
+            }
+            checkSource()
+            if (containerInstaller.withInstalledRootfs(profile, checkSource) {
+                    refreshContainerHome(owner, checkSource)
+                    detectAndCacheOsIfNeeded(owner, checkSource)
+                    checkSource()
+                    publishInitProgress(owner, ContainerInitState.Ready)
+                    FileLogger.i(TAG, "ensureInstalled 完成：profile=${profile.id}（耗时 ${System.currentTimeMillis() - startedAt}ms）")
+                }) return
+            if (task == null) continue
+            checkSource()
+            val failure = ContainerNotInitializedException(context.getString(R.string.common_container_not_initialized))
+            FileLogger.e(TAG, "ensureInstalled 失败：${failure.message}（profile=${profile.id}）")
+            publishInitProgress(owner, ContainerInitState.Failed(requireNotNull(failure.message)))
+            throw failure
+        }
+    }
+
+    private fun checkInitOwner(owner: InitOwner) {
+        containerSettingsRepository.checkProfileSnapshot(owner.snapshot)
+        if (owner.snapshot.selectedProfileId != owner.profile.id || owner.snapshot.activeProfile != owner.profile) {
+            throw CancellationException("Local initialization profile changed")
+        }
+    }
+
+    private fun publishInitProgress(owner: InitOwner, progress: ContainerInitState) {
+        synchronized(initStateLock) {
+            try {
+                checkInitOwner(owner)
+                _initProgress.value = progress
+            } catch (_: CancellationException) {
+                Unit
+            }
         }
     }
 
@@ -673,39 +739,62 @@ class LinuxContainerEngine @Inject constructor(
     }
 
     /** 在 [initScope] 中真正执行一次性初始化：解压 rootfs（基础工具由进入终端时的初始化菜单引导安装）。 */
-    private suspend fun doInit(profile: ContainerProfile) {
-        // installRootfsIfNeed 在真正解压/部署时回调更新进度（已安装则快路径不回调）
-        containerInstaller.installRootfsIfNeed(profile) { _initProgress.value = it }
+    private suspend fun doInit(owner: InitOwner) {
+        containerInstaller.installRootfsIfNeed(
+            owner.profile,
+            checkSource = { checkInitOwner(owner) },
+            onProgress = { publishInitProgress(owner, it) }
+        )
     }
 
     /** 查容器内 $HOME 并缓存到 [com.aicode.feature.workspace.domain.PathHomeResolver]，供各工具展开 ~。 */
-    private suspend fun refreshContainerHome() {
-        runCatching {
-            val result = execCaptured("echo \$HOME", projectPath = null, timeoutMs = 3000)
+    private suspend fun refreshContainerHome(owner: InitOwner, checkSource: () -> Unit) {
+        try {
+            checkSource()
+            val result = execCaptured("echo \$HOME", projectPath = null, timeoutMs = 3000, profile = owner.profile)
+            checkSource()
             val home = result.output.trim().ifEmpty { null }
-            if (home != null) pathHomeResolver.containerHome = home
-        }.onFailure { FileLogger.w(TAG, "查容器 \$HOME 失败", it) }
+            if (home != null && result.exitCode == 0) {
+                pathHomeResolver.cacheContainerHome(home) { checkInitOwner(owner) }
+            }
+            checkSource()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "查容器 \$HOME 失败", e)
+        }
     }
 
     /**
      * 容器首次运行后识别系统类型（读 /etc/os-release 的 ID 字段）并写入缓存；
      * 已有缓存或识别失败跳过，下次运行再试。远程 SSH 无本地 rootfs，不检测。
      */
-    private suspend fun detectAndCacheOsIfNeeded(profile: ContainerProfile) {
+    private suspend fun detectAndCacheOsIfNeeded(owner: InitOwner, checkSource: () -> Unit) {
+        val profile = owner.profile
+        checkSource()
         if (profile.mode == ExecutionMode.REMOTE_SSH) return
         if (containerOsDetector.cachedOs(profile.id) != null) return
-        runCatching {
+        try {
             val result = execCaptured(
                 "if [ -f /etc/os-release ]; then . /etc/os-release 2>/dev/null; echo \"\$ID\"; fi",
                 projectPath = null,
-                timeoutMs = 3000
+                timeoutMs = 3000,
+                profile = profile
             )
+            checkSource()
             val osId = result.output.trim().lowercase().ifBlank { null }
             if (osId != null && result.exitCode == 0) {
-                containerOsDetector.cacheOs(profile.id, osId)
+                synchronized(initStateLock) {
+                    checkSource()
+                    containerOsDetector.cacheOs(profile.id, osId)
+                }
                 FileLogger.i(TAG, "容器系统识别: ${profile.id} -> $osId")
             }
-        }.onFailure { FileLogger.w(TAG, "容器系统识别失败: ${profile.id}", it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "容器系统识别失败: ${profile.id}", e)
+        }
     }
 
     /**
@@ -794,6 +883,7 @@ class LinuxContainerEngine @Inject constructor(
         check(!profile.isChroot) { "CHROOT cannot use PRoot invocation or provisioning" }
         val execution = WorkspaceExecutionContext.current()
         execution?.requireMode(ExecutionMode.LOCAL_PROOT)
+        requireInitializedFor(profile)
         runCatching { mobileBuildConfigurator.prepare(profile) }
             .onFailure { FileLogger.w(TAG, "同步手机构建配置失败", it) }
         val rootfs = execution?.localMapping?.rootfsRoot?.absolutePath ?: containerInstaller.rootfsDirFor(profile).absolutePath
@@ -928,12 +1018,4 @@ class LinuxContainerEngine @Inject constructor(
         return processBuilder
     }
 
-    private fun buildNativeProcess(command: String, projectPath: String?): ProcessBuilder {
-        // Fallback to Android's native shell
-        val processBuilder = ProcessBuilder("/system/bin/sh", "-c", command)
-        if (projectPath != null) {
-            processBuilder.directory(java.io.File(projectPath))
-        }
-        return processBuilder
-    }
 }

@@ -53,8 +53,8 @@ import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.BatchDeleteConfirmDialog
 import com.aicode.core.ui.ListSelectionState
-import com.aicode.core.ui.SelectionActionBar
-import com.aicode.core.ui.SelectionActionIconButton
+import com.aicode.core.ui.FloatingSelectionBar
+import com.aicode.core.ui.SelectionActionDangerButton
 import com.aicode.core.ui.SwipeToDeleteRow
 import com.aicode.feature.agent.domain.container.ContainerImageEntry
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -69,7 +69,6 @@ import com.aicode.feature.settings.presentation.ChrootSettingsUiState
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ChevronRight
 import compose.icons.feathericons.HardDrive
-import compose.icons.feathericons.Trash2
 import java.io.File
 
 /** 字节数转可读体积；容器镜像下载与更新包下载共用（同包内 internal，避免各写一份）。 */
@@ -137,32 +136,15 @@ internal fun ContainerImageDownloadSection(
 
     val allSelected = selection.selectedCount > 0 && selection.selectedCount == downloadableIds.size
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = Spacing.lg)
-            .padding(bottom = Spacing.xl)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = Spacing.lg)
+                .padding(bottom = if (selection.isActive) 88.dp else Spacing.xl)
+        ) {
         ContainerAdditionFeedback(chrootUiState.addition, onCancelAddition, onClearAdditionResult)
-        if (selection.isActive) {
-            SelectionActionBar(
-                selectedCount = selection.selectedCount,
-                allSelected = allSelected,
-                onToggleSelectAll = {
-                    if (allSelected) selection.clear() else selection.replaceAll(downloadableIds)
-                },
-                onExit = { selection.exit() }
-            ) {
-                SelectionActionIconButton(
-                    icon = FeatherIcons.Trash2,
-                    contentDescription = stringResource(R.string.common_batch_delete),
-                    enabled = operationsEnabled && selection.selectedCount > 0,
-                    onClick = { showBatchDeleteConfirm = true },
-                    tint = MaterialTheme.colorScheme.error
-                )
-            }
-        }
 
         SettingsGroupHeader(text = stringResource(R.string.container_download_image))
         if (visibleCatalog.isEmpty()) {
@@ -200,6 +182,24 @@ internal fun ContainerImageDownloadSection(
                     )
                 }
             }
+        }
+        }
+
+        FloatingSelectionBar(
+            visible = selection.isActive,
+            selectedCount = selection.selectedCount,
+            allSelected = allSelected,
+            onToggleSelectAll = {
+                if (allSelected) selection.clear() else selection.replaceAll(downloadableIds)
+            },
+            onExit = { selection.exit() },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            SelectionActionDangerButton(
+                text = stringResource(R.string.common_batch_delete),
+                enabled = operationsEnabled && selection.selectedCount > 0,
+                onClick = { showBatchDeleteConfirm = true }
+            )
         }
     }
 

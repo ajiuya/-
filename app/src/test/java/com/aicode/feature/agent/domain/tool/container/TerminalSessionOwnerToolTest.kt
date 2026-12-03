@@ -52,7 +52,7 @@ class TerminalSessionOwnerToolTest {
         every { FileLogger.v(any(), any()) } just Runs
         val resolver = mockk<com.aicode.feature.terminal.domain.TerminalTaskScopeResolver>()
         coEvery { resolver.capture() } returns null
-        tool = TerminalSessionTool(provider, mockk(), resolver)
+        tool = TerminalSessionTool(provider, mockk(), resolver, TerminalOutputCursor(), mockk())
     }
 
     @After

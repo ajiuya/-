@@ -2,6 +2,7 @@ package com.aicode
 
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,6 +17,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
@@ -51,6 +54,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -124,13 +128,20 @@ import com.aicode.feature.settings.presentation.component.UpdateCheckDialog
 import com.aicode.feature.settings.presentation.component.decodeBackgroundBitmap
 import com.aicode.feature.settings.presentation.component.openUrl
 import com.aicode.feature.settings.presentation.component.settingsPageBackground
+import com.aicode.feature.starprompt.domain.StarPromptCoordinator
+import com.aicode.feature.starprompt.domain.StarPromptUiGate
+import com.aicode.feature.starprompt.presentation.StarPromptDialog
 import com.aicode.feature.terminal.domain.KeepaliveWorker
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import com.aicode.feature.terminal.presentation.TerminalViewModel
 import com.aicode.feature.terminal.presentation.component.TerminalScreen
 import com.aicode.feature.workspace.presentation.WorkspaceViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -178,6 +189,9 @@ class MainActivity : ComponentActivity() {
     lateinit var agreementRepository: com.aicode.feature.agreement.data.AgreementRepository
 
     @Inject
+    lateinit var starPromptCoordinator: StarPromptCoordinator
+
+    @Inject
     lateinit var browserManager: com.aicode.feature.agent.domain.tool.browser.BrowserManager
 
     @Inject
@@ -185,6 +199,9 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var pluginSlotHost: com.aicode.feature.plugin.presentation.PluginSlotHost
+
+    private var browserHiddenHost: android.view.ViewGroup? = null
+    private var lastStoppedElapsedMs = 0L
 
     override fun attachBaseContext(newBase: android.content.Context) {
         // 在 Activity 创建前同步应用用户选择的语言，确保冷启动也生效。
@@ -208,6 +225,7 @@ class MainActivity : ComponentActivity() {
         // 绘制到系统状态栏/导航栏之下，让应用背景与系统栏融为一体（消除割裂的色块）。
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        com.aicode.core.util.FileLogger.memoryCheckpoint("MainActivity", "create", details = "restored=${savedInstanceState != null}")
 
         // 挂载离屏 WebView 隐藏宿主，确保后台/离屏状态下 WebView 也能触发 onAttachedToWindow 完成首帧真实光栅化渲染
         val hiddenHost = android.widget.FrameLayout(this).apply {
@@ -216,6 +234,7 @@ class MainActivity : ComponentActivity() {
             translationX = -10000f
         }
         findViewById<android.view.ViewGroup>(android.R.id.content)?.addView(hiddenHost)
+        browserHiddenHost = hiddenHost
         browserManager.attachHiddenHost(hiddenHost)
         // 监听语言偏好变化，更新 Application/Activity locale 后重建。
         lifecycleScope.launch {
@@ -292,6 +311,8 @@ class MainActivity : ComponentActivity() {
                             CompositionLocalProvider(com.aicode.feature.plugin.presentation.LocalPluginSlotHost provides pluginSlotHost) {
                                 AppNavigation(
                                     onboardingRepository = onboardingRepository,
+                                    starPromptCoordinator = starPromptCoordinator,
+                                    pluginOverlayActive = pluginOverlayRects.isNotEmpty(),
                                     agreementAccepted = agreementAccepted
                                 )
                             }
@@ -342,6 +363,16 @@ class MainActivity : ComponentActivity() {
 
     }
 
+    override fun onStart() {
+        super.onStart()
+        browserHiddenHost?.let { browserManager.setAppForeground(true, it) }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         TaskKeepaliveController.onAppVisible(this)
@@ -360,8 +391,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        lastStoppedElapsedMs = SystemClock.elapsedRealtime()
+        browserHiddenHost?.let { browserManager.setAppForeground(false, it) }
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        browserManager.detachHiddenHost()
+        val backgroundMs = if (lastStoppedElapsedMs > 0L) SystemClock.elapsedRealtime() - lastStoppedElapsedMs else 0L
+        com.aicode.core.util.FileLogger.memoryCheckpoint("MainActivity", "destroy",
+            details = "finishing=$isFinishing changingConfigs=$isChangingConfigurations backgroundMs=$backgroundMs")
+        browserHiddenHost?.let { browserManager.detachHiddenHost(it) }
+        browserHiddenHost = null
         super.onDestroy()
     }
 
@@ -389,6 +430,8 @@ private const val MAX_PANE_SPLIT = 0.7f
 @Composable
 fun AppNavigation(
     onboardingRepository: com.aicode.feature.onboarding.data.OnboardingRepository,
+    starPromptCoordinator: StarPromptCoordinator,
+    pluginOverlayActive: Boolean,
     agreementAccepted: Boolean
 ) {
     val navController = rememberNavController()
@@ -412,6 +455,8 @@ fun AppNavigation(
     val pluginConversation: com.aicode.feature.plugin.presentation.PluginConversationViewModel = hiltViewModel()
     val externalGroups by pluginConversation.groups.collectAsStateWithLifecycle()
     val externalConversation by pluginConversation.state.collectAsStateWithLifecycle()
+    val externalSessionActions by pluginConversation.menuActions.collectAsStateWithLifecycle()
+    val externalSessionSources by pluginConversation.creationSources.collectAsStateWithLifecycle()
     DisposableEffect(pluginConversation) {
         val receiver = pluginConversation.requests.attach()
         onDispose { receiver.close() }
@@ -444,11 +489,16 @@ fun AppNavigation(
             scope = onboardingScope
         )
     }
+    var onboardingChecked by remember { mutableStateOf(false) }
     // 启动判断：IN_PROGRESS 则激活引导。
     LaunchedEffect(agreementAccepted) {
-        if (!agreementAccepted) return@LaunchedEffect
+        if (!agreementAccepted) {
+            onboardingChecked = false
+            return@LaunchedEffect
+        }
         val status = onboardingRepository.status()
         onboardingCoordinator.initialize(status ?: OnboardingStatus.IN_PROGRESS)
+        onboardingChecked = true
     }
 
     // 自动检查更新：进入主页时异步检测（开关开启且每天最多一次，失败静默）
@@ -463,11 +513,15 @@ fun AppNavigation(
 
     // 侧边栏需要的数据。
     val currentWorkspace by workspaceViewModel.current.collectAsStateWithLifecycle()
-    androidx.compose.runtime.LaunchedEffect(currentWorkspace) {
-        // 远程模式连接未就绪时 currentWorkspace 为 null，不触发 setWorkspace，避免空路径点燃 session 加载
-        val path = currentWorkspace?.path ?: return@LaunchedEffect
-        agentViewModel.setWorkspace(path)
+    val workspaceSelection by workspaceViewModel.selection.collectAsStateWithLifecycle()
+    LaunchedEffect(workspaceSelection.id) {
+        agentViewModel.setWorkspace(workspaceSelection.workspace?.path.orEmpty(), workspaceSelection.id, workspaceSelection.workspace?.ref)
     }
+    val workspaceInitialized by workspaceViewModel.initialized.collectAsStateWithLifecycle()
+    val workspaceInitializing by workspaceViewModel.initializing.collectAsStateWithLifecycle()
+    val workspaceInitializationError by workspaceViewModel.initError.collectAsStateWithLifecycle()
+    val sessionsLoading by agentViewModel.sessionsLoading.collectAsStateWithLifecycle()
+    val sessionsError by agentViewModel.sessionsError.collectAsStateWithLifecycle()
 
     val sessions by agentViewModel.sessions.collectAsStateWithLifecycle()
     val currentSessionId by agentViewModel.currentSessionId.collectAsStateWithLifecycle()
@@ -482,13 +536,63 @@ fun AppNavigation(
     val pasteConflict by agentViewModel.pasteConflict.collectAsStateWithLifecycle()
     val chatSearchQuery by agentViewModel.chatSearchQuery.collectAsStateWithLifecycle()
     val chatSearchState by agentViewModel.chatSearchState.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var managedSessionOpenJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(currentBackStackEntry) {
+        onDispose { managedSessionOpenJob?.cancel() }
+    }
+    val openManagedSession: (com.aicode.feature.workspace.domain.model.Workspace, String) -> Unit = { target, id ->
+        managedSessionOpenJob?.cancel()
+        val expectedSelectionId = workspaceViewModel.selection.value.id
+        val entry = navController.currentBackStackEntry
+        managedSessionOpenJob = scope.launch {
+            try {
+                val actual = workspaceViewModel.workspaces.value.firstOrNull { candidate ->
+                    candidate.available && if (target.ref != null) candidate.ref == target.ref
+                        else candidate.ref == null && candidate.type == target.type && candidate.path == target.path && candidate.id == target.id
+                } ?: throw CancellationException("Managed workspace reference changed")
+                val selected = workspaceViewModel.selectManagedWorkspace(actual, expectedSelectionId) {
+                    if (navController.currentBackStackEntry !== entry) {
+                        throw CancellationException("Managed session page changed")
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                val checkSource = workspaceViewModel.captureManagedSelection(selected)
+                val checkSelection = {
+                    checkSource()
+                    if (workspaceViewModel.selection.value !== selected || navController.currentBackStackEntry !== entry) {
+                        throw CancellationException("Managed session navigation changed")
+                    }
+                }
+                checkSelection()
+                val selectedWorkspace = selected.workspace ?: throw CancellationException("Managed workspace is unavailable")
+                if (selectedWorkspace.ref != actual.ref) throw CancellationException("Managed workspace reference changed")
+                agentViewModel.setWorkspace(selectedWorkspace.path, selected.id, selectedWorkspace.ref)
+                val opened = agentViewModel.openManagedSession(id, selectedWorkspace.path, selected.id, checkSelection)
+                checkSelection()
+                if (opened) {
+                    pluginConversation.close()
+                    navController.navigate("chat") { popUpTo("chat") { inclusive = false } }
+                } else {
+                    Toast.makeText(context, R.string.chat_sessions_load_failed, Toast.LENGTH_SHORT).show()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, R.string.chat_sessions_load_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     // ── 导出会话：SAF 保存文件 ──
     var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
-    val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var activityResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
     DisposableEffect(lifecycleOwner, agentViewModel) {
         val observer = LifecycleEventObserver { _, event ->
+            activityResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             if (event == Lifecycle.Event.ON_RESUME) agentViewModel.refreshLocalBrowseFolders()
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -577,6 +681,7 @@ fun AppNavigation(
     var paneKind by rememberSaveable { mutableStateOf(WorkbenchPaneKind.NONE) }
     var pluginToolKey by rememberSaveable { mutableStateOf<String?>(null) }
     var projectToolsOpen by rememberSaveable { mutableStateOf(false) }
+    var chatInteractionOwners by remember { mutableStateOf(emptySet<Any>()) }
     var paneEditorPath by rememberSaveable { mutableStateOf("") }
     var paneEditorLine by rememberSaveable { mutableIntStateOf(0) }
     var paneSplit by rememberSaveable { mutableFloatStateOf(DEFAULT_PANE_SPLIT) }
@@ -674,6 +779,12 @@ fun AppNavigation(
         CompositionLocalProvider(LocalChatAnimationsEnabled provides animationsVisible) {
         ChatDrawerContent(
             sessions = sessions,
+            sessionsLoading = workspaceInitializing || sessionsLoading,
+            sessionsError = workspaceInitializationError.takeIf { !workspaceInitialized } ?: sessionsError,
+            onRetrySessions = {
+                if (!workspaceInitialized) workspaceViewModel.retryInitialization()
+                else agentViewModel.retrySessionLoading()
+            },
             currentSessionId = currentSessionId,
             agentStates = agentStates,
             awaitingPermissionSessionIds = approvalSessionIds,
@@ -738,7 +849,15 @@ fun AppNavigation(
                 com.aicode.feature.plugin.presentation.PluginSessionGroups(externalGroups, { session ->
                     pluginConversation.select(session)
                     if (!permanentDrawer) scope.launch { drawerState.close() }
-                }, pluginConversation::refresh)
+                }, pluginConversation::refresh,
+                    actions = externalSessionActions,
+                    creationSources = externalSessionSources,
+                    busy = externalConversation.mutating,
+                    problem = externalConversation.problem,
+                    onCreate = pluginConversation::createSession,
+                    onDelete = pluginConversation::deleteSession,
+                    onRename = pluginConversation::renameSession,
+                    onPin = pluginConversation::pinSession)
             },
             onSelect = {
                 pluginConversation.close()
@@ -831,6 +950,10 @@ fun AppNavigation(
                                     onNavigateToBrowser = { openWorkbench(WorkbenchPaneKind.BROWSER) },
                                     onOpenMcp = { navController.navigate("mcp") },
                                     onOpenProjectTools = { projectToolsOpen = true },
+                                    onInteractionInProgressChanged = { owner, active ->
+                                        chatInteractionOwners = if (active) chatInteractionOwners + owner
+                                            else chatInteractionOwners - owner
+                                    },
                                     terminalActive = paneOpen && paneKind == WorkbenchPaneKind.TERMINAL,
                                     gitActive = paneOpen && paneKind == WorkbenchPaneKind.GIT,
                                     browserActive = paneOpen && paneKind == WorkbenchPaneKind.BROWSER,
@@ -898,12 +1021,15 @@ fun AppNavigation(
                 SettingsScreen(
                     viewModel = settingsViewModel,
                     currentSessionId = currentSessionId,
+                    onOpenManagedSession = openManagedSession,
+                    onManagedSessionsChanged = agentViewModel::onManagedSessionsChanged,
                     onNavigateBack = {
                         navController.popBackStack()
                         // 大屏返回聊天页后侧栏本就常驻，不再弹 modal 抽屉。
                         if (!expanded) scope.launch { drawerState.open() }
                     },
                     onStopAllAndCloseTerminal = { agentViewModel.stopAllAndCloseTerminal() },
+                    onShowStarPrompt = starPromptCoordinator::showManual,
                     onRerunOnboarding = {
                         // 从设置页「重新运行引导」：清状态回 in_progress、激活引导并回聊天页。
                         scope.launch {
@@ -932,8 +1058,11 @@ fun AppNavigation(
                 SettingsScreen(
                     viewModel = settingsViewModel,
                     currentSessionId = currentSessionId,
+                    onOpenManagedSession = openManagedSession,
+                    onManagedSessionsChanged = agentViewModel::onManagedSessionsChanged,
                     onNavigateBack = { navController.popBackStack() },
                     onStopAllAndCloseTerminal = { agentViewModel.stopAllAndCloseTerminal() },
+                    onShowStarPrompt = starPromptCoordinator::showManual,
                     openMcpOnEntry = true
                 )
             }
@@ -1075,7 +1204,8 @@ fun AppNavigation(
     // 检查更新弹窗（全局宿主：自动检测与关于页手动检查共用，覆盖所有页面）
     val updateCheckState by settingsViewModel.updateCheckState.collectAsStateWithLifecycle()
     val updateCheckVisible by settingsViewModel.updateCheckVisible.collectAsStateWithLifecycle()
-    if (agreementAccepted && updateCheckVisible && updateCheckState != UpdateCheckUiState.Idle) {
+    val updateDialogShowing = agreementAccepted && updateCheckVisible && updateCheckState != UpdateCheckUiState.Idle
+    if (updateDialogShowing) {
         val version = remember {
             runCatching {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
@@ -1091,6 +1221,45 @@ fun AppNavigation(
                 settingsViewModel.dismissUpdateCheck()
             },
             onDownload = { settingsViewModel.downloadAndInstall() }
+        )
+    }
+
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val starInteractionInProgress = keyboardVisible || drawerImageViewerState.request != null ||
+        pluginOverlayActive || pendingUpload != null || pendingExportSessionId != null ||
+        (currentRoute == "chat" && chatInteractionOwners.isNotEmpty())
+    val starPromptGate = remember(
+        agreementAccepted, onboardingChecked, onboardingUiState.active, updateDialogShowing,
+        projectToolsOpen, pluginToolKey, paneKind, externalConversation.selected,
+        permanentDrawer, drawerState.isOpen, currentRoute, activityResumed, starInteractionInProgress
+    ) {
+        StarPromptUiGate(
+            agreementAccepted = agreementAccepted,
+            onboardingActive = !onboardingChecked || onboardingUiState.active,
+            updateDialogVisible = updateDialogShowing,
+            pluginActionPending = currentRoute == "chat" && projectToolsOpen,
+            activeSlotPageOpen = currentRoute == "chat" && (pluginToolKey != null ||
+                externalConversation.selected != null || paneKind != WorkbenchPaneKind.NONE),
+            drawerOpen = !permanentDrawer && drawerState.isOpen,
+            currentRoute = currentRoute,
+            activityResumed = activityResumed,
+            interactionInProgress = starInteractionInProgress
+        )
+    }
+    DisposableEffect(starPromptCoordinator, starPromptGate) {
+        starPromptCoordinator.updateUiGate(starPromptGate)
+        onDispose { starPromptCoordinator.clearUiGate(starPromptGate) }
+    }
+    val starPromptVisible by starPromptCoordinator.dialogVisible.collectAsStateWithLifecycle()
+    val starPromptManual by starPromptCoordinator.isManualPrompt.collectAsStateWithLifecycle()
+    if (starPromptVisible && starPromptGate.allowsPrompt(manual = starPromptManual)) {
+        StarPromptDialog(
+            onGoToStar = {
+                starPromptCoordinator.onGoToStar()
+                openUrl(context, StarPromptCoordinator.GITHUB_REPO_URL)
+            },
+            onSnooze = starPromptCoordinator::onSnooze,
+            onDismissForever = starPromptCoordinator::onDismissForever
         )
     }
 

@@ -323,6 +323,10 @@ class ShizukuManager @Inject constructor(
         }
     }
 
+    fun revokeSessionPermits(sessionId: String) {
+        synchronized(gate) { permits.entries.removeAll { it.value.sessionId == sessionId } }
+    }
+
     suspend fun runApprovedCommand(
         command: String,
         timeoutMs: Long,

@@ -18,7 +18,8 @@ data class DayCallStats(
     val errors: Int,
     val avgTtfbMillis: Double?,
     val avgDurationMillis: Double?,
-    val retryCount: Long = 0
+    val retryCount: Long = 0,
+    val cancelled: Int = 0
 )
 
 /** 按渠道（provider）聚合的调用统计，供渠道排行使用。 */
@@ -30,7 +31,8 @@ data class ProviderCallStats(
     val outputTokens: Long,
     val cachedInputTokens: Long,
     val errors: Int,
-    val retryCount: Long = 0
+    val retryCount: Long = 0,
+    val cancelled: Int = 0
 )
 
 /** 按模型聚合的调用统计，供模型排行使用。 */
@@ -45,7 +47,8 @@ data class ModelCallStats(
     val avgTtfbMillis: Double?,
     val avgDurationMillis: Double?,
     val errors: Int,
-    val retryCount: Long = 0
+    val retryCount: Long = 0,
+    val cancelled: Int = 0
 )
 
 /**
@@ -72,7 +75,9 @@ data class CallSummary(
     val errors: Int,
     val avgTtfbMillis: Double?,
     val avgDurationMillis: Double?,
-    val retryCount: Long = 0
+    val retryCount: Long = 0,
+    val cancelled: Int = 0,
+    val outputTokensPerSecond: Double? = null
 )
 
 /** 调用明细分页记录：单次调用 + 渠道名（LEFT JOIN ai_providers 取，渠道被删除后仍显示）。 */
@@ -102,6 +107,7 @@ interface LlmCallRecordDao {
                SUM(cachedInputTokens) AS cachedInputTokens,
                COUNT(*) AS calls,
                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                AVG(ttfbMillis) AS avgTtfbMillis,
                AVG(durationMillis) AS avgDurationMillis,
                SUM(retryCount) AS retryCount
@@ -129,6 +135,7 @@ interface LlmCallRecordDao {
                SUM(cachedInputTokens) AS cachedInputTokens,
                COUNT(*) AS calls,
                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                AVG(ttfbMillis) AS avgTtfbMillis,
                AVG(durationMillis) AS avgDurationMillis,
                SUM(retryCount) AS retryCount
@@ -147,6 +154,39 @@ interface LlmCallRecordDao {
         model: String? = null
     ): Flow<List<DayCallStats>>
 
+    @Query(
+        """
+        SELECT CASE
+                   WHEN :hourly THEN CAST(strftime('%s', createdAt / 1000, 'unixepoch', 'localtime') AS INTEGER) / 3600
+                   WHEN :weekly THEN (CAST(strftime('%s', createdAt / 1000, 'unixepoch', 'localtime') AS INTEGER) / 86400 + 3) / 7 * 7 - 3
+                   ELSE CAST(strftime('%s', createdAt / 1000, 'unixepoch', 'localtime') AS INTEGER) / 86400
+               END AS day,
+               SUM(inputTokens) AS inputTokens,
+               SUM(outputTokens) AS outputTokens,
+               SUM(cachedInputTokens) AS cachedInputTokens,
+               COUNT(*) AS calls,
+               SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+               AVG(ttfbMillis) AS avgTtfbMillis,
+               AVG(durationMillis) AS avgDurationMillis,
+               SUM(retryCount) AS retryCount
+        FROM llm_call_records
+        WHERE createdAt >= :start AND createdAt < :end
+          AND (:providerId IS NULL OR providerId = :providerId)
+          AND (:model IS NULL OR model = :model)
+        GROUP BY day
+        ORDER BY day ASC
+        """
+    )
+    fun getTrendStats(
+        start: Long,
+        end: Long,
+        hourly: Boolean,
+        weekly: Boolean,
+        providerId: String? = null,
+        model: String? = null
+    ): Flow<List<DayCallStats>>
+
     /** 按渠道聚合，LEFT JOIN ai_providers 取渠道名（渠道被删除后记录仍显示）。 */
     @Query(
         """
@@ -157,6 +197,7 @@ interface LlmCallRecordDao {
                SUM(r.outputTokens) AS outputTokens,
                SUM(r.cachedInputTokens) AS cachedInputTokens,
                SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(CASE WHEN r.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                SUM(r.retryCount) AS retryCount
         FROM llm_call_records r
         LEFT JOIN ai_providers p ON p.id = r.providerId
@@ -185,6 +226,7 @@ interface LlmCallRecordDao {
                AVG(ttfbMillis) AS avgTtfbMillis,
                AVG(durationMillis) AS avgDurationMillis,
                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
+               SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                SUM(retryCount) AS retryCount
         FROM llm_call_records
         WHERE createdAt >= :start AND model IS NOT NULL AND model != ''
@@ -231,9 +273,16 @@ interface LlmCallRecordDao {
                SUM(cachedInputTokens) AS cachedInputTokens,
                SUM(cacheCreationTokens) AS cacheCreationTokens,
                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
-               AVG(ttfbMillis) AS avgTtfbMillis,
+               SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+               AVG(CASE WHEN kind = 'chat' AND status = 'success' AND outputTokens > 0
+                   AND ttfbMillis >= 0 AND durationMillis > ttfbMillis THEN ttfbMillis END) AS avgTtfbMillis,
                AVG(durationMillis) AS avgDurationMillis,
-               SUM(retryCount) AS retryCount
+               SUM(retryCount) AS retryCount,
+               1000.0 * SUM(CASE WHEN kind = 'chat' AND status = 'success' AND outputTokens > 0
+                   AND ttfbMillis >= 0 AND durationMillis > ttfbMillis THEN outputTokens ELSE 0 END) /
+                   NULLIF(SUM(CASE WHEN kind = 'chat' AND status = 'success' AND outputTokens > 0
+                   AND ttfbMillis >= 0 AND durationMillis > ttfbMillis THEN durationMillis - ttfbMillis ELSE 0 END), 0)
+                   AS outputTokensPerSecond
         FROM llm_call_records
         WHERE createdAt >= :start
           AND (:providerId IS NULL OR providerId = :providerId)
@@ -253,12 +302,16 @@ interface LlmCallRecordDao {
         WHERE createdAt >= :start
           AND (:providerId IS NULL OR providerId = :providerId)
           AND (:model IS NULL OR model = :model)
+          AND (:kind IS NULL OR kind = :kind)
+          AND (:status IS NULL OR status = :status)
         """
     )
     fun getCallsCount(
         start: Long,
         providerId: String? = null,
-        model: String? = null
+        model: String? = null,
+        kind: String? = null,
+        status: String? = null
     ): Flow<Int>
 
     /** 调用明细分页（倒序，[offset] 起取 [limit] 条），LEFT JOIN 渠道名。 */
@@ -270,7 +323,9 @@ interface LlmCallRecordDao {
         WHERE r.createdAt >= :start
           AND (:providerId IS NULL OR r.providerId = :providerId)
           AND (:model IS NULL OR r.model = :model)
-        ORDER BY r.createdAt DESC
+          AND (:kind IS NULL OR r.kind = :kind)
+          AND (:status IS NULL OR r.status = :status)
+        ORDER BY r.createdAt DESC, r.id DESC
         LIMIT :limit OFFSET :offset
         """
     )
@@ -279,6 +334,8 @@ interface LlmCallRecordDao {
         limit: Int,
         offset: Int,
         providerId: String? = null,
-        model: String? = null
+        model: String? = null,
+        kind: String? = null,
+        status: String? = null
     ): Flow<List<RecentCallRecord>>
 }

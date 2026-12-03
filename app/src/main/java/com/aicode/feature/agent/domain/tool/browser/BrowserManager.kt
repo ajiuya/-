@@ -34,6 +34,7 @@ import com.aicode.feature.workspace.domain.PathHomeResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -53,6 +54,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -153,6 +156,8 @@ data class BrowserConsoleEntry(
     val source: String
 )
 
+internal class BrowserRenderProcessGoneException(message: String) : RuntimeException(message)
+
 @Singleton
 class BrowserManager @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
@@ -168,6 +173,8 @@ class BrowserManager @Inject constructor(
         private const val SCREENSHOT_QUALITY = 80
         private const val SCREENSHOT_LOAD_TIMEOUT_MS = 10_000L
         private const val SCREENSHOT_SETTLE_MS = 250L
+        private const val SCREENSHOT_VISUAL_TIMEOUT_MS = 1_000L
+        private const val OFFSCREEN_PAUSE_DELAY_MS = 5_000L
         private const val MAX_CONTENT_CHARS = 100_000
         private const val MAX_BACKBONE_NODES = 600
         private const val DOM_STABLE_QUIET_MS = 500L
@@ -215,6 +222,9 @@ class BrowserManager @Inject constructor(
         val domWaits = mutableSetOf<String>()
         var loadGeneration = 0L
         var awaitingPageStart = false
+        var paused = false
+        var navigationVersion = 0L
+        var requestedUrl: String? = null
 
         fun toState(): BrowserTabState = BrowserTabState(
             id = id,
@@ -226,12 +236,23 @@ class BrowserManager @Inject constructor(
         )
     }
 
+    private class AutomationLease : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<AutomationLease>
+        val targets = mutableSetOf<TabHolder>()
+        var released = false
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tabs = mutableListOf<TabHolder>()
     private var activeTabId: String = ""
     private var tabSeq = 1
     private var containerView: FrameLayout? = null
     private var hiddenHost: ViewGroup? = null
+    private var appForeground = true
+    private var activeAutomationCount = 0
+    private val automationTabs = mutableMapOf<TabHolder, Int>()
+    private var pendingOffscreenPause: Runnable? = null
+    private var visualStateRequestId = 0L
 
     /** App 外观是否为深色，由 UI 层通过 [setAppDarkTheme] 推送。 */
     private var appDarkTheme: Boolean = false
@@ -328,14 +349,14 @@ class BrowserManager @Inject constructor(
         @JavascriptInterface
         fun resolve(callId: String, result: String) {
             mainHandler.post {
-                lifetime?.pendingJsCalls?.remove(callId)?.complete(result)
+                if (lifetime?.destroyed == false) lifetime.pendingJsCalls.remove(callId)?.complete(result)
             }
         }
 
         @JavascriptInterface
         fun reject(callId: String, error: String) {
             mainHandler.post {
-                lifetime?.pendingJsCalls?.remove(callId)?.completeExceptionally(RuntimeException(error))
+                if (lifetime?.destroyed == false) lifetime.pendingJsCalls.remove(callId)?.completeExceptionally(RuntimeException(error))
             }
         }
     }
@@ -349,11 +370,128 @@ class BrowserManager @Inject constructor(
         return findTab(activeTabId) ?: tabs.first().also { activeTabId = it.id }
     }
 
-    private fun resolveTab(tabId: String?): TabHolder {
-        if (tabId.isNullOrBlank()) {
-            return ensureActiveTab()
+    private suspend fun resolveTab(tabId: String?): TabHolder {
+        val tab = if (tabId.isNullOrBlank()) ensureActiveTab()
+        else findTab(tabId) ?: throw IllegalArgumentException("标签页不存在: $tabId")
+        val lease = currentCoroutineContext()[AutomationLease]
+        if (lease != null) {
+            check(!lease.released) { "Browser automation already released" }
+            lease.targets.firstOrNull { it.id == tab.id && it !== tab }?.lifetime?.checkOpen()
+            ensureTabReadyForAutomation(tab)
+            if (lease.targets.add(tab)) automationTabs[tab] = (automationTabs[tab] ?: 0) + 1
+        } else if (containerView != null || hiddenHost != null) {
+            ensureTabReadyForAutomation(tab)
         }
-        return findTab(tabId) ?: throw IllegalArgumentException("标签页不存在: $tabId")
+        return tab
+    }
+
+    suspend fun <T> withAutomation(block: suspend () -> T): T = withContext(AutomationLease()) {
+        val lease = currentCoroutineContext()[AutomationLease]!!
+        var acquired = false
+        try {
+            withContext(Dispatchers.Main.immediate) {
+                check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
+                cancelScheduledOffscreenPause()
+                activeAutomationCount++
+                acquired = true
+                updateContainerView()
+            }
+            val result = block()
+            withContext(Dispatchers.Main.immediate) {
+                lease.targets.forEach { it.lifetime.checkOpen() }
+                check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
+            }
+            result
+        } finally {
+            if (acquired) withContext(NonCancellable + Dispatchers.Main.immediate) {
+                lease.released = true
+                lease.targets.forEach { tab ->
+                    val remaining = (automationTabs[tab] ?: 1) - 1
+                    if (remaining == 0) automationTabs.remove(tab) else automationTabs[tab] = remaining
+                }
+                activeAutomationCount--
+                if (appForeground) updateContainerView() else if (activeAutomationCount == 0) scheduleOffscreenPause()
+            }
+        }
+    }
+
+    fun setAppForeground(foreground: Boolean, expectedHost: ViewGroup? = null) = onMain {
+        if (expectedHost != null && hiddenHost !== expectedHost) return@onMain
+        cancelScheduledOffscreenPause()
+        appForeground = foreground
+        if (foreground) updateContainerView() else if (activeAutomationCount == 0) scheduleOffscreenPause()
+    }
+
+    private inline fun onMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post { block() }
+    }
+
+    private fun cancelScheduledOffscreenPause() {
+        pendingOffscreenPause?.let(mainHandler::removeCallbacks)
+        pendingOffscreenPause = null
+    }
+
+    private fun scheduleOffscreenPause() {
+        cancelScheduledOffscreenPause()
+        if (tabs.isEmpty()) return
+        val pause = object : Runnable {
+            override fun run() {
+                if (pendingOffscreenPause !== this) return
+                pendingOffscreenPause = null
+                if (!appForeground && activeAutomationCount == 0) pauseOffscreenTabs()
+            }
+        }
+        pendingOffscreenPause = pause
+        mainHandler.postDelayed(pause, OFFSCREEN_PAUSE_DELAY_MS)
+    }
+
+    private fun resumeTab(tab: TabHolder) {
+        if (tab.lifetime.destroyed) return
+        if (tab.paused) {
+            tab.webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            tab.paused = false
+        }
+        tab.webView.onResume()
+    }
+
+    private fun attachToHiddenHost(host: ViewGroup, view: WebView) {
+        if (view.parent === host) return
+        (view.parent as? ViewGroup)?.removeView(view)
+        val density = appContext.resources.displayMetrics.density
+        host.addView(view, ViewGroup.LayoutParams(
+            (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1),
+            (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
+        ))
+    }
+
+    private fun ensureTabReadyForAutomation(tab: TabHolder) {
+        if (tab.id == activeTabId && containerView != null) {
+            val container = containerView!!
+            if (tab.webView.parent !== container) {
+                container.removeAllViews()
+                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                container.addView(tab.webView, ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ))
+            }
+        } else {
+            attachToHiddenHost(hiddenHost ?: throw IllegalStateException("Browser host is not ready"), tab.webView)
+        }
+        resumeTab(tab)
+    }
+
+    private fun pauseTab(tab: TabHolder) {
+        if (tab.lifetime.destroyed || tab.paused) return
+        (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+        tab.webView.onPause()
+        tab.webView.setLayerType(View.LAYER_TYPE_NONE, null)
+        tab.paused = true
+    }
+
+    private fun pauseOffscreenTabs() {
+        tabs.forEach { tab ->
+            if (!appForeground || containerView == null || tab.webView.parent !== containerView) pauseTab(tab)
+        }
     }
 
     private fun configureWebView(tab: TabHolder) {
@@ -363,12 +501,14 @@ class BrowserManager @Inject constructor(
 
         wv.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (view !== wv) return
                 val tab = tabHolderRef() ?: return
                 invalidateDocument(tab, preserveLoad = tab.awaitingPageStart || tab.loading)
                 tab.awaitingPageStart = false
                 tab.loadGeneration = tab.lifetime.generation
                 tab.loading = true
                 tab.url = url.orEmpty()
+                tab.requestedUrl = null
                 tab.title = ""
                 tab.error = null
                 view?.setBackgroundColor(if (nightMode) NIGHT_BG_COLOR else Color.WHITE)
@@ -376,7 +516,15 @@ class BrowserManager @Inject constructor(
                 publishState()
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                if (view !== wv || url.isNullOrBlank()) return
+                val tab = tabHolderRef() ?: return
+                tab.url = url
+                publishState()
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (view !== wv) return
                 val tab = tabHolderRef() ?: return
                 if (tab.awaitingPageStart || url.orEmpty() != tab.url ||
                     (view?.url != null && view.url != url)) return
@@ -407,6 +555,7 @@ class BrowserManager @Inject constructor(
             override fun onReceivedError(
                 view: WebView?, request: WebResourceRequest?, error: WebResourceError?
             ) {
+                if (view !== wv) return
                 val tab = tabHolderRef() ?: return
                 if (!tab.awaitingPageStart && request?.isForMainFrame == true && request.url.toString() == tab.url) {
                     val msg = error?.description?.toString() ?: "未知错误"
@@ -417,10 +566,16 @@ class BrowserManager @Inject constructor(
                     publishState()
                 }
             }
+
+            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                if (view === wv && tabHolderRef() === tab) handleRenderProcessGone(tab)
+                return true
+            }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (view !== wv || tabHolderRef() == null) return
                 if (view != null && nightMode && newProgress in 15..30) {
                     applyNightModeTo(view)
                 }
@@ -502,6 +657,23 @@ class BrowserManager @Inject constructor(
         wv.layout(0, 0, width, height)
     }
 
+    private fun handleRenderProcessGone(tab: TabHolder) {
+        val index = tabs.indexOf(tab)
+        if (index < 0 || tab.lifetime.destroyed) return
+        val message = appContext.getString(R.string.browser_render_process_gone)
+        val restoreUrl = tab.requestedUrl ?: tab.url
+        disposeTab(tab, BrowserRenderProcessGoneException(message))
+        val replacement = newTabHolder(tab.id).apply {
+            url = restoreUrl
+            title = tab.title
+            error = message
+        }
+        tabs[index] = replacement
+        configureWebView(replacement)
+        updateContainerView()
+        publishState()
+    }
+
     private fun holdDialog(tab: TabHolder, type: String, message: String, defaultValue: String?, result: JsResult) {
         tab.dialogTimeout?.let { mainHandler.removeCallbacks(it) }
         tab.pendingDialog = BrowserDialog(type, message, defaultValue)
@@ -519,7 +691,7 @@ class BrowserManager @Inject constructor(
         publishState()
     }
 
-    private fun createTabInternal(id: String, initialUrl: String?): TabHolder {
+    private fun newTabHolder(id: String): TabHolder {
         // WebView 依据其上下文主题的 isLightTheme 向网页报告 prefers-color-scheme，必须用专用主题构建；
         // context 基座用 MutableContextWrapper：只有面板可见（用户正在看浏览器）时才挂 Activity context，
         // 让 `<select>` 下拉等依赖 Activity 窗口的能力可用；离屏时退回 Application context，
@@ -527,21 +699,17 @@ class BrowserManager @Inject constructor(
         val contextWrapper = MutableContextWrapper(containerView?.context ?: appContext)
         val themedContext = ContextThemeWrapper(contextWrapper, webViewThemeRes(nightMode))
         val wv = WebView(themedContext)
-        val tab = TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper)
+        return TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper)
+    }
+
+    private fun createTabInternal(id: String, initialUrl: String?): TabHolder {
+        val tab = newTabHolder(id)
         tabs.add(tab)
         configureWebView(tab)
         activeTabId = id
 
-        // 若当前前端面板未打开，自动挂到 hiddenHost 激活 Chromium 渲染管线
-        if (containerView == null && hiddenHost != null) {
-            val density = appContext.resources.displayMetrics.density
-            val width = (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1)
-            val height = (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
-            hiddenHost?.addView(wv, ViewGroup.LayoutParams(width, height))
-        }
-
-        publishState()
         updateContainerView()
+        publishState()
         FileLogger.i(TAG, "Tab created: $id (initialUrl=$initialUrl)")
         return tab
     }
@@ -604,6 +772,7 @@ class BrowserManager @Inject constructor(
             val active = findTab(activeTabId)
             if (active != null && active.url.isNotBlank()) {
                 try {
+                    active.navigationVersion++
                     invalidateDocument(active)
                     active.webView.reload()
                 } catch (e: Throwable) {
@@ -616,14 +785,14 @@ class BrowserManager @Inject constructor(
     // ================= 夜间模式 =================
 
     /** App 外观变化时调用，重算并应用到所有标签页。 */
-    fun setAppDarkTheme(dark: Boolean) {
-        if (appDarkTheme == dark) return
+    fun setAppDarkTheme(dark: Boolean) = onMain {
+        if (appDarkTheme == dark) return@onMain
         appDarkTheme = dark
         applyNightMode()
     }
 
     /** 底栏手动切换；切回与 App 外观一致时自动恢复跟随。 */
-    fun toggleNightMode() {
+    fun toggleNightMode() = onMain {
         val next = !nightMode
         nightModeOverride = if (next == appDarkTheme) null else next
         applyNightMode()
@@ -807,52 +976,48 @@ class BrowserManager @Inject constructor(
     private fun updateContainerView() {
         val container = containerView
         val active = findTab(activeTabId)
-
-        if (container != null && active != null && active.webView.parent !== container) {
-            container.removeAllViews()
-            (active.webView.parent as? ViewGroup)?.removeView(active.webView)
-            container.addView(
-                active.webView,
-                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            )
+        val running = appForeground || activeAutomationCount > 0
+        if (container != null && active != null) {
+            if (active.webView.parent !== container) {
+                container.removeAllViews()
+                (active.webView.parent as? ViewGroup)?.removeView(active.webView)
+                container.addView(active.webView, ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ))
+            }
+            if (running) resumeTab(active)
         }
-
-        // 离屏的 Tab 一律挂回 hiddenHost：面板未打开时是全部 Tab（含激活 Tab），面板打开时是非激活 Tab。
-        // 只有 attached 到窗口的 WebView 才被视为可见，否则页面被判为 hidden、Chromium 不合成，截图会整张空白。
-        hiddenHost?.let { host ->
-            val density = appContext.resources.displayMetrics.density
-            val width = (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1)
-            val height = (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
-            tabs.forEach { t ->
-                val offscreen = container == null || t.id != activeTabId
-                if (offscreen && t.webView.parent !== host) {
-                    (t.webView.parent as? ViewGroup)?.removeView(t.webView)
-                    host.addView(t.webView, ViewGroup.LayoutParams(width, height))
+        tabs.forEach { tab ->
+            if (container != null && tab === active) return@forEach
+            val needed = (tab === active && running) || (automationTabs[tab] ?: 0) > 0
+            if (needed) {
+                hiddenHost?.let { host ->
+                    attachToHiddenHost(host, tab.webView)
+                    resumeTab(tab)
                 }
+            } else if (appForeground && activeAutomationCount == 0) {
+                pauseTab(tab)
             }
         }
     }
 
     /** 注册 Activity 级的隐藏宿主容器，让离屏 WebView 在后台也能触发 onAttachedToWindow 激活光栅化渲染。 */
-    fun attachHiddenHost(host: ViewGroup) {
+    fun attachHiddenHost(host: ViewGroup) = onMain {
+        cancelScheduledOffscreenPause()
+        hiddenHost?.takeUnless { it === host }?.removeAllViews()
         hiddenHost = host
-        // 面板未打开（离屏）一律用 Application context：WebView 弹不出原生 UI（如下拉列表、对话框），
-        // 后台页面就无法把弹窗伪装成 App 自己的界面
-        tabs.forEach { it.contextWrapper.baseContext = appContext }
-        val density = appContext.resources.displayMetrics.density
-        val width = (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1)
-        val height = (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
-        tabs.forEach { tab ->
-            if (tab.webView.parent == null) {
-                host.addView(tab.webView, ViewGroup.LayoutParams(width, height))
-            }
-        }
+        tabs.forEach { it.contextWrapper.baseContext = containerView?.context ?: appContext }
+        updateContainerView()
+        if (!appForeground && activeAutomationCount == 0) scheduleOffscreenPause()
     }
 
-    fun detachHiddenHost() {
+    fun detachHiddenHost(expectedHost: ViewGroup? = null) = onMain {
+        if (expectedHost != null && hiddenHost !== expectedHost) return@onMain
+        cancelScheduledOffscreenPause()
         hiddenHost?.removeAllViews()
         hiddenHost = null
-        tabs.forEach { it.contextWrapper.baseContext = appContext }
+        tabs.forEach { it.contextWrapper.baseContext = containerView?.context ?: appContext }
+        if (!appForeground && activeAutomationCount == 0) scheduleOffscreenPause()
     }
 
     /**
@@ -863,13 +1028,15 @@ class BrowserManager @Inject constructor(
      * 会拿到仍挂在旧节点上的容器，`AndroidViewHolder` 构造时 `addView` 抛
      * 「The specified child already has a parent」。各持一份即可彻底避免。
      */
-    fun attachContainerView(container: FrameLayout) {
+    fun attachContainerView(container: FrameLayout) = onMain {
+        cancelScheduledOffscreenPause()
         containerView = container
         // 面板可见时才挂 Activity context，`<select>` 下拉等依赖 Activity 窗口的能力才能生效
         tabs.forEach { it.contextWrapper.baseContext = container.context }
         ensureActiveTab()
         updateContainerView()
         publishState()
+        if (!appForeground && activeAutomationCount == 0) scheduleOffscreenPause()
     }
 
     /**
@@ -878,27 +1045,17 @@ class BrowserManager @Inject constructor(
      * 仅当该容器仍是当前挂载点时才真正卸载并回退到 hiddenHost，避免过渡期间退场页
      * 把新页面正在使用的容器误清空。
      */
-    fun detachContainerView(container: FrameLayout) {
+    fun detachContainerView(container: FrameLayout) = onMain {
         container.removeAllViews()
-        if (containerView !== container) return
-
+        if (containerView !== container) return@onMain
+        cancelScheduledOffscreenPause()
         containerView = null
         // 面板已关闭，WebView 退回 Application context，避免离屏页面弹出原生 UI
         tabs.forEach { it.contextWrapper.baseContext = appContext }
         publishState()
 
-        // 前端面板关闭后，把当前激活 Tab 移回 hiddenHost 保持渲染管线激活
-        hiddenHost?.let { host ->
-            val density = appContext.resources.displayMetrics.density
-            val width = (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1)
-            val height = (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
-            findTab(activeTabId)?.let { active ->
-                if (active.webView.parent !== host) {
-                    (active.webView.parent as? ViewGroup)?.removeView(active.webView)
-                    host.addView(active.webView, ViewGroup.LayoutParams(width, height))
-                }
-            }
-        }
+        updateContainerView()
+        if (!appForeground && activeAutomationCount == 0) scheduleOffscreenPause()
     }
 
     private fun cleanupDomWait(tab: TabHolder, id: String) {
@@ -916,6 +1073,7 @@ class BrowserManager @Inject constructor(
         if (!preserveLoad) {
             tab.loadDeferred?.cancel()
             tab.loadDeferred = null
+            tab.requestedUrl = null
         }
         tab.awaitingPageStart = false
         tab.dialogTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -925,14 +1083,28 @@ class BrowserManager @Inject constructor(
         tab.pendingDialog = null
     }
 
-    private fun disposeTab(tab: TabHolder) {
-        invalidateDocument(tab)
-        tab.lifetime.close()
+    private fun disposeTab(tab: TabHolder, failure: BrowserRenderProcessGoneException? = null) {
+        if (failure == null) {
+            invalidateDocument(tab)
+            tab.lifetime.close()
+        } else {
+            tab.lifetime.close(failure)
+            tab.domWaits.clear()
+            tab.loadDeferred?.complete(Result.failure(failure))
+            tab.loadDeferred = null
+            tab.awaitingPageStart = false
+            tab.dialogTimeout?.let(mainHandler::removeCallbacks)
+            tab.dialogTimeout = null
+            runCatching { tab.pendingDialogResult?.cancel() }
+            tab.pendingDialogResult = null
+            tab.pendingDialog = null
+        }
+        automationTabs.remove(tab)
         val view = tab.webView
         (view.parent as? ViewGroup)?.removeView(view)
-        view.stopLoading()
-        view.removeJavascriptInterface("__browserBridge__")
-        view.destroy()
+        if (failure == null) view.stopLoading()
+        runCatching { view.removeJavascriptInterface("__browserBridge__") }
+        runCatching { view.destroy() }
         tab.consoleLogs.clear()
     }
 
@@ -941,17 +1113,20 @@ class BrowserManager @Inject constructor(
             mainHandler.post { destroy() }
             return
         }
+        cancelScheduledOffscreenPause()
         tabs.forEach { disposeTab(it) }
         tabs.clear()
         containerView?.removeAllViews()
         containerView = null
+        hiddenHost?.removeAllViews()
+        hiddenHost = null
         publishState()
     }
 
-    fun isVisible(tabId: String? = null): Boolean {
-        val tab = findTab(tabId ?: activeTabId) ?: return false
+    suspend fun isVisible(tabId: String? = null): Boolean = withContext(Dispatchers.Main.immediate) {
+        val tab = findTab(tabId ?: activeTabId) ?: return@withContext false
         val wv = tab.webView
-        return wv.parent != null && wv.width > 0 && wv.height > 0
+        wv.parent != null && wv.width > 0 && wv.height > 0
     }
 
     // ================= 多标签页管理 API =================
@@ -1025,6 +1200,8 @@ class BrowserManager @Inject constructor(
                     loadInto(tab, "https://$target")
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: BrowserRenderProcessGoneException) {
+                    throw e
                 } catch (e: Exception) {
                     loadInto(tab, "http://$target")
                 }
@@ -1086,6 +1263,8 @@ class BrowserManager @Inject constructor(
         action: (WebView) -> Unit,
         block: suspend (CompletableDeferred<Result<String>>) -> T
     ): T {
+        tab.lifetime.checkOpen()
+        tab.navigationVersion++
         invalidateDocument(tab)
         val deferred = CompletableDeferred<Result<String>>()
         tab.loadDeferred = deferred
@@ -1104,7 +1283,10 @@ class BrowserManager @Inject constructor(
     }
 
     private suspend fun loadInto(tab: TabHolder, finalUrl: String): String =
-        withNavigation(tab, { it.loadUrl(finalUrl) }) { deferred ->
+        withNavigation(tab, {
+            tab.requestedUrl = finalUrl
+            it.loadUrl(finalUrl)
+        }) { deferred ->
             withTimeout(NAVIGATE_TIMEOUT_MS) { deferred.await() }.getOrThrow()
         }
 
@@ -1154,7 +1336,13 @@ class BrowserManager @Inject constructor(
         }
     }
 
-    suspend fun clickElement(selector: String, tabId: String? = null): String = withDocument(tabId) { tab ->
+    suspend fun clickElement(selector: String, tabId: String? = null): String = withContext(Dispatchers.Main) {
+        val tab = resolveTab(tabId)
+        tab.lifetime.navigationOperation { generation -> clickOnce(tab, selector, generation) }
+    }
+
+    private suspend fun clickOnce(tab: TabHolder, selector: String, generation: Long): String {
+        val version = ++tab.navigationVersion
         val wv = tab.webView
 
         // 步骤 1：先在 JS 层面解析元素、平滑滚动到视口中心并获取视口几何坐标
@@ -1182,10 +1370,12 @@ class BrowserManager @Inject constructor(
             })(${jsStringLiteral(selector)})
         """.trimIndent()
 
-        val prepJson = wv.evaluateJavascriptSync(prepareScript) ?: "{}"
+        val prepJson = tab.lifetime.operation { wv.evaluateJavascriptSync(prepareScript) } ?: "{}"
         val prep = parseEvalResult(prepJson) as? JsonObject
-        val matched = (prep?.get("matched") as? JsonPrimitive)?.content != "false"
-        if (!matched) return@withDocument """{"matched":false}"""
+        val matched = (prep?.get("matched") as? JsonPrimitive)?.content == "true"
+        if (!matched) return """{"matched":false}"""
+        checkClickOwner(tab, version)
+        tab.lifetime.check(generation)
 
         val x = (prep?.get("x") as? JsonPrimitive)?.content?.toFloatOrNull() ?: 0f
         val y = (prep?.get("y") as? JsonPrimitive)?.content?.toFloatOrNull() ?: 0f
@@ -1194,8 +1384,7 @@ class BrowserManager @Inject constructor(
         val beforeUrl = (prep?.get("beforeUrl") as? JsonPrimitive)?.content.orEmpty()
         val density = appContext.resources.displayMetrics.density
 
-        // 步骤 2：若元素具有可见尺寸，使用 Android 原生 MotionEvent 模拟真实物理触摸（isTrusted: true）
-        val nativeClicked = if (w > 0f && h > 0f) {
+        if (w > 0f && h > 0f) {
             val clickX = x * density
             val clickY = y * density
             val downTime = SystemClock.uptimeMillis()
@@ -1204,17 +1393,17 @@ class BrowserManager @Inject constructor(
             try {
                 val downHandled = wv.dispatchTouchEvent(down)
                 delay(50)
-                currentCoroutineContext().ensureActive()
+                checkClickOwner(tab, version)
+                tab.lifetime.check(generation)
                 val upHandled = wv.dispatchTouchEvent(up)
-                downHandled || upHandled
+                if (!downHandled && !upHandled) {
+                    return """{"matched":false,"reason":"touch-not-handled"}"""
+                }
             } finally {
                 down.recycle()
                 up.recycle()
             }
-        } else false
-
-        // 步骤 3：若物理点击未生效或元素尺寸为 0，回退到 JS dispatchEvent
-        if (!nativeClicked) {
+        } else {
             val fallbackScript = """
                 $selectorHelper
                 (function(sel){
@@ -1228,25 +1417,65 @@ class BrowserManager @Inject constructor(
                     }
                 })(${jsStringLiteral(selector)})
             """.trimIndent()
-            wv.evaluateJavascriptSync(fallbackScript)
+            try {
+                wv.evaluateJavascriptSync(fallbackScript)
+            } catch (e: CancellationException) {
+                checkClickOwner(tab, version)
+                if (tab.lifetime.isCurrent(generation)) throw e
+            }
         }
 
-        // 等待 300ms 检测是否有 SPA 路由切换
-        delay(300)
-        val afterUrl = wv.url.orEmpty()
+        val afterUrl = awaitClickResult(tab, version)
         val navigatedTo = if (afterUrl.isNotEmpty() && afterUrl != beforeUrl) afterUrl else null
 
         val tag = (prep?.get("tag") as? JsonPrimitive)?.content
         val text = (prep?.get("text") as? JsonPrimitive)?.content
         val href = (prep?.get("href") as? JsonPrimitive)?.content
 
-        JsonObject(mapOf(
+        return JsonObject(mapOf(
             "matched" to JsonPrimitive(true),
             "tag" to (tag?.let { JsonPrimitive(it) } ?: JsonNull),
             "text" to (text?.let { JsonPrimitive(it) } ?: JsonNull),
             "href" to (href?.let { JsonPrimitive(it) } ?: JsonNull),
             "navigatedTo" to (navigatedTo?.let { JsonPrimitive(it) } ?: JsonNull)
         )).toString()
+    }
+
+    private suspend fun checkClickOwner(tab: TabHolder, version: Long) {
+        tab.lifetime.checkOpen()
+        if (findTab(tab.id) !== tab || tab.navigationVersion != version) {
+            throw CancellationException("Browser click navigation changed")
+        }
+    }
+
+    private suspend fun awaitClickResult(tab: TabHolder, version: Long): String = withTimeout(NAVIGATE_TIMEOUT_MS) {
+        while (true) {
+            checkClickOwner(tab, version)
+            if (!awaitPageLoaded(tab, clickVersion = version)) throw RuntimeException("Browser click navigation timed out")
+            checkClickOwner(tab, version)
+            tab.error?.let { throw RuntimeException(it) }
+            val generation = tab.lifetime.generation
+            try {
+                if (!waitForVisualState(tab, generation)) {
+                    FileLogger.w(TAG, "Visual callback timed out after click (tab=${tab.id})")
+                }
+                tab.lifetime.check(generation)
+                if (tab.loading || tab.awaitingPageStart) continue
+                tab.error?.let { throw RuntimeException(it) }
+                syncTitle(tab)
+                val href = currentHref(tab)
+                checkClickOwner(tab, version)
+                tab.lifetime.check(generation)
+                if (href.isNotBlank()) tab.url = href
+                publishState()
+                return@withTimeout href
+            } catch (e: CancellationException) {
+                checkClickOwner(tab, version)
+                if (tab.lifetime.isCurrent(generation)) throw e
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        ""
     }
 
     suspend fun fillElement(selector: String, value: String, tabId: String? = null): String = withDocument(tabId) { tab ->
@@ -1319,23 +1548,26 @@ class BrowserManager @Inject constructor(
         tab.webView.evaluateJavascriptSync(js) ?: "{}"
     }
 
-    fun pendingDialogInfo(tabId: String? = null): BrowserDialog? = findTab(tabId ?: activeTabId)?.pendingDialog
+    suspend fun pendingDialogInfo(tabId: String? = null): BrowserDialog? = withContext(Dispatchers.Main.immediate) {
+        findTab(tabId ?: activeTabId)?.pendingDialog
+    }
 
     /**
      * AI 侧处理挂起的对话框。面板可见时一律交给用户在界面上处理，
      * 避免 AI 把用户正要点的对话框抢先关掉。
      */
-    suspend fun resolveDialog(accept: Boolean, text: String?, tabId: String? = null): String {
-        if (containerView != null) return """{"handled":false,"reason":"awaiting-ui"}"""
-        return doResolveDialog(accept, text, tabId)
+    suspend fun resolveDialog(accept: Boolean, text: String?, tabId: String? = null): String = withContext(Dispatchers.Main) {
+        if (containerView != null) return@withContext """{"handled":false,"reason":"awaiting-ui"}"""
+        doResolveDialog(accept, text, tabId)
     }
 
     /** 界面侧处理对话框（用户点击按钮时调用）。 */
     suspend fun resolveDialogFromUi(accept: Boolean, text: String?): String =
-        doResolveDialog(accept, text, activeTabId)
+        doResolveDialog(accept, text, null)
 
     private suspend fun doResolveDialog(accept: Boolean, text: String?, tabId: String?): String = withContext(Dispatchers.Main) {
-        val tab = findTab(tabId ?: activeTabId)
+        val tab = if (currentCoroutineContext()[AutomationLease] != null) resolveTab(tabId)
+        else findTab(tabId ?: activeTabId)
         val result = tab?.pendingDialogResult
         val dialog = tab?.pendingDialog
         if (result == null || dialog == null) {
@@ -1765,8 +1997,12 @@ class BrowserManager @Inject constructor(
         val tab = resolveTab(tabId)
         tab.lifetime.capture { generation ->
             val wv = tab.webView
-            awaitPageLoaded(tab)
+            val loaded = awaitPageLoaded(tab)
             tab.lifetime.check(generation)
+            if (!loaded) {
+                FileLogger.w(TAG, "Screenshot skipped: page load did not finish (tab=${tab.id})")
+                return@capture null
+            }
 
             if (wv.width <= 0 || wv.height <= 0) {
                 val density = appContext.resources.displayMetrics.density
@@ -1780,20 +2016,24 @@ class BrowserManager @Inject constructor(
             }
             if (wv.width <= 0 || wv.height <= 0) return@capture null
 
-            waitForVisualState(tab, generation)
-            val bitmap = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
+            var owned: Bitmap? = null
             try {
-                // Software Canvas cannot read GPU pixels; restore the layer even when a visual wait is cancelled.
                 val oldLayerType = wv.layerType
                 try {
                     wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                    waitForVisualState(tab, generation)
+                    wv.invalidate()
+                    if (!waitForVisualState(tab, generation)) {
+                        FileLogger.w(TAG, "Screenshot visual callback timed out; drawing current WebView state (tab=${tab.id})")
+                    }
                     tab.lifetime.check(generation)
+                    val bitmap = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
+                    owned = bitmap
                     wv.draw(Canvas(bitmap))
                 } finally {
                     if (!tab.lifetime.destroyed) wv.setLayerType(oldLayerType, null)
                 }
                 tab.lifetime.check(generation)
+                val bitmap = checkNotNull(owned)
                 val image = withContext(Dispatchers.Default) {
                     currentCoroutineContext().ensureActive()
                     ByteArrayOutputStream().use { output ->
@@ -1807,32 +2047,47 @@ class BrowserManager @Inject constructor(
                 tab.lifetime.check(generation)
                 image
             } finally {
-                bitmap.recycle()
+                owned?.recycle()
             }
         }
     }
 
     /** 页面仍在加载时等待其结束：导航过程中 WebView 呈现的还是上一个页面，直接绘制会截到旧内容。 */
-    private suspend fun awaitPageLoaded(tab: TabHolder, timeoutMs: Long = SCREENSHOT_LOAD_TIMEOUT_MS) {
-        // 导航可能刚被触发、loading 状态还没来得及更新，先让出一小段再判断
-        delay(SCREENSHOT_SETTLE_MS)
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (tab.loading && System.currentTimeMillis() < deadline) {
-            delay(GO_POLL_MS)
-        }
+    private suspend fun awaitPageLoaded(
+        tab: TabHolder,
+        timeoutMs: Long = SCREENSHOT_LOAD_TIMEOUT_MS,
+        clickVersion: Long? = null
+    ): Boolean {
+        val loaded = withTimeoutOrNull(timeoutMs + SCREENSHOT_SETTLE_MS) {
+            delay(SCREENSHOT_SETTLE_MS)
+            val deadline = SystemClock.uptimeMillis() + timeoutMs
+            while (tab.loading || tab.awaitingPageStart || tab.webView.progress < 100) {
+                if (clickVersion != null) checkClickOwner(tab, clickVersion)
+                if (SystemClock.uptimeMillis() >= deadline) return@withTimeoutOrNull false
+                delay(GO_POLL_MS)
+            }
+            true
+        } ?: false
+        if (clickVersion != null) checkClickOwner(tab, clickVersion)
+        return loaded
     }
 
-    private suspend fun waitForVisualState(tab: TabHolder, generation: Long, timeoutMs: Long = 1_000L) {
+    private suspend fun waitForVisualState(
+        tab: TabHolder,
+        generation: Long,
+        timeoutMs: Long = SCREENSHOT_VISUAL_TIMEOUT_MS
+    ): Boolean {
         val deferred = tab.lifetime.callback<Unit>(generation)
+        val expectedId = ++visualStateRequestId
         try {
-            tab.webView.postVisualStateCallback(generation, object : WebView.VisualStateCallback() {
+            tab.webView.postVisualStateCallback(expectedId, object : WebView.VisualStateCallback() {
                 override fun onComplete(requestId: Long) {
-                    tab.lifetime.complete(generation, deferred, Unit)
+                    if (requestId == expectedId) tab.lifetime.complete(generation, deferred, Unit)
                 }
             })
-            // Only this visual timeout is a fallback; document/caller cancellation must propagate.
-            withTimeoutOrNull(timeoutMs) { deferred.await() }
+            val completed = withTimeoutOrNull(timeoutMs) { deferred.await(); true } ?: false
             tab.lifetime.check(generation)
+            return completed
         } finally {
             tab.lifetime.release(deferred)
         }
@@ -1885,7 +2140,7 @@ class BrowserManager @Inject constructor(
     }
 
     private suspend fun checkNavigation(tab: TabHolder, deferred: CompletableDeferred<Result<String>>) {
-        currentCoroutineContext().ensureActive()
+        tab.lifetime.checkOpen()
         if (tab.lifetime.destroyed || tab.loadDeferred !== deferred || deferred.isCancelled) {
             throw CancellationException("Browser navigation changed")
         }
@@ -1904,13 +2159,19 @@ class BrowserManager @Inject constructor(
 
     suspend fun reload(tabId: String? = null): String = withContext(Dispatchers.Main) {
         val tab = resolveTab(tabId)
+        if (tab.webView.url.isNullOrBlank() && tab.url.isNotBlank()) return@withContext loadInto(tab, tab.url)
         withNavigation(tab, { it.reload() }) { deferred ->
             withTimeout(NAVIGATE_TIMEOUT_MS) { deferred.await() }.getOrThrow()
         }
     }
 
-    fun getUrl(tabId: String? = null): String = findTab(tabId ?: activeTabId)?.url ?: _state.value.url
-    fun getTitle(tabId: String? = null): String = findTab(tabId ?: activeTabId)?.title ?: _state.value.title
+    fun getUrl(tabId: String? = null): String = state.value.let { current ->
+        current.tabs.firstOrNull { it.id == (tabId ?: current.activeTabId) }?.url ?: current.url
+    }
+
+    fun getTitle(tabId: String? = null): String = state.value.let { current ->
+        current.tabs.firstOrNull { it.id == (tabId ?: current.activeTabId) }?.title ?: current.title
+    }
 
     fun parseEvalResult(raw: String?): JsonElement {
         if (raw.isNullOrBlank()) return JsonNull

@@ -127,10 +127,14 @@ data class PluginManifest(
     val overlay: PluginOverlayRef? = null,
     val backup: PluginBackupRef? = null,
     val modelAccess: PluginModelAccessRef? = null,
-    val permissions: Map<PluginCapability, String> = emptyMap()
+    val permissions: Map<PluginCapability, String> = emptyMap(),
+    val executionBackends: List<PluginExecutionBackendRef> = emptyList(),
+    val workflows: List<PluginWorkflowRef> = emptyList(),
+    val sessions: List<PluginExternalSessionRef> = emptyList()
 ) {
     val contributionCount: Int get() = skills.size + agents.size + workspaceTools.size + uiEntries.size +
         tools.size + hooks.size + mcp.size + providers.size + sessionSources.size +
+        executionBackends.size + workflows.size + sessions.size +
         (if (shizuku != null) 1 else 0) + (if (overlay != null) 1 + overlay.surfaces.size else 0) +
         (if (backup != null) 1 else 0) + (if (modelAccess != null) 1 else 0) + (if (configPage != null) 1 else 0)
 }

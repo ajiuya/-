@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { collectHostSurface, collectWhenMethods, kotlinTokens, protectedMethods, root } from './check-host-methods.mjs';
+import { collectHostSurface, collectStringSet, collectWhenMethods, kotlinTokens, protectedMethods, root } from './check-host-methods.mjs';
 
 const BASE = 'app/src/main/java/com/aicode/feature/plugin';
 const PAGE_SDK = `${BASE}/presentation/PluginPageSdk.kt`;
@@ -34,6 +34,33 @@ export function collectPageCalls(source) {
   }
   if (!methods.size) throw new Error('No page SDK transport calls parsed');
   return methods;
+}
+
+export function collectCanonicalAliases(source) {
+  const tokens = kotlinTokens(source);
+  const start = tokens.findIndex((token, i) => token.value === 'fun' && tokens[i + 1]?.value === 'canonicalMethod');
+  if (start < 0) throw new Error('No gateway canonicalMethod helper parsed');
+  const open = tokens.findIndex((token, i) => i > start && token.value === '{');
+  let depth = 1, end = open + 1;
+  while (end < tokens.length && depth) {
+    if (tokens[end].kind === 'punct' && tokens[end].value === '{') depth++;
+    if (tokens[end].kind === 'punct' && tokens[end].value === '}') depth--;
+    end++;
+  }
+  if (open < 0 || depth) throw new Error('Invalid gateway canonicalMethod body');
+  const body = tokens.slice(open + 1, end - 1);
+  const aliases = new Map();
+  for (let i = 0; i < body.length; i++) {
+    if (body[i].kind === 'string' && body[i + 1]?.value === '->' && body[i + 2]?.kind === 'string') {
+      aliases.set(body[i].value, body[i + 2].value);
+    }
+  }
+  const fallback = body.findIndex(token => token.value === 'else');
+  if (body.slice(fallback).map(token => token.value).join(' ') !== 'else -> method . removePrefix ( host. )' ||
+      aliases.size !== 1 || aliases.get('log.write') !== 'log') {
+    throw new Error('Gateway aliases must keep bare log.write and remove exactly one host. prefix');
+  }
+  return aliases;
 }
 
 export function collectDeclaredPageMethods(source) {
@@ -81,6 +108,7 @@ export function checkPageFacade(scriptSource, declarationSource) {
   const methods = collectDeclaredPageMethods(declarationSource);
   const missing = [];
   for (const method of methods) {
+    if (protectedMethods.has(method)) throw new Error(`Protected user decision declared by page SDK: ${method}`);
     const value = method.split('.').reduce((object, key) => object?.[key], sandbox.window.aicode);
     if (typeof value !== 'function') missing.push(method);
   }
@@ -98,17 +126,32 @@ export function checkPageBridge(project = root) {
   if (!/if\s*\(method\s*!=\s*"plugin\.invoke"\)\s*return gateway\.call/.test(actions)) {
     throw new Error('plugin.invoke special routing is not verifiable');
   }
+  for (const method of ['ui.close', 'ui.overlay', 'fs.watch', 'fs.unwatch']) {
+    if (!pageMethods.has(method)) throw new Error(`Missing raw normal-page local route: ${method}`);
+  }
+  const overlayLocal = collectStringSet(read(OVERLAY), 'local');
+  for (const method of [...OVERLAY_LOCAL, 'overlay.close', 'overlay.postMessage', 'ui.close', 'ui.overlay']) {
+    if (!overlayLocal.has(method)) throw new Error(`Missing raw overlay local route: ${method}`);
+  }
+  if (!/if\s*\(method\s*!in\s*local\)\s*return actions\.get\(\)\.call\(invocation,\s*method,\s*params\)/.test(read(OVERLAY))) {
+    throw new Error('Overlay-local routing must preserve raw host. management calls');
+  }
+  const callbacks = kotlinTokens(actions).map(token => token.value).join(' ');
+  if (!callbacks.includes('gateway . call ( invocation , name , params )') ||
+      !callbacks.includes('gateway . call ( invocation , name , parameters )')) {
+    throw new Error('Action runtime callbacks must use the gateway without page action routing');
+  }
   pageMethods.add('plugin.invoke');
-  const aliases = new Map([...read(GATEWAY).matchAll(/"([\w.]+)"\s*->\s*"([\w.]+)"/g)]
-    .filter(match => surface.methods.has(match[2])).map(match => [match[1], match[2]]));
+  const aliases = collectCanonicalAliases(read(GATEWAY));
   const facadeCount = checkPageFacade(read(PAGE_SDK), read('plugins/sdk/types/aicode.d.ts'));
   const routes = collectPageCalls(read(PAGE_SDK));
   const problems = [];
   for (const method of routes) {
-    if (protectedMethods.has(method)) { problems.push(`Protected user decision exposed by page SDK: ${method}`); continue; }
+    const canonical = aliases.get(method) ?? method.replace(/^host\./, '');
+    if (protectedMethods.has(canonical)) { problems.push(`Protected user decision exposed by page SDK: ${method}`); continue; }
     if (OVERLAY_LOCAL.has(method)) {
       if (!overlayMethods.has(method)) problems.push(`Overlay-local SDK method has no overlay route: ${method}`);
-    } else if (!surface.methods.has(method) && !pageMethods.has(method) && !aliases.has(method)) {
+    } else if (!surface.methods.has(canonical) && !pageMethods.has(method)) {
       problems.push(`Page SDK call has no normal-page or host route: ${method}`);
     }
   }

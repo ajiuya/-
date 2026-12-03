@@ -14,6 +14,7 @@ import retrofit2.HttpException
  * cause 上，所以这里要沿 cause 链找状态码，找不到才退回消息文本匹配。
  */
 fun Throwable.isKeySwitchFailure(statusCodes: Set<Int> = DEFAULT_KEY_SWITCH_STATUS_CODES): Boolean {
+    if (generateSequence(this) { it.cause }.take(8).any { it is ResponsesWebSocketOutcomeUnknownException }) return false
     var current: Throwable? = this
     var depth = 0
     while (current != null && depth < MAX_CAUSE_DEPTH) {

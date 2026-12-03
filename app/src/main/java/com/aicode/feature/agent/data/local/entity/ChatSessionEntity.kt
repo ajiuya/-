@@ -3,14 +3,16 @@ package com.aicode.feature.agent.data.local.entity
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
+import androidx.room.Ignore
 import androidx.room.PrimaryKey
 import com.aicode.feature.agent.domain.model.ChatSession
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 
 @Entity(
     tableName = "chat_sessions",
-    indices = [Index(value = ["workspacePath"])]
+    indices = [Index(value = ["workspacePath"]), Index(value = ["backendInstanceId", "workspaceId"])]
 )
 data class ChatSessionEntity(
     @PrimaryKey val id: String,
@@ -38,8 +40,24 @@ data class ChatSessionEntity(
     val subagentType: String? = null,
     @ColumnInfo(defaultValue = "0")
     val executionGeneration: Long = 0,
-    val autoDispatchBlockedReason: String? = null
+    val autoDispatchBlockedReason: String? = null,
+    val workflowId: String? = null,
+    val workflowState: String? = null,
+    val backendInstanceId: String? = null,
+    val workspaceId: String? = null
 ) {
+    @get:Ignore
+    val workspaceRef: WorkspaceRef?
+        get() {
+            val backend = backendInstanceId ?: return null
+            val workspace = workspaceId ?: return null
+            return runCatching { WorkspaceRef(backend, workspace) }.getOrNull()
+        }
+
+    @get:Ignore
+    val hasInvalidWorkspaceIdentity: Boolean
+        get() = (backendInstanceId != null || workspaceId != null) && workspaceRef == null
+
     fun toDomain(): ChatSession = ChatSession(
         id = id,
         title = title,
@@ -61,32 +79,43 @@ data class ChatSessionEntity(
         parentId = parentId,
         subagentType = subagentType,
         executionGeneration = executionGeneration,
-        autoDispatchBlockedReason = autoDispatchBlockedReason
+        autoDispatchBlockedReason = autoDispatchBlockedReason,
+        workflowId = workflowId,
+        workflowState = workflowState,
+        workspaceRef = workspaceRef,
+        hasInvalidWorkspaceIdentity = hasInvalidWorkspaceIdentity
     )
 
     companion object {
-        fun fromDomain(session: ChatSession): ChatSessionEntity = ChatSessionEntity(
-            id = session.id,
-            title = session.title,
-            createdAt = session.createdAt,
-            updatedAt = session.updatedAt,
-            workspacePath = session.workspacePath,
-            goal = session.goal,
-            goalStatus = session.goalStatus?.name,
-            goalTurnCount = session.goalTurnCount,
-            goalStartInputTokens = session.goalStartInputTokens,
-            goalStartOutputTokens = session.goalStartOutputTokens,
-            reasoningEffort = session.reasoningEffort.name,
-            providerId = session.providerId,
-            model = session.model,
-            totalInputTokens = session.totalInputTokens,
-            totalOutputTokens = session.totalOutputTokens,
-            lastInputTokens = session.lastInputTokens,
-            isPinned = session.isPinned,
-            parentId = session.parentId,
-            subagentType = session.subagentType,
-            executionGeneration = session.executionGeneration,
-            autoDispatchBlockedReason = session.autoDispatchBlockedReason
-        )
+        fun fromDomain(session: ChatSession): ChatSessionEntity {
+            require(!session.hasInvalidWorkspaceIdentity) { "Invalid session workspace identity cannot be written from a domain model" }
+            return ChatSessionEntity(
+                id = session.id,
+                title = session.title,
+                createdAt = session.createdAt,
+                updatedAt = session.updatedAt,
+                workspacePath = session.workspacePath,
+                goal = session.goal,
+                goalStatus = session.goalStatus?.name,
+                goalTurnCount = session.goalTurnCount,
+                goalStartInputTokens = session.goalStartInputTokens,
+                goalStartOutputTokens = session.goalStartOutputTokens,
+                reasoningEffort = session.reasoningEffort.name,
+                providerId = session.providerId,
+                model = session.model,
+                totalInputTokens = session.totalInputTokens,
+                totalOutputTokens = session.totalOutputTokens,
+                lastInputTokens = session.lastInputTokens,
+                isPinned = session.isPinned,
+                parentId = session.parentId,
+                subagentType = session.subagentType,
+                executionGeneration = session.executionGeneration,
+                autoDispatchBlockedReason = session.autoDispatchBlockedReason,
+                workflowId = session.workflowId,
+                workflowState = session.workflowState,
+                backendInstanceId = session.workspaceRef?.backendInstanceId,
+                workspaceId = session.workspaceRef?.workspaceId
+            )
+        }
     }
 }

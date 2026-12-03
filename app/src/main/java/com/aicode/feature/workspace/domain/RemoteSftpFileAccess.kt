@@ -5,6 +5,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.core.util.boundedLines
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.agent.domain.container.friendlySshError
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspacePathMapper.Companion.CONTAINER_ROOT
@@ -13,10 +14,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
@@ -34,6 +35,8 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.nio.charset.Charset
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Paths
 import kotlin.io.FileAlreadyExistsException
 import java.nio.file.FileSystemLoopException
@@ -57,12 +60,12 @@ class RemoteOutputTooLargeException(message: String) : IOException(message)
 /**
  * [FileAccessProvider] 的远程实现：走 SFTP 协议读写远程文件。
  *
- * **独立通道**：SFTP 跑在 [RemoteSshConnection.sftp] 建立的第二条 SSH transport 上，与 Bash/命令的
+ * **独立通道**：SFTP 跑在 [RemoteSshConnection.acquireSftp] 建立的第二条 SSH transport 上，与 Bash/命令的
  * exec 通道隔离——sshj 的 SFTP 有间歇性 Buffer 溢出（hierynomus/sshj#461），共用 transport 时崩溃会
  * 一并拖垮命令通道；分开后只影响文件读写，通道失效时丢弃、下次调用自动重建。
  *
  * 路径映射：AI 给的 `~/workspace/...` 映射到当前选中工作区的远程绝对路径；其它绝对路径（如 `/etc/...`）
- * 直接作为远程绝对路径使用。sshj 的 [SFTPClient] 非线程安全，所有操作经 [sftpMutex] 串行化。
+ * 直接作为远程绝对路径使用。sshj 的 [SFTPClient] 非线程安全，每次操作独占一份通道租约。
  */
 class RemoteSftpFileAccess @Inject constructor(
     private val connection: RemoteSshConnection,
@@ -70,7 +73,7 @@ class RemoteSftpFileAccess @Inject constructor(
     private val agentConfigCache: RemoteAgentConfigCache
 ) : FileAccessProvider {
 
-    private val sftpMutex get() = connection.sftpOperationMutex
+    private val commitLock = Any()
 
     /** 当前选中工作区在远程服务器上的真实路径（如 /data/.../test/111）。 */
     private fun currentWorkspaceRoot(): String {
@@ -102,8 +105,7 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     /** 把 AI 路径映射到远程服务器上的真实路径。 */
-    private fun toRemotePath(path: String): String {
-        val source = executionSource()
+    private fun toRemotePath(path: String, source: ExecutionSource? = executionSource()): String {
         return remotePathFor(path, source?.workspaceRoot ?: currentWorkspaceRoot(), source?.identity?.home ?: connection.remoteHome)
     }
 
@@ -111,56 +113,58 @@ class RemoteSftpFileAccess @Inject constructor(
     private fun toDisplayPathFromRemote(remotePath: String): String =
         displayPathFor(remotePath, executionSource()?.workspaceRoot ?: currentWorkspaceRoot())
 
-    /**
-     * 在独立 SFTP 通道上串行执行 [block]。传输层异常时丢弃当前通道（下次调用自动重建）后原样抛出；
-     * 业务错误（文件不存在/已存在、SFTP 状态码错误）不重建。不做自动重试——写操作重试可能重复落盘。
-     */
-    private fun <T> withSftp(block: (SFTPClient) -> T): T = runBlocking(WorkspaceExecutionContext.blockingContext()) {
-        withContext(Dispatchers.IO) {
-            val execution = WorkspaceExecutionContext.current()
-            if (execution != null) {
-                val source = executionSource() ?: throw CancellationException("Remote execution source missing")
-                val channel = connection.openReadChannel(source.identity)
-                val cancellation = execution.onCancellation { channel.close() }
-                try {
-                    execution.checkCurrent()
-                    return@withContext block(channel).also { execution.checkCurrent() }
-                } finally {
-                    cancellation?.dispose()
-                    runCatching { channel.close() }
+    @OptIn(InternalCoroutinesApi::class)
+    private fun <T> withSftp(
+        source: ExecutionSource = executionSource() ?: captureExecutionSource(),
+        block: (SFTPClient, ExecutionSource) -> T
+    ): T = runBlocking(WorkspaceExecutionContext.blockingContext() + Dispatchers.IO) {
+        val execution = WorkspaceExecutionContext.current()
+        fun checkCurrent() {
+            coroutineContext.ensureActive()
+            execution?.checkCurrent()
+            checkExecutionSource(source)
+        }
+        checkCurrent()
+        val lease = try {
+            connection.acquireSftp(source.identity)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            checkCurrent()
+            throw IOException(friendlySshError(e), e)
+        }
+        var cancellation: DisposableHandle? = null
+        try {
+            cancellation = execution?.onCancellation { lease.invalidate() }
+                ?: coroutineContext[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+                    if (cause is CancellationException) runCatching { lease.invalidate() }
                 }
+            checkCurrent()
+            if (lease.identity !== source.identity) throw CancellationException("SFTP lease identity changed")
+            guarded(lease) { block(lease.client, source) }.also { checkCurrent() }
+        } catch (failure: Throwable) {
+            try { checkCurrent() } catch (changed: CancellationException) {
+                if (changed !== failure) changed.addSuppressed(failure)
+                throw changed
             }
-            sftpMutex.withLock {
-                val sftp = try {
-                    connection.sftp()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw IOException(friendlySshError(e), e)
-                }
-                guarded { block(sftp) }
-            }
+            throw failure
+        } finally {
+            cancellation?.dispose()
+            withContext(NonCancellable + Dispatchers.IO) { lease.close() }
         }
     }
 
-    /**
-     * 复用已打开的 SFTP 通道执行一次操作（不重新取 client）。供 [readLines] 惰性迭代使用：每次只锁住
-     * 一次读取，`yield` 在锁外，调用方中途放弃迭代时不会把 [sftpMutex] 永久占住。
-     */
-    private fun <T> onSftp(block: () -> T): T = runBlocking(WorkspaceExecutionContext.blockingContext()) {
-        withContext(Dispatchers.IO) { sftpMutex.withLock { guarded(block) } }
-    }
-
-    /** 传输层异常时丢弃 SFTP 通道（下次调用自动重建）后原样抛出；业务错误不重建。 */
-    private suspend fun <T> guarded(block: () -> T): T = try {
+    private fun <T> guarded(lease: SftpChannelPool.Lease, block: () -> T): T = try {
         block()
     } catch (e: CancellationException) {
+        runCatching { lease.invalidate() }
         throw e
     } catch (e: Exception) {
         if (e !is SFTPException && e !is NoSuchFileException && e !is FileAlreadyExistsException &&
-            e !is FileReadTooLargeException && e !is FileSystemLoopException && e !is FilePathOverlapException
+            e !is FileReadTooLargeException && e !is RemoteOutputTooLargeException &&
+            e !is FileSystemLoopException && e !is FilePathOverlapException
         ) {
-            runCatching { connection.invalidateSftp() }
+            runCatching { lease.invalidate() }
         }
         throw e
     }
@@ -426,51 +430,35 @@ class RemoteSftpFileAccess @Inject constructor(
         }
     }
 
-    override fun readFile(path: String): String = String(readAll(toRemotePath(path)), Charsets.UTF_8)
+    override fun readFile(path: String): String = String(readAll(path), Charsets.UTF_8)
 
     /**
      * 惰性逐行读取：每次只物化当前一行（单行封顶 64K 字符），读到哪算哪，整文件不进内存。
      * 序列可重复迭代（每次迭代重新打开远程文件）；调用方需在 IO 线程上迭代。
      */
     override fun readLines(path: String): Sequence<String> {
-        WorkspaceExecutionContext.current()?.let { execution ->
-            execution.requireMode(com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH)
-            return boundedLines { InputStreamReader(openRead(path, execution.fileCacheIdentity)) }
-        }
-        val remote = toRemotePath(path)
-        return sequence {
-            val reader = withSftp { sftp ->
-                val attrs = sftp.statExistence(remote) ?: throw NoSuchFileException(File(remote))
-                if (attrs.type == FileMode.Type.DIRECTORY) throw IOException("是目录，无法按文件读取: $remote")
-                BoundedLineReader(InputStreamReader(RemoteFileInputStream(sftp.open(remote))))
-            }
-            try {
-                while (true) {
-                    val line = onSftp { reader.readLine() } ?: break
-                    yield(line.text)
-                }
-            } finally {
-                runCatching { onSftp { reader.close() } }
-            }
-        }
+        val execution = WorkspaceExecutionContext.current()
+        execution?.requireMode(com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH)
+        val identity = execution?.fileCacheIdentity ?: cacheIdentity()
+        return boundedLines { InputStreamReader(openRead(path, identity)) }
     }
 
     override fun writeFile(path: String, content: String, overwrite: Boolean, encoding: Charset) =
         writeBytes(path, content.toByteArray(encoding), overwrite)
 
-    override fun exists(path: String): Boolean = withSftp { it.statExistence(toRemotePath(path)) != null }
+    override fun exists(path: String): Boolean = withSftp { sftp, source -> sftp.statExistence(toRemotePath(path, source)) != null }
 
     override fun isDirectory(path: String): Boolean =
-        withSftp { it.statExistence(toRemotePath(path))?.type == FileMode.Type.DIRECTORY }
+        withSftp { sftp, source -> sftp.statExistence(toRemotePath(path, source))?.type == FileMode.Type.DIRECTORY }
 
     override fun isFile(path: String): Boolean =
-        withSftp { it.statExistence(toRemotePath(path))?.type == FileMode.Type.REGULAR }
+        withSftp { sftp, source -> sftp.statExistence(toRemotePath(path, source))?.type == FileMode.Type.REGULAR }
 
     override fun fileSize(path: String): Long =
-        withSftp { it.statExistence(toRemotePath(path))?.size ?: 0L }
+        withSftp { sftp, source -> sftp.statExistence(toRemotePath(path, source))?.size ?: 0L }
 
     override fun lastModified(path: String): Long =
-        withSftp { (it.statExistence(toRemotePath(path))?.mtime ?: 0L) * 1000L }
+        withSftp { sftp, source -> (sftp.statExistence(toRemotePath(path, source))?.mtime ?: 0L) * 1000L }
 
     /**
      * 远端内容指纹。**必须按内容哈希而非 mtime**：SFTP 的 mtime 只到秒
@@ -531,46 +519,42 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun permissions(path: String): String =
-        withSftp { it.statExistence(toRemotePath(path))?.permissions?.let(::formatPermissions) ?: "---" }
+        withSftp { sftp, source -> sftp.statExistence(toRemotePath(path, source))?.permissions?.let(::formatPermissions) ?: "---" }
 
-    override fun listFiles(path: String): List<FileEntry> {
-        val remote = toRemotePath(path)
-        return withSftp { sftp ->
-            sftp.ls(remote).mapNotNull { info ->
-                val name = info.name
-                if (name == "." || name == "..") return@mapNotNull null
-                FileEntry(
-                    name = name,
-                    isDirectory = info.isDirectory,
-                    size = info.attributes.size,
-                    lastModified = info.attributes.mtime * 1000L,
-                    localFile = null,
-                    permissions = formatPermissions(info.attributes.permissions)
-                )
-            }
+    override fun listFiles(path: String): List<FileEntry> = withSftp { sftp, source ->
+        val remote = toRemotePath(path, source)
+        sftp.ls(remote).mapNotNull { info ->
+            val name = info.name
+            if (name == "." || name == "..") return@mapNotNull null
+            FileEntry(
+                name = name,
+                isDirectory = info.isDirectory,
+                size = info.attributes.size,
+                lastModified = info.attributes.mtime * 1000L,
+                localFile = null,
+                permissions = formatPermissions(info.attributes.permissions)
+            )
         }
     }
 
-    override fun listFilesRecursive(path: String, maxDepth: Int): List<String> {
-        val remote = toRemotePath(path)
-        return withSftp { sftp ->
-            val result = mutableListOf<String>()
-            fun walk(dir: String, rel: String, depth: Int) {
-                val entries = runCatching { sftp.ls(dir) }.getOrNull() ?: return
-                for (info in entries) {
-                    val name = info.name
-                    if (name == "." || name == "..") continue
-                    val childRel = if (rel.isEmpty()) name else "$rel/$name"
-                    if (info.isDirectory) {
-                        if (depth < maxDepth) walk(info.path, childRel, depth + 1)
-                    } else {
-                        result += childRel
-                    }
+    override fun listFilesRecursive(path: String, maxDepth: Int): List<String> = withSftp { sftp, source ->
+        val remote = toRemotePath(path, source)
+        val result = mutableListOf<String>()
+        fun walk(dir: String, rel: String, depth: Int) {
+            val entries = runCatching { sftp.ls(dir) }.getOrNull() ?: return
+            for (info in entries) {
+                val name = info.name
+                if (name == "." || name == "..") continue
+                val childRel = if (rel.isEmpty()) name else "$rel/$name"
+                if (info.isDirectory) {
+                    if (depth < maxDepth) walk(info.path, childRel, depth + 1)
+                } else {
+                    result += childRel
                 }
             }
-            walk(remote, "", 1)
-            result
         }
+        walk(remote, "", 1)
+        result
     }
 
     private fun cacheIdentity(identity: RemoteConnectionIdentity, workspaceRoot: String): String =
@@ -752,8 +736,8 @@ class RemoteSftpFileAccess @Inject constructor(
 
     internal fun checkPlaybackPath(path: String, root: String, expectedCacheIdentity: String) {
         if (cacheIdentity() != expectedCacheIdentity) throw CancellationException("Remote file source changed")
-        withSftp { channel ->
-            confinedPlaybackPath(channel, toRemotePath(path), toRemotePath(root))
+        withSftp { channel, source ->
+            confinedPlaybackPath(channel, toRemotePath(path, source), toRemotePath(root, source))
             if (cacheIdentity() != expectedCacheIdentity) throw CancellationException("Remote file source changed")
         }
     }
@@ -830,7 +814,7 @@ class RemoteSftpFileAccess @Inject constructor(
         execution?.protectRead(checked) ?: checked
     }
 
-    override fun readBytes(path: String): ByteArray = readAll(toRemotePath(path))
+    override fun readBytes(path: String): ByteArray = readAll(path)
 
     override fun readBytes(path: String, maxBytes: Long): ByteArray {
         require(maxBytes in 0..Int.MAX_VALUE.toLong())
@@ -840,7 +824,7 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun resolvePath(path: String, followFinalLink: Boolean): String =
-        withSftp { resolveRemotePath(it, toRemotePath(path), followFinalLink) }
+        withSftp { sftp, source -> resolveRemotePath(sftp, toRemotePath(path, source), followFinalLink) }
 
     private fun resolveRemotePath(sftp: SFTPClient, path: String, followFinalLink: Boolean): String {
         val pending = ArrayDeque(path.split('/').filter { it.isNotEmpty() })
@@ -877,22 +861,22 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun writeBytes(path: String, bytes: ByteArray, overwrite: Boolean) {
-        val remote = toRemotePath(path)
-        // 与 writeStream 同构：先写 .aicode-part 再改名，避免原地 TRUNC 让并发读者看到半截内容，
-        // 也避免中途断开时在目标位置留下半个文件。
-        val tmp = tmpPathFor(remote)
-        val invalidate = agentConfigCache.invalidation(remote)
-        withSftp { sftp ->
+        withSftp { sftp, source ->
+            val remote = toRemotePath(path, source)
+            val tmp = tmpPathFor(remote)
+            val invalidate = agentConfigCache.invalidation(remote)
             if (sftp.statExistence(remote) != null && !overwrite) throw FileAlreadyExistsException(File(remote))
             ensureParent(sftp, remote)
+            var created = false
             try {
-                sftp.open(tmp, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC)).use { rf ->
+                sftp.open(tmp, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).use { rf ->
+                    created = true
                     writeAll(rf, bytes)
                 }
-                replaceVia(sftp, tmp, remote)
+                replaceVia(sftp, tmp, remote, overwrite)
                 invalidate()
             } catch (e: Exception) {
-                runCatching { sftp.rm(tmp) }
+                if (created) runCatching { sftp.rm(tmp) }
                 throw e
             }
         }
@@ -903,27 +887,36 @@ class RemoteSftpFileAccess @Inject constructor(
      * 这才是真正的原子替换）；仅当服务器拒绝覆盖时才退化为「先删目标再改名」——
      * 后者存在极小的丢失窗口，但好过所有服务器都退化。
      */
-    private fun replaceVia(sftp: SFTPClient, tmp: String, remote: String) {
-        if (sftp.statExistence(remote) == null) {
+    private fun replaceVia(sftp: SFTPClient, tmp: String, remote: String, overwrite: Boolean) {
+        synchronized(commitLock) {
+            if (sftp.statExistence(remote) == null) {
+                sftp.rename(tmp, remote)
+                return
+            }
+            if (!overwrite) throw FileAlreadyExistsException(File(remote))
+            val renamed = try {
+                sftp.rename(tmp, remote)
+                true
+            } catch (_: SFTPException) {
+                false
+            }
+            if (renamed) return
+            runCatching { sftp.rm(remote) }.onFailure { if (it !is SFTPException) throw it }
             sftp.rename(tmp, remote)
-            return
         }
-        val renamed = runCatching { sftp.rename(tmp, remote) }.isSuccess
-        if (renamed) return
-        runCatching { sftp.rm(remote) }
-        sftp.rename(tmp, remote)
     }
 
     override fun writeStream(path: String, input: InputStream, overwrite: Boolean): Long {
-        val remote = toRemotePath(path)
-        // 先落到 .aicode-part 再改名：传输中途断开时不会在目标位置留下半截文件
-        val tmp = tmpPathFor(remote)
-        val invalidate = agentConfigCache.invalidation(remote)
-        return withSftp { sftp ->
+        return withSftp { sftp, source ->
+            val remote = toRemotePath(path, source)
+            val tmp = tmpPathFor(remote)
+            val invalidate = agentConfigCache.invalidation(remote)
             if (sftp.statExistence(remote) != null && !overwrite) throw FileAlreadyExistsException(File(remote))
             ensureParent(sftp, remote)
-            val written = try {
-                sftp.open(tmp, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC)).use { rf ->
+            var created = false
+            try {
+                val written = sftp.open(tmp, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).use { rf ->
+                    created = true
                     val buf = ByteArray(IO_CHUNK)
                     var offset = 0L
                     while (true) {
@@ -935,40 +928,60 @@ class RemoteSftpFileAccess @Inject constructor(
                     }
                     offset
                 }
+                replaceVia(sftp, tmp, remote, overwrite)
+                invalidate()
+                written
             } catch (e: Exception) {
-                runCatching { sftp.rm(tmp) }
+                if (created) runCatching { sftp.rm(tmp) }
                 throw e
             }
-            // 目标已存在时先尝试直接覆盖改名，失败再删目标改名（见 replaceVia）。
-            replaceVia(sftp, tmp, remote)
-            invalidate()
-            written
         }
     }
 
     override fun copyToLocal(path: String): File {
-        val remote = toRemotePath(path)
-        val tempFile = File.createTempFile("aicode_remote_", ".copy").apply { deleteOnExit() }
+        if (path.isBlank() || '\u0000' in path) throw IOException("Invalid remote file path")
+        val source = executionSource() ?: captureExecutionSource()
+        checkReadSource(source)
+        val remote = remotePathFor(path, source.workspaceRoot, source.identity.home)
+        val fileName = remote.substringAfterLast('/')
+        if (fileName.isBlank() || fileName == "." || fileName == ".." ||
+            fileName.any { it == '/' || it == '\\' || it == '\u0000' }
+        ) throw IOException("Invalid remote file name")
+        val tempDir = Files.createTempDirectory("aicode_remote_").toFile()
+        val tempFile = File(tempDir, fileName)
         return try {
-            withSftp { sftp ->
-                if (sftp.statExistence(remote) == null) throw NoSuchFileException(File(remote))
+            Files.createFile(tempFile.toPath())
+            withSftp(source) { sftp, _ ->
+                val attributes = sftp.statExistence(remote) ?: throw NoSuchFileException(File(remote))
+                if (attributes.type != FileMode.Type.REGULAR) throw IOException("Regular remote file required")
                 sftp.get(remote, tempFile.absolutePath)
             }
+            if (tempFile.canonicalFile.parentFile != tempDir.canonicalFile ||
+                !Files.isRegularFile(tempFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) throw IOException("Invalid remote file cache entry")
+            checkReadSource(source)
+            tempDir.deleteOnExit()
+            tempFile.deleteOnExit()
             tempFile
-        } catch (e: Exception) {
-            // 用完即删：临时文件不依赖 deleteOnExit（只在进程退出清），失败路径也回收，避免长会话累积。
-            runCatching { tempFile.delete() }
-            if (e is CancellationException || e is NoSuchFileException) throw e
-            FileLogger.e(TAG, "copyToLocal 失败: $remote", e)
-            throw NoSuchFileException(File(remote))
+        } catch (failure: Throwable) {
+            runCatching { Files.deleteIfExists(tempFile.toPath()) }.exceptionOrNull()?.let(failure::addSuppressed)
+            runCatching { Files.deleteIfExists(tempDir.toPath()) }.exceptionOrNull()?.let(failure::addSuppressed)
+            val reported = if (failure is CancellationException) failure else {
+                try { checkReadSource(source); failure } catch (changed: CancellationException) {
+                    if (changed !== failure) changed.addSuppressed(failure)
+                    changed
+                }
+            }
+            if (reported is CancellationException || reported is NoSuchFileException || reported !is Exception) throw reported
+            FileLogger.e(TAG, "copyToLocal 失败: $remote", reported)
+            throw NoSuchFileException(File(remote)).apply { initCause(reported) }
         }
     }
 
     override fun delete(path: String) {
-        val remote = toRemotePath(path)
-        val invalidate = agentConfigCache.invalidation(remote)
-        // 接口约定 delete 只删文件或空目录：目录非空时 rmdir 失败 → 抛异常（与本地 File.delete() 对齐）。
-        withSftp { sftp ->
+        withSftp { sftp, source ->
+            val remote = toRemotePath(path, source)
+            val invalidate = agentConfigCache.invalidation(remote)
             val entry = resolveRemotePath(sftp, remote, followFinalLink = false)
             val attrs = lstatOrNull(sftp, entry) ?: return@withSftp
             if (attrs.type == FileMode.Type.DIRECTORY) sftp.rmdir(entry) else sftp.rm(entry)
@@ -977,9 +990,9 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun deleteRecursively(path: String) {
-        val remote = toRemotePath(path)
-        val invalidate = agentConfigCache.invalidation(remote)
-        withSftp { sftp ->
+        withSftp { sftp, source ->
+            val remote = toRemotePath(path, source)
+            val invalidate = agentConfigCache.invalidation(remote)
             val entry = resolveRemotePath(sftp, remote, followFinalLink = false)
             if (lstatOrNull(sftp, entry) == null) return@withSftp
             try { deleteRecursive(sftp, entry) } finally { invalidate() }
@@ -987,11 +1000,11 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun rename(path: String, newPath: String) {
-        val from = toRemotePath(path)
-        val to = toRemotePath(newPath)
-        val invalidateFrom = agentConfigCache.invalidation(from)
-        val invalidateTo = agentConfigCache.invalidation(to)
-        withSftp { sftp ->
+        withSftp { sftp, captured ->
+            val from = toRemotePath(path, captured)
+            val to = toRemotePath(newPath, captured)
+            val invalidateFrom = agentConfigCache.invalidation(from)
+            val invalidateTo = agentConfigCache.invalidation(to)
             val source = resolveRemotePath(sftp, from, followFinalLink = false)
             val target = resolveRemotePath(sftp, to, followFinalLink = false)
             if (lstatOrNull(sftp, source) == null) throw NoSuchFileException(File(from))
@@ -1003,10 +1016,10 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun copy(path: String, newPath: String, overwrite: Boolean) {
-        val from = toRemotePath(path)
-        val to = toRemotePath(newPath)
-        val invalidate = agentConfigCache.invalidation(to)
-        withSftp { sftp ->
+        withSftp { sftp, captured ->
+            val from = toRemotePath(path, captured)
+            val to = toRemotePath(newPath, captured)
+            val invalidate = agentConfigCache.invalidation(to)
             val sourceEntry = resolveRemotePath(sftp, from, followFinalLink = false)
             val source = resolveRemotePath(sftp, from, followFinalLink = true)
             val target = resolveRemotePath(sftp, to, followFinalLink = false)
@@ -1022,11 +1035,11 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun move(path: String, newPath: String, overwrite: Boolean) {
-        val from = toRemotePath(path)
-        val to = toRemotePath(newPath)
-        val invalidateFrom = agentConfigCache.invalidation(from)
-        val invalidateTo = agentConfigCache.invalidation(to)
-        withSftp { sftp ->
+        withSftp { sftp, captured ->
+            val from = toRemotePath(path, captured)
+            val to = toRemotePath(newPath, captured)
+            val invalidateFrom = agentConfigCache.invalidation(from)
+            val invalidateTo = agentConfigCache.invalidation(to)
             val source = resolveRemotePath(sftp, from, followFinalLink = false)
             val sourceIdentity = resolveRemotePath(sftp, from, followFinalLink = true)
             val target = resolveRemotePath(sftp, to, followFinalLink = false)
@@ -1052,11 +1065,11 @@ class RemoteSftpFileAccess @Inject constructor(
     }
 
     override fun mkdirs(path: String) {
-        val remote = toRemotePath(path)
-        val invalidate = agentConfigCache.invalidation(remote)
-        withSftp {
-            val existed = it.statExistence(remote) != null
-            it.mkdirs(remote)
+        withSftp { sftp, source ->
+            val remote = toRemotePath(path, source)
+            val invalidate = agentConfigCache.invalidation(remote)
+            val existed = sftp.statExistence(remote) != null
+            sftp.mkdirs(remote)
             if (!existed) invalidate()
         }
     }
@@ -1071,7 +1084,8 @@ class RemoteSftpFileAccess @Inject constructor(
     override fun toDisplayPath(path: String): String = toDisplayPathFromRemote(toRemotePath(path))
 
     /** 读取远程文件全部字节；不存在抛 [NoSuchFileException]，超过 [MAX_REMOTE_READ_BYTES] 抛 [RemoteOutputTooLargeException]。 */
-    private fun readAll(remote: String): ByteArray = withSftp { sftp ->
+    private fun readAll(path: String): ByteArray = withSftp { sftp, source ->
+        val remote = toRemotePath(path, source)
         val attrs = sftp.statExistence(remote) ?: throw NoSuchFileException(File(remote))
         if (attrs.type == FileMode.Type.DIRECTORY) throw IOException("是目录，无法按文件读取: $remote")
         if (attrs.size > MAX_REMOTE_READ_BYTES) {
@@ -1157,10 +1171,9 @@ class RemoteSftpFileAccess @Inject constructor(
 
     /**
      * 原子写的临时文件路径。与 [LocalFileAccess] 的 `.aicode-tmp-*` 命名区分开：
-     * 远端只能在目标旁生成名字，所以用「目标名 + 后缀」的形式，且固定后缀便于异常
-     * 残留时被识别清理。
+     * 远端只能在目标旁生成名字，使用可识别的后缀和每次写入独立的 UUID。
      */
-    private fun tmpPathFor(remote: String) = "$remote$TMP_FILE_SUFFIX"
+    private fun tmpPathFor(remote: String) = "$remote$TMP_FILE_SUFFIX-${java.util.UUID.randomUUID()}"
 
     private companion object {
         /** 原子写临时文件后缀（远端用「目标名 + 后缀」，与本地 `File.createTempFile` 策略不同）。 */

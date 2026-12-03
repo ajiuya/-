@@ -1,6 +1,13 @@
 package com.aicode.feature.workspace.domain
 
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
+import com.aicode.feature.plugin.runtime.PluginBackendExecutionFactory
+import com.aicode.feature.plugin.runtime.PluginExecutionBackendAdapter
+import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
@@ -39,16 +46,23 @@ class WorkspaceExecutionContext internal constructor(
     internal val profileSnapshot: ContainerProfileSnapshot? = null,
     internal val runtimeWorkspaceSource: WorkspacePathMapper.WorkspaceSource? = null,
     private val cancellationJob: Job? = null,
+    val workspaceRef: WorkspaceRef? = null,
+    val executionBackend: ExecutionBackend? = null,
+    val workspacePath: String? = null,
     private val checkSource: () -> Unit
 ) : ThreadContextElement<CoroutineContext?>, AbstractCoroutineContextElement(Key) {
 
     init {
         require(localRuntimeCapture == null || localRuntimeCapture.owner == runtimeOwner)
+        require(executionBackend == null || workspaceRef?.backendInstanceId == executionBackend.instanceId)
+        require(workspaceRef?.backendKind != WorkspaceRef.BackendKind.PLUGIN ||
+            executionBackend != null && localMapping == null && remoteSource == null && localRuntimeCapture == null)
     }
 
     fun checkCurrent() {
         checkWorkspaceSource()
         localRuntimeCapture?.checkCurrent()
+        (executionBackend as? PluginExecutionBackendAdapter.Bound)?.checkCurrent()
     }
 
     internal fun checkStableSource() = checkSource()
@@ -117,6 +131,9 @@ class WorkspaceExecutionContext internal constructor(
 
     internal fun requireMode(expected: ExecutionMode) {
         checkCurrent()
+        if (workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN) {
+            throw UnsupportedOperationException("Plugin workspaces require their captured execution backend")
+        }
         if (mode != expected) throw CancellationException("Workspace execution backend changed")
     }
 
@@ -157,7 +174,10 @@ class WorkspaceExecutionContextFactory @Inject constructor(
     private val remoteFileAccess: RemoteSftpFileAccess,
     private val containerSettings: ContainerSettingsRepository,
     private val localFolders: LocalFolderGrantRepository,
-    private val runtimeCommands: LocalRuntimeCommands? = null
+    private val runtimeCommands: LocalRuntimeCommands? = null,
+    private val workspaces: WorkspaceRepository? = null,
+    private val backendRegistry: ExecutionBackendRegistry? = null,
+    private val pluginBackends: PluginBackendExecutionFactory? = null
 ) {
     suspend fun freeze(
         projectCapture: ProjectMemoryCapture? = null,
@@ -166,6 +186,20 @@ class WorkspaceExecutionContextFactory @Inject constructor(
     ): WorkspaceExecutionContext {
         projectCapture?.assertCurrent()
         val inherited = WorkspaceExecutionContext.current()
+        val selected = workspaces?.selection?.value?.workspace
+        val pluginRef = inherited?.workspaceRef?.takeIf { it.backendKind == WorkspaceRef.BackendKind.PLUGIN }
+            ?: selected?.ref?.takeIf { it.backendKind == WorkspaceRef.BackendKind.PLUGIN }
+        val pluginSelected = backendRegistry?.activeBackend?.value?.let {
+            WorkspaceRef.kindOf(it.instanceId) == WorkspaceRef.BackendKind.PLUGIN
+        } == true
+        if (selected?.type == WorkspaceType.PLUGIN || pluginRef != null || pluginSelected) {
+            val target = pluginRef ?: throw CancellationException("Plugin workspace reference is unavailable")
+            return freezePluginTarget(target, runtimeOwner, checkSource).also {
+                checkProject(projectCapture, it)
+                projectCapture?.assertCurrent()
+                it.checkCurrent()
+            }
+        }
         if (inherited != null) {
             if ((runtimeOwner == null || inherited.runtimeOwner == runtimeOwner) && checkSource == null) {
                 inherited.checkCurrent()
@@ -184,6 +218,9 @@ class WorkspaceExecutionContextFactory @Inject constructor(
         val profile = inherited?.profileSnapshot ?: containerSettings.captureProfileSnapshot()
         val mode = inherited?.mode ?: modeHolder.currentMode()
         val modeRevision = modeHolder.modeSelectionRevision
+        val backendRevision = backendRegistry?.selectionRevision
+        val selectedBackend = backendRegistry?.activeBackend?.value
+        val selectedPublication = selectedBackend?.let { backendRegistry?.publication(it.id) }
         val owner = runtimeOwner ?: inherited?.runtimeOwner
         if (mode == ExecutionMode.LOCAL_PROOT && profile.activeProfile.id != profile.selectedProfileId) {
             throw CancellationException("Workspace execution source is not ready")
@@ -202,6 +239,10 @@ class WorkspaceExecutionContextFactory @Inject constructor(
             if (modeHolder.currentMode() != mode || modeHolder.modeSelectionRevision != modeRevision) {
                 throw CancellationException("Workspace execution mode changed")
             }
+            if (backendRegistry?.selectionRevision != backendRevision || backendRegistry?.activeBackend?.value !== selectedBackend) {
+                throw CancellationException("Workspace native backend selection changed")
+            }
+            selectedPublication?.checkCurrent()
             containerSettings.checkProfileSnapshot(profile)
             if (local != null) localFileAccess.checkExecutionMapping(local)
             if (workspace != null) localFileAccess.checkWorkspaceSource(workspace)
@@ -235,10 +276,67 @@ class WorkspaceExecutionContextFactory @Inject constructor(
         }
         val execution = WorkspaceExecutionContext(
             mode, identity, backend, local, remote, roots, owner, runtime, profile, workspace,
-            WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job], ::verifySource
+            cancellationJob = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job],
+            workspaceRef = inherited?.workspaceRef ?: selected?.ref ?: local?.let {
+                WorkspaceRef.nativeLocal(it.profile.id, it.workspaceRoot.path)
+            } ?: runtime?.let { WorkspaceRef.nativeLocal(it.profileId, it.workspacePath) },
+            checkSource = ::verifySource
         )
         checkProject(projectCapture, execution)
         projectCapture?.assertCurrent()
+        execution.checkCurrent()
+        return execution
+    }
+
+    suspend fun freezePluginTarget(
+        ref: WorkspaceRef,
+        runtimeOwner: RuntimeOwner? = null,
+        checkSource: (() -> Unit)? = null
+    ): WorkspaceExecutionContext {
+        require(ref.backendKind == WorkspaceRef.BackendKind.PLUGIN)
+        val repository = workspaces ?: throw IllegalStateException("Plugin workspace repository is unavailable")
+        val registry = backendRegistry ?: throw IllegalStateException("Plugin backend registry is unavailable")
+        val selection = repository.selection.value
+        val selected = selection.workspace
+        if (selected?.available != true || selected.ref != ref || selected.type != WorkspaceType.PLUGIN) {
+            throw CancellationException("Plugin target workspace is not selected")
+        }
+        val inherited = WorkspaceExecutionContext.current()
+        inherited?.checkCurrent()
+        if (inherited?.workspaceRef == ref && (runtimeOwner == null || inherited.runtimeOwner == runtimeOwner) && checkSource == null) {
+            return inherited
+        }
+        localFolders.awaitReady()
+        val roots = inherited?.localFolderSnapshot ?: localFolders.snapshot()
+        val metadata = registry.findInstance(ref.backendInstanceId)
+            ?: throw CancellationException("Plugin execution backend is unavailable")
+        val publication = registry.publication(metadata.id)
+            ?: throw CancellationException("Plugin execution backend publication is unavailable")
+        val revision = registry.selectionRevision
+        if (registry.activeBackend.value !== metadata) throw CancellationException("Plugin execution backend is not selected")
+        val mode = modeHolder.currentMode()
+        val modeRevision = modeHolder.modeSelectionRevision
+        fun verifySource() {
+            inherited?.checkStableSource()
+            checkSource?.invoke()
+            roots.checkCurrent()
+            publication.checkCurrent()
+            if (repository.selection.value !== selection || registry.selectionRevision != revision ||
+                registry.activeBackend.value !== metadata || modeHolder.currentMode() != mode || modeHolder.modeSelectionRevision != modeRevision) {
+                throw CancellationException("Plugin workspace execution source changed")
+            }
+        }
+        verifySource()
+        val backend = (pluginBackends ?: throw IllegalStateException("Plugin backend capture factory is unavailable"))
+            .capture(ref, selected.path, runtimeOwner ?: inherited?.runtimeOwner, ::verifySource)
+        verifySource()
+        val access = backend.fileAccess
+        val execution = WorkspaceExecutionContext(
+            mode, access.cacheIdentity(), access, null, null, roots,
+            runtimeOwner = runtimeOwner ?: inherited?.runtimeOwner,
+            cancellationJob = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job],
+            workspaceRef = ref, executionBackend = backend, workspacePath = selected.path, checkSource = ::verifySource
+        )
         execution.checkCurrent()
         return execution
     }
@@ -250,7 +348,12 @@ class WorkspaceExecutionContextFactory @Inject constructor(
         checkSource: (() -> Unit)? = null
     ): WorkspaceExecutionContext {
         require(paths.isNotEmpty())
-        if (paths.any { !isLocalFolderPath(it) }) return freeze(projectCapture, runtimeOwner, checkSource)
+        if (WorkspaceExecutionContext.current()?.workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN ||
+            workspaces?.selection?.value?.workspace?.type == WorkspaceType.PLUGIN ||
+            backendRegistry?.activeBackend?.value?.let { WorkspaceRef.kindOf(it.instanceId) == WorkspaceRef.BackendKind.PLUGIN } == true ||
+            paths.any { !isLocalFolderPath(it) }) {
+            return freeze(projectCapture, runtimeOwner, checkSource)
+        }
         projectCapture?.assertCurrent()
         val inherited = WorkspaceExecutionContext.current()
         inherited?.checkWorkspaceSource()
@@ -260,12 +363,17 @@ class WorkspaceExecutionContextFactory @Inject constructor(
         val profile = inherited?.profileSnapshot ?: containerSettings.captureProfileSnapshot()
         val mode = inherited?.mode ?: modeHolder.currentMode()
         val modeRevision = modeHolder.modeSelectionRevision
+        val backendRevision = backendRegistry?.selectionRevision
+        val selectedBackend = backendRegistry?.activeBackend?.value
+        val selectedPublication = selectedBackend?.let { backendRegistry?.publication(it.id) }
         fun verifySource() {
             inherited?.checkStableSource()
             checkSource?.invoke()
-            if (modeHolder.currentMode() != mode || modeHolder.modeSelectionRevision != modeRevision) {
+            if (modeHolder.currentMode() != mode || modeHolder.modeSelectionRevision != modeRevision ||
+                backendRegistry?.selectionRevision != backendRevision || backendRegistry?.activeBackend?.value !== selectedBackend) {
                 throw CancellationException("Local folder execution mode changed")
             }
+            selectedPublication?.checkCurrent()
             containerSettings.checkProfileSnapshot(profile)
             roots.checkCurrent()
         }
@@ -285,6 +393,16 @@ class WorkspaceExecutionContextFactory @Inject constructor(
     private fun checkProject(capture: ProjectMemoryCapture?, execution: WorkspaceExecutionContext) {
         if (capture == null) return
         val identity = capture.identity
+        if (execution.workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN) {
+            val ref = execution.workspaceRef
+            if (!identity.mode.equals("plugin", ignoreCase = true) || identity.backendInstanceId != ref.backendInstanceId ||
+                identity.workspaceId != ref.workspaceId ||
+                ProjectMemoryIdentityResolver.normalizeRoot(identity.projectRoot) !=
+                    ProjectMemoryIdentityResolver.normalizeRoot(execution.workspacePath.orEmpty())) {
+                throw CancellationException("Plugin project execution capture changed")
+            }
+            return
+        }
         val sameMode = identity.mode.equals(execution.mode.name, ignoreCase = true)
         val sameProfile = execution.localRuntimeCapture?.let { it.profileId == identity.profileId }
             ?: execution.localMapping?.let { it.profile.id == identity.profileId } ?: true

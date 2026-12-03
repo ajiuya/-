@@ -10,6 +10,8 @@ import com.aicode.feature.plugin.data.index.PluginIndexClient
 import com.aicode.feature.plugin.data.index.PluginIndexPlugin
 import com.aicode.feature.plugin.data.index.PluginIndexSource
 import com.aicode.feature.plugin.data.index.PluginIndexSourceRepository
+import com.aicode.feature.plugin.data.index.PluginLogoCacheEntry
+import com.aicode.feature.plugin.data.index.isPluginIndexCacheFresh
 import com.aicode.feature.plugin.domain.PluginInstallOrigin
 import com.aicode.feature.plugin.domain.PluginInstallOriginKind
 import com.aicode.feature.plugin.domain.PluginInstallResult
@@ -20,7 +22,13 @@ import com.aicode.feature.plugin.domain.PluginPreviewResult
 import com.aicode.feature.plugin.domain.SemVer
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -37,11 +45,31 @@ data class PluginStoreItem(val plugin: PluginIndexPlugin, val source: PluginInde
     val key: String get() = "${source.id}:${plugin.id}"
 }
 data class PluginStorePreview(val preview: PluginPreview, val downloadUrl: String)
+
+internal fun isPluginRepositoryConfirmed(input: String, expected: String): Boolean {
+    fun repository(value: String): Pair<String, String>? {
+        if (value.any { it.isISOControl() }) return null
+        val text = value.trim()
+        if (text.any { it <= ' ' || it == '\\' }) return null
+        val uri = runCatching { URI(if ("://" in text) text else "https://github.com/$text") }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) || !uri.host.equals("github.com", ignoreCase = true) ||
+            uri.port !in setOf(-1, 443) || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return null
+        val segments = uri.rawPath.orEmpty().removePrefix("/").trimEnd('/').split('/')
+        val allowed = Regex("[A-Za-z0-9_.-]+")
+        if (segments.size != 2 || segments.any { !allowed.matches(it) || it in setOf(".", "..") }) return null
+        val name = segments[1].lowercase().removeSuffix(".git")
+        return if (name.isBlank()) null else segments[0].lowercase() to name
+    }
+    val actual = repository(input) ?: return false
+    return actual == repository(expected)
+}
 internal data class PluginStoreUiState(
     val loading: Boolean = true,
     val sources: List<PluginIndexSource> = emptyList(),
     val items: List<PluginStoreItem> = emptyList(),
     val downloading: String? = null,
+    val downloadProgress: Float? = null,
+    val logoRefreshVersion: Long = 0,
     val preview: PluginStorePreview? = null,
     val problem: PluginProblem? = null,
     val itemProblems: Map<String, PluginProblem> = emptyMap(),
@@ -63,15 +91,21 @@ class PluginStoreViewModel @Inject constructor(
     private val mutableState = MutableStateFlow(PluginStoreUiState())
     internal val state = mutableState.asStateFlow()
     private var loadJob: Job? = null
-    private var downloadJob: Job? = null
-    private var loadRevision = 0L
+    private val downloadJob = AtomicReference<Job?>()
+    private val loadRevision = AtomicLong()
+    private val downloadRevision = AtomicLong()
+    private val fetchedAt = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     init {
         viewModelScope.launch {
             sources.sources.collect { list ->
                 val changed = mutableState.value.sources.map { it.indexUrl } != list.map { it.indexUrl }
                 mutableState.update { it.copy(sources = list) }
-                if (changed) load(false)
+                if (changed) {
+                    cancelDownload()
+                    dismissPreview()
+                    load(false)
+                }
             }
         }
         viewModelScope.launch { settings.downloadMirror.collect { mirror -> mutableState.update { it.copy(mirror = mirror) } } }
@@ -85,77 +119,138 @@ class PluginStoreViewModel @Inject constructor(
         }
     }
 
-    fun refresh() = load(true)
+    fun refresh() {
+        mutableState.update { it.copy(logoRefreshVersion = it.logoRefreshVersion + 1) }
+        load(true)
+    }
+
+    fun openStore() {
+        if (state.value.loading) return
+        val now = System.currentTimeMillis()
+        if (state.value.sources.any { !isPluginIndexCacheFresh(fetchedAt.value[it.id] ?: 0, now) }) load(false)
+    }
+
+    suspend fun readPluginLogoCache(url: String): PluginLogoCacheEntry? = client.readPluginLogoCache(url)
+    suspend fun refreshPluginLogo(url: String): PluginLogoCacheEntry? = client.refreshPluginLogo(url)
+
     private fun load(force: Boolean) {
         loadJob?.cancel()
-        val revision = ++loadRevision
+        val revision = loadRevision.incrementAndGet()
         val list = state.value.sources
         val previous = state.value.items.groupBy { it.source.id }
-        mutableState.update { it.copy(loading = true, problem = null) }
+        mutableState.update { it.copy(loading = true, items = it.items.filter { item ->
+            list.any { source -> source.id == item.source.id && source.indexUrl == item.source.indexUrl }
+        }, problem = null) }
         loadJob = viewModelScope.launch(Dispatchers.IO) {
             manager.ensureLoaded()
+            val cachedItems = mutableListOf<PluginStoreItem>()
+            list.forEach { source ->
+                currentCoroutineContext().ensureActive()
+                val cached = client.readCachedIndex(source)
+                if (revision != loadRevision.get()) return@launch
+                val installed = manager.plugins.value.associate { it.record.id to it.record.version }
+                cachedItems += cached?.index?.plugins?.map { plugin ->
+                    val version = installed[plugin.id]
+                    PluginStoreItem(plugin, source, version, isNewer(plugin.version, version), client.isCompatible(plugin), cached.stale)
+                } ?: previous[source.id].orEmpty().filter { it.source.indexUrl == source.indexUrl }
+                if (cached != null) fetchedAt.update { it + (source.id to cached.fetchedAt) }
+            }
+            mutableState.update { if (revision == loadRevision.get()) it.copy(items = cachedItems) else it }
             val items = mutableListOf<PluginStoreItem>()
+            val fallback = cachedItems.groupBy { it.source.id }
             var failed = false
             list.forEach { source ->
+                currentCoroutineContext().ensureActive()
+                if (revision != loadRevision.get()) return@launch
                 try {
                     val result = client.fetchIndex(source, force)
+                    currentCoroutineContext().ensureActive()
+                    if (revision != loadRevision.get()) return@launch
                     val installed = manager.plugins.value.associate { it.record.id to it.record.version }
                     items += result.index.plugins.map { plugin ->
                         val version = installed[plugin.id]
                         PluginStoreItem(plugin, source, version, isNewer(plugin.version, version), client.isCompatible(plugin), result.stale)
                     }
+                    fetchedAt.update { it + (source.id to result.fetchedAt) }
                     if (!result.stale) sources.markFetched(source.id, result.fetchedAt)
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { failed = true; items += previous[source.id].orEmpty().map { it.copy(stale = true) } }
+                catch (_: Exception) { failed = true; items += fallback[source.id].orEmpty().map { it.copy(stale = true) } }
             }
-            if (revision == loadRevision) mutableState.update { it.copy(loading = false, items = items, problem = if (failed) PluginProblem("INDEX_FAILED", R.string.plugin_store_error) else null) }
+            mutableState.update { if (revision == loadRevision.get()) it.copy(loading = false, items = items,
+                problem = if (failed) PluginProblem("INDEX_FAILED", R.string.plugin_store_error) else null) else it }
         }
     }
 
     fun download(item: PluginStoreItem) {
-        if (!item.compatible || state.value.downloading != null || state.value.preview != null) return
-        mutableState.update { it.copy(downloading = item.key, itemProblems = it.itemProblems - item.key, notice = null) }
-        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+        if (!item.compatible || state.value.downloading != null || state.value.preview != null ||
+            state.value.sources.none { it.id == item.source.id && it.indexUrl == item.source.indexUrl }) return
+        val revision = downloadRevision.incrementAndGet()
+        mutableState.update { it.copy(downloading = item.key, downloadProgress = null,
+            itemProblems = it.itemProblems - item.key, notice = null) }
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var staged: String? = null
+            fun current() = downloadRevision.get() == revision && state.value.downloading == item.key
             try {
                 val asset = client.resolveRelease(item.plugin)
-                client.download(asset).use { downloaded ->
+                currentCoroutineContext().ensureActive()
+                if (!current()) return@launch
+                client.download(asset) { downloaded, total ->
+                    mutableState.update { state ->
+                        if (current()) state.copy(downloadProgress = (downloaded.toFloat() / total.coerceAtLeast(1L)).coerceIn(0f, 1f)) else state
+                    }
+                }.use { downloaded ->
+                    currentCoroutineContext().ensureActive()
+                    if (!current()) return@use
                     val origin = PluginInstallOrigin(PluginInstallOriginKind.INDEX, item.source.id, item.source.name,
                         item.source.indexUrl, item.plugin.repository, officialUpstream = false)
                     val expected = PluginPackageExpectation(item.plugin.id, asset.version, item.plugin.author, item.plugin.repository, downloaded.archiveSha256)
                     when (val result = downloaded.file.inputStream().use { manager.preview(it, origin, expected) }) {
                         is PluginPreviewResult.Success -> {
                             staged = result.preview.token
-                            mutableState.update { it.copy(preview = PluginStorePreview(result.preview, downloaded.downloadUrl), previewKey = item.key) }
-                            staged = null
+                            currentCoroutineContext().ensureActive()
+                            mutableState.update { state -> if (current()) state.copy(
+                                preview = PluginStorePreview(result.preview, downloaded.downloadUrl), previewKey = item.key) else state }
+                            if (state.value.preview?.preview?.token == staged) staged = null
                         }
                         is PluginPreviewResult.Failure -> result.errors.firstOrNull()?.let { error ->
-                            mutableState.update { it.copy(itemProblems = it.itemProblems + (item.key to error.toProblem())) }
+                            mutableState.update { state -> if (current()) state.copy(
+                                itemProblems = state.itemProblems + (item.key to error.toProblem())) else state }
                         }
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 FileLogger.w("PluginStore", "Package request failed for ${item.plugin.id}@${item.plugin.version.orEmpty()}: ${failure.javaClass.simpleName}")
-                mutableState.update { it.copy(itemProblems = it.itemProblems + (item.key to downloadProblem(failure))) }
+                mutableState.update { state -> if (current()) state.copy(
+                    itemProblems = state.itemProblems + (item.key to downloadProblem(failure))) else state }
             }
             finally {
-                staged?.let { manager.discardPreview(it) }
-                mutableState.update { it.copy(downloading = null) }
+                withContext(NonCancellable) { staged?.let { manager.discardPreview(it) } }
+                downloadJob.compareAndSet(currentCoroutineContext()[Job], null)
+                mutableState.update { state -> if (current()) state.copy(downloading = null, downloadProgress = null) else state }
             }
         }
+        downloadJob.set(job)
+        job.start()
     }
 
-    fun cancelDownload() { downloadJob?.cancel() }
+    fun cancelDownload() {
+        val job = downloadJob.getAndSet(null) ?: return
+        downloadRevision.incrementAndGet()
+        job.cancel()
+        mutableState.update { it.copy(downloading = null, downloadProgress = null) }
+    }
     fun dismissPreview() {
         val token = state.value.preview?.preview?.token ?: return
         mutableState.update { it.copy(preview = null, previewKey = null) }
-        viewModelScope.launch { manager.discardPreview(token) }
+        viewModelScope.launch(NonCancellable + Dispatchers.IO) { manager.discardPreview(token) }
     }
-    fun install(token: String) {
-        if (state.value.preview?.preview?.token != token || state.value.downloading != null) return
+    fun install(token: String, repositoryConfirmation: String) {
+        val preview = state.value.preview?.preview ?: return
+        if (preview.token != token || state.value.downloading != null ||
+            !isPluginRepositoryConfirmed(repositoryConfirmation, preview.manifest.repository)) return
         val key = state.value.previewKey
-        mutableState.update { it.copy(preview = null, downloading = key ?: token) }
+        mutableState.update { it.copy(preview = null, downloading = key ?: token, downloadProgress = null) }
         viewModelScope.launch {
             try {
                 when (val result = withContext(NonCancellable) { try { manager.install(token) } finally { manager.discardPreview(token) } }) {
@@ -182,6 +277,10 @@ class PluginStoreViewModel @Inject constructor(
         }
     }
     override fun onCleared() {
+        loadRevision.incrementAndGet()
+        downloadRevision.incrementAndGet()
+        loadJob?.cancel()
+        downloadJob.getAndSet(null)?.cancel()
         state.value.preview?.preview?.token?.let { token -> kotlinx.coroutines.CoroutineScope(NonCancellable + Dispatchers.IO).launch { manager.discardPreview(token) } }
         super.onCleared()
     }

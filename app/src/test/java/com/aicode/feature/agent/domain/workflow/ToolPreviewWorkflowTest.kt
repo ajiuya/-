@@ -13,6 +13,7 @@ import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -109,7 +110,10 @@ class ToolPreviewWorkflowTest {
             toolRegistry = registry, aiProviderRepository = providers,
             providerFactory = com.aicode.feature.agent.domain.provider.ProviderInstanceFactory(
                 mockk(), mockk(), mockk(), metadata, mockk(relaxed = true),
-                mockk { every { activeKey(any(), any()) } returns "test-key" }
+                mockk { every { activeKey(any(), any()) } returns "test-key" },
+                ProviderRequestConcurrencyLimiter(),
+                webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+                httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) }
             ),
             promptProvider = prompts, permissionManager = permissions, policyEngine = policy, contextCompactor = compactor,
             toolOutputStore = outputStore, modelMetadataService = metadata, compactionModelSettingsRepository = compactionSettings,

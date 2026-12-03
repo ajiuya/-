@@ -49,8 +49,8 @@ class PlanApprovalManager @Inject constructor() {
     }
 
     private fun publish() {
-        _pendingPlan.value = pending.values.firstOrNull()?.request
         _awaitingSessionIds.value = pending.values.map { it.request.sessionId }.toSet()
+        _pendingPlan.value = pending.values.firstOrNull()?.request
     }
 
     private class Entry(

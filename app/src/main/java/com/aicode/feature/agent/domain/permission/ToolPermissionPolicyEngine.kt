@@ -15,9 +15,11 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import java.nio.ByteBuffer
@@ -60,7 +62,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
 
     enum class Verdict { ALLOW, DENY, ASK }
 
-    enum class PermissionNamespace { HOST, PROOT_GUEST, CHROOT_GUEST, REMOTE }
+    enum class PermissionNamespace { HOST, PROOT_GUEST, CHROOT_GUEST, REMOTE, PLUGIN }
 
     /** Value-only evidence: never retains mutable flows, selected-profile providers or live lists. */
     data class PermissionSource(
@@ -75,7 +77,10 @@ class ToolPermissionPolicyEngine @Inject constructor(
         val chrootInstance: ChrootInstance? = null,
         val workspaceSelectionId: String? = null,
         val workspacePath: String? = null,
-        val remoteConnectionGeneration: String? = null
+        val remoteConnectionGeneration: String? = null,
+        val pluginWorkspaceRef: WorkspaceRef? = null,
+        val pluginSourceIdentity: Any? = null,
+        val pluginGlobalOnly: Boolean = false
     )
 
     data class EvalResult(
@@ -104,9 +109,46 @@ class ToolPermissionPolicyEngine @Inject constructor(
         sessionId: String? = null,
         execution: WorkspaceExecutionContext? = null
     ): EvalResult {
-        val rules = rulesRepo.loadEffectiveForCurrentProject().filter {
-            it.toolName == toolName && it.decision == PermissionDecision.DENY
+        val rules = rulesRepo.loadEffectiveForCurrentProject()
+        return evaluateRules(toolName, args, sessionId, rules) { capturePermissionSource(toolName, execution) }
+    }
+
+    suspend fun evaluatePlugin(
+        toolName: String,
+        args: JsonObject,
+        sessionId: String?,
+        workspaceRef: WorkspaceRef?,
+        sourceIdentity: Any,
+        checkSource: () -> Unit,
+        globalOnly: Boolean,
+        workspacePath: String? = null
+    ): EvalResult {
+        checkSource()
+        val rules = rulesRepo.loadEffectiveForPlugin(workspaceRef, workspacePath, sourceIdentity, checkSource, globalOnly)
+        checkSource()
+        val source = PermissionSource(
+            namespace = if (toolName == ROOT_TOOL || toolName == SHIZUKU_TOOL) PermissionNamespace.HOST else PermissionNamespace.PLUGIN,
+            workspacePath = workspacePath.takeUnless { globalOnly },
+            pluginWorkspaceRef = workspaceRef,
+            pluginSourceIdentity = sourceIdentity,
+            pluginGlobalOnly = globalOnly
+        )
+        val result = evaluateRules(toolName, args, sessionId, rules) {
+            checkSource()
+            CapturedPermissionSource(source, checkSource)
         }
+        checkSource()
+        return result.copy(permissionSource = source)
+    }
+
+    private suspend fun evaluateRules(
+        toolName: String,
+        args: Map<String, JsonElement>,
+        sessionId: String?,
+        effectiveRules: List<PermissionRule>,
+        captureSource: suspend () -> CapturedPermissionSource
+    ): EvalResult {
+        val rules = effectiveRules.filter { it.toolName == toolName && it.decision == PermissionDecision.DENY }
         if (rules.any { it.pattern == PermissionRule.WHOLE_TOOL }) {
             return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_permission_rule_denied))
         }
@@ -131,7 +173,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
             )
         }
 
-        val sourceCapture = capturePermissionSource(toolName, execution)
+        val sourceCapture = captureSource()
         val source = sourceCapture.value
         val rootState = if (toolName == ROOT_TOOL) rootCommandManager.accessSnapshot() else null
         if (rootState != null && (!rootState.enabled || rootState.authorityId.isBlank())) {
@@ -308,6 +350,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
     }
 
     private fun commandGrant(toolName: String, kind: String, command: String, source: PermissionSource): String? {
+        if (source.pluginSourceIdentity != null) return null
         if (modeHolder == null || containerSettings == null || workspaceRepository == null ||
             source.mode == null || source.modeSelectionRevision == null || source.selectedProfileId.isNullOrBlank() ||
             source.profileSelectionRevision == null || source.profileConfigurationRevision == null ||
@@ -330,6 +373,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
         root: RootAccessState?,
         shizuku: ShizukuIdentity?
     ): String? {
+        if (source.pluginSourceIdentity != null) return null
         when (source.namespace) {
             PermissionNamespace.HOST -> when (toolName) {
                 ROOT_TOOL -> if (root == null || !root.enabled || root.authorityId.isBlank()) return null
@@ -388,10 +432,35 @@ class ToolPermissionPolicyEngine @Inject constructor(
         command: String,
         analysis: ShellCommandParser.Analysis,
         segments: List<List<String>>
-    ): Boolean = analysis.hasFileOutputRedirect || command.contains("-delete") ||
-        DESTRUCTIVE_PROGRAM.containsMatchIn(command) || segments.any {
+    ): Boolean {
+        if (analysis.hasFileOutputRedirect) return true
+        if (segments.any {
             DESTRUCTIVE_PROGRAM.matches(ShellCommandParser.programPrefix(it)?.substringAfterLast('/').orEmpty())
+        }) return true
+        if (segments.isEmpty() || command.contains('#') || command.contains('|') || command.contains("<<") ||
+            ShellCommandParser.inlineCommands("($command)") != listOf(command) || analysis.blockers.any {
+                it.kind == BlockerKind.DYNAMIC_ARGUMENT || it.kind == BlockerKind.COMPOUND_COMMAND ||
+                    it.kind == BlockerKind.UNTERMINATED_QUOTE || it.kind == BlockerKind.UNTERMINATED_ESCAPE ||
+                    it.kind == BlockerKind.MISSING_REDIRECT_TARGET
+            }) {
+            return command.contains("-delete") || DESTRUCTIVE_PROGRAM.containsMatchIn(command)
         }
+        return segments.any { segment ->
+            val program = ShellCommandParser.programPrefix(segment)?.substringAfterLast('/')
+                ?: return@any command.contains("-delete") || DESTRUCTIVE_PROGRAM.containsMatchIn(command)
+            val dataArguments = program in setOf("echo", "printf", "grep", "egrep", "fgrep", "rg") &&
+                !(program == "rg" && segment.any {
+                    it == "--pre" || it.startsWith("--pre=") ||
+                        it == "--hostname-bin" || it.startsWith("--hostname-bin=")
+                })
+            val text = if (dataArguments) {
+                segment.filter { it.contains("\$(") || it.contains('`') }.joinToString(" ")
+            } else {
+                segment.joinToString(" ")
+            }
+            text.contains("-delete") || DESTRUCTIVE_PROGRAM.containsMatchIn(text)
+        }
+    }
 
     private fun checkCatastrophicRm(segments: List<List<String>>): String? {
         for (segment in segments) {

@@ -49,14 +49,24 @@ class ProviderProxyRegistry @Inject constructor(
             aiProviderRepository.getAllProviders().collectLatest { providers ->
                 val entries = providers
                     .filter { it.proxyEnabled && it.proxyHost.isNotBlank() && it.proxyPort in 1..65535 }
-                    .mapNotNull { entry ->
-                        providerHostAndPath(entry.baseUrl)?.let { (host, path) -> host to entry.toEntry(path) }
+                    .flatMap { entry ->
+                        val baseUrls = listOf(entry.baseUrl) + if (entry.multiKeyEnabled) {
+                            entry.effectiveApiKeys.mapNotNull { key ->
+                                try {
+                                    entry.effectiveBaseUrl(key.value)
+                                } catch (_: IllegalArgumentException) {
+                                    null
+                                }
+                            }
+                        } else emptyList()
+                        baseUrls.mapNotNull(::providerHostAndPath).distinct()
+                            .map { (host, path) -> host to entry.toEntry(path) }
                     }
                 // host+路径完全相同的多个提供商在代理层无法区分：保留最先配置者并记日志。
-                entries.groupBy { it.first }.filter { it.value.size > 1 }.forEach { (key, pairs) ->
+                entries.groupBy { it.first to it.second.basePath }.filter { it.value.size > 1 }.forEach { (key, pairs) ->
                     FileLogger.w(
                         TAG,
-                        "多个提供商共用 $key，代理配置冲突，仅最先配置生效: ${pairs.joinToString { p -> p.second.providerId }}"
+                        "多个提供商共用 ${key.first}，代理配置冲突，仅最先配置生效: ${pairs.joinToString { p -> p.second.providerId }}"
                     )
                 }
                 byHost = entries.groupBy({ it.first }, { it.second })

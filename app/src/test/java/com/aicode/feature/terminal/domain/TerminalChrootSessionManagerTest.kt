@@ -5,6 +5,9 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.ProotInvocation
+import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
@@ -234,6 +237,25 @@ class TerminalChrootSessionManagerTest {
     }
 
     @Test
+    fun managementOwnershipSurvivesTabRemovalPendingAndUnknownUntilRealVerifiedCleanup() = runTest(dispatcher) {
+        val task = TestTerminalRuntimeProcess()
+        val tab = addRuntimeTab("term-managed", task)
+        assertTrue(manager.closeTab(tab.id))
+        assertTrue(manager.listOwnedTabs(owner).isEmpty())
+        assertEquals("PENDING", manager.listAllOwnedTabs(owner).single().cleanupStatus)
+        assertTrue(manager.listAllOwnedTabs(other).isEmpty())
+        task.completeTask(LocalRuntimeTaskResult.Unknown)
+        task.cleanupState.value = LocalRuntimeCleanup.UNKNOWN
+        dispatcher.scheduler.runCurrent()
+        assertEquals("UNKNOWN", manager.listAllOwnedTabs(owner).single().cleanupStatus)
+        assertEquals("UNKNOWN", manager.listAllOwnedTabs(owner).single().taskStatus)
+        assertEquals(1, task.stops)
+        task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
+        assertTrue(manager.listAllOwnedTabs(owner).isEmpty())
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
     fun cancellationOfCloseCannotPretendTaskExitIsCleanupOrRevokeSiblingLease() = runTest(dispatcher) {
         val task = TestTerminalRuntimeProcess()
         val tab = addRuntimeTab("term-1", task)
@@ -269,6 +291,103 @@ class TerminalChrootSessionManagerTest {
         assertTrue(manager.listOwnedTabs(owner).isEmpty())
         verify(exactly = 0) { runtime.revokeOwner(any()) }
     }
+
+    @Test
+    fun uninitializedProotPluginStartNeverInstallsStartsAProcessOrPublishesATab() = runTest(dispatcher) {
+        val pluginOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "stable-plugin-source")
+        val resource = TerminalResourceOwner("fixture.plugin", "resource-1")
+        every { engine.requireInitialized() } throws ContainerNotInitializedException()
+        val failure = runCatching {
+            withContext(prootExecution(pluginOwner)) { manager.startPluginCommand("must-not-run", null, resource) {} }
+        }.exceptionOrNull()
+        assertTrue(failure is ContainerNotInitializedException)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertNull(manager.activeTab)
+        verify(exactly = 1) { engine.requireInitialized() }
+        verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
+        verify(exactly = 0) { engine.defaultShell() }
+        coVerify(exactly = 0) { engine.ensureInstalled() }
+        coVerify(exactly = 0) { runtime.startPty(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun readyProotPluginSkipsInstallationWhileOpeningAnInteractiveTerminalStillInitializes() = runTest(dispatcher) {
+        val pluginOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "stable-plugin-source")
+        val resource = TerminalResourceOwner("fixture.plugin", "resource-1")
+        every { engine.requireInitialized() } just Runs
+        every { engine.defaultShell() } returns "/bin/sh"
+        every { engine.buildProotInvocation(any(), any()) } returns ProotInvocation(listOf("/fixture/proot"), emptyMap())
+        every { anyConstructed<TerminalSession>().setRawOutputListener(any()) } just Runs
+        val pluginTab = withContext(prootExecution(pluginOwner)) { manager.startPluginCommand("printf ready", "Plugin", resource) {} }
+        assertEquals(resource.pluginId, manager.tab(pluginTab)?.ownerPluginId)
+        assertNull(manager.activeTab)
+        coVerify(exactly = 0) { engine.ensureInstalled() }
+        verify(exactly = 1) { engine.requireInitialized() }
+        coEvery { factory.freeze(any(), any(), any()) } coAnswers { prootExecution(requireNotNull(secondArg<RuntimeOwner?>())) }
+        coEvery { engine.ensureInstalled() } returns Unit
+        every { engine.isContainerInstalled() } returns true
+        val interactive = manager.createInteractiveTab()
+        assertEquals(interactive, manager.activeTabId.value)
+        assertFalse(requireNotNull(manager.tab(interactive)).isBackground)
+        assertEquals(2, manager.tabs.value.size)
+        coVerify(exactly = 1) { engine.ensureInstalled() }
+        coVerify(exactly = 0) { runtime.startPty(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun interactiveInitializationSourceRevocationIsNotReportedAsMissingRootfs() = runTest(dispatcher) {
+        var current = true
+        coEvery { factory.freeze(any(), any(), any()) } coAnswers {
+            prootExecution(requireNotNull(secondArg<RuntimeOwner?>())) {
+                if (!current) throw CancellationException("Interactive source changed")
+            }
+        }
+        coEvery { engine.ensureInstalled() } returns Unit
+        every { engine.isContainerInstalled() } answers { current = false; false }
+        val failure = runCatching { manager.createInteractiveTab() }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertFalse(failure is ContainerNotInitializedException)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertNull(manager.activeTab)
+        verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
+        coVerify(exactly = 1) { engine.ensureInstalled() }
+    }
+
+    @Test
+    fun revokedPluginSourceIsCancelledBeforeCheckingProotInstallation() = runTest(dispatcher) {
+        val pluginOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "stable-plugin-source")
+        val resource = TerminalResourceOwner("fixture.plugin", "resource-1")
+        val frozen = prootExecution(pluginOwner) { throw CancellationException("Plugin source changed") }
+        assertTrue(runCatching {
+            withContext(frozen) { manager.startPluginCommand("must-not-run", null, resource) {} }
+        }.exceptionOrNull() is CancellationException)
+        verify(exactly = 0) { engine.requireInitialized() }
+        verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
+        coVerify(exactly = 0) { engine.ensureInstalled() }
+        assertTrue(manager.tabs.value.isEmpty())
+    }
+
+    @Test
+    fun unavailableChrootPluginUsesRuntimeFailureWithoutCheckingOrInitializingProot() = runTest(dispatcher) {
+        val pluginOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "stable-plugin-source")
+        val resource = TerminalResourceOwner("fixture.plugin", "resource-1")
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } throws LocalRuntimeAuthorizationRequired()
+        val failure = runCatching {
+            withContext(execution(pluginOwner)) { manager.startPluginCommand("must-not-run", null, resource) {} }
+        }.exceptionOrNull()
+        assertTrue(failure is LocalRuntimeAuthorizationRequired)
+        assertFalse(failure is ContainerNotInitializedException)
+        verify(exactly = 0) { engine.requireInitialized() }
+        verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
+        coVerify(exactly = 0) { engine.ensureInstalled() }
+        assertTrue(manager.tabs.value.isEmpty())
+    }
+
+    private fun prootExecution(owner: RuntimeOwner, check: () -> Unit = {}) = WorkspaceExecutionContext(
+        ExecutionMode.LOCAL_PROOT, "fixture", mockk(), WorkspacePathMapper.ExecutionMapping(
+            ContainerProfile.BUILTIN_ALPINE, File("/fixture/workspace"), File("/fixture/rootfs"), File("/fixture/global"), "/root"
+        ), null, runtimeOwner = owner, checkSource = check
+    )
 
     @Test
     fun pluginChrootStartUsesFrozenPluginOwnerRawOutputAndRealTaskInsteadOfProotOrMarkers() = runTest(dispatcher) {

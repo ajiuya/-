@@ -12,12 +12,8 @@
 // 基础类型
 // ---------------------------------------------------------------------------
 
-export type JsonPrimitive = string | number | boolean | null;
-
-/** 可 JSON 序列化的值，对应宿主与插件进程之间的数据。 */
-export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
-
-export type JsonObject = { [key: string]: JsonValue };
+import type { JsonObject, JsonValue } from './common';
+export type { JsonObject, JsonPrimitive, JsonValue } from './common';
 
 /** 宿主失败时 reject 的错误；`code` 为稳定错误码，例如 `FILE_EXISTS`、`STALE_CONTEXT`。 */
 export interface AicodeError extends Error {
@@ -35,6 +31,7 @@ export type AicodeErrorCode =
   | 'PAGE_CLOSED'
   | 'SERVICE_UNAVAILABLE'
   | 'RUNTIME_UNAVAILABLE'
+  | 'CONTAINER_NOT_INITIALIZED'
   // 文件
   | 'PATH_INVALID'
   | 'PATH_DENIED'

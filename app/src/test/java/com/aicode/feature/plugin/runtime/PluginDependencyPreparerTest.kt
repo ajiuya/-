@@ -163,7 +163,7 @@ class PluginDependencyPreparerTest {
         val capture = fixture.install()
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
         val directory = fixture.manager.dependencyDirectory(capture)
-        File(directory, "image/src/main.cjs").appendText("\nchanged")
+        File(PluginDependencyImage.verify(capture, directory), "src/main.cjs").appendText("\nchanged")
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.Failed)
         assertEquals(1, fixture.launches.size)
     }
@@ -220,7 +220,7 @@ class PluginDependencyPreparerTest {
             assertTrue(withTimeout(10_000) { second.await() } is PluginDependencyResult.Ready)
             assertEquals(1, fixture.launches.size)
             val image = PluginDependencyImage.verify(capture, fixture.manager.dependencyDirectory(capture))
-            assertEquals("first installation", File(image, "node_modules/prepared-once.txt").readText())
+            assertEquals("first installation", File(image.parentFile.parentFile, "node_modules/prepared-once.txt").readText())
         } finally { process.destroy() }
     }
 

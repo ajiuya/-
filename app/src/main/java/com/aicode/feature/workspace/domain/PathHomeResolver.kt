@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -19,9 +20,30 @@ class PathHomeResolver @Inject constructor(
     private val executionModeHolder: ExecutionModeHolder,
     private val remoteSshConnection: RemoteSshConnection
 ) {
+    private class ContainerHome(val home: String, val checkSource: () -> Unit)
+    private val containerHomeLock = Any()
+    private var cachedContainerHome: ContainerHome? = null
+
     /** 本地容器内真实 home（容器就绪后查 $HOME 缓存），未就绪为 null。 */
-    @Volatile
-    var containerHome: String? = null
+    var containerHome: String?
+        get() = synchronized(containerHomeLock) {
+            val cached = cachedContainerHome ?: return@synchronized null
+            try {
+                cached.checkSource()
+                cached.home
+            } catch (_: CancellationException) {
+                cachedContainerHome = null
+                null
+            }
+        }
+        set(value) = synchronized(containerHomeLock) {
+            cachedContainerHome = value?.let { ContainerHome(it) {} }
+        }
+
+    internal fun cacheContainerHome(home: String, checkSource: () -> Unit) = synchronized(containerHomeLock) {
+        checkSource()
+        cachedContainerHome = ContainerHome(home, checkSource)
+    }
 
     /** 当前环境的 home：远程取远程用户 home（连接后缓存），本地取容器 home；未知时回退 /root。 */
     fun home(): String = when {

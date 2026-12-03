@@ -9,6 +9,7 @@ import com.aicode.feature.git.domain.model.GitGraphRef
 import com.aicode.feature.git.domain.model.GitStatus
 import com.aicode.feature.git.domain.model.GitTag
 import com.aicode.feature.git.domain.model.GraphCommit
+import com.aicode.feature.git.domain.model.GraphEdge
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
@@ -360,6 +361,73 @@ class GitRepositoryTest {
         // 返回条数达到 limit → 还有更旧提交可加载
         val repo = createRepo("aaaa1111\u001faaaa1111\u001fAlice\u001f2 days ago\u001ffix\u001f")
         assertTrue(repo.graph(limit = 1).hasMore)
+    }
+
+    @Test
+    fun graph_usesTopoOrderForMergeAndForkLayout() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        val command = slot<String>()
+        val log =
+            "mmmm1111\u001fmmmm1111\u001fAlice\u001fd\u001fmerge\u001faaaa1111 bbbb1111\u001f\n" +
+                "aaaa1111\u001faaaa1111\u001fBob\u001fd\u001fbranch A\u001fffff1111\u001f\n" +
+                "bbbb1111\u001fbbbb1111\u001fCarol\u001fd\u001fbranch B\u001fffff1111\u001f\n" +
+                "ffff1111\u001fffff1111\u001fDan\u001fd\u001ffork\u001frrrr1111\u001f\n" +
+                "rrrr1111\u001frrrr1111\u001fEve\u001fd\u001froot\u001f"
+        coEvery { engine.runCommandSyncUnbounded(capture(command), any(), any()) } returns CommandResult(log, 0)
+        val repo = gitRepositoryForTest(engine, workspace, ExecutionModeHolder(), workPath)
+
+        val graph = repo.graph(limit = 100)
+
+        assertTrue(command.captured.contains("--topo-order"))
+        assertEquals(listOf("mmmm1111", "aaaa1111", "bbbb1111", "ffff1111", "rrrr1111"), graph.commits.map { it.hash })
+        assertEquals(mapOf("mmmm1111" to 0, "aaaa1111" to 0, "bbbb1111" to 1, "ffff1111" to 0, "rrrr1111" to 0), graph.lanes)
+        assertEquals(
+            listOf(
+                GraphEdge(0, 0, 0, isMergeIn = false),
+                GraphEdge(0, 1, 1, isMergeIn = true),
+                GraphEdge(0, 0, 0, isMergeIn = false),
+                GraphEdge(1, 0, 1, isMergeIn = false),
+                GraphEdge(0, 0, 0, isMergeIn = false)
+            ),
+            graph.edges
+        )
+        assertEquals(1, graph.maxLane)
+    }
+
+    @Test
+    fun graphAppend_usesTopoOrderAndConsistentPageOffsets() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        val commands = mutableListOf<String>()
+        val lines = listOf(
+            "mmmm1111\u001fmmmm1111\u001fAlice\u001fd\u001fmerge\u001faaaa1111 bbbb1111\u001f",
+            "aaaa1111\u001faaaa1111\u001fBob\u001fd\u001fbranch A\u001fffff1111\u001f",
+            "bbbb1111\u001fbbbb1111\u001fCarol\u001fd\u001fbranch B\u001fffff1111\u001f",
+            "ffff1111\u001fffff1111\u001fDan\u001fd\u001ffork\u001frrrr1111\u001f",
+            "rrrr1111\u001frrrr1111\u001fEve\u001fd\u001froot\u001f"
+        )
+        coEvery { engine.runCommandSyncUnbounded(capture(commands), any(), any()) } returnsMany
+            lines.chunked(2).map { CommandResult(it.joinToString("\n"), 0) }
+        val repo = gitRepositoryForTest(engine, workspace, ExecutionModeHolder(), workPath)
+
+        val first = repo.graph(limit = 2)
+        val second = repo.graphAppend(first.commits, limit = 2)
+        val last = repo.graphAppend(second.commits, limit = 2)
+
+        assertEquals(listOf(2, 4, 5), listOf(first, second, last).map { it.commits.size })
+        assertTrue(first.hasMore)
+        assertTrue(second.hasMore)
+        assertFalse(last.hasMore)
+        assertEquals(listOf("mmmm1111", "aaaa1111", "bbbb1111", "ffff1111", "rrrr1111"), last.commits.map { it.hash })
+        assertEquals(3, commands.size)
+        assertTrue(commands.all { it.contains("--topo-order") })
+        fun values(option: String) = commands.map { command ->
+            Regex("""(?:^|\s)['"]?${Regex.escape(option)}['"]?\s+['"]?(\d+)['"]?(?:\s|$)""")
+                .find(command)?.groupValues?.get(1)?.toInt()
+        }
+        assertEquals(listOf(0, 2, 4), values("--skip"))
+        assertEquals(listOf(2, 2, 2), values("-n"))
     }
 
     @Test

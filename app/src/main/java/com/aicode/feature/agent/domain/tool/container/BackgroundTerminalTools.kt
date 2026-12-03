@@ -1,5 +1,7 @@
 package com.aicode.feature.agent.domain.tool.container
 
+import android.content.Context
+import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
@@ -18,10 +20,15 @@ import com.aicode.feature.terminal.domain.TabInfo
 import com.aicode.feature.terminal.domain.TerminalTaskRecord
 import com.aicode.feature.terminal.domain.TerminalTaskScopeResolver
 import com.aicode.feature.terminal.data.repository.TerminalTaskHistoryRepository
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -70,8 +77,8 @@ internal fun filterOutputLines(output: String, regex: Regex): List<String> =
  *   不阻塞等待。命令进程持续运行，AI 之后凭返回的 id 用 send/read 继续。
  * - `send`：按 tab_id 向某个后台或交互终端发送一行命令/输入（默认自动回车执行），随后短暂捕获输出。
  * - `key`：按 tab_id 发送常见快捷键/控制字符（如 Ctrl-C、Ctrl-D、方向键）。
- * - `read`：按 tab_id 读取该终端当前的全部输出（含后台命令实时日志）；省略 tab_id 则列出所有标签；
- *   可用 `filter` 传正则，只返回匹配的行（适合从大段日志里挑关键信息）。
+ * - `read`：按 tab_id 默认读取自上次交付结果后的新增输出，`full=true` 回看当前有界快照；
+ *   省略 tab_id 则列出所有标签，`filter` 正则只筛选本次读取的输出。
  * - `close`：按 tab_id 关闭某个终端标签；也可用 `tab_ids` 数组一次关闭多个。
  *
  * 授权：start 动作按 shell 命令前缀匹配（见 [com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine]），
@@ -80,7 +87,9 @@ internal fun filterOutputLines(output: String, regex: Regex): List<String> =
 class TerminalSessionTool @Inject constructor(
     private val sessionManager: TerminalSessionProvider,
     private val taskHistory: TerminalTaskHistoryRepository,
-    private val historyScopeResolver: TerminalTaskScopeResolver
+    private val historyScopeResolver: TerminalTaskScopeResolver,
+    private val outputCursor: TerminalOutputCursor,
+    @param:ApplicationContext private val appContext: Context
 ) : AgentTool(), StreamingAgentTool {
     private companion object {
         const val TAG = "TerminalSessionTool"
@@ -110,7 +119,7 @@ class TerminalSessionTool @Inject constructor(
 
     override val name = "terminal"
     override val description =
-        "启动和管理当前执行环境（本地容器或远程 SSH）的持续终端会话，适合耗时任务（构建、安装依赖）、常驻服务或需要多次输入的交互命令。支持发送输入、快捷键和读取输出；会自行结束且需等待结果的任务用 start + notify=true，常驻或交互式任务按需 read/send/key。中断前台进程用 key=ctrl+c。read 可用 filter 正则按行筛选输出；本地 notify=true 任务另有只读 history_id，重启后可核对已保存快照与真实退出码，未知结果不能视为完成。历史不能发送输入或重跑。close 可用 tab_ids 一次关闭多个标签。"
+        "启动和管理当前执行环境（本地容器或远程 SSH）的持续终端会话，适合耗时任务（构建、安装依赖）、常驻服务或需要多次输入的交互命令。会自行结束且需等待结果的任务用 start + notify=true，常驻或交互式任务按需 read/send/key。start 返回当前有界输出快照，send/read 默认返回自上次交付结果后的增量；read full=true 回看当前已有的有界快照，不是无限历史。filter 正则只筛选本次读取的输出。中断前台进程用 key=ctrl+c。本地 notify=true 任务另有只读 history_id，始终读取完整存档后筛选，可核对已保存快照与真实退出码，未知结果不能视为完成。历史不能发送输入或重跑。close 可用 tab_ids 一次关闭多个标签。"
     override val permissionPolicy = ToolPermissionPolicy.ASK
     override val capabilities = setOf(ToolCapability.EXECUTE_COMMANDS)
 
@@ -169,7 +178,13 @@ class TerminalSessionTool @Inject constructor(
         "filter" to ToolParameter(
             name = "filter",
             type = ParameterType.STRING,
-            description = "read 可选：按行筛选输出的正则表达式（Java 语法，区分大小写，可加 (?i) 忽略大小写），只返回匹配的行；无匹配时返回提示与原输出行数",
+            description = "read 可选：按行筛选本次读取输出的正则表达式（Java 语法，区分大小写，可加 (?i) 忽略大小写）。默认筛选增量；无匹配时返回本次读取行数并消费已读范围，可用 full=true 回看当前有界快照。非法正则不读取或消费输出。history_id 筛选完整存档。",
+            required = false
+        ),
+        "full" to ToolParameter(
+            name = "full",
+            type = ParameterType.BOOLEAN,
+            description = "read 可选：默认 false，只返回自上次交付结果后的新增输出；true 返回并标记当前已有的有界终端快照，不是无限历史。history_id 始终读取完整只读存档。",
             required = false
         ),
         "input" to ToolParameter(
@@ -292,21 +307,67 @@ class TerminalSessionTool @Inject constructor(
         context: com.aicode.feature.agent.domain.model.AgentContext
     ): ToolResult = execute(args, context.sessionId)
 
+    private data class OutputAccess(
+        val scope: TerminalOutputScope,
+        val execution: WorkspaceExecutionContext?
+    ) {
+        fun checkCurrent() {
+            if (WorkspaceExecutionContext.current() !== execution) {
+                throw CancellationException("Terminal execution source changed")
+            }
+            execution?.checkCurrent()
+        }
+    }
+
+    private data class PreparedResult(
+        val result: ToolResult,
+        val pending: TerminalOutputCursor.PendingRead? = null,
+        val access: OutputAccess? = null
+    )
+
+    private fun outputAccess(owner: RuntimeOwner): OutputAccess {
+        val execution = WorkspaceExecutionContext.current()
+        return OutputAccess(
+            TerminalOutputScope(owner, execution?.mode, execution?.fileCacheIdentity),
+            execution
+        ).also { it.checkCurrent() }
+    }
+
+    private suspend fun commit(prepared: PreparedResult) {
+        currentCoroutineContext().ensureActive()
+        prepared.access?.checkCurrent()
+        if (prepared.result is ToolResult.Success) prepared.pending?.let(outputCursor::commit)
+    }
+
     private suspend fun execute(args: Map<String, JsonElement>, sourceSessionId: String?): ToolResult {
+        val prepared = prepareExecution(args, sourceSessionId)
+        commit(prepared)
+        return prepared.result
+    }
+
+    private suspend fun prepareExecution(
+        args: Map<String, JsonElement>,
+        sourceSessionId: String?,
+        stream: FlowCollector<ToolStreamEvent>? = null
+    ): PreparedResult {
         if (args.containsKey("history_id") && actionOf(args) != "read") {
-            return ToolResult.Error("history_id 只供读取，不能恢复或操作进程", "TERMINAL_HISTORY_READ_ONLY")
+            return PreparedResult(ToolResult.Error("history_id 只供读取，不能恢复或操作进程", "TERMINAL_HISTORY_READ_ONLY"))
         }
         val action = actionOf(args)
         val owner = callerOwner(sourceSessionId)
-        if (action in setOf("start", "send", "key", "close") && owner == null) return ownerRequired()
-        if (action == "read" && !args.containsKey("history_id") && owner == null) return ownerRequired()
+        if (action in setOf("start", "send", "key", "close") && owner == null) return PreparedResult(ownerRequired())
+        if (action == "read" && !args.containsKey("history_id") && owner == null) return PreparedResult(ownerRequired())
+        val access = if (owner != null && !args.containsKey("history_id") &&
+            action in setOf("start", "send", "key", "read", "close")) outputAccess(owner) else null
         return when (action) {
-            "start" -> start(args, requireNotNull(owner))
-            "send" -> send(args, requireNotNull(owner))
-            "key" -> sendKey(args, requireNotNull(owner))
-            "read" -> read(args, sourceSessionId, owner)
-            "close" -> close(args, requireNotNull(owner))
-            else -> ToolResult.Error("缺少或非法的 action 参数（应为 start/send/key/read/close）")
+            "start" -> if (stream == null) start(args, requireNotNull(owner), requireNotNull(access))
+                else stream.streamStart(args, requireNotNull(owner), requireNotNull(access))
+            "send" -> if (stream == null) send(args, requireNotNull(owner), requireNotNull(access))
+                else stream.streamSend(args, requireNotNull(owner), requireNotNull(access))
+            "key" -> PreparedResult(sendKey(args, requireNotNull(owner), requireNotNull(access)))
+            "read" -> read(args, sourceSessionId, owner, access)
+            "close" -> PreparedResult(close(args, requireNotNull(owner), requireNotNull(access)))
+            else -> PreparedResult(ToolResult.Error("缺少或非法的 action 参数（应为 start/send/key/read/close）"))
         }
     }
 
@@ -318,86 +379,75 @@ class TerminalSessionTool @Inject constructor(
         args: Map<String, JsonElement>,
         context: com.aicode.feature.agent.domain.model.AgentContext
     ): Flow<ToolStreamEvent> = flow {
-        if (args.containsKey("history_id") && actionOf(args) != "read") {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("history_id 只供读取，不能恢复或操作进程", "TERMINAL_HISTORY_READ_ONLY")))
-            return@flow
-        }
-        val owner = callerOwner(context.sessionId)
-        if (actionOf(args) in setOf("start", "send") && owner == null) {
-            emit(ToolStreamEvent.Completed(ownerRequired()))
-            return@flow
-        }
-        when (actionOf(args)) {
-            "start" -> streamStart(args, requireNotNull(owner))
-            "send" -> streamSend(args, requireNotNull(owner))
-            else -> emit(ToolStreamEvent.Completed(execute(args, context.sessionId)))
-        }
+        val prepared = prepareExecution(args, context.sessionId, this)
+        currentCoroutineContext().ensureActive()
+        prepared.access?.checkCurrent()
+        emit(ToolStreamEvent.Completed(prepared.result))
+        commit(prepared)
     }
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<ToolStreamEvent>.streamStart(
+    private suspend fun FlowCollector<ToolStreamEvent>.streamStart(
         args: Map<String, JsonElement>,
-        owner: RuntimeOwner
-    ) {
+        owner: RuntimeOwner,
+        access: OutputAccess
+    ): PreparedResult {
         val command = args["command"]?.asPlainString()
-        if (command == null) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("start 操作缺少必需参数：command")))
-            return
-        }
+            ?: return PreparedResult(ToolResult.Error("start 操作缺少必需参数：command"))
         val title = args["title"]?.asPlainString()
         val notify = args["notify"]?.asPlainString()?.toBooleanStrictOrNull() ?: false
         val tabId = try {
-            withContext(Dispatchers.Main) { sessionManager.startOwnedBackgroundCommand(command, title, notify, owner) }
+            withContext(Dispatchers.Main) {
+                access.checkCurrent()
+                sessionManager.startOwnedBackgroundCommand(command, title, notify, owner)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: LocalRuntimeAuthorizationRequired) {
-            emit(ToolStreamEvent.Completed(authorizationRequired()))
-            return
+            return PreparedResult(authorizationRequired())
         } catch (e: Exception) {
             FileLogger.e(TAG, "启动后台命令失败: $command", e)
-            emit(ToolStreamEvent.Completed(ToolResult.Error("启动后台命令失败：${e.message}")))
-            return
+            return PreparedResult(ToolResult.Error("启动后台命令失败：${e.message}"))
         }
 
         FileLogger.i(TAG, "后台命令已启动 tab=$tabId(流式捕获): $command")
-        captureOutputFor(tabId, owner, initialOutput = "")
-        val result = withContext(Dispatchers.Main) { capturedResult(tabId, owner, actionLabel = "start") }
-        emit(ToolStreamEvent.Completed(result))
+        captureOutputFor(tabId, owner, access, initialOutput = "")
+        return withContext(Dispatchers.Main) { capturedResult(tabId, owner, access, actionLabel = "start", full = true) }
     }
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<ToolStreamEvent>.streamSend(args: Map<String, JsonElement>, owner: RuntimeOwner) {
+    private suspend fun FlowCollector<ToolStreamEvent>.streamSend(
+        args: Map<String, JsonElement>,
+        owner: RuntimeOwner,
+        access: OutputAccess
+    ): PreparedResult {
         val tabId = args["tab_id"]?.asPlainString()
-        if (tabId.isNullOrBlank()) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("send 操作缺少必需参数：tab_id")))
-            return
-        }
+        if (tabId.isNullOrBlank()) return PreparedResult(ToolResult.Error("send 操作缺少必需参数：tab_id"))
         val input = args["input"]?.asPlainString()
-        if (input == null) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("send 操作缺少必需参数：input")))
-            return
-        }
+            ?: return PreparedResult(ToolResult.Error("send 操作缺少必需参数：input"))
         val submit = args["submit"]?.asPlainString()?.toBooleanStrictOrNull() ?: true
 
-        val before = withContext(Dispatchers.Main) { sessionManager.getOwnedTabOutput(tabId, owner) }
-        if (before == null) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("未找到终端标签：$tabId")))
-            return
-        }
+        val before = withContext(Dispatchers.Main) {
+            access.checkCurrent()
+            sessionManager.getOwnedTabOutput(tabId, owner)
+        } ?: return PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
 
-        val ok = withContext(Dispatchers.Main) { sessionManager.sendOwnedInput(tabId, owner, input, appendNewline = submit) }
+        val ok = withContext(Dispatchers.Main) {
+            access.checkCurrent()
+            sessionManager.sendOwnedInput(tabId, owner, input, appendNewline = submit)
+        }
         if (!ok) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("未找到终端标签：$tabId")))
-            return
+            withContext(Dispatchers.Main) { clearIfMissing(access, tabId, owner) }
+            return PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
         }
         FileLogger.i(TAG, "向 $tabId 发送输入(流式捕获): $input")
 
-        captureOutputFor(tabId, owner, initialOutput = before)
-        val result = withContext(Dispatchers.Main) { capturedResult(tabId, owner, actionLabel = "send") }
-        emit(ToolStreamEvent.Completed(result))
+        captureOutputFor(tabId, owner, access, initialOutput = before)
+        return withContext(Dispatchers.Main) { capturedResult(tabId, owner, access, actionLabel = "send") }
     }
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<ToolStreamEvent>.captureOutputFor(
+    private suspend fun FlowCollector<ToolStreamEvent>.captureOutputFor(
         tabId: String,
         owner: RuntimeOwner,
+        access: OutputAccess,
         initialOutput: String
     ) {
         var elapsed = 0L
@@ -406,8 +456,11 @@ class TerminalSessionTool @Inject constructor(
             delay(START_POLL_INTERVAL_MS)
             elapsed += START_POLL_INTERVAL_MS
 
-            val output = withContext(Dispatchers.Main) { sessionManager.getOwnedTabOutput(tabId, owner) }
-                ?: break
+            val output = withContext(Dispatchers.Main) {
+                access.checkCurrent()
+                sessionManager.getOwnedTabOutput(tabId, owner)
+            } ?: break
+            access.checkCurrent()
             val delta = outputDelta(lastOutput, output)
             if (delta.isNotEmpty()) {
                 emit(ToolStreamEvent.Progress(delta))
@@ -426,9 +479,10 @@ class TerminalSessionTool @Inject constructor(
      *
      * TerminalSessionManager 内部需主线程，故整段切到 Main。
      */
-    private suspend fun start(args: Map<String, JsonElement>, owner: RuntimeOwner): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun start(args: Map<String, JsonElement>, owner: RuntimeOwner, access: OutputAccess): PreparedResult = withContext(Dispatchers.Main) {
+        access.checkCurrent()
         val command = args["command"]?.asPlainString()
-            ?: return@withContext ToolResult.Error("start 操作缺少必需参数：command")
+            ?: return@withContext PreparedResult(ToolResult.Error("start 操作缺少必需参数：command"))
         val title = args["title"]?.asPlainString()
         val notify = args["notify"]?.asPlainString()?.toBooleanStrictOrNull() ?: false
         try {
@@ -440,18 +494,19 @@ class TerminalSessionTool @Inject constructor(
             while (elapsed < START_CAPTURE_MS) {
                 delay(START_POLL_INTERVAL_MS)
                 elapsed += START_POLL_INTERVAL_MS
+                access.checkCurrent()
                 val running = sessionManager.listOwnedTabs(owner).firstOrNull { it.id == tabId }?.running ?: false
                 if (!running) break
             }
 
-            capturedResult(tabId, owner, actionLabel = "start")
+            capturedResult(tabId, owner, access, actionLabel = "start", full = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LocalRuntimeAuthorizationRequired) {
-            authorizationRequired()
+            PreparedResult(authorizationRequired())
         } catch (e: Exception) {
             FileLogger.e(TAG, "启动后台命令失败: $command", e)
-            ToolResult.Error("启动后台命令失败：${e.message}")
+            PreparedResult(ToolResult.Error("启动后台命令失败：${e.message}"))
         }
     }
 
@@ -461,11 +516,12 @@ class TerminalSessionTool @Inject constructor(
      * 与 start 保持一致：返回 tab_id / running / output，避免 AI 发送命令后必须再手动 read 一次
      * 才能看到即时结果。交互 shell 没有可靠的“命令结束”信号，因此这里固定等待 [START_CAPTURE_MS]。
      */
-    private suspend fun send(args: Map<String, JsonElement>, owner: RuntimeOwner): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun send(args: Map<String, JsonElement>, owner: RuntimeOwner, access: OutputAccess): PreparedResult = withContext(Dispatchers.Main) {
+        access.checkCurrent()
         val tabId = args["tab_id"]?.asPlainString()
-            ?: return@withContext ToolResult.Error("send 操作缺少必需参数：tab_id")
+            ?: return@withContext PreparedResult(ToolResult.Error("send 操作缺少必需参数：tab_id"))
         val input = args["input"]?.asPlainString()
-            ?: return@withContext ToolResult.Error("send 操作缺少必需参数：input")
+            ?: return@withContext PreparedResult(ToolResult.Error("send 操作缺少必需参数：input"))
         val submit = args["submit"]?.asPlainString()?.toBooleanStrictOrNull() ?: true
         val ok = sessionManager.sendOwnedInput(tabId, owner, input, appendNewline = submit)
         if (ok) {
@@ -475,19 +531,22 @@ class TerminalSessionTool @Inject constructor(
                 delay(START_POLL_INTERVAL_MS)
                 elapsed += START_POLL_INTERVAL_MS
             }
-            capturedResult(tabId, owner, actionLabel = "send")
+            capturedResult(tabId, owner, access, actionLabel = "send")
         } else {
             val exists = sessionManager.listOwnedTabs(owner).any { it.id == tabId }
             if (exists) {
-                ToolResult.Error("终端 $tabId 已结束，无法发送命令，如需执行新命令请用 start 新建终端", "TERMINAL_NOT_ACTIVE")
+                PreparedResult(ToolResult.Error("终端 $tabId 已结束，无法发送命令，如需执行新命令请用 start 新建终端", "TERMINAL_NOT_ACTIVE"))
             } else {
-                ToolResult.Error("未找到终端标签：$tabId", "TERMINAL_NOT_FOUND")
+                access.checkCurrent()
+                outputCursor.clear(access.scope, tabId)
+                PreparedResult(ToolResult.Error("未找到终端标签：$tabId", "TERMINAL_NOT_FOUND"))
             }
         }
     }
 
     /** 向指定终端发送预定义快捷键/控制字符。TerminalSessionManager 需主线程。 */
-    private suspend fun sendKey(args: Map<String, JsonElement>, owner: RuntimeOwner): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun sendKey(args: Map<String, JsonElement>, owner: RuntimeOwner, access: OutputAccess): ToolResult = withContext(Dispatchers.Main) {
+        access.checkCurrent()
         val tabId = args["tab_id"]?.asPlainString()
             ?: return@withContext ToolResult.Error("key 操作缺少必需参数：tab_id")
         val key = args["key"]?.asPlainString()
@@ -523,45 +582,54 @@ class TerminalSessionTool @Inject constructor(
     }
 
     /** 读取终端输出；省略 tab_id 则列出所有标签。TerminalSessionManager 需主线程。 */
-    private suspend fun read(args: Map<String, JsonElement>, sourceSessionId: String?, caller: RuntimeOwner?): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun read(
+        args: Map<String, JsonElement>,
+        sourceSessionId: String?,
+        caller: RuntimeOwner?,
+        access: OutputAccess?
+    ): PreparedResult = withContext(Dispatchers.Main) {
         val tabId = args["tab_id"]?.asPlainString()?.takeIf { it.isNotBlank() }
         val historyId = args["history_id"]?.asPlainString()?.takeIf { it.isNotBlank() }
         if (args.containsKey("history_id") && historyId == null) {
-            return@withContext ToolResult.Error("history_id 不能为空", "INVALID_HISTORY_ID")
+            return@withContext PreparedResult(ToolResult.Error("history_id 不能为空", "INVALID_HISTORY_ID"))
         }
         if (tabId != null && historyId != null) {
-            return@withContext ToolResult.Error("tab_id 与 history_id 不能同时使用", "AMBIGUOUS_TERMINAL_TARGET")
+            return@withContext PreparedResult(ToolResult.Error("tab_id 与 history_id 不能同时使用", "AMBIGUOUS_TERMINAL_TARGET"))
         }
         val filter = args["filter"]?.asPlainString()?.trim()?.takeIf { it.isNotEmpty() }
         val regex = try {
             filter?.let(::Regex)
         } catch (e: Exception) {
-            return@withContext ToolResult.Error("filter 不是合法的正则表达式：${e.message ?: filter}", "INVALID_REGEX")
+            return@withContext PreparedResult(ToolResult.Error("filter 不是合法的正则表达式：${e.message ?: filter}", "INVALID_REGEX"))
         }
         if (historyId != null) {
             if (sourceSessionId.isNullOrBlank()) {
-                return@withContext ToolResult.Error("读取历史需要发起会话身份", "TERMINAL_HISTORY_UNAVAILABLE")
+                return@withContext PreparedResult(ToolResult.Error("读取历史需要发起会话身份", "TERMINAL_HISTORY_UNAVAILABLE"))
             }
             try {
                 val scope = historyScopeResolver.capture()
-                    ?: return@withContext ToolResult.Error("任务历史仅用于当前本地容器与工作区", "TERMINAL_HISTORY_UNAVAILABLE")
+                    ?: return@withContext PreparedResult(ToolResult.Error("任务历史仅用于当前本地容器与工作区", "TERMINAL_HISTORY_UNAVAILABLE"))
                 val record = taskHistory.read(historyId, scope, sourceSessionId)
-                    ?: return@withContext ToolResult.Error("未找到属于当前会话与工作区的任务历史", "TERMINAL_HISTORY_NOT_FOUND")
+                    ?: return@withContext PreparedResult(ToolResult.Error("未找到属于当前会话与工作区的任务历史", "TERMINAL_HISTORY_NOT_FOUND"))
                 if (historyScopeResolver.capture() != scope) {
-                    return@withContext ToolResult.Error("历史读取期间执行来源已变化", "TERMINAL_HISTORY_UNAVAILABLE")
+                    return@withContext PreparedResult(ToolResult.Error("历史读取期间执行来源已变化", "TERMINAL_HISTORY_UNAVAILABLE"))
                 }
-                return@withContext ToolResult.Success(historyResult(record, filteredOutput(record.output, filter, regex)))
+                return@withContext PreparedResult(ToolResult.Success(historyResult(record, filteredOutput(record.output, filter, regex))))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IllegalArgumentException) {
-                return@withContext ToolResult.Error("history_id 无效", "INVALID_HISTORY_ID")
+                return@withContext PreparedResult(ToolResult.Error("history_id 无效", "INVALID_HISTORY_ID"))
             } catch (e: Exception) {
-                return@withContext ToolResult.Error("任务历史读取失败，不能据此判断执行结果", "TERMINAL_HISTORY_READ_FAILED")
+                return@withContext PreparedResult(ToolResult.Error("任务历史读取失败，不能据此判断执行结果", "TERMINAL_HISTORY_READ_FAILED"))
             }
         }
-        val owner = caller ?: return@withContext ownerRequired()
+        val owner = caller ?: return@withContext PreparedResult(ownerRequired())
+        val liveAccess = requireNotNull(access)
+        liveAccess.checkCurrent()
         if (tabId == null) {
             val list = sessionManager.listOwnedTabs(owner)
+            liveAccess.checkCurrent()
+            outputCursor.retainOnly(liveAccess.scope, list.map { it.id }.toSet())
             val activeText = if (list.isEmpty()) "当前没有终端标签。" else list.joinToString("\n") {
                 val state = if (it.running) "运行中" else "已结束"
                 val kind = if (it.isBackground) "后台" else "交互"
@@ -575,7 +643,7 @@ class TerminalSessionTool @Inject constructor(
                 if (scope == null || sourceSessionId == null) "" else {
                     val records = taskHistory.list(scope, sourceSessionId)
                     if (historyScopeResolver.capture() != scope) {
-                        return@withContext ToolResult.Error("历史列表读取期间执行来源已变化", "TERMINAL_HISTORY_UNAVAILABLE")
+                        return@withContext PreparedResult(ToolResult.Error("历史列表读取期间执行来源已变化", "TERMINAL_HISTORY_UNAVAILABLE"))
                     }
                     if (records.isEmpty()) "" else "\n\n任务历史（只读，不能作为活终端操作）：\n" + records.joinToString("\n") {
                         "history_id=${it.historyId}  [${it.status.name}]  ${it.title}" +
@@ -587,14 +655,49 @@ class TerminalSessionTool @Inject constructor(
             } catch (e: Exception) {
                 "\n任务历史读取失败，历史是否存在及执行结果未知。"
             }
-            return@withContext ToolResult.Success(JsonPrimitive(activeText + historyText))
+            liveAccess.checkCurrent()
+            return@withContext PreparedResult(ToolResult.Success(JsonPrimitive(activeText + historyText)), access = liveAccess)
         }
         val output = sessionManager.getOwnedTabOutput(tabId, owner)
-            ?: return@withContext ToolResult.Error("未找到终端标签：$tabId")
-        val filtered = filteredOutput(output, filter, regex)
+            ?: return@withContext PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
         val tab = sessionManager.listOwnedTabs(owner).firstOrNull { it.id == tabId }
-        ToolResult.Success(if (tab?.taskStatus != null) liveResult(tab, filtered) else JsonPrimitive(filtered))
+        liveAccess.checkCurrent()
+        if (tab == null) {
+            outputCursor.clear(liveAccess.scope, tabId)
+            return@withContext PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
+        }
+        val full = args["full"]?.asPlainString()?.toBooleanStrictOrNull() ?: false
+        val pending = outputCursor.prepare(liveAccess.scope, tabId, output, full)
+        val filtered = liveOutput(tabId, output, pending.output, filter, regex, tab.taskStatus != null)
+        PreparedResult(
+            ToolResult.Success(if (tab.taskStatus != null) liveResult(tab, filtered) else JsonPrimitive(filtered)),
+            pending,
+            liveAccess
+        )
     }
+
+    private fun liveOutput(
+        tabId: String,
+        current: String,
+        output: String,
+        filter: String?,
+        regex: Regex?,
+        structured: Boolean
+    ): String {
+        if (regex != null) {
+            val matched = if (output.isEmpty()) emptyList() else filterOutputLines(output, regex)
+            return if (matched.isEmpty()) appContext.getString(
+                R.string.tool_terminal_filter_no_matches,
+                filter,
+                outputLineCount(output)
+            ) else matched.joinToString("\n")
+        }
+        if (output.isNotEmpty() || structured) return output
+        return if (current.isEmpty()) appContext.getString(R.string.tool_terminal_empty_output, tabId)
+        else appContext.getString(R.string.tool_terminal_no_new_output, tabId, outputLineCount(current))
+    }
+
+    private fun outputLineCount(output: String): Int = if (output.isEmpty()) 0 else output.lineSequence().count()
 
     private fun filteredOutput(output: String, filter: String?, regex: Regex?): String {
         if (regex == null) return output
@@ -621,7 +724,8 @@ class TerminalSessionTool @Inject constructor(
      * 关闭终端标签，支持 `tab_ids` 数组一次关闭多个（与 `tab_id` 合并去重）。
      * 单个标签的返回文案保持不变；批量时逐个关闭并汇报未找到的 id。TerminalSessionManager 需主线程。
      */
-    private suspend fun close(args: Map<String, JsonElement>, owner: RuntimeOwner): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun close(args: Map<String, JsonElement>, owner: RuntimeOwner, access: OutputAccess): ToolResult = withContext(Dispatchers.Main) {
+        access.checkCurrent()
         val ids = (parseTabIds(args["tab_ids"]) + parseTabIds(args["tab_id"])).distinct()
         if (ids.isEmpty()) {
             return@withContext ToolResult.Error("close 操作缺少必需参数：tab_ids 或 tab_id", "MISSING_TAB_ID")
@@ -630,7 +734,9 @@ class TerminalSessionTool @Inject constructor(
         val missing = mutableListOf<String>()
         val cleanup = mutableMapOf<String, JsonElement>()
         ids.forEach { id ->
+            access.checkCurrent()
             val result = sessionManager.closeOwnedTab(id, owner)
+            clearIfMissing(access, id, owner)
             if (result != null) {
                 closed += id
                 result.cleanup?.let { cleanup[id] = JsonPrimitive(it.name) }
@@ -664,15 +770,36 @@ class TerminalSessionTool @Inject constructor(
     private fun normalizeKey(key: String): String =
         key.trim().lowercase().replace(" ", "").replace("_", "+").replace("-", "+")
 
-    private fun capturedResult(tabId: String, owner: RuntimeOwner, actionLabel: String): ToolResult {
+    private fun clearIfMissing(access: OutputAccess, tabId: String, owner: RuntimeOwner) {
+        access.checkCurrent()
+        val exists = sessionManager.listOwnedTabs(owner).any { it.id == tabId }
+        access.checkCurrent()
+        if (!exists) outputCursor.clear(access.scope, tabId)
+    }
+
+    private fun capturedResult(
+        tabId: String,
+        owner: RuntimeOwner,
+        access: OutputAccess,
+        actionLabel: String,
+        full: Boolean = false
+    ): PreparedResult {
+        access.checkCurrent()
         val tab = sessionManager.listOwnedTabs(owner).firstOrNull { it.id == tabId }
-            ?: return ToolResult.Error("未找到终端标签：$tabId")
-        val rawOutput = sessionManager.getOwnedTabOutput(tabId, owner) ?: ""
+        if (tab == null) {
+            access.checkCurrent()
+            outputCursor.clear(access.scope, tabId)
+            return PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
+        }
+        val rawOutput = sessionManager.getOwnedTabOutput(tabId, owner)
+            ?: return PreparedResult(ToolResult.Error("未找到终端标签：$tabId"))
+        access.checkCurrent()
         FileLogger.v(
             TAG,
             "$actionLabel 捕获 tab=$tabId running=${tab.running} 输出 ${rawOutput.length} 字符"
         )
-        return ToolResult.Success(liveResult(tab, rawOutput))
+        val pending = outputCursor.prepare(access.scope, tabId, rawOutput, full)
+        return PreparedResult(ToolResult.Success(liveResult(tab, pending.output)), pending, access)
     }
 
     private fun liveResult(tab: TabInfo, output: String): JsonObject = JsonObject(buildMap {
@@ -688,29 +815,4 @@ class TerminalSessionTool @Inject constructor(
         }
         tab.cleanupStatus?.let { put("cleanup_status", JsonPrimitive(it)) }
     })
-
-    private fun outputDelta(previous: String, current: String): String {
-        if (current.isEmpty() || current == previous) return ""
-        if (current.startsWith(previous)) return current.substring(previous.length)
-
-        // 找 previous 后缀与 current 前缀的最长重叠。原实现用 current.take(length) 每次分配子串，
-        // 对长 transcript 是 O(n^2)；改为先比首字符再逐字符比对，无分配。
-        val maxOverlap = minOf(previous.length, current.length)
-        val first = current[0]
-        for (length in maxOverlap downTo 1) {
-            val start = previous.length - length
-            if (previous[start] != first) continue
-            if (regionMatches(previous, start, current, length)) {
-                return current.substring(length)
-            }
-        }
-        return current
-    }
-
-    private fun regionMatches(a: String, aOffset: Int, b: String, length: Int): Boolean {
-        for (i in 1 until length) {
-            if (a[aOffset + i] != b[i]) return false
-        }
-        return true
-    }
 }

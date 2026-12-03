@@ -625,6 +625,26 @@ class ShizukuManagerTest {
     }
 
     @Test
+    fun sessionRevocationLeavesOtherSessionsPermitsAndServiceIdentityUntouched() = runTest {
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        val identity = requireNotNull(manager.identity.value)
+        val moved = requireNotNull(manager.authorize("moved", "never-execute", identity))
+        val other = requireNotNull(manager.authorize("other", "approved-command", identity))
+        manager.revokeSessionPermits("moved")
+        manager.revokeSessionPermits("moved")
+        assertEquals(identity, manager.identity.value)
+        expectFailure("Shizuku approval required") {
+            manager.runApprovedCommand("never-execute", 1_000, "moved", moved)
+        }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+        assertEquals(0, manager.runApprovedCommand("approved-command", 1_000, "other", other).exitCode)
+        verify(exactly = 1) { service.exec(any(), any(), any()) }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
     fun authorizeRejectsBlankInputForgedIdentityAndUnavailableIdentity() {
         val manager = ShizukuManager(context)
         val original = requireNotNull(manager.identity.value)

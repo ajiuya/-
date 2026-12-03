@@ -1,12 +1,14 @@
 package com.aicode.feature.settings.presentation
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.core.net.AppProxy
 import com.aicode.core.util.ApkInstaller
+import com.aicode.core.util.AILogger
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LogLevel
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
@@ -31,6 +33,7 @@ import com.aicode.feature.agent.domain.mcp.McpServerStatus
 import com.aicode.feature.agent.domain.mcp.McpToolDescriptor
 import com.aicode.feature.agent.domain.mcp.auth.McpOAuthCancelledException
 import com.aicode.feature.agent.domain.permission.PermissionRule
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.permission.PermissionRulesRepository
 import com.aicode.feature.agent.domain.skill.SkillConfigRepository
 import com.aicode.feature.agent.domain.skill.SkillForm
@@ -52,6 +55,7 @@ import com.aicode.feature.settings.data.remote.ModelApiService
 import com.aicode.feature.settings.data.remote.ContainerImageDownloader
 import com.aicode.feature.settings.data.remote.ContainerImageVersionProbe
 import com.aicode.feature.settings.data.remote.ModelMetadataService
+import com.aicode.feature.settings.data.local.CustomModelMetadataStore
 import com.aicode.feature.settings.data.remote.ModelTestResult
 import com.aicode.feature.settings.data.remote.ApkDownloadResult
 import com.aicode.feature.settings.data.remote.ApkDownloader
@@ -95,6 +99,7 @@ import com.aicode.feature.workspace.domain.repository.RemoteRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.DashboardContext
 import com.aicode.feature.settings.domain.model.ModelMetadata
+import com.aicode.feature.settings.domain.model.mergeModelMetadata
 import com.aicode.feature.settings.domain.model.modelMetadataKey
 import com.aicode.feature.settings.domain.model.ProviderDashboardResult
 import com.aicode.feature.settings.domain.model.ProviderDashboardState
@@ -116,17 +121,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import javax.inject.Inject
 
@@ -173,17 +185,6 @@ data class McpImportUiState(
     val importedCount: Int? = null
 )
 
-data class LogViewerUiState(
-    val files: List<String> = emptyList(),
-    val selectedFileName: String? = null,
-    val filterServerName: String? = null,
-    val content: String = "",
-    val totalLines: Int = 0,
-    val shownLines: Int = 0,
-    val loading: Boolean = false,
-    val error: String? = null
-)
-
 /** 检查更新弹窗状态（全局弹窗宿主在主页 AppNavigation 层渲染，自动/手动共用）。 */
 sealed interface UpdateCheckUiState {
     data object Idle : UpdateCheckUiState
@@ -221,7 +222,7 @@ sealed interface UpdateCheckUiState {
     data class Error(val message: String) : UpdateCheckUiState
 }
 
-/** Token 统计周期：决定统计起始时间与趋势粒度（今天=小时粒度，其余=天粒度）。 */
+/** Token 统计周期：本地自然日窗口；全部的汇总保留全历史，图表最多展示 52 周。 */
 enum class TokenStatsPeriod(val labelRes: Int, val startMillis: (Long) -> Long) {
     TODAY(R.string.settings_token_stats_period_today, { now ->
         java.util.Calendar.getInstance().apply {
@@ -232,8 +233,8 @@ enum class TokenStatsPeriod(val labelRes: Int, val startMillis: (Long) -> Long) 
             set(java.util.Calendar.MILLISECOND, 0)
         }.timeInMillis
     }),
-    LAST_7_DAYS(R.string.settings_token_stats_period_7d, { now -> now - 7 * 86_400_000L }),
-    LAST_30_DAYS(R.string.settings_token_stats_period_30d, { now -> now - 30 * 86_400_000L }),
+    LAST_7_DAYS(R.string.settings_token_stats_period_7d, { now -> tokenStatsWindow(TokenStatsPeriod.LAST_7_DAYS, now).startMillis }),
+    LAST_30_DAYS(R.string.settings_token_stats_period_30d, { now -> tokenStatsWindow(TokenStatsPeriod.LAST_30_DAYS, now).startMillis }),
     ALL(R.string.settings_token_stats_period_all, { 0L })
 }
 
@@ -270,7 +271,10 @@ data class TokenStatsUiState(
     /** 可供筛选的模型列表。 */
     val availableModels: List<String> = emptyList(),
     /** 各供应商 ID 对应的密钥/凭据数量。 */
-    val providerKeyCounts: Map<String, Int> = emptyMap()
+    val providerKeyCounts: Map<String, Int> = emptyMap(),
+    val filterCallKind: String? = null,
+    val filterCallStatus: String? = null,
+    val filterRevision: Long = 0
 )
 
 private data class ModelStatsPaging(
@@ -329,39 +333,15 @@ sealed interface SubAgentSaveState {
     data class Failed(val error: AgentSaveError) : SubAgentSaveState
 }
 
-/**
- * 把趋势聚合补全为周期内的完整时间轴：无记录的天/小时补 0，避免周期内调用集中在同一天时
- * 趋势只有单个点而无法绘制折线图。「全部」周期从最早有记录的那天起补到当天。
- */
-private fun padTrend(
-    period: TokenStatsPeriod,
-    trend: List<com.aicode.feature.agent.data.local.dao.DayCallStats>,
-    tzOffsetMillis: Long
-): List<com.aicode.feature.agent.data.local.dao.DayCallStats> {
-    if (trend.isEmpty()) return emptyList()
-    val now = System.currentTimeMillis()
-    val byDay = trend.associateBy { it.day }
-    val isHourly = period == TokenStatsPeriod.TODAY
-    val bucketMillis = if (isHourly) 3_600_000L else 86_400_000L
-    val endIndex = (now + tzOffsetMillis) / bucketMillis
-    val startIndex = when (period) {
-        TokenStatsPeriod.TODAY -> (period.startMillis(now) + tzOffsetMillis) / bucketMillis
-        TokenStatsPeriod.ALL -> trend.first().day
-        else -> (period.startMillis(now) + tzOffsetMillis) / bucketMillis
-    }
-    if (startIndex > endIndex) return trend
-    return (startIndex..endIndex).map { index ->
-        byDay[index] ?: com.aicode.feature.agent.data.local.dao.DayCallStats(index, 0, 0, 0, 0, 0, null, null)
-    }
-}
-
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val repository: AIProviderRepository,
     private val modelApiService: ModelApiService,
+    private val providerRequestConcurrencyLimiter: ProviderRequestConcurrencyLimiter,
     private val modelMetadataService: ModelMetadataService,
+    private val customModelMetadataStore: CustomModelMetadataStore,
     private val logSettingsRepository: LogSettingsRepository,
     private val themeSettingsRepository: ThemeSettingsRepository,
     private val chatBubbleSettingsRepository: ChatBubbleSettingsRepository,
@@ -410,15 +390,14 @@ class SettingsViewModel @Inject constructor(
     private val providerDashboardRunner: ProviderDashboardRunner,
     private val terminalSettingsRepository: TerminalSettingsRepository,
     private val proxySettingsRepository: ProxySettingsRepository,
-    private val definitionExecutionContextFactory: com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+    private val definitionExecutionContextFactory: com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory,
+    private val executionBackendRegistry: com.aicode.feature.agent.domain.container.ExecutionBackendRegistry = com.aicode.feature.agent.domain.container.ExecutionBackendRegistry()
 ) : ViewModel() {
     private companion object {
-        const val MAX_LOG_LINES = 1200
-
         /** 正式包的 applicationId：只有它能应用内覆盖安装 GitHub Releases 里的包。 */
         const val RELEASE_APPLICATION_ID = "com.aicode"
-        const val CALLS_PAGE_SIZE = 10
-        const val STATS_PAGE_SIZE = 5
+        const val CALLS_PAGE_SIZE = TOKEN_STATS_CALLS_PAGE_SIZE
+        const val STATS_PAGE_SIZE = TOKEN_STATS_RANK_PAGE_SIZE
         /** 背景透明度停止拖动后的落盘延迟。 */
         const val BACKGROUND_ALPHA_WRITE_DEBOUNCE_MS = 80L
 
@@ -541,6 +520,12 @@ class SettingsViewModel @Inject constructor(
 
     private val _logViewerState = MutableStateFlow(LogViewerUiState())
     val logViewerState: StateFlow<LogViewerUiState> = _logViewerState.asStateFlow()
+    private var logLoadJob: Job? = null
+    private var logOperationJob: Job? = null
+    private var logOperationVersion = 0L
+    private val logDetailJobs = mutableMapOf<String, Job>()
+    private var logLoadVersion = 0L
+    private var logViewerActive = false
 
     private val _updateCheckState = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
     val updateCheckState: StateFlow<UpdateCheckUiState> = _updateCheckState.asStateFlow()
@@ -593,6 +578,9 @@ class SettingsViewModel @Inject constructor(
 
     private val _maxNetworkRetries = MutableStateFlow(6)
     val maxNetworkRetries: StateFlow<Int> = _maxNetworkRetries.asStateFlow()
+
+    val sftpChannelLimit: StateFlow<Int> = generalSettingsRepository.sftpChannelLimitFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, GeneralSettingsRepository.DEFAULT_SFTP_CHANNEL_LIMIT)
 
     private val _enterToSend = MutableStateFlow(false)
     val enterToSend: StateFlow<Boolean> = _enterToSend.asStateFlow()
@@ -704,6 +692,7 @@ class SettingsViewModel @Inject constructor(
 
     private val _fetchState = MutableStateFlow<FetchState>(FetchState.Idle)
     val fetchState: StateFlow<FetchState> = _fetchState.asStateFlow()
+    private var fetchRevision = 0L
 
     private val _testResults = MutableStateFlow<Map<String, ModelTestResult>>(emptyMap())
     val testResults: StateFlow<Map<String, ModelTestResult>> = _testResults.asStateFlow()
@@ -712,8 +701,23 @@ class SettingsViewModel @Inject constructor(
     private val _modelMetadata = MutableStateFlow<Map<String, ModelMetadata>>(emptyMap())
     val modelMetadata: StateFlow<Map<String, ModelMetadata>> = _modelMetadata.asStateFlow()
 
+    private data class MetadataProviderRevision(val type: ProviderType, val revision: Long)
+    private data class MetadataRequest(
+        val providerId: String,
+        val provider: MetadataProviderRevision,
+        val models: Map<String, Long>
+    )
+
+    private var metadataRevision = 0L
+    private val metadataProviders = mutableMapOf<String, MetadataProviderRevision>()
+    private val metadataRequests = mutableMapOf<String, Long>()
+    private val removedMetadataKeys = mutableSetOf<String>()
+    private val metadataWriteLocks = mutableMapOf<String, Mutex>()
+
     private val _testing = MutableStateFlow<Set<String>>(emptySet())
     val testing: StateFlow<Set<String>> = _testing.asStateFlow()
+    private val modelTestJobs = mutableMapOf<Pair<String, String>, Job>()
+    private var modelTestRevision = 0L
 
     private val _dashboardTestState = MutableStateFlow<ProviderDashboardState>(ProviderDashboardState.Idle)
     val dashboardTestState: StateFlow<ProviderDashboardState> = _dashboardTestState.asStateFlow()
@@ -804,38 +808,79 @@ class SettingsViewModel @Inject constructor(
 
     /** 当前执行模式（本地 PRoot / 远程 SSH），供 UI 判断是否显示远程连接指示器。 */
     val executionMode: StateFlow<ExecutionMode> = executionModeHolder.mode
+    val executionBackends = executionBackendRegistry.backends
+    val activeExecutionBackend = executionBackendRegistry.activeBackend
+    val executionBackendRevisions = executionBackendRegistry.selectionRevisions
+    private val mutableBackendError = MutableStateFlow<Int?>(null)
+    val executionBackendError: StateFlow<Int?> = mutableBackendError.asStateFlow()
+    val usingNativeSsh: StateFlow<Boolean> = combine(executionMode, activeExecutionBackend) { mode, backend ->
+        mode == ExecutionMode.REMOTE_SSH && backend?.id == com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    fun clearExecutionBackendError() { mutableBackendError.value = null }
+
+    fun selectExecutionBackend(
+        target: com.aicode.feature.agent.domain.container.ExecutionBackend,
+        expectedRevision: Long,
+        onSwitchConfirmed: () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                if (executionBackendRegistry.selectionRevision != expectedRevision || executionBackendRegistry.find(target.id) !== target) {
+                    mutableBackendError.value = R.string.execution_backend_changed
+                    return@launch
+                }
+                val nativeMode = when (target.id) {
+                    com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID -> ExecutionMode.LOCAL_PROOT
+                    com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID -> ExecutionMode.REMOTE_SSH
+                    else -> null
+                }
+                val nativeProfile = if (nativeMode != null && nativeMode != executionMode.value) {
+                    _customProfiles.value.firstOrNull { it.mode == nativeMode }
+                        ?: run { mutableBackendError.value = R.string.execution_backend_unavailable; return@launch }
+                } else null
+                onSwitchConfirmed()
+                if (executionBackendRegistry.selectionRevision != expectedRevision || executionBackendRegistry.find(target.id) !== target) {
+                    mutableBackendError.value = R.string.execution_backend_changed
+                    return@launch
+                }
+                if (nativeProfile != null) applyProfile(nativeProfile.id)
+                else if (!executionBackendRegistry.setActiveBackend(target.id)) {
+                    mutableBackendError.value = R.string.execution_backend_changed
+                    return@launch
+                }
+                mutableBackendError.value = null
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                mutableBackendError.value = R.string.execution_backend_unavailable
+            }
+        }
+    }
 
     /** 远程 SSH 连接状态，供 UI 显示指示器。 */
     val connectionState: StateFlow<ConnectionState> = remoteSshConnection.connectionState
 
-    /** Token 统计：当前选中的统计周期。 */
-    private val _tokenStatsPeriod = MutableStateFlow(TokenStatsPeriod.LAST_7_DAYS)
-    val tokenStatsPeriod: StateFlow<TokenStatsPeriod> = _tokenStatsPeriod.asStateFlow()
+    private val _tokenStatsSelection = MutableStateFlow(TokenStatsSelection())
+    val tokenStatsPeriod: StateFlow<TokenStatsPeriod> = _tokenStatsSelection.map { it.filters.period }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, TokenStatsPeriod.LAST_7_DAYS)
 
-    /** Token 统计：周期内汇总、趋势、渠道、模型、明细的组合状态。 */
     private val _tokenStats = MutableStateFlow(TokenStatsUiState())
     val tokenStats: StateFlow<TokenStatsUiState> = _tokenStats.asStateFlow()
 
-    /** Token 统计：调用明细分页页码（0 起）。 */
-    private val _tokenStatsPage = MutableStateFlow(0)
-
-    /** Token 统计：渠道分页页码（0 起）。 */
-    private val _providerStatsPage = MutableStateFlow(0)
-
-    /** Token 统计：模型分页页码（0 起）。 */
-    private val _modelStatsPage = MutableStateFlow(0)
-
-    /** Token 统计：供应商筛选（null 为全部）。 */
-    private val _filterProviderId = MutableStateFlow<String?>(null)
-    val filterProviderId: StateFlow<String?> = _filterProviderId.asStateFlow()
-
-    /** Token 统计：模型筛选（null 为全部）。 */
-    private val _filterModel = MutableStateFlow<String?>(null)
-    val filterModel: StateFlow<String?> = _filterModel.asStateFlow()
+    val filterProviderId: StateFlow<String?> = _tokenStatsSelection.map { it.filters.providerId }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val filterModel: StateFlow<String?> = _tokenStatsSelection.map { it.filters.model }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** 工作区已配置的远程连接通道，供容器镜像 SSH 模式下拉复用。 */
     val remoteConnections: StateFlow<List<RemoteConnection>> = remoteRepository.getConnections()
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyList())
+
+    private val definitionRefreshJob = SupervisorJob(viewModelScope.coroutineContext[Job])
+    @Volatile private var skillRefreshOwner = 0L
+    @Volatile private var subAgentRefreshOwner = 0L
+    @Volatile private var skillsListSource: String? = null
+    @Volatile private var subAgentsListSource: String? = null
 
     init {
         // 先同步拿本地目录（内存 → 磁盘缓存 → 内置 assets），保证首帧就有列表、断网也不为空
@@ -1140,21 +1185,15 @@ class SettingsViewModel @Inject constructor(
             }
 
             launch {
-                refreshSkills()
-            }
-
-            // 全局技能/子代理在远程模式下以远端为源，本地目录监听（skills.changes）不会触发；
-            // 执行模式切换或远程连接就绪后需重扫，否则列表停留在旧环境的内容。
-            launch {
-                executionMode.collectLatest {
-                    refreshSkills()
-                    refreshSubAgents()
-                }
-            }
-
-            launch {
-                connectionState.collectLatest { state ->
-                    if (state == ConnectionState.CONNECTED) {
+                combine(executionMode, connectionState, remoteSshConnection.identityState) { mode, state, identity ->
+                    Triple(
+                        mode,
+                        mode != ExecutionMode.REMOTE_SSH || state == ConnectionState.CONNECTED,
+                        identity.takeIf { mode == ExecutionMode.REMOTE_SSH }
+                    )
+                }.distinctUntilChanged().collect { (_, available, _) ->
+                    invalidateDefinitionRefreshes()
+                    if (available) {
                         refreshSkills()
                         refreshSubAgents()
                     }
@@ -1174,42 +1213,46 @@ class SettingsViewModel @Inject constructor(
             }
 
             launch {
-                combine(
-                    _tokenStatsPeriod,
-                    _filterProviderId,
-                    _filterModel
-                ) { period, filterProviderId, filterModel ->
-                    Triple(period, filterProviderId, filterModel)
-                }.flatMapLatest { (period, filterProviderId, filterModel) ->
-                    val start = period.startMillis(System.currentTimeMillis())
-                    val tz = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
+                tokenStatsQueries(_tokenStatsSelection).flatMapLatest { query ->
+                    val (period, filterProviderId, filterModel, filterCallKind, filterCallStatus) = query.filters
+                    val revision = query.revision
+                    val start = query.startMillis
+                    val window = query.window
                     combine(
                         combine(
-                            if (period == TokenStatsPeriod.TODAY) {
-                                llmCallRecordDao.getHourStats(start, tz, filterProviderId, filterModel)
-                            } else {
-                                llmCallRecordDao.getDayStats(start, tz, filterProviderId, filterModel)
-                            },
+                            llmCallRecordDao.getTrendStats(
+                                window.startMillis, window.endMillis,
+                                period == TokenStatsPeriod.TODAY, period == TokenStatsPeriod.ALL,
+                                filterProviderId, filterModel
+                            ),
                             llmCallRecordDao.getSummary(start, filterProviderId, filterModel)
                         ) { rawTrend, summary -> rawTrend to summary },
                         combine(
                             llmCallRecordDao.getProviderStats(start, filterProviderId, filterModel),
-                            _providerStatsPage
+                            _tokenStatsSelection.map { it.providersPage }.distinctUntilChanged()
                         ) { list, page ->
                             val total = list.size
                             val lastPage = if (total == 0) 0 else (total - 1) / STATS_PAGE_SIZE
                             val safePage = page.coerceIn(0, lastPage)
+                            _tokenStatsSelection.update { current ->
+                                if (current.revision == revision && current.providersPage == page) current.copy(providersPage = safePage)
+                                else current
+                            }
                             val paged = list.drop(safePage * STATS_PAGE_SIZE).take(STATS_PAGE_SIZE)
                             Triple(paged, safePage, total)
                         },
                         combine(
                             combine(
                                 llmCallRecordDao.getModelStats(start, filterProviderId, filterModel),
-                                _modelStatsPage
+                                _tokenStatsSelection.map { it.modelsPage }.distinctUntilChanged()
                             ) { list, page ->
                                 val total = list.size
                                 val lastPage = if (total == 0) 0 else (total - 1) / STATS_PAGE_SIZE
                                 val safePage = page.coerceIn(0, lastPage)
+                                _tokenStatsSelection.update { current ->
+                                    if (current.revision == revision && current.modelsPage == page) current.copy(modelsPage = safePage)
+                                    else current
+                                }
                                 val paged = list.drop(safePage * STATS_PAGE_SIZE).take(STATS_PAGE_SIZE)
                                 ModelStatsPaging(paged, safePage, total)
                             },
@@ -1217,11 +1260,22 @@ class SettingsViewModel @Inject constructor(
                             llmCallRecordDao.getModelProviderCostStats(start, filterProviderId, filterModel)
                         ) { modelPaging, costStats -> modelPaging to costStats },
                         // 明细分页：页号或总数变化时重查当前页，其余聚合不重复计算
-                        combine(_tokenStatsPage, llmCallRecordDao.getCallsCount(start, filterProviderId, filterModel)) { page, total -> page to total }
-                            .flatMapLatest { (page, total) ->
-                                llmCallRecordDao.getRecentCalls(start, CALLS_PAGE_SIZE, page * CALLS_PAGE_SIZE, filterProviderId, filterModel)
-                                    .map { calls -> Triple(calls, total, page) }
-                            },
+                        combine(
+                            _tokenStatsSelection.map { it.callsPage }.distinctUntilChanged(),
+                            llmCallRecordDao.getCallsCount(start, filterProviderId, filterModel, filterCallKind, filterCallStatus)
+                        ) { page, total ->
+                            val safePage = tokenStatsPage(page, total, CALLS_PAGE_SIZE)
+                            _tokenStatsSelection.update { current ->
+                                if (current.revision == revision && current.callsPage == page) current.copy(callsPage = safePage)
+                                else current
+                            }
+                            safePage to total
+                        }.distinctUntilChanged().flatMapLatest { (page, total) ->
+                            llmCallRecordDao.getRecentCalls(
+                                start, CALLS_PAGE_SIZE, page * CALLS_PAGE_SIZE,
+                                filterProviderId, filterModel, filterCallKind, filterCallStatus
+                            ).map { calls -> Triple(calls, total, page) }
+                        },
                         // 可选筛选选项列表（全局不限过滤条件时的渠道与模型列表）
                         combine(
                             llmCallRecordDao.getProviderStats(start),
@@ -1237,7 +1291,7 @@ class SettingsViewModel @Inject constructor(
                             Triple(providerList, modelList, keyCounts)
                         }
                     ) { (rawTrend, summary), (pProviders, pPage, pTotal), (modelPaging, costStats), (calls, total, page), (availableProviders, availableModels, keyCounts) ->
-                        val trend = padTrend(period, rawTrend, tz)
+                        val trend = padTokenStatsTrend(window, rawTrend)
                         val costs = withContext(Dispatchers.Default) {
                             val perCall = calls.associate {
                                 it.record.id to callCostUsd(it.record.providerId, it.record.model, it.record.inputTokens.toLong(), it.record.cachedInputTokens.toLong(), it.record.outputTokens.toLong(), it.record.cacheCreationTokens.toLong())
@@ -1266,10 +1320,15 @@ class SettingsViewModel @Inject constructor(
                             filterModel = filterModel,
                             availableProviders = availableProviders,
                             availableModels = availableModels,
-                            providerKeyCounts = keyCounts
+                            providerKeyCounts = keyCounts,
+                            filterCallKind = filterCallKind,
+                            filterCallStatus = filterCallStatus,
+                            filterRevision = revision
                         )
                     }
-                }.collectLatest { _tokenStats.value = it }
+                }.collectLatest { state ->
+                    if (state.filterRevision == _tokenStatsSelection.value.revision) _tokenStats.value = state
+                }
             }
         }
     }
@@ -1526,15 +1585,30 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    @Volatile private var skillRefreshOwner = 0L
-    @Volatile private var subAgentRefreshOwner = 0L
-    @Volatile private var skillsListSource: String? = null
-    @Volatile private var subAgentsListSource: String? = null
+    private fun invalidateDefinitionRefreshes() {
+        ++skillRefreshOwner
+        ++subAgentRefreshOwner
+        definitionRefreshJob.cancelChildren()
+        _skills.value = emptyList()
+        skillsListSource = null
+        _subAgents.value = emptyList()
+        subAgentsListSource = null
+    }
+
+    private fun ensureDefinitionRefreshAllowed(): Boolean {
+        if (executionMode.value != ExecutionMode.REMOTE_SSH || connectionState.value == ConnectionState.CONNECTED) {
+            return true
+        }
+        invalidateDefinitionRefreshes()
+        return false
+    }
 
     /** 重新扫描技能（进入设置页 / 启停切换后调用，反映磁盘上增删改）。 */
     fun refreshSkills() {
+        if (!ensureDefinitionRefreshAllowed()) return
         val owner = ++skillRefreshOwner
-        viewModelScope.launch {
+        viewModelScope.launch(definitionRefreshJob) {
+            if (owner != skillRefreshOwner || !ensureDefinitionRefreshAllowed()) return@launch
             try {
                 val source = skillRepository.sourceIdentity()
                 if (owner == skillRefreshOwner && skillsListSource != source) {
@@ -1553,7 +1627,7 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if (owner == skillRefreshOwner) {
+                if (owner == skillRefreshOwner && ensureDefinitionRefreshAllowed()) {
                     skillRepository.checkSourceIdentity(snapshot.sourceIdentity)
                     skillsListSource = snapshot.sourceIdentity
                     _skills.value = entries
@@ -1715,8 +1789,10 @@ class SettingsViewModel @Inject constructor(
 
     /** 重新扫描子代理定义（进入设置页 / 删除后调用，反映盘上增删改）。 */
     fun refreshSubAgents() {
+        if (!ensureDefinitionRefreshAllowed()) return
         val owner = ++subAgentRefreshOwner
-        viewModelScope.launch {
+        viewModelScope.launch(definitionRefreshJob) {
+            if (owner != subAgentRefreshOwner || !ensureDefinitionRefreshAllowed()) return@launch
             try {
                 val source = agentDefinitionRepository.sourceIdentity()
                 if (owner == subAgentRefreshOwner && subAgentsListSource != source) {
@@ -1741,7 +1817,7 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if (owner == subAgentRefreshOwner) {
+                if (owner == subAgentRefreshOwner && ensureDefinitionRefreshAllowed()) {
                     agentDefinitionRepository.checkSourceIdentity(snapshot.sourceIdentity)
                     subAgentsListSource = snapshot.sourceIdentity
                     _subAgents.value = entries
@@ -2062,102 +2138,270 @@ class SettingsViewModel @Inject constructor(
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
     }.getOrDefault("unknown")
 
-    /**
-     * 判断日志行是否属于某个 MCP server：只认 MCP 组件写下的日志（tag 以 `Mcp` 开头，
-     * 如 McpManager/McpClient/McpStdioTransport/McpTool），且消息里引用了该 server——
-     * 要么是消息前缀 `[名字]`，要么是命名空间工具名 `mcp__名字__`。
-     * 不能只按 server 名做子串匹配：那会把任何恰好提到该名字的无关日志一并捞进来。
-     */
-    private fun isMcpServerLogLine(line: String, serverName: String): Boolean {
-        if (!line.contains("[Mcp")) return false
-        return line.contains("[$serverName]") || line.contains("mcp__${serverName}__")
-    }
-
-    /** 标准日志行的开头（时间 + 等级），用于区分堆栈续行。与 FileLogger 落盘格式对齐。 */
-    private val logLinePrefixRegex = Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} (?:VERBOSE|DEBUG|INFO|WARN|ERROR) """)
-
-    /**
-     * 按 MCP server 过滤日志：命中的标准日志行连同其后的堆栈续行一并保留。
-     * 堆栈续行本身不含 tag 与 server 名，逐行匹配会把报错的堆栈整段丢掉。
-     */
-    private fun filterMcpServerLines(rawLines: List<String>, serverName: String): List<String> {
-        val result = ArrayList<String>()
-        var keepContinuation = false
-        for (line in rawLines) {
-            if (logLinePrefixRegex.containsMatchIn(line)) {
-                keepContinuation = isMcpServerLogLine(line, serverName)
-                if (keepContinuation) result.add(line)
-            } else if (keepContinuation) {
-                result.add(line)
+    fun setLogViewerActive(active: Boolean) {
+        if (logViewerActive == active) return
+        logViewerActive = active
+        if (!active) {
+            logLoadVersion++
+            logLoadJob?.cancel()
+            logDetailJobs.values.toList().forEach { it.cancel() }
+            logDetailJobs.clear()
+            logOperationVersion++
+            logOperationJob?.cancel()
+            logOperationJob = null
+            _logViewerState.update {
+                it.copy(loading = false, operationRunning = false, aiDetailsLoading = emptySet())
             }
         }
-        return result
     }
 
     fun refreshLogs(filterServerName: String? = _logViewerState.value.filterServerName, silent: Boolean = false) {
-        loadLogs(
-            filterServerName = filterServerName?.takeIf { it.isNotBlank() },
-            preferredFileName = _logViewerState.value.selectedFileName,
-            silent = silent
-        )
+        if (silent && !logViewerActive) return
+        val server = filterServerName?.takeIf { it.isNotBlank() }
+        val current = _logViewerState.value
+        val target = if (server != null && current.source != LogSourceTab.APP) {
+            LogViewerUiState(filterServerName = server, operationRunning = current.operationRunning)
+        } else current.copy(filterServerName = server)
+        loadLogs(target, silent)
+    }
+
+    fun selectLogSource(source: LogSourceTab) {
+        val current = _logViewerState.value
+        if (current.source == source) return
+        loadLogs(LogViewerUiState(source = source, operationRunning = current.operationRunning))
     }
 
     fun selectLogFile(fileName: String) {
-        loadLogs(
-            filterServerName = _logViewerState.value.filterServerName,
-            preferredFileName = fileName
-        )
+        val current = _logViewerState.value
+        if (current.files.none { it.fileName == fileName }) return
+        loadLogs(current.copy(
+            selectedFileName = fileName, selectedFileIdentity = null, content = "",
+            aiBlocks = emptyList(), aiBlockDetails = emptyMap(), aiDetailsLoading = emptySet(),
+            maxVisibleLines = LogViewerUiState.INITIAL_LOG_LINES,
+            maxVisibleAiBlocks = LogViewerUiState.INITIAL_AI_BLOCKS
+        ))
     }
 
-    private fun loadLogs(filterServerName: String?, preferredFileName: String?, silent: Boolean = false) {
-        viewModelScope.launch {
-            if (!silent) {
-                _logViewerState.update {
-                    it.copy(
-                        loading = true,
-                        filterServerName = filterServerName,
-                        error = null
-                    )
+    fun setLogLevelFilter(levelFilter: LogLevelFilter) {
+        val current = _logViewerState.value
+        if (current.levelFilter != levelFilter) loadLogs(current.copy(levelFilter = levelFilter))
+    }
+
+    fun setLogTagFilter(tag: String?) {
+        val normalized = tag?.trim()?.takeIf { it.isNotEmpty() }
+        val current = _logViewerState.value
+        if (current.filterTag != normalized) loadLogs(current.copy(filterTag = normalized))
+    }
+
+    fun loadEarlierLogs() {
+        val current = _logViewerState.value
+        if (current.loading || !current.hasMoreEarlier) return
+        loadLogs(if (current.source == LogSourceTab.AI) current.copy(
+            maxVisibleAiBlocks = (current.maxVisibleAiBlocks + LogViewerUiState.AI_BLOCKS_PAGE_STEP)
+                .coerceAtMost(LogViewerUiState.MAX_AI_BLOCKS)
+        ) else current.copy(
+            maxVisibleLines = (current.maxVisibleLines + LogViewerUiState.LOG_LINES_PAGE_STEP)
+                .coerceAtMost(LogViewerUiState.MAX_LOG_LINES)
+        ), silent = true)
+    }
+
+    fun loadAiBlockDetail(id: String) {
+        val captured = _logViewerState.value
+        val fileName = captured.selectedFileName ?: return
+        if (captured.source != LogSourceTab.AI || id in captured.aiBlockDetails || id in logDetailJobs) return
+        val block = captured.aiBlocks.firstOrNull { it.id == id } ?: return
+        val version = logLoadVersion
+        _logViewerState.update { it.copy(aiDetailsLoading = it.aiDetailsLoading + id) }
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val detail = withContext(Dispatchers.IO) { LogViewerHelper.readAiBlockDetail(fileName, block) }
+                if (version == logLoadVersion) _logViewerState.update { current ->
+                    if (current.source != LogSourceTab.AI || current.selectedFileName != fileName ||
+                        current.selectedFileIdentity != captured.selectedFileIdentity) current
+                    else current.copy(aiBlockDetails = boundedAiDetails(current.aiBlockDetails + (id to detail)))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: LogViewerHelper.SourceChangedException) {
+                if (version == logLoadVersion) refreshLogs()
+            } catch (_: Exception) {
+                if (version == logLoadVersion) _logViewerState.update {
+                    it.copy(error = context.getString(R.string.settings_log_read_failed, ""))
+                }
+            } finally {
+                if (version == logLoadVersion) {
+                    logDetailJobs.remove(id)
+                    _logViewerState.update { it.copy(aiDetailsLoading = it.aiDetailsLoading - id) }
                 }
             }
-            val state = withContext(Dispatchers.IO) {
-                runCatching {
-                    val files = FileLogger.listLogFiles()
-                    val todayName = "log-${java.time.LocalDate.now()}.txt"
-                    val selected = files.firstOrNull { it.name == preferredFileName }
-                        ?: files.firstOrNull { it.name == todayName }
-                        ?: files.lastOrNull()
-                    if (selected == null) {
-                        return@runCatching LogViewerUiState(
-                            filterServerName = filterServerName,
-                            error = context.getString(R.string.settings_log_no_files)
-                        )
-                    }
+        }
+        logDetailJobs[id] = job
+        job.start()
+    }
 
-                    val rawLines = selected.readLines(Charsets.UTF_8)
-                    val filteredLines = if (filterServerName.isNullOrBlank()) {
-                        rawLines
-                    } else {
-                        filterMcpServerLines(rawLines, filterServerName)
-                    }
-                    val visibleLines = filteredLines.takeLast(MAX_LOG_LINES)
+    private fun boundedAiDetails(details: Map<String, AiLogDetail>): Map<String, AiLogDetail> {
+        val retained = linkedMapOf<String, AiLogDetail>()
+        var chars = 0
+        for ((id, detail) in details.entries.toList().asReversed()) {
+            val size = detail.rawText.length + detail.requestBody.length + (detail.responseBody?.length ?: 0)
+            if (chars + size > LogViewerUiState.MAX_DETAIL_CACHE_CHARS) continue
+            retained[id] = detail
+            chars += size
+        }
+        return retained.entries.toList().asReversed().associate { it.toPair() }
+    }
 
-                    LogViewerUiState(
-                        files = files.map { it.name },
-                        selectedFileName = selected.name,
-                        filterServerName = filterServerName,
-                        content = visibleLines.joinToString("\n"),
-                        totalLines = filteredLines.size,
-                        shownLines = visibleLines.size
-                    )
-                }.getOrElse { e ->
-                    LogViewerUiState(
-                        filterServerName = filterServerName,
-                        error = context.getString(R.string.settings_log_read_failed, e.message ?: "")
+    private fun loadLogs(target: LogViewerUiState, silent: Boolean = false) {
+        logLoadJob?.cancel()
+        logDetailJobs.values.toList().forEach { it.cancel() }
+        logDetailJobs.clear()
+        val version = ++logLoadVersion
+        _logViewerState.value = target.copy(loading = !silent, aiDetailsLoading = emptySet(), error = null)
+        logLoadJob = viewModelScope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) { readLogState(target) }
+                if (version == logLoadVersion) _logViewerState.update { current ->
+                    val sameFile = current.source == loaded.source &&
+                        current.selectedFileName == loaded.selectedFileName &&
+                        current.selectedFileIdentity == loaded.selectedFileIdentity
+                    val visibleIds = loaded.aiBlocks.mapTo(mutableSetOf()) { it.id }
+                    loaded.copy(
+                        loading = false,
+                        operationRunning = current.operationRunning,
+                        aiBlockDetails = if (sameFile) boundedAiDetails(
+                            current.aiBlockDetails.filterKeys { it in visibleIds }
+                        ) else loaded.aiBlockDetails,
+                        aiDetailsLoading = if (sameFile) current.aiDetailsLoading.intersect(visibleIds) else emptySet(),
+                        error = current.error ?: loaded.error
                     )
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (version == logLoadVersion) _logViewerState.update { it.copy(
+                    loading = false, error = context.getString(R.string.settings_log_read_failed, "")
+                ) }
             }
-            _logViewerState.value = state
+        }
+    }
+
+    private fun readLogState(target: LogViewerUiState): LogViewerUiState {
+        val files = LogViewerHelper.listFiles(target.source)
+        val today = "log-${java.time.LocalDate.now()}.txt"
+        val selected = files.firstOrNull { it.fileName == target.selectedFileName }
+            ?: files.firstOrNull { target.source == LogSourceTab.APP && it.fileName == today }
+            ?: files.firstOrNull()
+        val base = target.copy(files = files, selectedFileName = selected?.fileName,
+            selectedFileIdentity = selected?.identity, aiDetailsLoading = emptySet(), error = null)
+        if (selected == null) return base.copy(
+            content = "", aiBlocks = emptyList(), aiBlockDetails = emptyMap(), totalLines = 0,
+            shownLines = 0, hasMoreEarlier = false, truncated = false
+        )
+        return when (target.source) {
+            LogSourceTab.APP -> {
+                val tail = LogViewerHelper.readFilteredAppLogTail(selected.fileName, target.filterServerName,
+                    target.levelFilter, target.filterTag, target.maxVisibleLines)
+                base.copy(content = tail.visibleLines.joinToString("\n"), aiBlocks = emptyList(),
+                    aiBlockDetails = emptyMap(), totalLines = tail.totalLines, shownLines = tail.visibleLines.size,
+                    hasMoreEarlier = tail.hasMoreEarlier && target.maxVisibleLines < LogViewerUiState.MAX_LOG_LINES,
+                    truncated = tail.truncated)
+            }
+            LogSourceTab.AI -> {
+                val blocks = LogViewerHelper.indexAiLogFile(selected.fileName)
+                val visible = blocks.takeLast(target.maxVisibleAiBlocks)
+                val identity = blocks.firstOrNull()?.fileIdentity?.takeIf { it.isNotEmpty() } ?: selected.identity
+                val details = if (identity == target.selectedFileIdentity) {
+                    target.aiBlockDetails.filterKeys { id -> visible.any { it.id == id } }
+                } else emptyMap()
+                base.copy(content = "", selectedFileIdentity = identity, aiBlocks = visible,
+                    aiBlockDetails = details, totalLines = blocks.size, shownLines = visible.size,
+                    hasMoreEarlier = blocks.size > visible.size && target.maxVisibleAiBlocks < LogViewerUiState.MAX_AI_BLOCKS,
+                    truncated = blocks.size >= LogViewerUiState.MAX_AI_BLOCKS)
+            }
+            LogSourceTab.CRASH -> {
+                val text = LogViewerHelper.readCrashTraceText(selected.fileName)
+                base.copy(content = text.visibleLines.joinToString("\n"), aiBlocks = emptyList(),
+                    aiBlockDetails = emptyMap(), totalLines = text.totalLines, shownLines = text.visibleLines.size,
+                    hasMoreEarlier = false, truncated = text.truncated)
+            }
+        }
+    }
+
+    fun deleteLogFile(fileName: String) {
+        val captured = _logViewerState.value
+        if (captured.files.none { it.fileName == fileName }) return
+        performLogOperation {
+            when (captured.source) {
+                LogSourceTab.APP -> FileLogger.deleteLogFile(fileName)
+                LogSourceTab.AI -> AILogger.deleteLogFile(fileName)
+                LogSourceTab.CRASH -> FileLogger.deleteCrashTraceFile(fileName)
+            }
+        }
+    }
+
+    fun clearLogs(currentSourceOnly: Boolean) {
+        val captured = _logViewerState.value
+        performLogOperation {
+            if (!currentSourceOnly || captured.source == LogSourceTab.APP) FileLogger.clearLogs()
+            if (!currentSourceOnly || captured.source == LogSourceTab.AI) AILogger.clearLogs()
+            if (!currentSourceOnly || captured.source == LogSourceTab.CRASH) FileLogger.clearCrashTraces()
+        }
+    }
+
+    private fun performLogOperation(operation: () -> Any?) {
+        if (_logViewerState.value.operationRunning) return
+        val version = ++logOperationVersion
+        _logViewerState.update { it.copy(operationRunning = true, error = null) }
+        logOperationJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { operation() }
+                if (version == logOperationVersion) refreshLogs()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (version == logOperationVersion) _logViewerState.update {
+                    it.copy(error = context.getString(R.string.log_operation_failed))
+                }
+            } finally {
+                if (version == logOperationVersion) _logViewerState.update { it.copy(operationRunning = false) }
+            }
+        }
+    }
+
+    fun prepareShareCurrentLog(includeRawCrash: Boolean, onReady: (Intent) -> Unit, onError: (String) -> Unit) {
+        val captured = _logViewerState.value
+        val fileName = captured.selectedFileName
+        if (fileName == null) {
+            onError(context.getString(R.string.settings_log_no_files))
+            return
+        }
+        prepareLogShare(onReady, onError) {
+            LogViewerHelper.buildShareSingleFileIntent(context, captured.source, fileName, includeRawCrash)
+        }
+    }
+
+    fun prepareShareAllLogs(includeRawCrash: Boolean, onReady: (Intent) -> Unit, onError: (String) -> Unit) {
+        prepareLogShare(onReady, onError) { LogViewerHelper.buildShareAllZipIntent(context, includeRawCrash) }
+    }
+
+    private fun prepareLogShare(onReady: (Intent) -> Unit, onError: (String) -> Unit, prepare: () -> Intent?) {
+        if (_logViewerState.value.operationRunning) return
+        val version = ++logOperationVersion
+        _logViewerState.update { it.copy(operationRunning = true, error = null) }
+        logOperationJob = viewModelScope.launch {
+            try {
+                val intent = withContext(Dispatchers.IO) { prepare() }
+                if (!logViewerActive || version != logOperationVersion) return@launch
+                if (intent == null) onError(context.getString(R.string.settings_log_no_files)) else onReady(intent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (logViewerActive && version == logOperationVersion) {
+                    onError(context.getString(R.string.log_operation_failed))
+                }
+            } finally {
+                if (version == logOperationVersion) _logViewerState.update { it.copy(operationRunning = false) }
+            }
         }
     }
 
@@ -2226,6 +2470,10 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             generalSettingsRepository.setMaxNetworkRetries(count)
         }
+    }
+
+    fun setSftpChannelLimit(value: Int): Job = viewModelScope.launch {
+        generalSettingsRepository.setSftpChannelLimit(value)
     }
 
     fun setTypewriterCharsPerSecond(value: Int): Job = viewModelScope.launch {
@@ -2409,6 +2657,7 @@ class SettingsViewModel @Inject constructor(
             ?: ContainerProfile.BUILTIN_ALPINE.takeIf { it.id == id }
             ?: _customProfiles.value.firstOrNull()
             ?: return
+        if (profile.mode == ExecutionMode.REMOTE_SSH && profile.rootfsSource !is RootfsSource.RemoteSsh) return
         containerSettingsRepository.setActiveProfile(profile.id)
         when (profile.mode) {
             ExecutionMode.LOCAL_PROOT -> {
@@ -2417,7 +2666,6 @@ class SettingsViewModel @Inject constructor(
             }
 
             ExecutionMode.REMOTE_SSH -> {
-                if (profile.rootfsSource !is RootfsSource.RemoteSsh) return
                 // 连接参数由 ActiveRemoteConnectionResolver 按激活 profile 实时解析，AIEditorApp 的常驻订阅据此重连。
                 executionModeRepository.setExecutionMode(ExecutionMode.REMOTE_SSH)
                 executionModeHolder.setMode(ExecutionMode.REMOTE_SSH)
@@ -2504,11 +2752,22 @@ class SettingsViewModel @Inject constructor(
                 if (!state.journalHealthy || state.recoveryRequired || state.busy ||
                     old.rootfsSource != profile.rootfsSource || old.chrootInstance != profile.chrootInstance) return@launch
             }
-            val oldUri = (old.rootfsSource as? RootfsSource.LocalFile)?.uri
-            val newUri = (profile.rootfsSource as? RootfsSource.LocalFile)?.uri
-            if (oldUri != newUri) cleanRootfsWithProgress(profile)
-            containerSettingsRepository.checkProfileSnapshot(snapshot)
-            containerSettingsRepository.upsertCustomProfile(profile)
+            val publish: suspend () -> Unit = {
+                containerSettingsRepository.checkProfileSnapshot(snapshot)
+                containerSettingsRepository.upsertCustomProfile(profile, expectedSnapshot = snapshot)
+            }
+            if (old.rootfsSource != profile.rootfsSource) {
+                withResetProgress(old) { onProgress ->
+                    containerInstaller.replaceCustomRootfs(
+                        old,
+                        checkSource = { containerSettingsRepository.checkProfileSnapshot(snapshot) },
+                        onProgress = onProgress,
+                        publish = publish
+                    )
+                }
+            } else {
+                publish()
+            }
             // Await the edit before changing the default; never race the configuration snapshot.
             if (profile.mode == ExecutionMode.LOCAL_PROOT) {
                 if (setAsDefault) containerSettingsRepository.setDefaultContainerId(profile.id)
@@ -2725,39 +2984,27 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setTokenStatsPeriod(period: TokenStatsPeriod) {
-        _tokenStatsPeriod.value = period
-        // 切周期后明细与统计切片回到第一页
-        _tokenStatsPage.value = 0
-        _providerStatsPage.value = 0
-        _modelStatsPage.value = 0
+        _tokenStatsSelection.update { it.select(it.filters.copy(period = period)) }
     }
 
-    /** 设置供应商筛选（null 为全部）。 */
     fun setFilterProviderId(providerId: String?) {
-        if (_filterProviderId.value == providerId) return
-        _filterProviderId.value = providerId
-        _tokenStatsPage.value = 0
-        _providerStatsPage.value = 0
-        _modelStatsPage.value = 0
+        _tokenStatsSelection.update { it.select(it.filters.copy(providerId = providerId)) }
     }
 
-    /** 设置模型筛选（null 为全部）。 */
     fun setFilterModel(model: String?) {
-        if (_filterModel.value == model) return
-        _filterModel.value = model
-        _tokenStatsPage.value = 0
-        _providerStatsPage.value = 0
-        _modelStatsPage.value = 0
+        _tokenStatsSelection.update { it.select(it.filters.copy(model = model)) }
     }
 
-    /** 清除所有筛选条件。 */
+    fun setFilterCallKind(kind: String?) {
+        _tokenStatsSelection.update { it.select(it.filters.copy(callKind = kind)) }
+    }
+
+    fun setFilterCallStatus(status: String?) {
+        _tokenStatsSelection.update { it.select(it.filters.copy(callStatus = status)) }
+    }
+
     fun clearTokenStatsFilters() {
-        if (_filterProviderId.value == null && _filterModel.value == null) return
-        _filterProviderId.value = null
-        _filterModel.value = null
-        _tokenStatsPage.value = 0
-        _providerStatsPage.value = 0
-        _modelStatsPage.value = 0
+        _tokenStatsSelection.update { it.select(TokenStatsFilters(period = it.filters.period)) }
     }
 
     /**
@@ -2788,33 +3035,28 @@ class SettingsViewModel @Inject constructor(
     /** 调用明细翻页；越界时钳制到合法范围。 */
     fun setTokenStatsPage(page: Int) {
         val total = _tokenStats.value.callsTotal
-        val lastPage = if (total == 0) 0 else (total - 1) / CALLS_PAGE_SIZE
-        _tokenStatsPage.value = page.coerceIn(0, lastPage)
+        _tokenStatsSelection.update { it.copy(callsPage = tokenStatsPage(page, total, CALLS_PAGE_SIZE)) }
     }
 
     /** 渠道统计翻页；越界时钳制到合法范围。 */
     fun setProviderStatsPage(page: Int) {
         val total = _tokenStats.value.providersTotal
-        val lastPage = if (total == 0) 0 else (total - 1) / STATS_PAGE_SIZE
-        _providerStatsPage.value = page.coerceIn(0, lastPage)
+        _tokenStatsSelection.update { it.copy(providersPage = tokenStatsPage(page, total, STATS_PAGE_SIZE)) }
     }
 
     /** 模型统计翻页；越界时钳制到合法范围。 */
     fun setModelStatsPage(page: Int) {
         val total = _tokenStats.value.modelsTotal
-        val lastPage = if (total == 0) 0 else (total - 1) / STATS_PAGE_SIZE
-        _modelStatsPage.value = page.coerceIn(0, lastPage)
+        _tokenStatsSelection.update { it.copy(modelsPage = tokenStatsPage(page, total, STATS_PAGE_SIZE)) }
     }
 
     /** 清空全部调用记录（Token 统计页右上角重置）；Room Flow 自动把各聚合刷新为空。 */
     fun resetTokenStats() {
         viewModelScope.launch {
             llmCallRecordDao.deleteAll()
-            _filterProviderId.value = null
-            _filterModel.value = null
-            _tokenStatsPage.value = 0
-            _providerStatsPage.value = 0
-            _modelStatsPage.value = 0
+            _tokenStatsSelection.update {
+                TokenStatsSelection(TokenStatsFilters(period = it.filters.period), revision = it.revision + 1)
+            }
         }
     }
 
@@ -2833,14 +3075,15 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun saveProvider(provider: AIProviderConfig) {
-        viewModelScope.launch {
-            val removedModels = (repository.getProviderById(provider.id)?.models ?: emptyList())
-                .toSet() - provider.models.toSet()
-            repository.saveProvider(provider)
-            if (removedModels.isNotEmpty()) cleanupRemovedModels(provider, removedModels)
-            // 保存后重置该提供商在内存中的面板状态，以便主页即时以最新脚本与配置重新加载
-            _providerDashboards.update { it - provider.id }
-        }
+        viewModelScope.launch { persistProvider(provider) }
+    }
+
+    private suspend fun persistProvider(provider: AIProviderConfig) {
+        val removedModels = (repository.getProviderById(provider.id)?.models ?: emptyList())
+            .toSet() - provider.models.toSet()
+        repository.saveProvider(provider)
+        if (removedModels.isNotEmpty()) cleanupRemovedModels(provider, removedModels)
+        _providerDashboards.update { it - provider.id }
     }
 
     /**
@@ -2909,14 +3152,29 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun fetchModels(provider: AIProviderConfig) {
+        val owner = metadataProviders[provider.id] ?: metadataProvider(provider.id, provider.type)
+        val request = ++fetchRevision
         viewModelScope.launch {
             _fetchState.value = FetchState.Loading
-            modelApiService.fetchModels(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.customHeaders)
-                .onSuccess { result ->
+            val apiKey = provider.firstUsableApiKey
+            val baseUrl = try {
+                provider.effectiveBaseUrl(apiKey)
+            } catch (error: IllegalArgumentException) {
+                if (request == fetchRevision && metadataProviders[provider.id] == owner) {
+                    _fetchState.value = FetchState.Error(error.message ?: context.getString(R.string.settings_models_fetch_failed))
+                }
+                return@launch
+            }
+            providerRequestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                modelApiService.fetchModels(baseUrl, apiKey, provider.type, provider.useFullUrl, provider.customHeaders)
+            }.onSuccess { result ->
+                    if (request != fetchRevision || metadataProviders[provider.id] != owner) return@onSuccess
                     _fetchState.value = FetchState.Success(result.models, result.debugInfo)
                     resolveModelMetadata(provider.id, provider.type, result.models)
                 }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (request != fetchRevision || metadataProviders[provider.id] != owner) return@onFailure
                     val debug = (error as? com.aicode.feature.settings.data.remote.FetchModelsException)?.debugInfo
                     _fetchState.value = FetchState.Error(
                         error.message ?: context.getString(R.string.settings_models_fetch_failed),
@@ -2926,14 +3184,107 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    suspend fun resolveAutoModelMetadata(type: ProviderType, modelId: String): ModelMetadata =
+        modelMetadataService.resolveAuto(type, modelId)
+
+    suspend fun customModelMetadata(): Map<String, ModelMetadata> = customModelMetadataStore.all()
+
+    suspend fun modelMetadataForEditing(providerId: String, type: ProviderType, model: String): ModelMetadata {
+        val auto = modelMetadataService.resolveAuto(type, model)
+        val custom = customModelMetadataStore.getForEditing(providerId, model)
+        val merged = mergeModelMetadata(model, auto, custom)
+        return if (custom == null) merged else merged.copy(
+            providerId = custom.providerId,
+            source = custom.source,
+            supportsCustomTemperature = custom.supportsCustomTemperature
+        )
+    }
+
+    suspend fun replaceCustomModelMetadata(
+        config: AIProviderConfig,
+        oldModel: String?,
+        newModel: String,
+        metadata: ModelMetadata
+    ): ModelMetadata = metadataWriteLocks.getOrPut(config.id) { Mutex() }.withLock {
+        val providerId = config.id
+        fetchRevision++
+        val provider = metadataProvider(providerId, config.type)
+        val changed = listOfNotNull(oldModel, newModel).distinct()
+        invalidateMetadata(providerId, changed)
+        val auto = modelMetadataService.resolveAuto(config.type, newModel)
+        withContext(NonCancellable) {
+            val removed = (repository.getProviderById(providerId)?.models ?: emptyList()).toSet() - config.models.toSet()
+            val saved = customModelMetadataStore.replace(providerId, oldModel, newModel, metadata) {
+                repository.saveProvider(config)
+            }
+            if (oldModel != null && oldModel != newModel) removedMetadataKeys += modelMetadataKey(providerId, oldModel)
+            removedMetadataKeys -= modelMetadataKey(providerId, newModel)
+            if (metadataProviders[providerId] == provider) {
+                invalidateMetadata(providerId, changed)
+                _modelMetadata.update {
+                    val retained = if (oldModel != null && oldModel != newModel) {
+                        it - modelMetadataKey(providerId, oldModel)
+                    } else it
+                    retained + (modelMetadataKey(providerId, newModel) to mergeModelMetadata(newModel, auto, saved))
+                }
+            }
+            try {
+                if (removed.isNotEmpty()) cleanupRemovedModels(config, removed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                FileLogger.w("SettingsViewModel", "清理已移除模型的偏好失败", failure)
+            }
+            _providerDashboards.update { it - providerId }
+            saved
+        }
+    }
+
+    suspend fun removeCustomModelMetadata(providerId: String, model: String) {
+        fetchRevision++
+        customModelMetadataStore.remove(providerId, model)
+        removedMetadataKeys += modelMetadataKey(providerId, model)
+        invalidateMetadata(providerId, listOf(model))
+        _modelMetadata.update { it - modelMetadataKey(providerId, model) }
+    }
+
+    private fun invalidateMetadata(providerId: String, models: List<String>) {
+        models.forEach { metadataRequests[modelMetadataKey(providerId, it)] = ++metadataRevision }
+    }
+
+    private fun metadataProvider(providerId: String, type: ProviderType): MetadataProviderRevision {
+        val previous = metadataProviders[providerId]
+        if (previous?.type == type) return previous
+        val provider = MetadataProviderRevision(type, ++metadataRevision)
+        fetchRevision++
+        metadataProviders[providerId] = provider
+        _modelMetadata.update { current -> current.filterKeys { !it.startsWith("$providerId:") } }
+        return provider
+    }
+
+    private fun metadataRequest(providerId: String, type: ProviderType, models: List<String>): MetadataRequest {
+        val provider = metadataProvider(providerId, type)
+        val revisions = models.associateWith { ++metadataRevision }
+        revisions.forEach { (model, revision) -> metadataRequests[modelMetadataKey(providerId, model)] = revision }
+        return MetadataRequest(providerId, provider, revisions)
+    }
+
+    private fun currentMetadata(request: MetadataRequest, metadata: Map<String, ModelMetadata>): Map<String, ModelMetadata> {
+        if (metadataProviders[request.providerId] != request.provider) return emptyMap()
+        return metadata.filterKeys { model ->
+            val revision = request.models[model]
+            revision != null && metadataRequests[modelMetadataKey(request.providerId, model)] == revision
+        }.mapKeys { (model, _) -> modelMetadataKey(request.providerId, model) }
+    }
+
     fun resolveModelMetadata(providerId: String, type: ProviderType, modelIds: List<String>) {
         val normalizedIds = modelIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        removedMetadataKeys.removeAll(normalizedIds.map { modelMetadataKey(providerId, it) }.toSet())
+        val request = metadataRequest(providerId, type, normalizedIds)
         if (normalizedIds.isEmpty()) return
         viewModelScope.launch {
             val metadata = modelMetadataService.resolveAll(providerId, type, normalizedIds)
-            _modelMetadata.update { current ->
-                current + metadata.mapKeys { (model, _) -> modelMetadataKey(providerId, model) }
-            }
+            _modelMetadata.update { it + currentMetadata(request, metadata) }
         }
     }
 
@@ -2951,31 +3302,55 @@ class SettingsViewModel @Inject constructor(
     fun loadAllModelMetadata() {
         val enabled = _providers.value.filter { it.isEnabled }
         if (enabled.isEmpty()) return
+        val requests = enabled.mapNotNull { provider ->
+            val current = metadataProviders[provider.id]
+            if (current != null && current.type != provider.type) return@mapNotNull null
+            val ids = provider.models.map { it.trim() }
+                .filter { it.isNotEmpty() && modelMetadataKey(provider.id, it) !in removedMetadataKeys }.distinct()
+            metadataRequest(provider.id, provider.type, ids)
+        }
         viewModelScope.launch {
-            val resolved = mutableMapOf<String, ModelMetadata>()
-            for (provider in enabled) {
-                val ids = provider.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                if (ids.isEmpty()) continue
-                modelMetadataService.resolveAll(provider.id, provider.type, ids)
-                    .forEach { (model, meta) -> resolved[modelMetadataKey(provider.id, model)] = meta }
+            val resolved = requests.filter { it.models.isNotEmpty() }.map { request ->
+                request to modelMetadataService.resolveAll(
+                    request.providerId, request.provider.type, request.models.keys.toList()
+                )
             }
-            if (resolved.isNotEmpty()) {
-                _modelMetadata.update { it + resolved }
+            _modelMetadata.update { current ->
+                current + resolved.flatMap { (request, metadata) -> currentMetadata(request, metadata).entries }
+                    .associate { it.key to it.value }
             }
         }
     }
 
     fun resetFetchState() {
+        fetchRevision++
         _fetchState.value = FetchState.Idle
     }
 
     fun testModel(provider: AIProviderConfig, model: String) {
-        viewModelScope.launch {
-            _testing.update { it + model }
-            val result = modelApiService.testModel(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
-            _testResults.update { it + (model to result) }
-            _testing.update { it - model }
+        val key = provider.id to model
+        if (key in modelTestJobs) return
+        val snapshot = provider.copy(apiKeys = provider.apiKeys.toList(), customHeaders = provider.customHeaders.toMap())
+        val revision = modelTestRevision
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]
+            try {
+                val result = runModelTest(snapshot, model)
+                if (revision == modelTestRevision && modelTestJobs[key] === owner) {
+                    _testResults.update { it + (model to result) }
+                }
+            } finally {
+                if (modelTestJobs[key] === owner) {
+                    modelTestJobs.remove(key)
+                    if (modelTestJobs.keys.none { it.second == model }) {
+                        _testing.update { it - model }
+                    }
+                }
+            }
         }
+        modelTestJobs[key] = job
+        _testing.update { it + model }
+        job.start()
     }
 
     /**
@@ -2983,10 +3358,28 @@ class SettingsViewModel @Inject constructor(
      * 不落 ViewModel 状态——弹层跨多个 provider，同名模型会撞 key，
      * 测试中的行集合与结果由弹层自己按 provider+模型持有。
      */
-    suspend fun runModelTest(provider: AIProviderConfig, model: String): ModelTestResult =
-        modelApiService.testModel(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+    suspend fun runModelTest(provider: AIProviderConfig, model: String): ModelTestResult {
+        val snapshot = provider.copy(apiKeys = provider.apiKeys.toList(), customHeaders = provider.customHeaders.toMap())
+        val apiKey = snapshot.firstUsableApiKey
+        val baseUrl = try {
+            snapshot.effectiveBaseUrl(apiKey)
+        } catch (error: IllegalArgumentException) {
+            return ModelTestResult(
+                success = false,
+                latencyMs = 0,
+                message = error.message ?: context.getString(R.string.settings_models_fetch_failed)
+            )
+        }
+        return providerRequestConcurrencyLimiter.withPermit(snapshot.id, snapshot.maxConcurrentRequests) {
+            modelApiService.testModel(baseUrl, apiKey, snapshot.type, snapshot.useFullUrl, snapshot.useResponseApi, model, snapshot.customHeaders)
+        }
+    }
 
     fun clearTestResults() {
+        modelTestRevision++
+        val jobs = modelTestJobs.values.toList()
+        modelTestJobs.clear()
+        jobs.forEach { it.cancel() }
         _testResults.value = emptyMap()
         _testing.value = emptySet()
     }

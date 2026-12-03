@@ -3,6 +3,11 @@ package com.aicode.feature.plugin.runtime
 import android.app.Application
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandResult
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
@@ -20,7 +25,9 @@ import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.forInvocation
+import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginOperationResult
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.data.PluginOperationGrantRepository
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
@@ -44,6 +51,7 @@ import io.mockk.spyk
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -95,6 +103,7 @@ class PluginHostIntegrationTest {
     private val grants = mockk<SessionPermissionGrantRepository>()
     private val chatApprovals = ToolPermissionManager(grants)
     private val factory = PluginFakeProcessFactory()
+    private val extensions = linkedSetOf<PluginHostApi>()
     private val empty = JsonObject(emptyMap())
     private val payload = buildJsonObject { put("value", "sample") }
     private val name = PluginAgentTool.toolName("sample.plugin", "report")
@@ -102,6 +111,7 @@ class PluginHostIntegrationTest {
     private lateinit var manager: PluginManager
     private lateinit var capture: PluginCapture
     private lateinit var gateway: PluginHostGateway
+    private lateinit var capabilities: PluginCapabilityRepository
     private lateinit var runtime: PluginRuntimeManager
     private lateinit var publication: PluginToolPublication
 
@@ -136,10 +146,11 @@ class PluginHostIntegrationTest {
         val repo = mockk<PermissionRulesRepository>()
         coEvery { repo.loadEffectiveForCurrentProject() } answers { rules.get() }
         val policy = ToolPermissionPolicyEngine(repo, grants, app, mockk(), mockk())
+        capabilities = PluginCapabilityRepository(File(temporary.root, "capabilities.enc"), manager, { it }, { it })
         gateway = PluginHostGateway(app, manager, workspaces, contexts, modes, settings, ssh, folders,
             PluginFileBridge(FileBackendRouting()), commands, policy, registry, approvals,
-            PluginCapabilityRepository(File(temporary.root, "capabilities.enc"), manager, { it }, { it }),
-            PluginOperationGrantRepository(File(temporary.root, "operations.enc"), { "AICODEENC1:$it" }, { it.removePrefix("AICODEENC1:") }), emptySet())
+            capabilities,
+            PluginOperationGrantRepository(File(temporary.root, "operations.enc"), { "AICODEENC1:$it" }, { it.removePrefix("AICODEENC1:") }), extensions)
         runtime = PluginRuntimeManager(manager, factory)
         publication = PluginToolPublication(app, manager, registry, gateway, runtime)
         every { commands.notReadyHint() } returns null
@@ -159,6 +170,102 @@ class PluginHostIntegrationTest {
     private suspend fun visibleApproval() = withTimeout(5000) { approvals.pending.filterNotNull().first() }
     private suspend fun chatApproval() = withTimeout(5000) { chatApprovals.pendingRequest.filterNotNull().first() }
     private val shellArgs = buildJsonObject { put("command", "pwd"); put("timeout", 3) }
+
+    private fun extension(supported: Set<String>, respond: suspend (PluginInvocationContext, String, JsonObject) -> JsonElement) =
+        object : PluginHostApi {
+            override val methods = supported
+            override suspend fun call(context: PluginInvocationContext, method: String, params: JsonObject): JsonElement = respond(context, method, params)
+        }
+
+    @Test fun canonicalMethodRemovesOnlyOnePrefixAndOnlyAliasesBareLogWrite() = runBlocking<Unit> {
+        for ((method, expected) in listOf(
+            "fs.read" to "fs.read", "host.fs.read" to "fs.read", "host.host.fs.read" to "host.fs.read",
+            "log.write" to "log", "log" to "log", "host.log" to "log", "host.log.write" to "log.write",
+            "plugin.invoke" to "plugin.invoke", "host.plugin.invoke" to "plugin.invoke",
+            "overlay.close" to "overlay.close", "host.overlay.close" to "overlay.close",
+            "Host.context" to "Host.context", " host.context" to " host.context"
+        )) assertEquals(method, expected, PluginHostGateway.canonicalMethod(method))
+        val received = mutableListOf<Pair<String, JsonObject>>()
+        extensions += extension(setOf("log")) { _, method, params -> received += method to params; payload }
+        val source = gateway.captureContext(capture)
+        try {
+            for (method in listOf("log.write", "log", "host.log")) assertEquals(payload, gateway.call(source, method, payload))
+            assertEquals(List(3) { "log" to payload }, received)
+            assertEquals(gateway.call(source, "context", empty), gateway.call(source, "host.context", empty))
+            assertEquals(gateway.call(source, "tools.list", empty), gateway.call(source, "host.tools.list", empty))
+            for (method in listOf("host.log.write", "host.host.log", "host.host.context", "host.host.tools.list")) {
+                assertEquals(method, "METHOD_NOT_SUPPORTED", error { gateway.call(source, method, empty) })
+            }
+            assertEquals(3, received.size)
+        } finally { source.close() }
+    }
+
+    @Test fun extensionDispatchSharesProtectedAmbiguityAndMessageLimits() = runBlocking<Unit> {
+        var calls = 0
+        extensions += extension(setOf("app.info", "tools.resolve")) { _, method, _ -> calls++; JsonPrimitive(method) }
+        val source = gateway.captureContext(capture)
+        try {
+            assertEquals(JsonPrimitive("app.info"), gateway.call(source, "host.app.info", empty))
+            assertEquals("SYSTEM_PROTECTED", error { gateway.call(source, "host.tools.resolve", empty) })
+            extensions += extension(setOf("app.info")) { _, _, _ -> fail("Ambiguous API must not execute"); empty }
+            assertEquals("METHOD_NOT_SUPPORTED", error { gateway.call(source, "app.info", empty) })
+            assertEquals("PARAM_INVALID", error { gateway.call(source, "", empty) })
+            assertEquals("PARAM_INVALID", error { gateway.call(source, "x".repeat(129), empty) })
+            assertEquals("PARAM_INVALID", error { gateway.call(source, "context", buildJsonObject { put("value", "x".repeat(2 * 1024 * 1024)) }) })
+            extensions += extension(setOf("large.response")) { _, _, _ -> calls++; JsonPrimitive("x".repeat(2 * 1024 * 1024)) }
+            assertEquals("OUTPUT_TOO_LARGE", error { gateway.call(source, "host.large.response", empty) })
+            assertEquals(2, calls)
+            assertNull(approvals.pending.value)
+        } finally { source.close() }
+    }
+
+    @Test fun extensionCallIsCancelledWhenItsFrozenSourceChangesAndLateCompletionCannotReviveIt() = runBlocking<Unit> {
+        val entered = CompletableDeferred<Unit>()
+        val response = CompletableDeferred<JsonElement>()
+        val cancelled = CompletableDeferred<Unit>()
+        extensions += extension(setOf("app.info")) { _, _, _ ->
+            entered.complete(Unit)
+            try { response.await() } finally { cancelled.complete(Unit) }
+        }
+        val source = gateway.captureContext(capture)
+        val call = async { runCatching { gateway.call(source, "host.app.info", empty) } }
+        withTimeout(5000) { entered.await() }
+        selection.value = WorkspaceRepository.Selection(null)
+        assertTrue(withTimeout(5000) { call.await() }.exceptionOrNull() is CancellationException)
+        withTimeout(5000) { cancelled.await() }
+        response.complete(JsonPrimitive("late"))
+        assertTrue(runCatching { source.checkCurrent() }.exceptionOrNull() is CancellationException)
+        source.close()
+    }
+
+    @Test fun cleanupGatewayAllowsOnlyItsDataFilesThroughBareAndPrefixedNames() = runBlocking<Unit> {
+        var checked = false
+        manager.registerLifecycleSink { event ->
+            val cleanup = event.capture
+            assertTrue(cleanup.cleanup)
+            val source = gateway.captureBackgroundContext(cleanup)
+            try {
+                val path = buildJsonObject { put("path", "data://cleanup.txt"); put("content", "saved") }
+                assertEquals(JsonPrimitive(true), gateway.call(source, "host.fs.write", path).jsonObject["ok"])
+                assertEquals(JsonPrimitive("saved"), gateway.call(source, "fs.read", buildJsonObject { put("path", "data://cleanup.txt") }).jsonObject["content"])
+                for (method in listOf("context", "host.context", "tools.list", "host.tools.execute", "host.bash", "plugin.invoke", "host.overlay.close", "log.write")) {
+                    assertEquals(method, "SYSTEM_PROTECTED", error { gateway.call(source, method, empty) })
+                }
+                for (method in listOf("fs.read", "host.fs.write")) {
+                    assertEquals("SYSTEM_PROTECTED", error { gateway.call(source, method, buildJsonObject { put("path", "workspace://cleanup.txt") }) })
+                }
+                assertEquals("SYSTEM_PROTECTED", error { gateway.call(source, "host.fs.copy", buildJsonObject {
+                    put("from", "data://cleanup.txt"); put("to", "workspace://cleanup.txt")
+                }) })
+                assertNull(approvals.pending.value)
+                checked = true
+            } finally { source.close() }
+        }
+        manager.disable(capture.id)
+        assertTrue(checked)
+        assertEquals("saved", File(manager.dataDirectory(capture.id), "cleanup.txt").readText())
+        assertTrue(factory.launches.isEmpty())
+    }
 
     @Test fun unknownAndApprovalMethodsAreNeverRoutable() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
@@ -201,6 +308,143 @@ class PluginHostIntegrationTest {
         assertEquals(JsonPrimitive(0), value["exitCode"])
         assertEquals(JsonPrimitive("/work"), value["output"])
         coVerify(exactly = 1) { commands.runCommandSyncWithExit("pwd", "/work", 3000) }
+    }
+
+    @Test fun uninitializedProotBashFailsBeforeExecutingOrInstallingAnything() = runBlocking<Unit> {
+        every { commands.notReadyHint() } returns "Container needs initialization"
+        every { commands.isContainerInstalled() } returns false
+        val source = gateway.captureContext(capture)
+        val call = async { runCatching { gateway.call(source, "host.bash", shellArgs) }.exceptionOrNull() }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        val failure = call.await() as PluginHostException
+        assertEquals("CONTAINER_NOT_INITIALIZED", failure.code)
+        assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), failure.message)
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun missingRootfsDuringExecutionAlsoKeepsItsTypedHostCode() = runBlocking<Unit> {
+        coEvery { commands.runCommandSyncWithExit(any(), any(), any()) } throws ContainerNotInitializedException()
+        val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        assertEquals("CONTAINER_NOT_INITIALIZED", call.await())
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun runtimeUnavailableWithInstalledRootfsKeepsTheExistingErrorCode() = runBlocking<Unit> {
+        every { commands.notReadyHint() } returns "Runtime is unavailable"
+        every { commands.isContainerInstalled() } returns true
+        val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        assertEquals("RUNTIME_UNAVAILABLE", call.await())
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun sshChrootAndUnknownSourcesAreNeverClassifiedAsMissingProot() = runBlocking<Unit> {
+        every { commands.notReadyHint() } returns "Execution environment is unavailable"
+        val owner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "unavailable-source")
+        for ((mode, profile) in listOf(
+            ExecutionMode.REMOTE_SSH to null,
+            ExecutionMode.LOCAL_PROOT to ContainerProfile.BUILTIN_ALPINE.copy(localRuntime = LocalContainerRuntime.CHROOT),
+            ExecutionMode.LOCAL_PROOT to ContainerProfile.BUILTIN_ALPINE.copy(mode = ExecutionMode.REMOTE_SSH),
+            ExecutionMode.LOCAL_PROOT to null
+        )) {
+            val mapping = profile?.let { WorkspacePathMapper.ExecutionMapping(it, File("/work"), File("/fixture/rootfs"), File("/fixture/global"), "/root") }
+            val frozen = WorkspaceExecutionContext(mode, "unavailable", mockk(), mapping, null, runtimeOwner = owner) {}
+            val source = PluginInvocationContext(capture, frozen, "/work", null, manager.dataDirectory(capture.id),
+                kotlinx.coroutines.flow.emptyFlow(), sourceIdentity = "unavailable", runtimeOwner = owner) {}
+            val call = async { error { gateway.call(source, "bash", shellArgs) } }
+            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+            assertEquals("RUNTIME_UNAVAILABLE", call.await())
+        }
+        io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun commandCancellationAndNetworkFailureRemainDistinctFromInitialization() = runBlocking<Unit> {
+        for (failure in listOf(CancellationException("Source changed or Root closed"), java.io.IOException("SSH disconnected"))) {
+            coEvery { commands.runCommandSyncWithExit(any(), any(), any()) } throws failure
+            val call = async { runCatching { gateway.call(gateway.captureContext(capture), "bash", shellArgs) }.exceptionOrNull() }
+            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+            val actual = requireNotNull(call.await())
+            assertEquals(failure.javaClass, actual.javaClass)
+            assertEquals(failure.message, actual.message)
+        }
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun sourceRevocationDuringReadinessCheckWinsOverMissingRootfsClassification() = runBlocking<Unit> {
+        every { commands.notReadyHint() } answers {
+            selection.value = WorkspaceRepository.Selection(null)
+            "Container is unavailable"
+        }
+        val source = gateway.captureContext(capture)
+        val call = async { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        assertTrue(call.await() is CancellationException)
+        io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+    }
+
+    @Test fun missingContainerCodeSurvivesGatewayReverseHostAndPluginToolResult() = runBlocking<Unit> {
+        every { commands.notReadyHint() } returns "Container needs initialization"
+        every { commands.isContainerInstalled() } returns false
+        val call = async { tool().executeWithContext(payload, session) }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        val process = withTimeout(5000) { factory.started.receive() }
+        val rpc = process.message()
+        process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", "nested-bash"); put("method", "host.bash"); put("params", shellArgs) })
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        val error = process.message().getValue("error").jsonObject
+        assertEquals(JsonPrimitive("CONTAINER_NOT_INITIALIZED"), error["code"])
+        process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", rpc.getValue("id")); put("error", error) })
+        val result = call.await() as ToolResult.Error
+        assertEquals("CONTAINER_NOT_INITIALIZED", result.code)
+        assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), result.message)
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.ensureInstalled() }
+    }
+
+    @Test fun rawContainerFailureAfterNativeApprovalIsLocalizedByTheActualPluginTool() = runBlocking<Unit> {
+        val failedFactory = mockk<PluginRuntimeProcessFactory>()
+        every { failedFactory.containerPath(any()) } throws ContainerNotInitializedException("/private/rootfs is missing")
+        val failedRuntime = PluginRuntimeManager(manager, failedFactory)
+        try {
+            val actualTool = PluginAgentTool(app, manager.tools().single(), gateway, failedRuntime)
+            val call = async { actualTool.executeWithContext(payload, session) }
+            assertNull(approvals.pending.value)
+            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+            val result = call.await() as ToolResult.Error
+            assertEquals("CONTAINER_NOT_INITIALIZED", result.code)
+            assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), result.message)
+            coVerify(exactly = 0) { failedFactory.start(any()) }
+        } finally { failedRuntime.close(); withTimeout(5_000) { failedRuntime.awaitClosed() } }
+    }
+
+    @Test fun transportWrappedInitializationErrorsUseLocalizedToolGuidanceAndOtherCodesStayDistinct() = runBlocking<Unit> {
+        for ((failure, expected) in listOf(
+            ContainerNotInitializedException("/private/rootfs is missing") to "CONTAINER_NOT_INITIALIZED",
+            PluginProcessException("CONTAINER_NOT_INITIALIZED", "technical detail") to "CONTAINER_NOT_INITIALIZED",
+            PluginProcessException("PLUGIN_RUNTIME_MISSING", "python is missing") to "PLUGIN_RUNTIME_MISSING",
+            PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "Runtime unavailable") to "PLUGIN_RUNTIME_UNAVAILABLE"
+        )) {
+            val failedFactory = PluginFakeProcessFactory().apply { beforeStart = { throw failure } }
+            val failedRuntime = PluginRuntimeManager(manager, failedFactory)
+            try {
+                val actualTool = PluginAgentTool(app, manager.tools().single(), gateway, failedRuntime)
+                val call = async { actualTool.executeWithContext(payload, session) }
+                approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+                val result = call.await() as ToolResult.Error
+                assertEquals(expected, result.code)
+                val resource = if (expected == "CONTAINER_NOT_INITIALIZED") com.aicode.R.string.common_container_not_initialized
+                    else com.aicode.R.string.plugin_error_runtime
+                assertEquals(app.getString(resource), result.message)
+                assertTrue(failedFactory.launches.isEmpty())
+                assertTrue(failedFactory.processes.isEmpty())
+            } finally { failedRuntime.close(); withTimeout(5_000) { failedRuntime.awaitClosed() } }
+        }
     }
 
     @Test fun sessionFileApprovalIncludesActualTextBinaryAndAppendContents() = runBlocking<Unit> {
@@ -464,6 +708,56 @@ class PluginHostIntegrationTest {
         page.close()
     }
 
+    @Test fun pageInvokeEntryAndSubscriptionsNeverBecomeProcessHostMethods() = runBlocking<Unit> {
+        val actions = PluginActions(gateway, runtime)
+        val page = gateway.captureContext(capture)
+        val args = buildJsonObject { put("handler", "configuration.read"); put("args", payload) }
+        val pageOnly = listOf("plugin.invoke", "ui.close", "ui.overlay", "fs.watch", "fs.unwatch", "overlay.self")
+        try {
+            for (method in pageOnly.flatMap { listOf(it, "host.$it") }) {
+                assertEquals(method, "METHOD_NOT_SUPPORTED", error { gateway.call(page, method, args) })
+            }
+            assertEquals("METHOD_NOT_SUPPORTED", error { actions.call(page, "host.plugin.invoke", args) })
+            assertTrue(factory.launches.isEmpty())
+            val call = async { actions.call(page, "plugin.invoke", args) }
+            val process = withTimeout(5000) { factory.started.receive() }
+            val rpc = process.message()
+            assertEquals(JsonPrimitive("ui.invoke"), rpc["method"])
+            assertEquals(JsonPrimitive("configuration.read"), rpc.getValue("params").jsonObject["handler"])
+            assertEquals(payload, rpc.getValue("params").jsonObject["args"])
+            for ((index, method) in pageOnly.map { "host.$it" }.withIndex()) {
+                val id = "process-only-$index"
+                process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", id); put("method", method); put("params", args) })
+                val response = process.message()
+                assertEquals(JsonPrimitive(id), response["id"])
+                assertEquals(JsonPrimitive("METHOD_NOT_SUPPORTED"), response.getValue("error").jsonObject["code"])
+            }
+            assertEquals(1, factory.launches.size)
+            assertNull(approvals.pending.value)
+            process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", rpc.getValue("id")); put("result", "saved") })
+            assertEquals(JsonPrimitive("saved"), call.await())
+            page.checkCurrent()
+        } finally { page.close() }
+    }
+
+    @Test fun chatSessionGrantsCannotApprovePluginOperationsOrProtectedTools() = runBlocking<Unit> {
+        coEvery { grants.isAllowed(any(), any()) } returns true
+        val source = gateway.captureContext(capture, "chat-A")
+        try {
+            val call = async { error { gateway.call(source, "host.bash", shellArgs) } }
+            val native = visibleApproval()
+            assertEquals(capture.id, native.pluginId)
+            assertEquals(PluginApprovalOperation.EXECUTE_COMMAND, native.operation)
+            approvals.resolve(native.id, PluginApprovalChoice.REJECT)
+            assertEquals("USER_REJECTED", call.await())
+            for (tool in listOf("Root", "Shizuku", "submitPlan")) {
+                assertEquals(tool, "TOOL_NOT_ALLOWED", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("name", tool) }) })
+            }
+            assertNull(approvals.pending.value)
+            coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        } finally { source.close() }
+    }
+
     @Test fun runtimeOwnerIsBoundToPluginSourceRatherThanRandomInvocationOrChat() = runBlocking<Unit> {
         val first = gateway.captureContext(capture, session.sessionId, session.projectRoot, session)
         val second = gateway.captureContext(capture, session.sessionId, session.projectRoot, session)
@@ -514,6 +808,37 @@ class PluginHostIntegrationTest {
             runtimeOwner = com.aicode.feature.agent.domain.container.runtime.RuntimeOwner(
                 com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind.PLUGIN, "missing-source")) {}
         assertEquals("CONTEXT_REQUIRED", error { missingSource.runtimeContext() })
+    }
+
+    @Test fun overlayBackgroundAndItsChildrenCannotReviveAfterFastRegrant() = runBlocking<Unit> {
+        val manifest = PluginCoreFixtures.manifest(contributions = """"overlay":{"purpose":"Show a surface","surfaces":[{"id":"ball","page":"ball.html"}]}""")
+        PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest, listOf("ball.html" to "<html>Overlay</html>".toByteArray())))
+        val overlay = PluginCoreFixtures.activate(manager)
+        suspend fun grant(): String {
+            val challenge = requireNotNull(capabilities.prepareGrant(overlay, PluginCapability.OVERLAY))
+            assertEquals(PluginOperationResult.Success, capabilities.confirmGrant(challenge.nativeToken))
+            return capabilities.grants.value.values.single().token
+        }
+        val previousToken = grant()
+        val background = gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, previousToken)
+        val child = background.child()
+        val retained = background.retainSource()
+        try {
+            assertTrue(background.background)
+            assertFalse(background.allowIdleCallbacks)
+            assertNull(background.execution)
+            for (tool in listOf("Root", "Shizuku", "Bash", "terminal")) assertFalse(background.allowsTool(tool))
+            assertEquals("PARAM_INVALID", error { gateway.captureBackgroundContext(overlay, PluginCapability.AUTOSTART, previousToken) })
+            assertEquals(PluginOperationResult.Success, capabilities.revoke(overlay.id, PluginCapability.OVERLAY))
+            val currentToken = grant()
+            assertNotEquals(previousToken, currentToken)
+            for (old in listOf(background, child, retained)) {
+                assertTrue(runCatching { old.checkCurrent() }.exceptionOrNull() is CancellationException)
+            }
+            assertTrue(runCatching { gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, previousToken) }.exceptionOrNull() is CancellationException)
+            val current = gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, currentToken)
+            try { current.checkCurrent() } finally { current.close() }
+        } finally { background.close(); child.close(); retained.close() }
     }
 
     @Test fun workspaceLessBackgroundCannotAcquireAChrootRuntimeThroughDefaultProfile() = runBlocking<Unit> {

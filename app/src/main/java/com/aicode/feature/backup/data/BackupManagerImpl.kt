@@ -63,6 +63,7 @@ import com.aicode.feature.settings.data.repository.LogSettingsRepository
 import com.aicode.feature.settings.data.repository.SyncSettingsRepository
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
 import com.aicode.feature.settings.data.repository.VisionModelSettingsRepository
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
 import com.aicode.feature.workspace.data.local.dao.RemoteConnectionDao
 import com.aicode.feature.workspace.data.local.entity.RemoteConnectionEntity
 import com.aicode.feature.workspace.data.local.entity.RemoteMountEntity
@@ -70,6 +71,7 @@ import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.RemoteProtocol
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -180,6 +182,9 @@ class BackupManagerImpl @Inject constructor(
         withContext(Dispatchers.IO) {
             val session = chatSessionDao.getById(sessionId) ?: error("Session not found: $sessionId")
             val sessions = listOf(session) + chatSessionDao.getSubSessionsByParentOnce(sessionId)
+            check(sessions.all { it.backendInstanceId == session.backendInstanceId && it.workspaceId == session.workspaceId }) {
+                "Session backup subtree contains a different workspace identity"
+            }
             val temp = createTempFile()
             try {
                 FileOutputStream(temp).use { fos ->
@@ -492,14 +497,61 @@ class BackupManagerImpl @Inject constructor(
         assistantChatBubbleStyleId = if (options.appSettings) chatBubbleSettingsRepository.assistantStyleSnapshot().id else null
     )
 
-    private data class ContentPreflight(val metadata: BackupMetadata?, val sections: BackupContentService.Import?)
+    private data class WorkspaceIdentity(val backendInstanceId: String?, val workspaceId: String?) {
+        fun matches(session: ChatSessionEntity): Boolean =
+            backendInstanceId == session.backendInstanceId && workspaceId == session.workspaceId
+    }
+
+    private data class ContentPreflight(
+        val metadata: BackupMetadata?,
+        val sections: BackupContentService.Import?,
+        val sessionIdentities: Map<String, WorkspaceIdentity>
+    )
+
+    private suspend fun validateSessionSources(
+        dtos: List<ChatSessionDto>,
+        identities: MutableMap<String, WorkspaceIdentity>,
+        parents: MutableMap<String, String?>
+    ) {
+        dtos.forEach { dto ->
+            dto.validateWorkspaceIdentity()
+            val identity = WorkspaceIdentity(dto.backendInstanceId, dto.workspaceId)
+            val previous = identities.putIfAbsent(dto.id, identity)
+            check(previous == null || previous == identity) { "Backup contains conflicting session workspace identities" }
+            check(!parents.containsKey(dto.id) || parents[dto.id] == dto.parentId) { "Backup contains conflicting session parents" }
+            parents[dto.id] = dto.parentId
+            val existing = chatSessionDao.getById(dto.id)
+            check(existing == null || identity.matches(existing)) { "Backup session workspace identity does not match existing session" }
+        }
+    }
+
+    private suspend fun validateSessionSourceTree(
+        identities: Map<String, WorkspaceIdentity>,
+        parents: Map<String, String?>
+    ) {
+        for ((id, identity) in identities) {
+            val existing = chatSessionDao.getById(id)
+            check(existing == null || identity.matches(existing)) { "Backup session workspace identity changed during validation" }
+            for (parentId in listOfNotNull(parents[id], existing?.parentId).distinct()) {
+                val archivedParent = identities[parentId]
+                check(archivedParent == null || archivedParent == identity) { "Backup child workspace identity does not match archived parent" }
+                val parent = chatSessionDao.getById(parentId)
+                check(parent == null || identity.matches(parent)) { "Backup child workspace identity does not match existing parent" }
+            }
+            check(chatSessionDao.getSubSessionsByParentOnce(id).all { identity.matches(it) }) {
+                "Backup parent workspace identity does not match existing children"
+            }
+        }
+    }
 
     private fun readMetadata(tar: TarArchiveInputStream, entry: TarArchiveEntry): ByteArray {
         require(regularTarFile(entry) && entry.size in 1L..16L * 1024 * 1024)
         return tar.readBytes().also { require(it.size.toLong() == entry.size) }
     }
 
-    private fun preflightContent(prepared: File, selection: BackupContentRestoreSelection): ContentPreflight {
+    private suspend fun preflightContent(prepared: File, selection: BackupContentRestoreSelection): ContentPreflight {
+        val sessionIdentities = linkedMapOf<String, WorkspaceIdentity>()
+        val sessionParents = linkedMapOf<String, String?>()
         var metadata: BackupMetadata? = null
         var sections: BackupContentService.Import? = null
         var legacy = false
@@ -523,8 +575,13 @@ class BackupManagerImpl @Inject constructor(
                             }
                         } else if (entry.name == FILE_LEGACY_SNAPSHOT) {
                             require(entries == 0 && metadata == null && selection.sectionIds.isEmpty())
-                            readLegacySnapshot(source.tar, entry)
+                            validateSessionSources(readLegacySnapshot(source.tar, entry).chatSessions, sessionIdentities, sessionParents)
                             legacy = true
+                        } else if (entry.name == FILE_SESSIONS) {
+                            require(regularTarFile(entry))
+                            restoreJsonl(source.tar, ChatSessionDto.serializer()) { dtos ->
+                                validateSessionSources(dtos, sessionIdentities, sessionParents)
+                            }
                         } else if (entry.name.startsWith(BackupContentArchive.PREFIX)) {
                             backupContent.readImport(source.tar, entry, sections ?: throw java.io.IOException("Content section is not declared"))
                         } else if (entry.name.startsWith(WORKSPACE_PREFIX)) {
@@ -537,8 +594,9 @@ class BackupManagerImpl @Inject constructor(
                 }
             }
             require(metadata != null || legacy) { "Backup metadata is missing" }
+            validateSessionSourceTree(sessionIdentities, sessionParents)
             sections?.let(backupContent::validateImport)
-            return ContentPreflight(metadata, sections)
+            return ContentPreflight(metadata, sections, sessionIdentities)
         } catch (failure: Throwable) {
             backupContent.cleanupImport(sections)
             throw failure
@@ -553,6 +611,7 @@ class BackupManagerImpl @Inject constructor(
         val document = json.parseToJsonElement(String(tar.readBytes(), Charsets.UTF_8)).jsonObject
         val snapshot = json.decodeFromJsonElement(BackupSnapshot.serializer(), JsonObject(document - "subAgentInteractions"))
         checkVersion(snapshot.schemaVersion)
+        snapshot.chatSessions.forEach { it.validateWorkspaceIdentity() }
         val interactions = (document["subAgentInteractions"] as? JsonArray)?.mapNotNull { item ->
             try { json.decodeFromJsonElement(SubAgentInteractionDto.serializer(), item) }
             catch (_: SerializationException) { null }
@@ -681,6 +740,7 @@ class BackupManagerImpl @Inject constructor(
         var stats = RestoreStats()
         val restoredSessionIds = mutableSetOf<String>()
         val restoredSessionGates = mutableMapOf<String, RecoverySessionGate>()
+        val sessionIdentities = checkedContent.sessionIdentities
         var interactionsFile: File? = null
         var projectHistory: Pair<String, String>? = null
         try {
@@ -688,7 +748,7 @@ class BackupManagerImpl @Inject constructor(
             while (entry != null) {
                 when (entry.name) {
                     FILE_LEGACY_SNAPSHOT -> {
-                        return restoreLegacy(readLegacySnapshot(tar, entry))
+                        return restoreLegacy(readLegacySnapshot(tar, entry), sessionIdentities)
                     }
                     FILE_METADATA -> {
                         require(metadata == null)
@@ -707,7 +767,7 @@ class BackupManagerImpl @Inject constructor(
                     }
                     FILE_SESSIONS -> {
                         val count = restoreJsonl(tar, ChatSessionDto.serializer()) { dtos ->
-                            restoreSessions(dtos, restoreMapping, restoredSessionIds, restoredSessionGates)
+                            restoreSessions(dtos, restoreMapping, restoredSessionIds, restoredSessionGates, sessionIdentities)
                         }
                         FileLogger.i(TAG, "恢复会话 $count 条")
                         stats += RestoreStats(chatSessions = count)
@@ -715,7 +775,7 @@ class BackupManagerImpl @Inject constructor(
                     FILE_MESSAGES -> {
                         val count = restoreJsonl(tar, AgentMessageDto.serializer()) { dtos ->
                             agentDatabase.withTransaction {
-                                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates) }
+                                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates, sessionIdentities) }
                                 agentMessageDao.insertAll(dtos.map { it.toEntity() })
                             }
                         }
@@ -725,7 +785,7 @@ class BackupManagerImpl @Inject constructor(
                     FILE_TODOS -> {
                         val count = restoreJsonl(tar, TodoItemDto.serializer()) { dtos ->
                             agentDatabase.withTransaction {
-                                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates) }
+                                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates, sessionIdentities) }
                                 todoItemDao.upsertAll(dtos.map { it.toEntity() })
                             }
                         }
@@ -846,7 +906,7 @@ class BackupManagerImpl @Inject constructor(
     }
 
     /** 旧格式（单文件 snapshot.json 完整快照）还原。 */
-    private suspend fun restoreLegacy(snapshot: BackupSnapshot): RestoreStats {
+    private suspend fun restoreLegacy(snapshot: BackupSnapshot, sessionIdentities: Map<String, WorkspaceIdentity>): RestoreStats {
         val projectHistoryVersion = snapshot.projectJournalHistoryJson?.let(::validateProjectHistoryImport)
         val stats = restoreMeta(snapshot.toMetadata())
         val restoredSessionIds = mutableSetOf<String>()
@@ -855,18 +915,18 @@ class BackupManagerImpl @Inject constructor(
             // 按备份中的工作区路径逐个解析到目标工作区（不存在则自动创建空工作区），不再全部塞进当前工作区。
             val restoreMapping = mutableMapOf<String, Workspace>()
             snapshot.chatSessions.chunked(PAGE_SIZE).forEach { dtos ->
-                restoreSessions(dtos, restoreMapping, restoredSessionIds, restoredSessionGates)
+                restoreSessions(dtos, restoreMapping, restoredSessionIds, restoredSessionGates, sessionIdentities)
             }
         }
         snapshot.agentMessages.chunked(PAGE_SIZE).forEach { dtos ->
             agentDatabase.withTransaction {
-                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates) }
+                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates, sessionIdentities) }
                 agentMessageDao.insertAll(dtos.map { it.toEntity() })
             }
         }
         snapshot.todoItems.chunked(PAGE_SIZE).forEach { dtos ->
             agentDatabase.withTransaction {
-                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates) }
+                dtos.map { it.sessionId }.distinct().forEach { fenceSessionForRestore(it, restoredSessionGates, sessionIdentities) }
                 todoItemDao.upsertAll(dtos.map { it.toEntity() })
             }
         }
@@ -888,16 +948,35 @@ class BackupManagerImpl @Inject constructor(
         dtos: List<ChatSessionDto>,
         restoreMapping: MutableMap<String, Workspace>,
         restoredSessionIds: MutableSet<String>,
-        restoredSessionGates: MutableMap<String, RecoverySessionGate>
+        restoredSessionGates: MutableMap<String, RecoverySessionGate>,
+        sessionIdentities: Map<String, WorkspaceIdentity>
     ) {
+        dtos.forEach { it.validateWorkspaceIdentity() }
         val resolved = dtos.distinctBy { it.id }.map { dto ->
-            dto.copy(workspacePath = resolveSessionWorkspace(dto.workspacePath, restoreMapping))
+            if (dto.backendInstanceId != null) dto
+            else dto.copy(workspacePath = resolveSessionWorkspace(dto.workspacePath, restoreMapping))
         }
         agentDatabase.withTransaction {
+            val batch = resolved.associateBy { it.id }
             val entities = resolved.mapNotNull { dto ->
                 val existing = chatSessionDao.getById(dto.id)
                 if (existing != null && existing.parentId != dto.parentId) return@mapNotNull null
-                val fenced = fenceSessionForRestore(dto.id, restoredSessionGates)
+                check(existing == null || (existing.backendInstanceId == dto.backendInstanceId && existing.workspaceId == dto.workspaceId)) {
+                    "Backup session workspace identity does not match existing session"
+                }
+                val parentDto = dto.parentId?.let { batch[it] }
+                val parent = dto.parentId?.let { chatSessionDao.getById(it) }
+                check(if (parentDto != null) {
+                    parentDto.backendInstanceId == dto.backendInstanceId && parentDto.workspaceId == dto.workspaceId
+                } else parent == null || (parent.backendInstanceId == dto.backendInstanceId && parent.workspaceId == dto.workspaceId)) {
+                    "Backup child workspace identity does not match parent"
+                }
+                check(chatSessionDao.getSubSessionsByParentOnce(dto.id).all { child ->
+                    val childDto = batch[child.id]
+                    (if (childDto != null) childDto.backendInstanceId else child.backendInstanceId) == dto.backendInstanceId &&
+                        (if (childDto != null) childDto.workspaceId else child.workspaceId) == dto.workspaceId
+                }) { "Backup parent workspace identity does not match children" }
+                val fenced = fenceSessionForRestore(dto.id, restoredSessionGates, sessionIdentities)
                 dto.toEntity().copy(
                     executionGeneration = fenced?.executionGeneration ?: 0,
                     autoDispatchBlockedReason = fenced?.autoDispatchBlockedReason
@@ -915,9 +994,12 @@ class BackupManagerImpl @Inject constructor(
 
     private suspend fun fenceSessionForRestore(
         sessionId: String,
-        restoredSessionGates: MutableMap<String, RecoverySessionGate>
+        restoredSessionGates: MutableMap<String, RecoverySessionGate>,
+        sessionIdentities: Map<String, WorkspaceIdentity>
     ): ChatSessionEntity? {
         val current = chatSessionDao.getById(sessionId)
+        val identity = sessionIdentities[sessionId] ?: WorkspaceIdentity(null, null)
+        check(current == null || identity.matches(current)) { "Session workspace identity changed during backup restore" }
         restoredSessionGates[sessionId]?.let { gate ->
             check(current != null && current.executionGeneration == gate.executionGeneration &&
                 current.autoDispatchBlockedReason == gate.autoDispatchBlockedReason && !chatSessionDao.hasPendingRecovery(sessionId)
@@ -929,6 +1011,7 @@ class BackupManagerImpl @Inject constructor(
             "Session deleted during backup restore"
         }
         return checkNotNull(chatSessionDao.getById(sessionId)) { "Session deleted during backup restore" }.also {
+            check(identity.matches(it)) { "Session workspace identity changed during backup restore" }
             restoredSessionGates[sessionId] = RecoverySessionGate(it.id, it.executionGeneration, it.autoDispatchBlockedReason)
         }
     }
@@ -958,7 +1041,8 @@ class BackupManagerImpl @Inject constructor(
             if (subAgentInteractionDao.getById(dto.id) != null) continue
             val parent = chatSessionDao.getById(dto.parentSessionId) ?: continue
             val child = chatSessionDao.getById(dto.subSessionId)
-            if (child != null && child.parentId != parent.id) continue
+            if (child != null && (child.parentId != parent.id || child.backendInstanceId != parent.backendInstanceId ||
+                    child.workspaceId != parent.workspaceId)) continue
             val knownOwners = childOwners[dto.subSessionId]
                 ?: subAgentInteractionDao.getParentIdsByChildOnce(dto.subSessionId).toSet().also {
                     childOwners[dto.subSessionId] = it
@@ -1169,7 +1253,9 @@ class BackupManagerImpl @Inject constructor(
         keyFailoverThreshold = keyFailoverThreshold,
         keyCooldownMinutes = keyCooldownMinutes,
         scriptParams = KeystoreCipher.decryptString(scriptParams),
-        keySwitchStatusCodes = keySwitchStatusCodes
+        keySwitchStatusCodes = keySwitchStatusCodes,
+        maxConcurrentRequests = maxConcurrentRequests,
+        useResponseWebSocket = useResponseWebSocket
     )
 
     private fun ProviderDto.toEntity() = AIProviderEntity(
@@ -1195,7 +1281,10 @@ class BackupManagerImpl @Inject constructor(
         keyFailoverThreshold = keyFailoverThreshold ?: 2,
         keyCooldownMinutes = keyCooldownMinutes ?: 5,
         scriptParams = KeystoreCipher.encryptString(scriptParams ?: ""),
-        keySwitchStatusCodes = keySwitchStatusCodes ?: ""
+        keySwitchStatusCodes = keySwitchStatusCodes ?: "",
+        maxConcurrentRequests = (maxConcurrentRequests ?: DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS)
+            .coerceAtLeast(DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS),
+        useResponseWebSocket = useResponseWebSocket
     )
 
     private fun RemoteConnectionEntity.toDto() = RemoteConnectionDto(
@@ -1218,16 +1307,26 @@ class BackupManagerImpl @Inject constructor(
     private fun RemoteMountEntity.toDto() = RemoteMountDto(id, connectionId, remotePath, localMountPath, isActive, autoConnect)
     private fun RemoteMountDto.toEntity() = RemoteMountEntity(id, connectionId, remotePath, localMountPath, isActive, autoConnect)
 
+    private fun ChatSessionDto.validateWorkspaceIdentity() {
+        require((backendInstanceId == null && workspaceId == null) ||
+            (backendInstanceId?.isNotBlank() == true && workspaceId?.isNotBlank() == true)) {
+            "Backup session workspace identity must contain both nonblank IDs or neither"
+        }
+        if (backendInstanceId != null && workspaceId != null) WorkspaceRef(backendInstanceId, workspaceId)
+    }
+
     private fun ChatSessionEntity.toDto() = ChatSessionDto(
         id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
         reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
+        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType,
+        workflowId = workflowId, workflowState = workflowState, backendInstanceId = backendInstanceId, workspaceId = workspaceId
     )
 
     private fun ChatSessionDto.toEntity() = ChatSessionEntity(
         id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
         reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
+        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType,
+        workflowId = workflowId, workflowState = workflowState, backendInstanceId = backendInstanceId, workspaceId = workspaceId
     )
 
     private fun AgentMessageEntity.toDto() = AgentMessageDto(
@@ -1235,7 +1334,12 @@ class BackupManagerImpl @Inject constructor(
         isError, reasoning, signature, attachmentsJson, isCompacted, isContextSummary, isCompactionMarker,
         thinkingBlocksJson, isContextExcluded, compactedBySummaryId,
         contextInputTokens, contextInputBudget, contextEstimated, contextBreakdownJson, toolActionTitle,
-        toolStartedAtMs, toolDurationMs, turnDurationMs, modelInputSnapshotJson, continuationOfMessageId, continuationDraft
+        toolStartedAtMs, toolDurationMs, turnDurationMs, modelInputSnapshotJson, continuationOfMessageId, continuationDraft,
+        ttfbMillis = ttfbMillis,
+        generationWindowMillis = generationWindowMillis,
+        inputTokens = inputTokens,
+        outputTokens = outputTokens,
+        cachedInputTokens = cachedInputTokens
     )
 
     private fun AgentMessageDto.toEntity(): AgentMessageEntity {
@@ -1266,7 +1370,12 @@ class BackupManagerImpl @Inject constructor(
             turnDurationMs = turnDurationMs,
             modelInputSnapshotJson = modelInputSnapshotJson,
             continuationOfMessageId = continuationOfMessageId,
-            continuationDraft = continuationDraft
+            continuationDraft = continuationDraft,
+            ttfbMillis = ttfbMillis,
+            generationWindowMillis = generationWindowMillis,
+            inputTokens = inputTokens,
+            outputTokens = outputTokens,
+            cachedInputTokens = cachedInputTokens
         )
     }
 

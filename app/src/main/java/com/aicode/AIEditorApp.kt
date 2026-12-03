@@ -5,12 +5,14 @@ import android.app.Application
 import android.app.ApplicationExitInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.os.Build
 import android.os.Process
 import androidx.work.Configuration
 import androidx.hilt.work.HiltWorkerFactory
 import com.aicode.core.net.AppProxy
+import com.aicode.core.ui.ThumbnailCache
 import com.aicode.core.util.AILogger
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.TombstoneParser
@@ -57,6 +59,7 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     companion object {
         const val TAG = "AIEditorApp"
+        val processInstanceId: String = java.util.UUID.randomUUID().toString()
         const val LANG_PREFS = "language_prefs_sync"
         const val LANG_KEY = "language_tag"
         /** 崩溃堆栈经 Intent extra 传递，超出 Binder 上限会抛异常，需截断。 */
@@ -268,6 +271,18 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var pluginSessions: com.aicode.feature.plugin.runtime.PluginSessionSourceService
 
+    @Inject
+    lateinit var nativeExecutionBackends: com.aicode.feature.agent.domain.container.NativeExecutionBackendPublication
+
+    @Inject
+    lateinit var executionBackends: com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+
+    @Inject
+    lateinit var pluginExecutionBackends: com.aicode.feature.plugin.runtime.PluginExecutionBackendRegistrar
+
+    @Inject
+    lateinit var pluginWorkflows: com.aicode.feature.plugin.runtime.PluginWorkflowRegistrar
+
     /** 长驻作用域：持续把持久化的日志等级同步到 FileLogger。 */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -295,6 +310,8 @@ class AIEditorApp : Application(), Configuration.Provider {
         appScope.launch { pluginTools.observe() }
         pluginProviders.start()
         pluginSessions.start()
+        pluginExecutionBackends.start()
+        pluginWorkflows.start()
         agentRunManager.start()
         // 启动凭据请求监听：容器内 credential helper 写来的 cred-req-* → 全局弹窗回填 → 回喂 git 续跑。
         credentialRequestBridge.start()
@@ -341,7 +358,10 @@ class AIEditorApp : Application(), Configuration.Provider {
         }
         // 启动即加载持久化等级，并随设置页改动实时生效（唯一同步点）。
         appScope.launch {
-            logSettings.levelFlow.collectLatest { FileLogger.setMinLevel(it) }
+            logSettings.levelFlow.collectLatest {
+                FileLogger.setMinLevel(it)
+                AILogger.setMinLevel(it)
+            }
         }
         // 启动即同步从 DataStore 读首帧执行模式缓存到 ExecutionModeHolder，供 DI @Provides 同步读取。
         // 异步读首帧模式写入 ExecutionModeHolder。委托层（DelegatingCommandEngine/DelegatingFileAccess）
@@ -351,24 +371,34 @@ class AIEditorApp : Application(), Configuration.Provider {
         appScope.launch {
             val mode = executionModeRepository.executionModeFlow.first()
             executionModeHolder.setMode(mode)
+            nativeExecutionBackends.start()
         }
         // 当前激活 profile 的连接配置变化（编辑连接/编辑 profile/切 profile/切模式）即重连，改连接即时生效。
         appScope.launch {
             combine(
                 activeRemoteConnectionResolver.activeConfigFlow,
-                executionModeHolder.mode
-            ) { config, mode -> config to mode }.collect { (config, mode) ->
+                executionModeHolder.mode,
+                executionBackends.activeBackendId
+            ) { config, mode, backendId -> Triple(config, mode, backendId) }.collectLatest { (config, mode, backendId) ->
+                if (backendId == null) return@collectLatest
+                if (backendId !in setOf(
+                        com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
+                        com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID)) {
+                    remoteSshConnection.stopSupervisor()
+                    return@collectLatest
+                }
                 if (mode != com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH) {
                     remoteSshConnection.stopSupervisor()
                     remoteTerminalSessionManager.tabs.value.map { it.id }.forEach {
                         remoteTerminalSessionManager.closeTab(it)
                     }
                     withContext(Dispatchers.IO) { remoteSshConnection.disconnect() }
-                    return@collect
+                    return@collectLatest
                 }
-                if (config == null) return@collect
+                if (config == null) return@collectLatest
                 remoteSshConnection.startSupervisor(appScope) {
-                    if (executionModeHolder.currentMode() != com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH) {
+                    if (executionModeHolder.currentMode() != com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH ||
+                        executionBackends.activeBackendId.value != com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID) {
                         return@startSupervisor
                     }
                     runRemoteConnectionSyncRound {
@@ -383,7 +413,7 @@ class AIEditorApp : Application(), Configuration.Provider {
                         releaseBuiltinAssetsToRemote()
                     }
                 }
-                if (config == remoteSshConnection.config && remoteSshConnection.isConnected()) return@collect
+                if (config == remoteSshConnection.config && remoteSshConnection.isConnected()) return@collectLatest
                 runCatching {
                     runRemoteConnectionSyncRound {
                         remoteSshConnection.connect(config)
@@ -433,6 +463,27 @@ class AIEditorApp : Application(), Configuration.Provider {
         // MainActivity 继承 ComponentActivity（非 AppCompatActivity），
         // AppCompatDelegate.setApplicationLocales 的自动 recreate 不生效，
         // 且两者同时设置 locale 会竞争导致偶发语言错乱。
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isCrashProcess(this)) return
+        val clearAll = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (!clearAll && level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
+        ThumbnailCache.trim(clearAll)
+        com.aicode.feature.agent.presentation.component.LatexCache.trim(clearAll)
+        FileLogger.memoryCheckpoint(TAG, "trim-memory", details = "level=$level clearAll=$clearAll")
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (isCrashProcess(this)) return
+        ThumbnailCache.trim(clearAll = true)
+        com.aicode.feature.agent.presentation.component.LatexCache.trim(clearAll = true)
+        FileLogger.memoryCheckpoint(TAG, "low-memory")
     }
 
     /** 记录设备/版本信息：用户报「某系统版本上容器起不来」时，日志里得先有系统与 ABI 上下文。 */
@@ -669,31 +720,14 @@ class AIEditorApp : Application(), Configuration.Provider {
         if (bytes == null || bytes.isEmpty()) return "trace: (无)"
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date(timestamp))
-        val dir = FileLogger.logDirectory()?.let { File(it, "crash-traces").apply { mkdirs() } }
-        val rawPath = dir?.let { d ->
-            File(d, "tombstone-$stamp.pb").also { f ->
-                runCatching { f.writeBytes(bytes) }
-                    .onFailure { FileLogger.w(TAG, "落盘原始 tombstone 失败", it) }
-            }.absolutePath
-        }
-        pruneCrashTraces(dir)
+        val rawPath = runCatching {
+            FileLogger.writeCrashTrace("tombstone-$stamp.pb", bytes, MAX_CRASH_TRACE_FILES)?.absolutePath
+        }.onFailure { FileLogger.w(TAG, "落盘原始 tombstone 失败", it) }.getOrNull()
         val body = TombstoneParser.parse(bytes)
             ?: readTraceHead(bytes.inputStream())
             ?: "(无可读内容)"
         val where = rawPath?.let { "\n原始 tombstone: $it" } ?: ""
         return "trace:\n$body$where"
-    }
-
-    /** 崩溃 tombstone 目录只保留最新的 [MAX_CRASH_TRACE_FILES] 个文件，避免无上限增长。 */
-    private fun pruneCrashTraces(dir: File?) {
-        if (dir == null) return
-        runCatching {
-            val files = dir.listFiles { f -> f.isFile && f.name.startsWith("tombstone-") }
-                ?.sortedByDescending { it.lastModified() }
-                ?: return
-            if (files.size <= MAX_CRASH_TRACE_FILES) return
-            files.drop(MAX_CRASH_TRACE_FILES).forEach { it.delete() }
-        }
     }
 
     /**

@@ -2,6 +2,8 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { isBuiltin } = require('node:module');
 const test = require('node:test');
 const vm = require('node:vm');
 const { buildSync } = require('esbuild');
@@ -13,14 +15,14 @@ const runtimeSource = buildSync({
   bundle: true,
   platform: 'node',
   format: 'cjs',
-  target: 'node12',
+  target: 'node18',
   write: false,
   logLevel: 'silent',
   alias: { '@jieapi/plugin-sdk': sdkEntry }
 }).outputFiles[0].text;
 
 function loadRuntime(seed) {
-  let onLine;
+  const readline = new EventEmitter();
   let seq = 0;
   const pending = new Map();
   const files = new Map();
@@ -102,13 +104,16 @@ function loadRuntime(seed) {
     throw new Error('unknown host method: ' + method);
   };
 
-  const receive = (message) => onLine(JSON.stringify(message));
+  const receive = (message) => readline.emit('line', JSON.stringify(message));
   vm.runInNewContext(runtimeSource, {
     require(name) {
-      assert.equal(name, 'readline');
-      return {createInterface: () => ({on: (_event, handler) => { onLine = handler; }})};
+      if (name === 'node:readline') return { createInterface: () => readline };
+      assert.ok(isBuiltin(name), name);
+      return require(name);
     },
+    Buffer, Uint8Array, Error, AbortController, setTimeout, clearTimeout, setImmediate,
     process: {
+      env: {},
       stdin: {},
       stdout: {
         write(line) {

@@ -2,6 +2,7 @@ package com.aicode.feature.settings.presentation
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.aicode.R
 import com.aicode.feature.settings.domain.model.CleanupKind
 import com.aicode.feature.settings.domain.model.DeviceSpace
 import com.aicode.feature.settings.domain.model.StorageCategory
@@ -9,6 +10,7 @@ import com.aicode.feature.settings.domain.model.StorageDetailKey
 import com.aicode.feature.settings.domain.model.StorageEntry
 import com.aicode.feature.settings.domain.service.StorageUsageScanner
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,7 +28,8 @@ data class StorageUiState(
     val cleaning: Boolean = false,
     val selectedCleanup: Set<CleanupKind> = setOf(CleanupKind.Caches, CleanupKind.Logs),
     /** 上一次清理释放的字节数，非空时界面给出提示。 */
-    val freedBytes: Long? = null
+    val freedBytes: Long? = null,
+    val error: Int? = null
 ) {
     val totalBytes: Long get() = entries.values.sumOf { it.bytes }
 
@@ -68,7 +71,8 @@ class StorageViewModel @Inject constructor(
                 entries = emptyMap(),
                 scanning = true,
                 deviceSpace = scanner.deviceSpace(),
-                freedBytes = if (clearMessage) null else it.freedBytes
+                freedBytes = if (clearMessage) null else it.freedBytes,
+                error = if (clearMessage) null else it.error
             )
         }
         scanJob = viewModelScope.launch {
@@ -97,11 +101,19 @@ class StorageViewModel @Inject constructor(
     fun clean(kinds: List<CleanupKind>) {
         if (_state.value.cleaning || kinds.isEmpty()) return
         val targets = kinds.distinct()
+        _state.update { it.copy(cleaning = true, freedBytes = null, error = null) }
         viewModelScope.launch {
-            _state.update { it.copy(cleaning = true) }
-            val freed = targets.sumOf { scanner.clean(it) }
-            _state.update { it.copy(cleaning = false, freedBytes = freed) }
-            refresh(clearMessage = false)
+            try {
+                val freed = targets.sumOf { scanner.clean(it) }
+                _state.update { it.copy(freedBytes = freed) }
+                refresh(clearMessage = false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _state.update { it.copy(error = R.string.storage_cleanup_failed) }
+            } finally {
+                _state.update { it.copy(cleaning = false) }
+            }
         }
     }
 }

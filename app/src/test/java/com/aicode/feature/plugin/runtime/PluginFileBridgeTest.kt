@@ -3,6 +3,7 @@ package com.aicode.feature.plugin.runtime
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginContent
@@ -644,6 +645,10 @@ class PluginFileBridgeTest {
         val repository = mockk<WorkspaceRepository>()
         every { repository.currentPath() } returns serverRoot
         coEvery { ssh.openReadChannel(source.identity) } returns sftp
+        val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
+        every { lease.client } returns sftp
+        every { lease.identity } returns source.identity
+        coEvery { ssh.acquireSftp(source.identity) } returns lease
         val remote = RemoteSftpFileAccess(ssh, repository, mockk())
         val owner = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "ssh-test", remote, null, source, snapshot()) {}
         val ctx = invocation(owner)

@@ -1,5 +1,6 @@
 package com.aicode.feature.plugin.runtime
 
+import com.aicode.core.network.HttpRequestBodyTransformed
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -94,6 +95,8 @@ class PluginHttpHookInterceptorTest {
         assertEquals(1, body.writes.get())
         assertEquals(original.url, requireNotNull(sent).url)
         assertNotSame(original, sent)
+        assertSame(original.tag(retrofit2.Invocation::class.java), sent!!.tag(retrofit2.Invocation::class.java))
+        assertSame(HttpRequestBodyTransformed, sent!!.tag(HttpRequestBodyTransformed::class.java))
         val buffer = okio.Buffer()
         sent!!.body!!.writeTo(buffer)
         assertEquals("{\"model\":\"custom-route-model\"}", buffer.readUtf8())
@@ -151,9 +154,42 @@ class PluginHttpHookInterceptorTest {
         assertNull(result.header("Cookie"))
         assertNull(result.header("Proxy-Authorization"))
         assertEquals("allowed", result.header("X-New"))
+        assertSame(HttpRequestBodyTransformed, result.tag(HttpRequestBodyTransformed::class.java))
         val buffer = okio.Buffer()
         result.body!!.writeTo(buffer)
         assertEquals("{\"model\":\"new\"}", buffer.readUtf8())
+    }
+    @Test fun unchangedBodiesDoNotInvalidateProviderMessageMapping() = runBlocking<Unit> {
+        every { dispatcher.hasHttpHooks() } returns true
+        val unchanged = "{\"model\":\"original\"}"
+        for (transform in listOf(
+            HttpRequestHookResult(headers = mapOf("X-Extra" to "value")),
+            HttpRequestHookResult(url = "https://other.example/v1/messages"),
+            HttpRequestHookResult(body = unchanged),
+            HttpRequestHookResult()
+        )) {
+            coEvery { dispatcher.beforeHttpRequest(any(), any(), any(), any()) } returns transform
+            val original = request(Body(unchanged))
+            val response = interceptor.intercept(chain(original) {})
+            response.use {
+                assertNull(it.request.tag(HttpRequestBodyTransformed::class.java))
+                val buffer = okio.Buffer()
+                it.request.body!!.writeTo(buffer)
+                assertEquals(unchanged, buffer.readUtf8())
+            }
+        }
+    }
+    @Test fun existingBodyTransformationMarkerSurvivesHeaderOnlyRebuilds() = runBlocking<Unit> {
+        every { dispatcher.hasHttpHooks() } returns true
+        coEvery { dispatcher.beforeHttpRequest(any(), any(), any(), any()) } returns
+            HttpRequestHookResult(headers = mapOf("X-Extra" to "value"))
+        val original = request().newBuilder()
+            .tag(HttpRequestBodyTransformed::class.java, HttpRequestBodyTransformed).build()
+
+        interceptor.intercept(chain(original) {}).use {
+            assertSame(HttpRequestBodyTransformed, it.request.tag(HttpRequestBodyTransformed::class.java))
+            assertEquals("value", it.request.header("X-Extra"))
+        }
     }
     @Test fun staleCapabilityOrInvalidTargetNeverAppliesAChange() = runBlocking<Unit> {
         every { dispatcher.hasHttpHooks() } returns true

@@ -56,6 +56,7 @@ class UnexpectedStreamEndException(message: String) : IOException(message)
 
 class FirstContentGuard(private val nanoTime: () -> Long = System::nanoTime) {
     private var requestStartedAtNanos: Long? = null
+    private var firstContentAtNanos: Long? = null
     @Volatile private var close: (() -> Unit)? = null
     @Volatile private var cancelCall: (() -> Unit)? = null
     private var received = false
@@ -77,8 +78,14 @@ class FirstContentGuard(private val nanoTime: () -> Long = System::nanoTime) {
 
     fun requestDurationMillis(): Long? = requestStartedAtNanos?.let { (nanoTime() - it) / 1_000_000L }
 
+    fun firstContentLatencyMillis(): Long? = synchronized(this) {
+        val start = requestStartedAtNanos ?: return@synchronized null
+        firstContentAtNanos?.let { (it - start) / 1_000_000L }
+    }
+
     fun receivedContent() {
         synchronized(this) {
+            if (firstContentAtNanos == null && requestStartedAtNanos != null) firstContentAtNanos = nanoTime()
             received = true
             timer?.cancel()
         }
@@ -298,7 +305,8 @@ private val NON_RETRYABLE_STREAM_CODES = setOf(
  * - 其他 4xx → 不重试（客户端错误，重试无意义）
  */
 fun isRetriableNetworkError(t: Throwable): Boolean {
-    if (t is CancellationException) return false
+    if (t is CancellationException || generateSequence(t) { it.cause }.take(8)
+            .any { it is ResponsesWebSocketOutcomeUnknownException }) return false
 
     if (t is StreamApiException) {
         return !NON_RETRYABLE_STREAM_CODES.contains(t.code)
@@ -345,6 +353,7 @@ private const val MAX_CAUSE_DEPTH = 5
  * Key（单 Key）且尚未吐字时，退避重试才是正确处理——429 是瞬时限流，常带 Retry-After。
  */
 fun isRateLimitError(t: Throwable): Boolean {
+    if (generateSequence(t) { it.cause }.take(8).any { it is ResponsesWebSocketOutcomeUnknownException }) return false
     var current: Throwable? = t
     var depth = 0
     while (current != null && depth < MAX_CAUSE_DEPTH) {

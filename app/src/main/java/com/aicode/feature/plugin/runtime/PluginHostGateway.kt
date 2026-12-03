@@ -1,6 +1,9 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.agent.domain.container.CommandEngine
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.R
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.data.PluginFiles
@@ -23,6 +26,8 @@ import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.LocalFolderGrantRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.google.gson.Gson
 import java.util.Locale
 import javax.inject.Inject
@@ -62,16 +67,29 @@ class PluginHostGateway @Inject constructor(
     private val approvals: PluginApprovalCoordinator,
     private val capabilities: PluginCapabilityRepository,
     private val operationGrants: PluginOperationGrantRepository,
-    private val extensions: Set<@JvmSuppressWildcards PluginHostApi>
+    private val extensions: Set<@JvmSuppressWildcards PluginHostApi>,
+    private val launches: PluginLaunchCaptureFactory? = null,
+    private val backends: ExecutionBackendRegistry? = null,
+    private val workflowEvents: PluginWorkflowEventBus? = null,
+    private val sessionHost: PluginSessionHostService? = null,
+    private val workspaceHost: PluginWorkspaceHostService? = null
 ) {
     private val environmentChanges = combine(workspaces.selection, modes.modeSelectionRevisions,
         settings.activeProfileSelectionRevisions, connection.identityState, localFolders.snapshots) { _, _, _, _, _ -> Unit }
     private val changes: Flow<Unit> = merge(environmentChanges, settings.profileConfigurationRevisions.map { Unit },
-        plugins.snapshot.map { Unit }, capabilities.grants.map { Unit })
+        plugins.snapshot.map { Unit }, capabilities.grants.map { Unit },
+        backends?.selectionRevisions?.map { Unit } ?: kotlinx.coroutines.flow.emptyFlow(),
+        backends?.publicationRevisions?.map { Unit } ?: kotlinx.coroutines.flow.emptyFlow(),
+        backends?.backends?.map { Unit } ?: kotlinx.coroutines.flow.emptyFlow())
     private data class SourceIdentity(val pluginId: String, val installRevision: String, val contentHash: String,
         val activationEpoch: Long, val workspace: Any, val sessionId: String?, val mode: ExecutionMode, val modeRevision: Long,
-        val profileRevision: Long, val configurationRevision: Long, val rootsRevision: Long, val remote: RemoteConnectionIdentity?)
+        val profileRevision: Long, val configurationRevision: Long, val rootsRevision: Long, val remote: RemoteConnectionIdentity?,
+        val workspaceRef: WorkspaceRef?, val backendRevision: Long?, val publication: Any?)
     private data class BackgroundIdentity(val id: String, val revision: String, val hash: String, val epoch: Long)
+    private data class BackendSourceIdentity(val plugin: BackgroundIdentity, val ref: WorkspaceRef?, val path: String,
+        val publication: Any, val revision: Long?, val invocation: String)
+    private data class InvocationSourceIdentity(val target: Any, val launchFingerprint: String)
+
     private val backgroundAuthorities = linkedMapOf<BackgroundIdentity, Any>()
     private var workspaceSourceSelection: Any? = null
     private var workspaceSourceEpoch = 0L
@@ -89,7 +107,19 @@ class PluginHostGateway @Inject constructor(
         val configurationRevision = settings.profileConfigurationRevision
         val remote = if (mode == ExecutionMode.REMOTE_SSH) connection.identityState.value else null
         val selection = workspaces.selection.value
-        val selected = selection.workspace?.takeIf { it.available }?.path.orEmpty()
+        val selectedWorkspace = selection.workspace?.takeIf { it.available }
+        val targetRef = selectedWorkspace?.ref
+        val pluginTarget = selectedWorkspace?.type == WorkspaceType.PLUGIN || targetRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN
+        if (pluginTarget && targetRef?.backendKind != WorkspaceRef.BackendKind.PLUGIN) {
+            throw PluginHostException("CONTEXT_CHANGED", "The selected plugin workspace has no stable reference")
+        }
+        val backendRevision = backends?.selectionRevision
+        val activeBackend = backends?.activeBackend?.value
+        val publication = activeBackend?.let { backends?.publication(it.id) }
+        if (pluginTarget && (publication == null || activeBackend?.instanceId != targetRef?.backendInstanceId)) {
+            throw PluginHostException("CONTEXT_CHANGED", "The selected plugin backend is unavailable")
+        }
+        val selected = selectedWorkspace?.path.orEmpty()
         val fixed = workspacePath ?: selected
         if (fixed != selected || agentContext != null && (fixed.isBlank() || sessionId.isNullOrBlank())) {
             throw PluginHostException("CONTEXT_CHANGED", "The requested workspace is not selected")
@@ -102,23 +132,27 @@ class PluginHostGateway @Inject constructor(
             workspaceSourceEpoch
         }
         val source = SourceIdentity(capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch,
-            selection, sessionId, mode, modeRevision, profileRevision, configurationRevision, grants.revision, remote)
+            selection, sessionId, mode, modeRevision, profileRevision, configurationRevision, grants.revision, remote,
+            targetRef, backendRevision, publication)
         val owner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, PluginFiles.sha256(listOf(capture.id, capture.installRevision,
             capture.contentHash, capture.activationEpoch, fixed, sessionId, mode.name, modeRevision, profileRevision,
             configurationRevision, grants.revision, remote, workspaceEpoch).joinToString("\u0000").toByteArray(Charsets.UTF_8)))
-        val checkSource = {
+        val checkSource: () -> Unit = {
             capture.checkActive()
             if (modes.currentMode() != mode || modes.modeSelectionRevision != modeRevision ||
                 settings.activeProfileSelectionRevision != profileRevision || settings.profileConfigurationRevision != configurationRevision ||
-                workspaces.selection.value !== selection || mode == ExecutionMode.REMOTE_SSH && connection.identityState.value != remote) {
+                workspaces.selection.value !== selection || mode == ExecutionMode.REMOTE_SSH && connection.identityState.value != remote ||
+                backends?.selectionRevision != backendRevision || backends?.activeBackend?.value !== activeBackend) {
                 throw CancellationException("Plugin execution source changed")
             }
             grants.checkCurrent()
+            publication?.checkCurrent()
         }
         val execution = if (fixed.isEmpty()) null else executionFactory.freeze(agentContext?.projectMemoryCapture,
             runtimeOwner = owner, checkSource = checkSource)
         if (execution != null) {
-            val matches = when (mode) {
+            val matches = if (pluginTarget) execution.workspaceRef == targetRef &&
+                execution.executionBackend?.instanceId == targetRef?.backendInstanceId && execution.workspacePath == fixed else when (mode) {
                 ExecutionMode.LOCAL_PROOT -> execution.localRuntimeCapture?.workspacePath?.let {
                     java.io.File(it).canonicalFile == java.io.File(fixed).canonicalFile
                 } ?: (execution.localMapping?.workspaceRoot == java.io.File(fixed).canonicalFile)
@@ -126,20 +160,104 @@ class PluginHostGateway @Inject constructor(
             }
             if (execution.mode != mode || execution.runtimeOwner != owner || !matches) throw PluginHostException("CONTEXT_CHANGED", "Workspace binding does not match the selected root")
         }
+        val needsLaunch = pluginTarget || mode == ExecutionMode.REMOTE_SSH || execution == null
+        val launch = if (needsLaunch) launches?.capture(capture,
+            PluginFiles.sha256(source.toString().toByteArray(Charsets.UTF_8)), checkSource) else null
+        if (pluginTarget && launch == null) {
+            throw PluginHostException("CONTEXT_REQUIRED", "An independent local plugin launch source is required")
+        }
+        checkSource()
         val definition = agentContext?.agentDefinition
-        val stableTarget = listOf(mode.name, fixed,
+        val stableTarget = targetRef?.stableKey ?: listOf(mode.name, fixed,
             (execution?.profileSnapshot?.activeProfile ?: execution?.localMapping?.profile)?.let {
                 PluginFiles.sha256(it.toString().toByteArray(Charsets.UTF_8)) }.orEmpty(),
             if (remote == null) "" else connection.config?.let { "${it.host}:${it.port}:${it.username}:${remote.home}" }.orEmpty()).joinToString("|")
         PluginInvocationContext(capture, execution, fixed, sessionId, plugins.dataDirectory(capture.id), changes,
             { name -> definition?.allowsTool(name) != false },
-            source, persistentIdentity = stableTarget, runtimeOwner = owner, sourceCheck = checkSource).also { it.checkIntegrity() }
+            launch?.let { InvocationSourceIdentity(source, it.sourceFingerprint) } ?: source,
+            persistentIdentity = stableTarget, runtimeOwner = owner,
+            workspaceRef = execution?.workspaceRef ?: targetRef, launchCapture = launch,
+            sourceCheck = checkSource).also { it.checkIntegrity() }
     }
 
-    suspend fun captureBackgroundContext(capture: PluginCapture, capability: PluginCapability? = null): PluginInvocationContext = withContext(Dispatchers.IO) {
+    internal suspend fun captureBackendContext(
+        capture: PluginCapture,
+        ref: WorkspaceRef,
+        workspacePath: String,
+        sessionId: String? = null,
+        checkCurrent: () -> Unit
+    ): PluginInvocationContext {
+        if (ref.backendKind != WorkspaceRef.BackendKind.PLUGIN || ref.pluginId != capture.id || workspacePath.isBlank()) {
+            throw PluginHostException("CONTEXT_CHANGED", "The plugin backend owner does not match the target reference")
+        }
+        return captureBackendSource(capture, ref, workspacePath, sessionId, checkCurrent)
+    }
+
+    internal suspend fun captureBackendDiscoveryContext(
+        capture: PluginCapture,
+        checkCurrent: () -> Unit
+    ): PluginInvocationContext = captureBackendSource(capture, null, "", null, checkCurrent)
+
+    private suspend fun captureBackendSource(
+        capture: PluginCapture,
+        ref: WorkspaceRef?,
+        workspacePath: String,
+        sessionId: String?,
+        checkCurrent: () -> Unit
+    ): PluginInvocationContext = withContext(Dispatchers.IO) {
+        capture.checkCurrent()
+        checkCurrent()
+        val registry = backends ?: throw PluginHostException("CONTEXT_REQUIRED", "The execution backend registry is unavailable")
+        val publication = ref?.let { target ->
+            val backend = registry.findInstance(target.backendInstanceId)
+                ?: throw PluginHostException("CONTEXT_CHANGED", "The plugin backend is unavailable")
+            registry.publication(backend.id)
+                ?: throw PluginHostException("CONTEXT_CHANGED", "The plugin backend publication is unavailable")
+        }
+        val mode = modes.currentMode()
+        val modeRevision = modes.modeSelectionRevision
+        val backendRevision = registry.selectionRevision
+        val remote = connection.identityState.value
+        val source = BackendSourceIdentity(
+            BackgroundIdentity(capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch),
+            ref, workspacePath, publication ?: capture, backendRevision, java.util.UUID.randomUUID().toString()
+        )
+        val checkSource = {
+            capture.checkActive()
+            checkCurrent()
+            publication?.checkCurrent()
+            if (registry.selectionRevision != backendRevision || modes.currentMode() != mode ||
+                modes.modeSelectionRevision != modeRevision || connection.identityState.value != remote) {
+                throw CancellationException("Plugin backend native launch source changed")
+            }
+        }
+        val launch = (launches ?: throw PluginHostException("CONTEXT_REQUIRED", "A local plugin launch capture factory is required"))
+            .capture(capture, PluginFiles.sha256(source.toString().toByteArray(Charsets.UTF_8)), checkSource)
+        checkSource()
+        PluginInvocationContext(capture, null, workspacePath, sessionId, plugins.dataDirectory(capture.id), changes,
+            allowsTool = { it in BACKEND_OPERATIONS }, sourceIdentity = InvocationSourceIdentity(source, launch.sourceFingerprint),
+            persistentIdentity = ref?.stableKey.orEmpty(), runtimeOwner = launch.runtimeOwner,
+            workspaceRef = ref, launchCapture = launch, hostExecutionAllowed = false,
+            sourceCheck = checkSource).also { it.checkIntegrity() }
+    }
+
+    suspend fun captureBackgroundContext(capture: PluginCapture, capability: PluginCapability? = null): PluginInvocationContext =
+        captureBackgroundContext(capture, capability, null)
+
+    internal suspend fun captureBackgroundContext(
+        capture: PluginCapture, capability: PluginCapability?, overlayGrantToken: String?
+    ): PluginInvocationContext = withContext(Dispatchers.IO) {
         capture.checkCurrent()
         capabilities.ensureLoaded()
+        if (overlayGrantToken != null && capability != PluginCapability.OVERLAY) invalid()
+        val checkCapability = {
+            if (capability != null && !capabilities.checkGranted(capture, capability) ||
+                overlayGrantToken != null && capabilities.grants.value["${capture.id}:${PluginCapability.OVERLAY.name}"]?.token != overlayGrantToken) {
+                throw CancellationException("Background capability revoked")
+            }
+        }
         if (capability != null && !capabilities.checkGranted(capture, capability)) throw PluginHostException("CAPABILITY_REQUIRED", "Background capability is not granted")
+        checkCapability()
         val identity = BackgroundIdentity(capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch)
         val authority = synchronized(backgroundAuthorities) {
             val live = plugins.snapshot.value.plugins.filter { it.isActive }.map {
@@ -150,17 +268,23 @@ class PluginHostGateway @Inject constructor(
             backgroundAuthorities.getOrPut(identity) { Any() }
         }
         val auto = capability == PluginCapability.AUTOSTART && !capture.cleanup && capabilities.checkGranted(capture, PluginCapability.AUTOSTART)
+        val checkSource = {
+            capture.checkActive()
+            checkCapability()
+            if (auto && !capabilities.checkGranted(capture, PluginCapability.AUTOSTART)) throw CancellationException("Background capability revoked")
+        }
+        val launch = launches?.capture(capture, "background:${capture.id}:${capture.installRevision}:${capture.activationEpoch}", checkSource)
+        checkSource()
         PluginInvocationContext(capture, null, "", null, plugins.dataDirectory(capture.id),
-            merge(plugins.snapshot.map { Unit }, capabilities.grants.map { Unit }),
+            merge(plugins.snapshot.map { Unit }, capabilities.grants.map { Unit },
+                settings.activeProfileSelectionRevisions.map { Unit }, settings.profileConfigurationRevisions.map { Unit }),
             { name -> name !in setOf("Bash", "terminal", "Root", "Shizuku", "readFile", "writeFile", "editFile", "list", "search") },
-            identity, background = true,
+            launch?.let { InvocationSourceIdentity(identity, it.sourceFingerprint) } ?: identity, background = true,
             persistentIdentity = "plugin-background:${capture.id}:${capture.installRevision}",
             allowIdleCallbacks = auto, backgroundAuthority = authority,
-            runtimeOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, PluginFiles.sha256(
-                listOf("background", capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch).joinToString("\u0000").toByteArray(Charsets.UTF_8)))) {
-            if (capability != null && !capabilities.checkGranted(capture, capability) ||
-                auto && !capabilities.checkGranted(capture, PluginCapability.AUTOSTART)) throw CancellationException("Background capability revoked")
-        }
+            runtimeOwner = launch?.runtimeOwner ?: RuntimeOwner(RuntimeOwnerKind.PLUGIN, PluginFiles.sha256(
+                listOf("background", capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch).joinToString("\u0000").toByteArray(Charsets.UTF_8))),
+            launchCapture = launch, sourceCheck = checkSource).also { it.checkIntegrity() }
     }
 
     suspend fun requireCapability(context: PluginInvocationContext, capability: PluginCapability) {
@@ -174,10 +298,7 @@ class PluginHostGateway @Inject constructor(
 
     suspend fun call(context: PluginInvocationContext, method: String, params: JsonObject): JsonElement = withContext(Dispatchers.IO) {
         if (method.length !in 1..128 || params.toString().length > MAX_MESSAGE_CHARS) invalid()
-        val api = when (method) {
-            "log.write" -> "log"
-            else -> method.removePrefix("host.")
-        }
+        val api = canonicalMethod(method)
         if (context.capture.cleanup && (api !in setOf("fs.read", "fs.readBinary", "fs.list", "fs.stat", "fs.write", "fs.writeBinary", "fs.append", "fs.mkdir", "fs.delete", "fs.rename", "fs.copy") ||
                 listOfNotNull(params["path"], params["from"], params["to"]).any { value ->
                     (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.startsWith("data://") != true
@@ -203,6 +324,15 @@ class PluginHostGateway @Inject constructor(
                         if (copySource != null) checkPolicy(context, "readFile", buildJsonObject { put("path", copySource) })
                     }
                 }
+                "workflow.emit" -> (workflowEvents ?: unsupportedHost()).emit(context, params)
+                "sessions.upsert" -> (sessionHost ?: unsupportedHost()).upsert(context, params)
+                "sessions.replaceAll" -> (sessionHost ?: unsupportedHost()).replaceAll(context, params)
+                "sessions.remove" -> (sessionHost ?: unsupportedHost()).remove(context, params)
+                "sessions.setLoading" -> (sessionHost ?: unsupportedHost()).setExternalLoading(context, params)
+                "sessions.setError" -> (sessionHost ?: unsupportedHost()).setExternalError(context, params)
+                "sessions.setThinking" -> (sessionHost ?: unsupportedHost()).setExternalThinking(context, params)
+                "workspaces.upsert", "workspaces.remove", "workspaces.set" ->
+                    (workspaceHost ?: unsupportedHost()).call(context, api, params)
                 "tools.list" -> listTools(context, params)
                 "tools.execute" -> {
                     if (params.keys.any { it !in setOf("name", "arguments", "timeoutMs") }) invalid()
@@ -225,7 +355,7 @@ class PluginHostGateway @Inject constructor(
     private fun listTools(context: PluginInvocationContext, params: JsonObject): JsonObject {
         val includeSchema = params["includeSchema"]?.let { (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.booleanOrNull ?: invalid() } ?: false
         return buildJsonObject {
-            put("tools", JsonArray(tools.getAvailableTools().filter { bridgeToolAllowed(it.name) && context.allowsTool(it.name) }.map { tool ->
+            put("tools", JsonArray(tools.getAvailableTools().filter { context.hostExecutionAllowed && bridgeToolAllowed(it.name) && context.allowsTool(it.name) }.map { tool ->
                 buildJsonObject {
                     put("name", tool.name); put("type", "builtin"); put("description", tool.description)
                     put("permissionPolicy", "ask")
@@ -236,7 +366,7 @@ class PluginHostGateway @Inject constructor(
     }
 
     private suspend fun executeTool(context: PluginInvocationContext, name: String, args: JsonObject, timeoutMs: Long): JsonElement {
-        if (!bridgeToolAllowed(name) || !context.allowsTool(name)) forbidden()
+        if (!context.hostExecutionAllowed || !bridgeToolAllowed(name) || !context.allowsTool(name)) forbidden()
         val execution = context.execution ?: throw PluginHostException("CONTEXT_REQUIRED", "A ready workspace is required")
         val tool = tools.getTool(name) ?: throw PluginHostException("TOOL_NOT_FOUND", "Tool is unavailable")
         val result = withContext(execution) {
@@ -258,24 +388,43 @@ class PluginHostGateway @Inject constructor(
     }
 
     private suspend fun bash(context: PluginInvocationContext, params: JsonObject): JsonObject {
+        if (!context.hostExecutionAllowed) forbidden()
         if (params.keys.any { it !in setOf("command", "timeout", "elevate") }) forbidden()
         val command = string(params, "command", PluginApprovalCoordinator.MAX_DETAILS)
         if (command.isBlank()) forbidden()
         params["elevate"]?.let { (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.booleanOrNull ?: invalid() }
         val seconds = duration(params, "timeout", 120, 1800)
         val execution = context.execution ?: throw PluginHostException("CONTEXT_REQUIRED", "A ready workspace is required")
-        return withContext(execution) {
-            authorize(context, "Bash", params, PluginApprovalOperation.EXECUTE_COMMAND, params.toString())
-            if (commands.notReadyHint() != null) throw PluginHostException("RUNTIME_UNAVAILABLE", "Execution environment is not ready")
-            val result = commands.runCommandSyncWithExit(command, context.workspacePath, seconds * 1000)
-            buildJsonObject { put("output", result.output); put("exitCode", result.exitCode); put("truncated", result.outputTruncated) }
+        try {
+            return withContext(execution) {
+                authorize(context, "Bash", params, PluginApprovalOperation.EXECUTE_COMMAND, params.toString())
+                if (commands.notReadyHint() != null) {
+                    execution.checkCurrent()
+                    val profile = execution.profileSnapshot?.activeProfile ?: execution.localMapping?.profile
+                    if (execution.mode == ExecutionMode.LOCAL_PROOT && execution.localRuntimeCapture == null &&
+                        profile?.mode == ExecutionMode.LOCAL_PROOT && !profile.isChroot) {
+                        val installed = commands.isContainerInstalled()
+                        execution.checkCurrent()
+                        if (!installed) throw ContainerNotInitializedException()
+                    }
+                    throw PluginHostException("RUNTIME_UNAVAILABLE", "Execution environment is not ready")
+                }
+                val result = commands.runCommandSyncWithExit(command, context.workspacePath, seconds * 1000)
+                buildJsonObject { put("output", result.output); put("exitCode", result.exitCode); put("truncated", result.outputTruncated) }
+            }
+        } catch (_: ContainerNotInitializedException) {
+            throw PluginHostException(ContainerNotInitializedException.CODE, androidApp.getString(R.string.common_container_not_initialized))
         }
     }
 
     internal suspend fun checkPolicy(context: PluginInvocationContext, name: String, args: JsonObject): ToolPermissionPolicyEngine.EvalResult {
         context.checkCurrent()
         if (!context.allowsTool(name)) forbidden()
-        val decision = policy.evaluate(name, args, context.sessionId)
+        val pluginRef = context.workspaceRef?.takeIf { it.backendKind == WorkspaceRef.BackendKind.PLUGIN }
+        val decision = if (pluginRef != null || context.background || !context.hostExecutionAllowed || context.execution == null) {
+            policy.evaluatePlugin(name, args, context.sessionId, pluginRef, context.sourceIdentity, context::checkCurrent,
+                globalOnly = pluginRef == null || context.background, workspacePath = context.workspacePath)
+        } else policy.evaluate(name, args, context.sessionId)
         context.checkCurrent()
         if (decision.verdict == ToolPermissionPolicyEngine.Verdict.DENY || decision.rootGeneration != null) {
             throw PluginHostException("SYSTEM_DENIED", "The host policy denied this operation")
@@ -336,11 +485,19 @@ class PluginHostGateway @Inject constructor(
     private fun bridgeToolAllowed(name: String): Boolean = !name.startsWith("plugin__") && name !in setOf(
         "Root", "Shizuku", "submitPlan", "askUserQuestion", "goalStatus", "todo", "task", "messageParent", "terminal")
 
+    private fun unsupportedHost(): Nothing = throw PluginHostException("METHOD_NOT_SUPPORTED", "This host API is not supported")
     private fun forbidden(): Nothing = throw PluginHostException("TOOL_NOT_ALLOWED", "This operation is not available through the plugin bridge")
     private fun invalid(): Nothing = throw PluginHostException("PARAM_INVALID", "Invalid plugin host parameters")
-    private companion object {
-        const val MAX_MESSAGE_CHARS = 2 * 1024 * 1024
-        val PROTECTED_METHODS = setOf("tools.resolve", "chat.resolveToolApproval", "chat.resolveQuestion", "chat.resolvePlanApproval")
-        val gson = Gson()
+    companion object {
+        private const val MAX_MESSAGE_CHARS = 2 * 1024 * 1024
+        private val BACKEND_OPERATIONS = setOf("Bash", "readFile", "writeFile", "list", "search", "terminal",
+            "workspaces.create", "workspaces.delete", "workspaces.upsert", "workspaces.remove", "workspaces.set")
+        private val PROTECTED_METHODS = setOf("tools.resolve", "chat.resolveToolApproval", "chat.resolveQuestion", "chat.resolvePlanApproval")
+        private val gson = Gson()
+
+        internal fun canonicalMethod(method: String): String = when (method) {
+            "log.write" -> "log"
+            else -> method.removePrefix("host.")
+        }
     }
 }

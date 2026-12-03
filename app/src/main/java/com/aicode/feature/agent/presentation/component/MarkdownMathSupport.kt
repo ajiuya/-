@@ -130,6 +130,11 @@ internal object LatexCache {
         return bitmap
     }
 
+    internal fun trim(clearAll: Boolean) {
+        layouts.trim(clearAll)
+        bitmaps.trim(clearAll)
+    }
+
     fun layoutStats() = layouts.stats()
     fun bitmapStats() = bitmaps.stats()
 }

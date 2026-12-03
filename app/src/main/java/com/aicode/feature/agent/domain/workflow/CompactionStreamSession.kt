@@ -89,6 +89,7 @@ internal class CompactionStreamSession(
         onRetry: suspend (CompactionStreamException) -> Unit = {},
         requestFingerprint: (() -> String)? = null,
         materialBudget: () -> Int = { 0 },
+        retryLocalTimeouts: Boolean = true,
     ): String {
         currentCoroutineContext().ensureActive()
         work?.block(blockIndex)?.let { completed ->
@@ -99,6 +100,10 @@ internal class CompactionStreamSession(
             return completed.summary
         }
         val previousFailure = work?.failure?.takeIf { it.index == blockIndex }
+        if (previousFailure?.code == "compaction_ws_outcome_unknown" ||
+            (!retryLocalTimeouts && previousFailure?.code in setOf("compaction_first_chunk_timeout", "compaction_idle_timeout"))) {
+            throw CompactionStreamException(requireNotNull(previousFailure).code)
+        }
         var retryableFailures = previousFailure?.retryable ?: 0
         var truncationFailures = previousFailure?.truncated ?: 0
         if (retryableFailures >= policy.attemptsPerBlock || truncationFailures >= policy.truncationAttemptsPerBlock) {
@@ -115,6 +120,11 @@ internal class CompactionStreamSession(
             var outputTokens = 0
             var received = 0L
             var firstContent: Long? = null
+            var requestStart = attemptStart
+            var requestStarted = false
+            var queued = false
+            var requestDuration: Long? = null
+            var firstContentLatency: Long? = null
             var lastProgress = attemptStart
             var lastEmission = Long.MIN_VALUE
             var errorCode: String? = null
@@ -138,20 +148,24 @@ internal class CompactionStreamSession(
                     try {
                         while (true) {
                             currentCoroutineContext().ensureActive()
-                            val remaining = (if (firstContent == null) policy.firstChunkTimeoutMs else policy.idleTimeoutMs) -
-                                (now() - lastProgress)
+                            val totalRemaining = policy.totalTimeoutMs - elapsedMs
+                            if (totalRemaining <= 0) throw CompactionStreamException("compaction_total_timeout")
+                            val progressRemaining = if (queued) Long.MAX_VALUE else
+                                (if (firstContent == null) policy.firstChunkTimeoutMs else policy.idleTimeoutMs) -
+                                    (now() - lastProgress)
                             val timeoutCode = if (firstContent == null) "compaction_first_chunk_timeout" else "compaction_idle_timeout"
-                            if (remaining <= 0) throw CompactionStreamException(timeoutCode, true)
+                            if (progressRemaining <= 0) throw CompactionStreamException(timeoutCode, retryLocalTimeouts)
                             // 原子选择数据或心跳，不能用可取消 receive 的超时丢掉同刻到达的数据。
                             val next = select<ChannelResult<AIStreamChunk>?> {
                                 channel.onReceiveCatching { it }
-                                onTimeout(minOf(remaining, policy.heartbeatIntervalMs)) { null }
+                                onTimeout(minOf(totalRemaining, progressRemaining, policy.heartbeatIntervalMs)) { null }
                             }
+                            if (elapsedMs >= policy.totalTimeoutMs) throw CompactionStreamException("compaction_total_timeout")
                             if (next == null) {
-                                if (now() - lastProgress >= if (firstContent == null) policy.firstChunkTimeoutMs else policy.idleTimeoutMs) {
-                                    throw CompactionStreamException(timeoutCode, true)
+                                if (!queued && now() - lastProgress >= if (firstContent == null) policy.firstChunkTimeoutMs else policy.idleTimeoutMs) {
+                                    throw CompactionStreamException(timeoutCode, retryLocalTimeouts)
                                 }
-                                update(if (firstContent == null) CompactionStreamState.WAITING else CompactionStreamState.RECEIVING)
+                                update(if (queued || firstContent == null) CompactionStreamState.WAITING else CompactionStreamState.RECEIVING)
                                 continue
                             }
                             if (next.isClosed) {
@@ -159,6 +173,19 @@ internal class CompactionStreamSession(
                                 break
                             }
                             when (val chunk = next.getOrThrow()) {
+                                is AIStreamChunk.RequestQueued -> {
+                                    val changed = !queued
+                                    queued = true
+                                    update(CompactionStreamState.WAITING, force = changed)
+                                }
+                                AIStreamChunk.RequestStarted -> {
+                                    if (queued || !requestStarted) {
+                                        queued = false
+                                        requestStarted = true
+                                        lastProgress = now()
+                                        if (firstContent == null) requestStart = lastProgress
+                                    }
+                                }
                                 is AIStreamChunk.TextDelta, is AIStreamChunk.ReasoningDelta -> {
                                     val text = when (chunk) {
                                         is AIStreamChunk.TextDelta -> chunk.text
@@ -178,6 +205,8 @@ internal class CompactionStreamSession(
                                     if (response != null) throw CompactionStreamException("compaction_invalid_response")
                                     response = chunk.response
                                     outputTokens = chunk.response.outputTokens
+                                    requestDuration = chunk.requestDurationMillis?.coerceAtLeast(0)
+                                    firstContentLatency = chunk.firstContentLatencyMillis?.coerceAtLeast(0)
                                     CompactionStreamErrors.validate(chunk.response)
                                 }
                                 is AIStreamChunk.ToolCallDeclared, is AIStreamChunk.ToolCallArgumentsDelta ->
@@ -215,8 +244,9 @@ internal class CompactionStreamSession(
                     truncationFailures, failure.code)
                 onCheckpoint()
             } finally {
-                val record = CompactionStreamAttempt(response, outputTokens, (now() - attemptStart).coerceAtLeast(0),
-                    firstContent?.let { (it - attemptStart).coerceAtLeast(0) }, errorCode, wall, index)
+                val record = CompactionStreamAttempt(response, outputTokens,
+                    requestDuration ?: (now() - attemptStart).coerceAtLeast(0),
+                    firstContentLatency ?: firstContent?.let { (it - requestStart).coerceAtLeast(0) }, errorCode, wall, index)
                 withContext(NonCancellable) {
                     try {
                         if (withTimeoutOrNull(policy.recordTimeoutMs) { onAttempt(record); true } != true) {

@@ -53,6 +53,11 @@ class ModelMetadataService @Inject constructor(
             mergeCustom(providerId, modelId, auto)
         }
 
+    suspend fun resolveAuto(type: ProviderType, modelId: String): ModelMetadata =
+        withContext(Dispatchers.IO) {
+            findMetadata(loadCatalog(), type, modelId) ?: default(type, modelId)
+        }
+
     suspend fun resolveAll(providerId: String, type: ProviderType, modelIds: List<String>): Map<String, ModelMetadata> =
         withContext(Dispatchers.IO) {
             val catalog = loadCatalog()

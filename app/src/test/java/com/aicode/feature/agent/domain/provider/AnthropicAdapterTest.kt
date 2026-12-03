@@ -1,5 +1,7 @@
 package com.aicode.feature.agent.domain.provider
 
+import com.aicode.core.network.HttpRequestBodyTransformed
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicContentBlock
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicMessage
@@ -7,22 +9,58 @@ import com.aicode.feature.agent.data.remote.anthropic.AnthropicMessageRequest
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicMessageResponse
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicStopDetails
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicUsage
+import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.agent.domain.tool.ToolParameter
+import com.aicode.feature.agent.domain.tool.ToolResult
+import com.google.gson.Gson
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.flow.toList
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Call
+import retrofit2.HttpException
+import retrofit2.Response
 
 class AnthropicAdapterTest {
+    @Before
+    fun setUp() {
+        mockkObject(FileLogger)
+        every { FileLogger.w(any(), any(), any()) } returns Unit
+    }
+
+    @After
+    fun tearDown() {
+        unmockkObject(FileLogger)
+    }
 
     /** 捕获实际上送的请求体，并返回可配置的响应。 */
     private class FakeApi(var response: AnthropicMessageResponse) : AnthropicApi {
         var lastRequest: AnthropicMessageRequest? = null
+        var failure: Throwable? = null
+        var calls = 0
 
         override suspend fun createMessage(
             url: String,
@@ -32,6 +70,8 @@ class AnthropicAdapterTest {
             request: AnthropicMessageRequest
         ): AnthropicMessageResponse {
             lastRequest = request
+            calls++
+            failure?.let { throw it }
             return response
         }
 
@@ -65,6 +105,7 @@ class AnthropicAdapterTest {
         AnthropicAdapter(api).apply {
             apiKey = "k"
             maxOutputTokens = maxOutput
+            maxNetworkRetries = 0
         }
 
     private fun blocksOf(request: AnthropicMessageRequest?, role: String): List<AnthropicContentBlock> {
@@ -250,5 +291,346 @@ class AnthropicAdapterTest {
         @Suppress("UNCHECKED_CAST")
         val blocks = user.content as List<AnthropicContentBlock>
         assertEquals("ephemeral", blocks.last().cache_control?.get("type"))
+    }
+
+    @Test
+    fun signature_error_maps_final_request_indices_after_skips_and_tool_result_merge() = runTest {
+        val raw = errorBody("messages.3.content.1: Invalid `signature` in `thinking` block")
+        val httpError = httpError(raw)
+        val api = FakeApi(response()).apply { failure = httpError }
+        val adapter = adapter(api)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ ->
+            keySwitches++
+            KeySwitchOutcome("replacement", 2, 2)
+        }
+
+        val error = try {
+            adapter.complete("sys", mappedHistory())
+            throw AssertionError("Expected signature recovery")
+        } catch (e: ThinkingSignatureInvalidException) {
+            e
+        }
+
+        assertEquals(listOf("assistant-a", "assistant-b"), error.sourceMessageIds)
+        assertEquals("assistant-b", error.fromMessageId)
+        assertEquals(raw, error.upstreamErrorBody)
+        assertSame(httpError, error.cause)
+        assertEquals(1, api.calls)
+        assertEquals(0, keySwitches)
+        assertEquals("k", adapter.apiKey)
+        assertEquals(listOf("user", "assistant", "user", "assistant", "user", "assistant"), api.lastRequest!!.messages.map { it.role })
+        assertEquals(listOf("c1", "c2"), contentBlocks(api.lastRequest!!.messages[2]).map { it.tool_use_id })
+        assertEquals(listOf("redacted_thinking", "thinking", "text"), contentBlocks(api.lastRequest!!.messages[3]).map { it.type })
+    }
+
+    @Test
+    fun masked_signature_error_uses_only_thinking_blocks_actually_sent_in_request() = runTest {
+        val api = FakeApi(response()).apply {
+            failure = httpError(errorBody("messages.[REDACTED].content.[REDACTED]: Invalid signature in thinking block"))
+        }
+        val history = mappedHistory() + AgentMessage.AssistantMessage(
+            id = "shadowed-signature",
+            content = "answer",
+            signature = "unused-legacy-signature",
+            thinkingBlocksJson = """[{"type":"text","text":"snapshot has no thinking"}]"""
+        )
+
+        val error = try {
+            adapter(api).complete("sys", history)
+            throw AssertionError("Expected signature recovery")
+        } catch (e: ThinkingSignatureInvalidException) {
+            e
+        }
+
+        assertEquals(listOf("assistant-a", "assistant-b"), error.sourceMessageIds)
+        assertNull(error.fromMessageId)
+        assertEquals(1, api.calls)
+    }
+
+    @Test
+    fun transformed_request_signature_errors_keep_http_body_without_recovery_key_switch_or_retry() = runTest {
+        for (prefix in listOf("messages.3.content.1: ", "", "messages.[REDACTED].content.[REDACTED]: ")) {
+            val raw = errorBody(prefix + "Invalid `signature` in `thinking` block")
+            val httpError = transformedHttpError(raw)
+            val api = FakeApi(response()).apply { failure = httpError }
+            val adapter = adapter(api).apply { maxNetworkRetries = 2 }
+            var keySwitches = 0
+            adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+
+            val error = try {
+                adapter.complete("sys", mappedHistory())
+                throw AssertionError("Expected HTTP error for transformed request")
+            } catch (e: EnrichedHttpException) {
+                e
+            }
+
+            assertEquals(400, error.statusCode)
+            assertEquals(raw, error.upstreamErrorBody)
+            assertSame(httpError, error.cause)
+            assertSame(HttpRequestBodyTransformed, httpError.response()!!.raw().request.tag(HttpRequestBodyTransformed::class.java))
+            assertEquals(1, api.calls)
+            assertEquals(0, keySwitches)
+            assertEquals("k", adapter.apiKey)
+        }
+    }
+
+    @Test
+    fun invalid_or_non_thinking_positions_keep_http_diagnostics_without_switching_key() = runTest {
+        for (position in listOf("messages.0.content.0", "messages.2.content.0", "messages.5.content.0", "messages.3.content.2", "messages.99.content.0")) {
+            val raw = errorBody("$position: Invalid signature in thinking block")
+            val httpError = httpError(raw)
+            val api = FakeApi(response()).apply { failure = httpError }
+            val adapter = adapter(api)
+            var keySwitches = 0
+            adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+
+            val error = try {
+                adapter.complete("sys", mappedHistory())
+                throw AssertionError("Expected HTTP error for $position")
+            } catch (e: EnrichedHttpException) {
+                e
+            }
+
+            assertSame(httpError, error.cause)
+            assertEquals(raw, error.upstreamErrorBody)
+            assertTrue(error.message!!.contains("Invalid signature in thinking block"))
+            assertEquals(1, api.calls)
+            assertEquals(0, keySwitches)
+        }
+    }
+
+    @Test
+    fun ordinary_400_still_reaches_key_failure_callback_with_raw_body_available() = runTest {
+        val raw = errorBody("Invalid model name")
+        val httpError = httpError(raw)
+        val api = FakeApi(response()).apply { failure = httpError }
+        val adapter = adapter(api)
+        var keySwitches = 0
+        adapter.keySwitcher = { error, _, _ ->
+            keySwitches++
+            assertSame(httpError, error)
+            assertEquals(raw, error.extractRawErrorBody())
+            null
+        }
+
+        val error = try {
+            adapter.complete("sys", mappedHistory())
+            throw AssertionError("Expected ordinary HTTP error")
+        } catch (e: EnrichedHttpException) {
+            e
+        }
+
+        assertEquals(1, keySwitches)
+        assertEquals(1, api.calls)
+        assertEquals(raw, error.upstreamErrorBody)
+    }
+
+    @Test
+    fun cancellation_does_not_switch_key_or_become_signature_recovery() = runTest {
+        val cancellation = CancellationException("cancelled")
+        val api = FakeApi(response()).apply { failure = cancellation }
+        val adapter = adapter(api)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+
+        try {
+            adapter.complete("sys", mappedHistory())
+            throw AssertionError("Expected cancellation")
+        } catch (e: CancellationException) {
+            assertSame(cancellation, e)
+        }
+
+        assertEquals(0, keySwitches)
+        assertEquals(1, api.calls)
+    }
+
+    @Test
+    fun latest_merged_tool_result_gets_one_top_level_breakpoint_within_budget() = runTest {
+        val api = FakeApi(response())
+        val tools = listOf(fakeTool("readFile"), fakeTool("list"))
+        adapter(api).complete(
+            "sys",
+            listOf(
+                AgentMessage.UserMessage(content = "hi"),
+                AgentMessage.AssistantMessage(
+                    content = "",
+                    reasoning = "thought",
+                    signature = "sig",
+                    toolCalls = listOf(toolCall("c1"), toolCall("c2"))
+                ),
+                AgentMessage.ToolResultMessage(id = "c1", toolName = "readFile", result = "a"),
+                AgentMessage.ToolResultMessage(id = "c2", toolName = "readFile", result = "b", images = listOf(image()))
+            ),
+            tools
+        )
+
+        val request = api.lastRequest!!
+        val resultBlocks = contentBlocks(request.messages.last())
+        assertEquals(listOf("tool_result", "tool_result"), resultBlocks.map { it.type })
+        assertNull(resultBlocks.first().cache_control)
+        assertEquals("ephemeral", resultBlocks.last().cache_control?.get("type"))
+        @Suppress("UNCHECKED_CAST")
+        val nested = resultBlocks.last().content as List<AnthropicContentBlock>
+        assertTrue(nested.all { it.cache_control == null })
+        assertTrue(contentBlocks(request.messages[1]).all { it.cache_control == null })
+        assertTrue(contentBlocks(request.messages.first()).all { it.cache_control == null })
+        assertNull(request.tools!!.first().cache_control)
+        assertEquals("ephemeral", request.tools!!.last().cache_control?.get("type"))
+        val serialized = Gson().toJson(request)
+        assertEquals(3, Regex("\"cache_control\"").findAll(serialized).count())
+        assertTrue(Regex("\"cache_control\"").findAll(serialized).count() <= 4)
+    }
+
+    @Test
+    fun image_only_user_uses_image_breakpoint_and_nonempty_text_still_takes_priority() = runTest {
+        for (text in listOf("", "look")) {
+            val api = FakeApi(response())
+            adapter(api).complete("sys", listOf(AgentMessage.UserMessage(content = text, images = listOf(image()))))
+
+            val blocks = contentBlocks(api.lastRequest!!.messages.single())
+            val marked = blocks.single { it.cache_control != null }
+            assertEquals(if (text.isEmpty()) "image" else "text", marked.type)
+            assertEquals(1, blocks.count { it.cache_control != null })
+        }
+    }
+
+    @Test
+    fun empty_user_text_is_not_marked_as_cache_breakpoint() = runTest {
+        val api = FakeApi(response())
+        adapter(api).complete("sys", listOf(AgentMessage.UserMessage(content = "  ")))
+
+        assertFalse(Gson().toJson(api.lastRequest!!.messages).contains("cache_control"))
+    }
+
+    @Test
+    fun disabling_cache_breakpoints_removes_all_explicit_breakpoints() = runTest {
+        val api = FakeApi(response())
+        adapter(api).apply { cacheBreakpointsEnabled = false }.complete("sys", mappedHistory(), listOf(fakeTool("readFile")))
+
+        assertFalse(Gson().toJson(api.lastRequest).contains("cache_control"))
+    }
+
+    private fun mappedHistory(): List<AgentMessage> = listOf(
+        AgentMessage.UserMessage(content = "hi"),
+        AgentMessage.ToolResultMessage(id = "orphan", toolName = "readFile", result = "ignored"),
+        AgentMessage.AssistantMessage(id = "empty", content = ""),
+        AgentMessage.ToolResultMessage(id = "orphan-2", toolName = "readFile", result = "ignored"),
+        AgentMessage.AssistantMessage(id = "assistant-a", content = "", reasoning = "a", signature = "sig-a", toolCalls = listOf(toolCall("c1"), toolCall("c2"))),
+        AgentMessage.ToolResultMessage(id = "c1", toolName = "readFile", result = "a"),
+        AgentMessage.ToolResultMessage(id = "c2", toolName = "readFile", result = "b"),
+        AgentMessage.AssistantMessage(id = "empty-2", content = ""),
+        AgentMessage.AssistantMessage(
+            id = "assistant-b",
+            content = "answer",
+            thinkingBlocksJson = """[{"type":"redacted_thinking","data":"opaque"},{"type":"thinking","thinking":"b","signature":"sig-b"}]"""
+        ),
+        AgentMessage.UserMessage(content = "continue"),
+        AgentMessage.AssistantMessage(id = "plain", content = "plain answer")
+    )
+
+    private fun errorBody(message: String) = Gson().toJson(mapOf("error" to mapOf("message" to message)))
+
+    private fun httpError(raw: String) = HttpException(Response.error<Any>(400, raw.toResponseBody("application/json".toMediaType())))
+
+    private fun transformedHttpError(raw: String): HttpException {
+        val request = Request.Builder()
+            .url("https://example.com/v1/messages")
+            .tag(HttpRequestBodyTransformed::class.java, HttpRequestBodyTransformed)
+            .build()
+        val rawResponse = okhttp3.Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(400)
+            .message("Bad Request")
+            .build()
+        return HttpException(Response.error<Any>(raw.toResponseBody("application/json".toMediaType()), rawResponse))
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun contentBlocks(message: AnthropicMessage): List<AnthropicContentBlock> =
+        message.content as? List<AnthropicContentBlock> ?: emptyList()
+
+    private fun image() = AgentImage("image/png", "test-image")
+
+    private fun fakeTool(toolName: String) = object : AgentTool() {
+        override val name = toolName
+        override val description = toolName
+        override val parameters = emptyMap<String, ToolParameter>()
+        override suspend fun execute(args: Map<String, JsonElement>) = ToolResult.Success(JsonNull)
+    }
+
+    @Test(timeout = 15_000)
+    fun keyEndpointSwitch_rebuildsBudgetAndMaxTokensWithCacheDisabled() = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+        for (streaming in listOf(false, true)) {
+            val reply = if (streaming) {
+                KeyRoutingWireFixture.Reply("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", streaming = true)
+            } else KeyRoutingWireFixture.Reply(Gson().toJson(response()))
+            val id = "anthropic-budget-${java.util.UUID.randomUUID()}"
+            try {
+                KeyRoutingWireFixture(KeyRoutingWireFixture.Reply("{\"error\":{\"message\":\"rejected\"}}", 401)).use { a ->
+                    KeyRoutingWireFixture(reply).use { b ->
+                        val aUrl = a.baseUrl + "budget-a/"
+                        val bUrl = b.baseUrl + "budget-b/"
+                        val modelId = "claude-sonnet-4-5"
+                        ReasoningLearning.observe(id, modelId, IllegalArgumentException("valid levels: low"), null, bUrl)
+                        val provider = AnthropicAdapter(a.api(AnthropicApi::class.java)).apply {
+                            providerId = id
+                            model = modelId
+                            apiKey = "synthetic-a"
+                            baseUrl = aUrl
+                            maxOutputTokens = 2_048
+                            maxNetworkRetries = 0
+                            firstByteTimeoutMs = 3_000
+                            temperature = 0.7f
+                            cacheBreakpointsEnabled = false
+                            keySwitcher = { _, _, _ -> KeySwitchOutcome("synthetic-b", 2, 2, bUrl) }
+                        }
+                        if (streaming) provider.completeStream("sys", listOf(AgentMessage.UserMessage(content = "hi")), reasoningEffort = "high").toList()
+                        else provider.complete("sys", listOf(AgentMessage.UserMessage(content = "hi")), reasoningEffort = "high")
+                        val first = a.requests().single()
+                        val second = b.requests().single()
+                        assertEquals("/budget-a/v1/messages", first.path)
+                        assertEquals("/budget-b/v1/messages", second.path)
+                        assertEquals(8_192, first.body.getAsJsonObject("thinking")["budget_tokens"].asInt)
+                        assertEquals(12_288, first.body["max_tokens"].asInt)
+                        assertEquals(1_024, second.body.getAsJsonObject("thinking")["budget_tokens"].asInt)
+                        assertEquals(5_120, second.body["max_tokens"].asInt)
+                        for (request in listOf(first, second)) {
+                            assertFalse(request.body.has("temperature"))
+                            assertFalse(request.body.toString().contains("cache_control"))
+                        }
+                    }
+                }
+            } finally {
+                ReasoningLearning.clear(id)
+            }
+        }
+    }
+
+    @Test
+    fun cancellation_neverSwitchesKeyOrEndpointForCompleteAndStream() = runTest {
+        for (streaming in listOf(false, true)) {
+            val api = mockk<AnthropicApi>()
+            val cancellation = CancellationException("caller cancelled")
+            coEvery { api.createMessage(any(), any(), any(), any(), any()) } throws cancellation
+            every { api.streamMessage(any(), any(), any(), any(), any()) } throws cancellation
+            var switches = 0
+            val provider = AnthropicAdapter(api).apply {
+                baseUrl = "https://original.example.test/"
+                apiKey = "synthetic-a"
+                keySwitcher = { _, _, _ ->
+                    switches++
+                    KeySwitchOutcome("synthetic-b", 2, 2, "https://other.example.test/")
+                }
+            }
+            val failure = runCatching {
+                if (streaming) provider.completeStream("", emptyList()).toList()
+                else provider.complete("", emptyList())
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(0, switches)
+            assertEquals("https://original.example.test/", provider.baseUrl)
+        }
     }
 }

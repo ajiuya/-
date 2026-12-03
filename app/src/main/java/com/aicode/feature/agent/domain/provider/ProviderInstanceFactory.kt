@@ -8,7 +8,11 @@ import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.data.repository.ProviderKeyRotator
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ProviderType
+import com.aicode.feature.plugin.runtime.PluginHookDispatcher
+import okhttp3.OkHttpClient
 import javax.inject.Inject
+import javax.inject.Named
+import javax.inject.Provider
 import javax.inject.Singleton
 
 @Singleton
@@ -18,7 +22,10 @@ class ProviderInstanceFactory @Inject constructor(
     private val geminiApi: GeminiApi,
     private val modelMetadataService: ModelMetadataService,
     private val generalSettingsRepository: GeneralSettingsRepository,
-    private val keyRotator: ProviderKeyRotator
+    private val keyRotator: ProviderKeyRotator,
+    private val requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter,
+    @Named("OpenAIResponsesWebSocket") private val webSocketClient: OkHttpClient,
+    private val httpHooks: Provider<PluginHookDispatcher>
 ) {
     suspend fun create(config: AIProviderConfig, sessionId: String?): AIProvider {
         val provider: AIProvider = when (config.type) {
@@ -26,14 +33,18 @@ class ProviderInstanceFactory @Inject constructor(
                 it.cacheBreakpointsEnabled = config.anthropicCacheBreakpoints
             }
             ProviderType.GEMINI -> GeminiAdapter(geminiApi)
-            else -> OpenAIAdapter(openAIApi).also {
+            else -> OpenAIAdapter(openAIApi, webSocketClient).also {
                 it.chatCacheKeyEnabled = config.openaiChatCacheKey
                 it.speedTierSource = generalSettingsRepository::speedTier
+                it.useResponseWebSocket = config.type == ProviderType.OPENAI && config.useResponseApi && config.useResponseWebSocket
+                it.httpHooksActive = { httpHooks.get().hasHttpHooks() }
             }
         }
         val activeKeys = config.effectiveApiKeys
-        provider.apiKey = keyRotator.activeKey(config, sessionId)
+        val activeKey = keyRotator.activeKey(config, sessionId)
             ?: throw IllegalStateException("「${config.name}」的 Key 均在冷却中，请稍后重试")
+        provider.apiKey = activeKey
+        provider.baseUrl = config.effectiveBaseUrl(activeKey)
         provider.keySwitcher = if (activeKeys.size > 1) {
             { error, failedKey, triedKeys ->
                 if (!error.isKeySwitchFailure(config.effectiveKeySwitchStatusCodes)) {
@@ -43,15 +54,21 @@ class ProviderInstanceFactory @Inject constructor(
                         ?: throw AllKeysFailedException(
                             "「${config.name}」的 ${activeKeys.size} 个 Key 均失败：${error.message ?: error.javaClass.simpleName}", error
                         )
-                    KeySwitchOutcome(switched.newKey, switched.newIndex, switched.total)
+                    KeySwitchOutcome(
+                        newKey = switched.newKey,
+                        newIndex = switched.newIndex,
+                        total = switched.total,
+                        newBaseUrl = config.effectiveBaseUrl(switched.newKey)
+                    )
                 }
             }
         } else null
-        provider.baseUrl = config.baseUrl
         provider.model = config.effectiveModel
         provider.useFullUrl = config.useFullUrl
         provider.useResponseApi = config.useResponseApi
         provider.providerId = config.id
+        provider.requestConcurrencyLimiter = requestConcurrencyLimiter
+        provider.maxConcurrentRequests = config.maxConcurrentRequests
         provider.logSessionId = sessionId
         provider.customHeaders = config.customHeaders
         val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)

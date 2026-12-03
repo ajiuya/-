@@ -1,6 +1,11 @@
 package com.aicode.feature.agent.domain.container
 
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.domain.RemoteAgentConfigProfile
+import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import kotlinx.coroutines.CancellationException
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -45,7 +50,7 @@ class RemoteSshEngineTest {
         every { FileLogger.w(any(), any(), any()) } just Runs
         every { FileLogger.e(any(), any(), any()) } just Runs
         every { connection.isConnected() } returns true
-        every { connection.gitCredentialWorkspaceRoot } returns null
+        every { connection.gitCredentialEnvironmentPrefix(any()) } returns ""
         every { connection.startExecSession(any()) } returns command
         every { command.inputStream } returns ByteArrayInputStream(byteArrayOf())
         every { command.errorStream } returns ByteArrayInputStream(byteArrayOf())
@@ -207,6 +212,52 @@ class RemoteSshEngineTest {
         resources.close()
         assertEquals(0L, stderrClosed.count)
         verify(exactly = 1) { command.close() }
+    }
+
+    @Test
+    fun syncAndStreamBothPrependTheSharedCredentialEnvironment() = runBlocking {
+        val prefix = "export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0='includeIf.gitdir:/workspace/.path'; "
+        every { connection.gitCredentialEnvironmentPrefix(null) } returns prefix
+        engine.runCommandSyncWithExit("git status", null, 5_000)
+        engine.runCommandStream("git log", null, 5_000).toList()
+        verify(exactly = 1) { connection.startExecSession(prefix + "git status") }
+        verify(exactly = 1) { connection.startExecSession(prefix + "git log") }
+        verify(exactly = 2) { connection.gitCredentialEnvironmentPrefix(null) }
+    }
+
+    @Test
+    fun capturedExecutionUsesItsIdentityAndWorkspaceForSharedEnvironmentAndExec() = runBlocking {
+        val identity = RemoteConnectionIdentity(mockk(), "/home/fixture")
+        val session = mockk<Session>(relaxed = true)
+        val prefix = "export FIXTURE_SHARED_CONFIG=1; "
+        val root = "/remote/workspace [literal]"
+        val execution = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "fixture", mockk(), null,
+            RemoteSftpFileAccess.ExecutionSource(identity, root, RemoteAgentConfigProfile("fixture", 0))) {}
+        every { identity.owner.startSession() } returns session
+        every { connection.checkIdentity(identity) } just Runs
+        every { connection.gitCredentialEnvironmentPrefix(identity) } returns prefix
+        every { session.exec(any()) } returns command
+        withContext(execution) {
+            engine.runCommandSyncWithExit("git status", "/unrelated/current/path", 5_000)
+        }
+        verify(exactly = 1) { connection.gitCredentialEnvironmentPrefix(identity) }
+        verify(exactly = 1) { session.exec(prefix + "cd '/remote/workspace [literal]' && git status") }
+        verify(exactly = 0) { connection.startExecSession(any()) }
+    }
+
+    @Test
+    fun expiredCapturedExecutionCannotObtainPrefixOrOpenANewExecChannel() = runBlocking {
+        val identity = RemoteConnectionIdentity(mockk(), "/home/fixture")
+        val execution = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "fixture", mockk(), null,
+            RemoteSftpFileAccess.ExecutionSource(identity, "/workspace", RemoteAgentConfigProfile("fixture", 0))) {
+            throw CancellationException("Workspace changed")
+        }
+        val observed = runCatching {
+            withContext(execution) { engine.runCommandSyncWithExit("git status", "/workspace", 5_000) }
+        }.exceptionOrNull()
+        assertTrue(observed is CancellationException)
+        verify(exactly = 0) { connection.gitCredentialEnvironmentPrefix(any()) }
+        verify(exactly = 0) { connection.startExecSession(any()) }
     }
 
     private class BlockingInput : InputStream() {

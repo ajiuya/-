@@ -2,6 +2,7 @@ package com.aicode.core.util
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import io.mockk.every
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
@@ -15,11 +16,39 @@ class ErrorUtilsTest {
         R.string.network_error_timeout to "请求超时",
         R.string.network_error_connect to "连接被拒绝",
         R.string.network_error_ssl to "SSL 握手失败",
-        R.string.common_error_unknown to "未知错误"
+        R.string.common_error_unknown to "未知错误",
+        R.string.common_container_not_initialized to "请先打开对应容器的终端完成初始化",
+        R.string.provider_response_websocket_outcome_unknown to "请求已发送但结果未确认，已停止自动重试"
     )
 
     private val context: Context = mockk {
         every { getString(any()) } answers { labels[firstArg<Int>()] ?: "?" }
+    }
+
+    @Test
+    fun missingContainerUsesTheResourceInsteadOfAnEnglishOrPrivateDiagnostic() {
+        assertEquals("请先打开对应容器的终端完成初始化", ContainerNotInitializedException().toUserMessage(context))
+        assertEquals("请先打开对应容器的终端完成初始化",
+            ContainerNotInitializedException("/private/rootfs is missing").toUserMessage(context))
+        assertEquals("wrapper · 请先打开对应容器的终端完成初始化",
+            RuntimeException("wrapper", ContainerNotInitializedException()).toUserMessage(context))
+    }
+
+    @Test
+    fun responseWebSocketUnknownOutcomeUsesResourceAndOmitsTransportCause() {
+        val unknown = com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException(
+            java.io.IOException("private transport diagnostic"))
+        assertEquals(labels.getValue(R.string.provider_response_websocket_outcome_unknown), unknown.toUserMessage(context))
+        assertEquals(labels.getValue(R.string.provider_response_websocket_outcome_unknown),
+            RuntimeException("wrapper", unknown).toUserMessage(context))
+    }
+
+    @Test
+    fun ordinaryRuntimeNetworkAndCancellationMessagesKeepTheirMeaning() {
+        for (failure in listOf(IllegalStateException("CHROOT instance invalid"),
+            java.io.IOException("SSH unavailable"), java.util.concurrent.CancellationException("Root closed"))) {
+            assertEquals(failure.message, failure.toUserMessage(context))
+        }
     }
 
     @Test

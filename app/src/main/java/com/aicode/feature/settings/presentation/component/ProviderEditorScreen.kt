@@ -18,6 +18,10 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -109,6 +113,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -117,12 +122,16 @@ import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.AppTextField
+import com.aicode.core.ui.FloatingSelectionBar
+import com.aicode.core.ui.SelectionActionButton
+import com.aicode.core.ui.SelectionActionDangerButton
+import com.aicode.core.ui.SelectionToggleAction
 import com.aicode.core.ui.FloatingTabBar
 import com.aicode.core.ui.FloatingTabItem
-import com.aicode.feature.settings.data.local.CustomModelMetadataStore
 import com.aicode.feature.settings.data.local.ProviderPreset
 import com.aicode.feature.settings.data.remote.ModelTestResult
 import com.aicode.feature.settings.domain.model.AIProviderConfig
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
 import com.aicode.feature.settings.domain.model.KeyRotationStrategy
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.domain.model.MAX_KEY_WEIGHT
@@ -130,7 +139,7 @@ import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.data.repository.ProxyConfig
 import com.aicode.feature.settings.domain.model.ProxyType
-import com.aicode.feature.settings.domain.model.mergeModelMetadata
+import com.aicode.feature.settings.domain.model.isValidProviderKeyBaseUrl
 import com.aicode.feature.settings.domain.model.modelMetadataKey
 import com.aicode.feature.settings.domain.model.sanitized
 import com.aicode.feature.settings.presentation.FetchState
@@ -143,7 +152,6 @@ import compose.icons.FeatherIcons
 import compose.icons.feathericons.AlertCircle
 import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.Check
-import compose.icons.feathericons.CheckSquare
 import compose.icons.feathericons.ChevronDown
 import compose.icons.feathericons.ChevronRight
 import compose.icons.feathericons.ChevronUp
@@ -160,6 +168,7 @@ import compose.icons.feathericons.Minus
 import compose.icons.feathericons.Play
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.RefreshCw
+import compose.icons.feathericons.RotateCcw
 import compose.icons.feathericons.Slash
 import compose.icons.feathericons.Sliders
 import compose.icons.feathericons.Trash2
@@ -209,8 +218,13 @@ fun ProviderEditorScreen(
     var baseUrl by remember { mutableStateOf(initialProvider?.baseUrl ?: presetPrefill?.baseUrl ?: "") }
     var useFullUrl by remember { mutableStateOf(initialProvider?.useFullUrl ?: false) }
     var useResponseApi by remember { mutableStateOf(initialProvider?.useResponseApi ?: false) }
+    var useResponseWebSocket by remember { mutableStateOf(initialProvider?.useResponseWebSocket ?: false) }
     var anthropicCacheBreakpoints by remember { mutableStateOf(initialProvider?.anthropicCacheBreakpoints ?: true) }
     var openaiChatCacheKey by remember { mutableStateOf(initialProvider?.openaiChatCacheKey ?: false) }
+    var maxConcurrentRequests by remember {
+        mutableStateOf((initialProvider?.maxConcurrentRequests ?: DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS)
+            .coerceAtLeast(DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS).toString())
+    }
     var dashboardScriptPath by remember { mutableStateOf(initialProvider?.dashboardScriptPath ?: "") }
     val scriptParams = remember {
         mutableStateListOf<Pair<String, String>>().apply {
@@ -236,9 +250,9 @@ fun ProviderEditorScreen(
             addAll(initialProvider?.models ?: presetPrefill?.models ?: emptyList())
         }
     }
-    val customMetadataStore = remember { CustomModelMetadataStore(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var customMetadata by remember { mutableStateOf<Map<String, ModelMetadata>>(emptyMap()) }
+    var customMetadataRevision by remember { mutableIntStateOf(0) }
     var editingModel by remember { mutableStateOf<String?>(null) }
     val pagerState = rememberPagerState(initialPage = initialTab) { 2 }
     LaunchedEffect(initialTab) {
@@ -301,7 +315,9 @@ fun ProviderEditorScreen(
     }
 
     LaunchedEffect(providerId) {
-        customMetadata = customMetadataStore.all()
+        val revision = customMetadataRevision
+        val loaded = viewModel.customModelMetadata()
+        if (revision == customMetadataRevision) customMetadata = loaded
     }
 
     fun currentConfig() = AIProviderConfig(
@@ -321,6 +337,7 @@ fun ProviderEditorScreen(
         models = models.toList(),
         selectedModel = initialProvider?.selectedModel ?: "",
         useResponseApi = useResponseApi,
+        useResponseWebSocket = useResponseWebSocket,
         anthropicCacheBreakpoints = anthropicCacheBreakpoints,
         openaiChatCacheKey = openaiChatCacheKey,
         dashboardScriptPath = dashboardScriptPath,
@@ -333,7 +350,9 @@ fun ProviderEditorScreen(
         proxyPort = proxyPort,
         proxyUsername = proxyUsername,
         proxyPassword = proxyPassword,
-        scriptParams = scriptParams.filter { it.first.isNotBlank() }.toMap()
+        scriptParams = scriptParams.filter { it.first.isNotBlank() }.toMap(),
+        maxConcurrentRequests = parseProviderMaxConcurrentRequests(maxConcurrentRequests)
+            ?: initialProvider?.maxConcurrentRequests ?: DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
     ).sanitized()
 
     // 新建场景下判断用户是否填写了实质内容：名称、API Key、Base URL 任一非空白，或已添加模型 / DIY 脚本参数。
@@ -347,18 +366,44 @@ fun ProviderEditorScreen(
             dashboardScriptPath.isNotBlank() ||
             scriptParams.any { it.first.isNotBlank() } ||
             customHeaders.any { it.first.isNotBlank() } ||
+            parseProviderMaxConcurrentRequests(maxConcurrentRequests)?.let { it > 0 } == true ||
             models.isNotEmpty()
 
     var lastSubmittedConfig by remember {
         mutableStateOf(if (initialProvider != null) currentConfig() else null)
     }
 
-    fun saveCurrent() {
-        if (!hasSubstantiveInput()) return
+    fun validateProviderKeyBaseUrls(): Boolean {
+        val invalidIndex = apiKeys.indexOfFirst { !isValidProviderKeyBaseUrl(it.baseUrl) }
+        if (invalidIndex < 0) return true
+        showProxyPage = false
+        showKeysPage = true
+        Toast.makeText(
+            context,
+            context.getString(R.string.provider_multi_key_base_url_save_error, invalidIndex + 1),
+            Toast.LENGTH_LONG
+        ).show()
+        return false
+    }
+
+    fun validateMaxConcurrentRequests(): Boolean {
+        if (parseProviderMaxConcurrentRequests(maxConcurrentRequests) != null) return true
+        showProxyPage = false
+        showKeysPage = false
+        scope.launch { pagerState.animateScrollToPage(0) }
+        Toast.makeText(context, context.getString(R.string.provider_max_concurrent_requests_error), Toast.LENGTH_LONG).show()
+        return false
+    }
+
+    fun saveCurrent(): Boolean {
+        if (!validateMaxConcurrentRequests()) return false
+        if (!validateProviderKeyBaseUrls()) return false
+        if (!hasSubstantiveInput()) return true
         val config = currentConfig()
-        if (config == lastSubmittedConfig) return
+        if (config == lastSubmittedConfig) return true
         onSave(config)
         lastSubmittedConfig = config
+        return true
     }
 
     // 拉取成功后自动对齐：远端已不存在的本地模型直接移除（可在「偏好设置」关掉）。拉取失败或返回空列表时不动列表。
@@ -391,6 +436,11 @@ fun ProviderEditorScreen(
     val selectedModels = remember { mutableStateListOf<String>() }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
+    LaunchedEffect(modelIdSet, isSelectionMode) {
+        selectedModels.retainAll(modelIdSet)
+        if (isSelectionMode && modelIdSet.isEmpty()) isSelectionMode = false
+    }
+
     LaunchedEffect(pagerState.currentPage) {
         if (pagerState.currentPage == 0 && isSelectionMode) {
             isSelectionMode = false
@@ -399,8 +449,8 @@ fun ProviderEditorScreen(
     }
 
     fun saveAndNavigateBack() {
+        if (!saveCurrent()) return
         modelsOrderDirty = false
-        saveCurrent()
         onNavigateBack()
     }
 
@@ -441,16 +491,14 @@ fun ProviderEditorScreen(
                 },
                 actions = {
                     if (pagerState.currentPage == 1 && models.isNotEmpty()) {
-                        IconButton(onClick = {
-                            isSelectionMode = !isSelectionMode
-                            if (!isSelectionMode) selectedModels.clear()
-                        }) {
-                            Icon(
-                                FeatherIcons.CheckSquare,
-                                contentDescription = stringResource(R.string.provider_models_select),
-                                tint = if (isSelectionMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        SelectionToggleAction(
+                            active = isSelectionMode,
+                            onToggle = {
+                                isSelectionMode = !isSelectionMode
+                                if (!isSelectionMode) selectedModels.clear()
+                            },
+                            contentDescription = stringResource(R.string.provider_models_select)
+                        )
                     }
                     IconButton(onClick = {
                         scope.launch { pagerState.animateScrollToPage(1) }
@@ -469,6 +517,7 @@ fun ProviderEditorScreen(
         ) {
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = !isSelectionMode,
                 modifier = Modifier.fillMaxSize()
             ) { tab ->
                 if (tab == 0) {
@@ -566,6 +615,21 @@ fun ProviderEditorScreen(
                             onCheckedChange = { isEnabled = it }
                         )
                         SettingsDivider()
+                        ProviderTextFieldRow(
+                            label = stringResource(R.string.provider_max_concurrent_requests),
+                            value = maxConcurrentRequests,
+                            onValueChange = { maxConcurrentRequests = it },
+                            keyboardType = KeyboardType.Number,
+                            isError = parseProviderMaxConcurrentRequests(maxConcurrentRequests) == null,
+                            supportingText = stringResource(
+                                if (parseProviderMaxConcurrentRequests(maxConcurrentRequests) == null) {
+                                    R.string.provider_max_concurrent_requests_error
+                                } else {
+                                    R.string.provider_max_concurrent_requests_desc
+                                }
+                            )
+                        )
+                        SettingsDivider()
                         ProviderSwitchRow(
                             title = stringResource(R.string.provider_full_url),
                             subtitle = stringResource(R.string.provider_full_url_desc),
@@ -583,6 +647,15 @@ fun ProviderEditorScreen(
                                 ),
                                 checked = useResponseApi,
                                 onCheckedChange = { useResponseApi = it }
+                            )
+                        }
+                        if (type == ProviderType.OPENAI && useResponseApi) {
+                            SettingsDivider()
+                            ProviderSwitchRow(
+                                title = stringResource(R.string.provider_response_api_websocket),
+                                subtitle = stringResource(R.string.provider_response_api_websocket_desc),
+                                checked = useResponseWebSocket,
+                                onCheckedChange = { useResponseWebSocket = it }
                             )
                         }
                         if (type == ProviderType.OPENAI) {
@@ -780,85 +853,25 @@ fun ProviderEditorScreen(
                             .padding(start = Spacing.md, end = Spacing.xs, top = Spacing.sm, bottom = Spacing.sm),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (isSelectionMode) {
-                            Text(
-                                stringResource(R.string.provider_models_selected_count, selectedModels.size),
-                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            val allSelected = models.isNotEmpty() && selectedModels.size == models.size
-                            TextButton(
-                                onClick = {
-                                    if (allSelected) {
-                                        selectedModels.clear()
-                                    } else {
-                                        selectedModels.clear()
-                                        selectedModels.addAll(models)
-                                    }
-                                },
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            ) {
-                                Text(stringResource(if (allSelected) R.string.provider_models_deselect_all else R.string.provider_models_select_all))
-                            }
-                            TextButton(
-                                onClick = {
-                                    selectedModels.forEach { m -> viewModel.testModel(currentConfig(), m) }
-                                },
-                                enabled = selectedModels.isNotEmpty(),
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.primary
-                                )
-                            ) {
-                                Icon(FeatherIcons.Play, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(Spacing.xs))
-                                Text(stringResource(R.string.provider_models_batch_test))
-                            }
-                            TextButton(
-                                onClick = { showBatchDeleteConfirm = true },
-                                enabled = selectedModels.isNotEmpty(),
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                )
-                            ) {
-                                Icon(FeatherIcons.Trash2, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(Spacing.xs))
-                                Text(stringResource(R.string.provider_models_batch_delete))
-                            }
-                            TextButton(
-                                onClick = {
-                                    isSelectionMode = false
-                                    selectedModels.clear()
-                                },
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            ) {
-                                Text(stringResource(R.string.common_cancel))
-                            }
-                        } else {
-                            Text(
-                                stringResource(R.string.provider_models_count, models.size),
-                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = {
-                                    fetchDialogKey++
-                                    showFetchDialog = true
-                                },
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                modifier = Modifier.onboardingTarget(OnboardingStep.PROVIDER_FETCH_MODELS)
-                            ) {
-                                Icon(FeatherIcons.DownloadCloud, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(Spacing.xs))
-                                Text(stringResource(R.string.provider_fetch_models))
-                            }
+                        Text(
+                            stringResource(R.string.provider_models_count, models.size),
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                fetchDialogKey++
+                                showFetchDialog = true
+                            },
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            modifier = Modifier.onboardingTarget(OnboardingStep.PROVIDER_FETCH_MODELS)
+                        ) {
+                            Icon(FeatherIcons.DownloadCloud, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.provider_fetch_models))
                         }
                     }
                     if (models.isEmpty()) {
@@ -889,7 +902,7 @@ fun ProviderEditorScreen(
                         LazyColumn(
                             state = modelsListState,
                             modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(bottom = 70.dp)
+                            contentPadding = PaddingValues(bottom = if (isSelectionMode) 88.dp else 70.dp)
                         ) {
                             itemsIndexed(
                                 items = models,
@@ -935,7 +948,7 @@ fun ProviderEditorScreen(
                                     ) {
                                         ProviderModelRow(
                                             model = model,
-                                            metadata = mergeModelMetadata(model, modelMetadata[modelMetadataKey(providerId, model)], customMetadata[modelMetadataKey(providerId, model)]),
+                                            metadata = modelMetadata[modelMetadataKey(providerId, model)] ?: customMetadata[modelMetadataKey(providerId, model)],
                                             testing = model in testing,
                                             result = testResults[model],
                                             onTest = { viewModel.testModel(currentConfig(), model) },
@@ -947,8 +960,9 @@ fun ProviderEditorScreen(
                                                 models.remove(model)
                                                 selectedModels.remove(model)
                                                 scope.launch {
-                                                    customMetadataStore.remove(providerId, model)
-                                                    customMetadata = customMetadataStore.all()
+                                                    viewModel.removeCustomModelMetadata(providerId, model)
+                                                    customMetadataRevision++
+                                                    customMetadata = customMetadata - modelMetadataKey(providerId, model)
                                                 }
                                                 saveCurrent()
                                             },
@@ -984,16 +998,66 @@ fun ProviderEditorScreen(
             }
             }
 
-            FloatingTabBar(
-                pagerState = pagerState,
-                items = listOf(
-                    FloatingTabItem(FeatherIcons.Sliders, stringResource(R.string.provider_config)),
-                    FloatingTabItem(FeatherIcons.Cpu, stringResource(R.string.common_model))
+            AnimatedVisibility(
+                visible = !isSelectionMode,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut()
+            ) {
+                FloatingTabBar(
+                    pagerState = pagerState,
+                    items = listOf(
+                        FloatingTabItem(FeatherIcons.Sliders, stringResource(R.string.provider_config)),
+                        FloatingTabItem(FeatherIcons.Cpu, stringResource(R.string.common_model))
+                    ),
+                    maskColor = settingsPageBackground(),
+                    isScrolling = tabsScrolling
+                )
+            }
+
+            val allModelsSelected = models.isNotEmpty() && selectedModels.size == models.size
+            FloatingSelectionBar(
+                visible = isSelectionMode && !showProxyPage && !showKeysPage,
+                selectedCount = selectedModels.size,
+                allSelected = allModelsSelected,
+                onToggleSelectAll = {
+                    if (allModelsSelected) {
+                        selectedModels.clear()
+                    } else {
+                        selectedModels.clear()
+                        selectedModels.addAll(models)
+                    }
+                },
+                onExit = {
+                    isSelectionMode = false
+                    selectedModels.clear()
+                },
+                selectedCountText = stringResource(R.string.provider_models_selected_count, selectedModels.size),
+                selectAllText = stringResource(
+                    if (allModelsSelected) R.string.provider_models_deselect_all else R.string.provider_models_select_all
                 ),
-                maskColor = settingsPageBackground(),
-                isScrolling = tabsScrolling,
                 modifier = Modifier.align(Alignment.BottomCenter)
-            )
+            ) {
+                val anySelectedTesting = selectedModels.any { it in testing }
+                SelectionActionButton(
+                    text = stringResource(R.string.provider_models_batch_test),
+                    icon = FeatherIcons.Play,
+                    enabled = selectedModels.isNotEmpty(),
+                    loading = anySelectedTesting,
+                    tint = MaterialTheme.colorScheme.primary,
+                    onClick = {
+                        val snapshot = currentConfig()
+                        selectedModels.filterNot { it in testing }.forEach { model ->
+                            viewModel.testModel(snapshot, model)
+                        }
+                    }
+                )
+                SelectionActionDangerButton(
+                    text = stringResource(R.string.provider_models_batch_delete),
+                    enabled = selectedModels.isNotEmpty(),
+                    onClick = { showBatchDeleteConfirm = true }
+                )
+            }
         }
     }
 
@@ -1078,8 +1142,11 @@ fun ProviderEditorScreen(
     }
 
     if (showAddModelSheet) {
-        key(editingModel) {
+        key(providerId, type, editingModel) {
+            val oldModel = editingModel
             AddModelSheet(
+                providerId = providerId,
+                type = type,
                 existingModels = models,
                 title = if (editingModel != null) {
                     stringResource(R.string.provider_edit_model)
@@ -1091,22 +1158,29 @@ fun ProviderEditorScreen(
                 } else {
                     stringResource(R.string.common_add)
                 },
-                initial = editingModel?.let { mergeModelMetadata(it, modelMetadata[modelMetadataKey(providerId, it)], customMetadata[modelMetadataKey(providerId, it)]) },
+                editingModel = oldModel,
+                loadInitial = { viewModel.modelMetadataForEditing(providerId, type, it) },
+                resolveDefault = { viewModel.resolveAutoModelMetadata(type, it) },
                 onSave = { model, meta ->
-                    val editing = editingModel
-                    if (editing != null && model != editing) {
-                        val idx = models.indexOf(editing)
+                    check(validateMaxConcurrentRequests()) { context.getString(R.string.provider_max_concurrent_requests_error) }
+                    check(validateProviderKeyBaseUrls()) { "Invalid provider key base URL" }
+                    val savedModels = models.toMutableList()
+                    val index = oldModel?.let(savedModels::indexOf) ?: -1
+                    if (index >= 0) savedModels[index] = model else if (model !in savedModels) savedModels.add(model)
+                    viewModel.replaceCustomModelMetadata(currentConfig().copy(models = savedModels), oldModel, model, meta)
+                },
+                onSaved = { model, saved ->
+                    if (oldModel != null && model != oldModel) {
+                        val idx = models.indexOf(oldModel)
                         if (idx >= 0) models[idx] = model else models.add(model)
                     } else if (model !in models) {
                         models.add(model)
                     }
-                    scope.launch {
-                        if (editing != null && model != editing) {
-                            customMetadataStore.remove(providerId, editing)
-                        }
-                        customMetadataStore.put(providerId, model, meta)
-                        customMetadata = customMetadataStore.all()
-                    }
+                    customMetadataRevision++
+                    customMetadata = customMetadata.let {
+                        if (oldModel != null && model != oldModel) it - modelMetadataKey(providerId, oldModel) else it
+                    } + (modelMetadataKey(providerId, model) to saved)
+                    lastSubmittedConfig = currentConfig()
                     saveCurrent()
                     editingModel = null
                     showAddModelSheet = false
@@ -1135,8 +1209,9 @@ fun ProviderEditorScreen(
                         selectedModels.clear()
                         isSelectionMode = false
                         scope.launch {
-                            toDelete.forEach { m -> customMetadataStore.remove(providerId, m) }
-                            customMetadata = customMetadataStore.all()
+                            toDelete.forEach { m -> viewModel.removeCustomModelMetadata(providerId, m) }
+                            customMetadataRevision++
+                            customMetadata = customMetadata - toDelete.map { modelMetadataKey(providerId, it) }.toSet()
                         }
                         saveCurrent()
                     }
@@ -1188,42 +1263,105 @@ fun ProviderEditorScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddModelSheet(
+internal fun AddModelSheet(
+    providerId: String,
+    type: ProviderType,
+    existingModels: List<String>,
+    title: String,
+    confirmLabel: String,
+    editingModel: String?,
+    loadInitial: suspend (String) -> ModelMetadata,
+    resolveDefault: suspend (String) -> ModelMetadata,
+    onSave: suspend (String, ModelMetadata) -> ModelMetadata,
+    onSaved: (String, ModelMetadata) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val loader = remember(providerId, type, editingModel) { ModelMetadataEditLoader() }
+    DisposableEffect(loader) { onDispose { loader.close() } }
+    LaunchedEffect(loader) {
+        if (editingModel != null) loader.load { loadInitial(editingModel) }
+    }
+    if (editingModel != null && loader.metadata == null) {
+        AdaptiveModalBottomSheet(onDismissRequest = { loader.close(); onDismiss() }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(Spacing.lg),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Spacing.md)
+            ) {
+                if (loader.failed) {
+                    Text(stringResource(R.string.provider_model_metadata_resolve_failed), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = {
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { loader.load { loadInitial(editingModel) } }
+                    }) { Text(stringResource(R.string.common_retry)) }
+                } else {
+                    CircularProgressIndicator()
+                    Text(stringResource(R.string.provider_model_metadata_loading))
+                }
+            }
+        }
+    } else {
+        key(loader) {
+            ModelMetadataFormSheet(
+                providerId = providerId,
+                type = type,
+                existingModels = existingModels,
+                title = title,
+                confirmLabel = confirmLabel,
+                initial = loader.metadata,
+                resolveDefault = resolveDefault,
+                onSave = onSave,
+                onSaved = onSaved,
+                onDismiss = onDismiss
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModelMetadataFormSheet(
+    providerId: String,
+    type: ProviderType,
     existingModels: List<String>,
     title: String,
     confirmLabel: String,
     initial: ModelMetadata?,
-    onSave: (String, ModelMetadata) -> Unit,
+    resolveDefault: suspend (String) -> ModelMetadata,
+    onSave: suspend (String, ModelMetadata) -> ModelMetadata,
+    onSaved: (String, ModelMetadata) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val form = remember(providerId, type) { ModelMetadataFormState(providerId, type, initial) }
+    DisposableEffect(form) { onDispose { form.close() } }
+    LaunchedEffect(form, form.modelName) {
+        form.resolveDefault(reset = false, resolve = resolveDefault)
+    }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !form.saving }
+    )
     val configuration = LocalConfiguration.current
     val screenHeight = configuration.screenHeightDp.dp
     val flingFix = rememberSheetFlingFix(sheetState)
-    var modelName by remember { mutableStateOf(initial?.id ?: "") }
-    var supportsVision by remember { mutableStateOf(initial?.supportsVision ?: false) }
-    var supportsImageOutput by remember { mutableStateOf(initial?.supportsImageOutput ?: false) }
-    var supportsTools by remember { mutableStateOf(initial?.supportsTools ?: false) }
-    var supportsReasoning by remember { mutableStateOf(initial?.supportsReasoning ?: false) }
-    // 思考档位：勾选的档位写进自定义元数据，留空则回退内置能力表/目录自动判断。
-    var reasoningCanDisable by remember { mutableStateOf(initial?.reasoningCanDisable ?: false) }
-    var reasoningLevels by remember { mutableStateOf(initial?.reasoningLevels?.toSet() ?: emptySet<String>()) }
-    var contextTokens by remember { mutableStateOf(initial?.contextTokens?.takeIf { it > 0 }?.toString() ?: "") }
-    var inputTokens by remember { mutableStateOf(initial?.inputTokens?.toString() ?: "") }
-    var outputTokens by remember { mutableStateOf(initial?.outputTokens?.toString() ?: "") }
-    var inputPrice by remember { mutableStateOf(initial?.inputCostUsdPerM?.toString() ?: "") }
-    var outputPrice by remember { mutableStateOf(initial?.outputCostUsdPerM?.toString() ?: "") }
-    var cacheReadPrice by remember { mutableStateOf(initial?.cacheReadCostUsdPerM?.toString() ?: "") }
-    var cacheWritePrice by remember { mutableStateOf(initial?.cacheWriteCostUsdPerM?.toString() ?: "") }
-    val trimmedModel = modelName.trim()
-    val duplicate = existingModels.any { it == trimmedModel && it != initial?.id }
-    val contextError = contextTokens.isNotBlank() && (contextTokens.trim().toIntOrNull() ?: 0) <= 0
-    val inputError = inputTokens.isNotBlank() && (inputTokens.trim().toIntOrNull() ?: 0) <= 0
-    val outputError = outputTokens.isNotBlank() && (outputTokens.trim().toIntOrNull() ?: 0) <= 0
-    val canSave = trimmedModel.isNotEmpty() && !duplicate && !contextError && !inputError && !outputError
+    val fields = form.fields
+    val trimmedModel = form.trimmedModel
+    val duplicate = existingModels.any { it == trimmedModel && it != form.initialModel }
+    val contextError = fields.contextTokens.isNotBlank() && (fields.contextTokens.trim().toIntOrNull() ?: 0) <= 0
+    val inputError = fields.inputTokens.isNotBlank() && (fields.inputTokens.trim().toIntOrNull() ?: 0) <= 0
+    val outputError = fields.outputTokens.isNotBlank() && (fields.outputTokens.trim().toIntOrNull() ?: 0) <= 0
+    val canSave = trimmedModel.isNotEmpty() && !duplicate && !contextError && !inputError && !outputError &&
+        form.metadataReady && !form.saving
 
     AdaptiveModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (!form.saving) {
+                form.close()
+                onDismiss()
+            }
+        },
+        sheetGesturesEnabled = !form.saving,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
         contentWindowInsets = { WindowInsets(0.dp) }
@@ -1252,7 +1390,21 @@ private fun AddModelSheet(
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Spacer(modifier = Modifier.size(36.dp))
+                IconButton(
+                    onClick = {
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            form.resolveDefault(reset = true, resolve = resolveDefault)
+                        }
+                    },
+                    enabled = trimmedModel.isNotEmpty() && !form.saving,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        FeatherIcons.RotateCcw,
+                        contentDescription = stringResource(R.string.provider_model_restore_metadata),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
 
             // ── 表单区：输入框直接铺背景，卡片承载能力开关 ──
@@ -1268,8 +1420,9 @@ private fun AddModelSheet(
             ) {
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_name),
-                    value = modelName,
-                    onValueChange = { modelName = it }
+                    value = form.modelName,
+                    onValueChange = form::rename,
+                    enabled = !form.saving
                 )
                 if (duplicate) {
                     Text(
@@ -1279,24 +1432,45 @@ private fun AddModelSheet(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+                Text(
+                    text = stringResource(R.string.provider_model_restore_metadata_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                form.error?.let { error ->
+                    Text(
+                        text = stringResource(
+                            if (error == ModelMetadataFormState.Error.RESOLVE) {
+                                R.string.provider_model_metadata_resolve_failed
+                            } else {
+                                R.string.provider_model_metadata_save_failed
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_context_total),
-                    value = contextTokens,
-                    onValueChange = { contextTokens = it },
+                    value = fields.contextTokens,
+                    onValueChange = { form.edit { copy(contextTokens = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Number,
                     isError = contextError
                 )
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_context_input),
-                    value = inputTokens,
-                    onValueChange = { inputTokens = it },
+                    value = fields.inputTokens,
+                    onValueChange = { form.edit { copy(inputTokens = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Number,
                     isError = inputError
                 )
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_context_output),
-                    value = outputTokens,
-                    onValueChange = { outputTokens = it },
+                    value = fields.outputTokens,
+                    onValueChange = { form.edit { copy(outputTokens = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Number,
                     isError = outputError
                 )
@@ -1304,26 +1478,30 @@ private fun AddModelSheet(
                 SectionLabel(stringResource(R.string.provider_model_section_price))
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_price_input),
-                    value = inputPrice,
-                    onValueChange = { inputPrice = it },
+                    value = fields.inputPrice,
+                    onValueChange = { form.edit { copy(inputPrice = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Decimal
                 )
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_price_output),
-                    value = outputPrice,
-                    onValueChange = { outputPrice = it },
+                    value = fields.outputPrice,
+                    onValueChange = { form.edit { copy(outputPrice = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Decimal
                 )
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_price_cache_read),
-                    value = cacheReadPrice,
-                    onValueChange = { cacheReadPrice = it },
+                    value = fields.cacheReadPrice,
+                    onValueChange = { form.edit { copy(cacheReadPrice = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Decimal
                 )
                 ModelSheetTextField(
                     label = stringResource(R.string.provider_model_price_cache_write),
-                    value = cacheWritePrice,
-                    onValueChange = { cacheWritePrice = it },
+                    value = fields.cacheWritePrice,
+                    onValueChange = { form.edit { copy(cacheWritePrice = it) } },
+                    enabled = !form.saving,
                     keyboardType = KeyboardType.Decimal
                 )
 
@@ -1339,64 +1517,72 @@ private fun AddModelSheet(
                     Column {
                         CapabilitySwitchRow(
                             title = stringResource(R.string.provider_model_cap_vision),
-                            checked = supportsVision,
-                            onCheckedChange = { supportsVision = it }
+                            checked = fields.supportsVision,
+                            enabled = !form.saving,
+                            onCheckedChange = { form.edit { copy(supportsVision = it) } }
                         )
                         SettingsDivider()
                         CapabilitySwitchRow(
                             title = stringResource(R.string.provider_model_cap_image_output),
-                            checked = supportsImageOutput,
-                            onCheckedChange = { supportsImageOutput = it }
+                            checked = fields.supportsImageOutput,
+                            enabled = !form.saving,
+                            onCheckedChange = { form.edit { copy(supportsImageOutput = it) } }
                         )
                         SettingsDivider()
                         CapabilitySwitchRow(
                             title = stringResource(R.string.provider_model_capability_tools),
-                            checked = supportsTools,
-                            onCheckedChange = { supportsTools = it }
+                            checked = fields.supportsTools,
+                            enabled = !form.saving,
+                            onCheckedChange = { form.edit { copy(supportsTools = it) } }
                         )
                         SettingsDivider()
                         CapabilitySwitchRow(
                             title = stringResource(R.string.provider_model_capability_reasoning),
-                            checked = supportsReasoning,
-                            onCheckedChange = { supportsReasoning = it }
+                            checked = fields.supportsReasoning,
+                            enabled = !form.saving,
+                            onCheckedChange = { form.edit { copy(supportsReasoning = it) } }
                         )
                     }
                 }
 
-                if (supportsReasoning) {
-                    SectionLabel(stringResource(R.string.provider_model_section_reasoning))
-                    Text(
-                        text = stringResource(R.string.provider_model_reasoning_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Card(
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.semanticColors.mutedSurface
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column {
-                            CapabilitySwitchRow(
-                                title = stringResource(R.string.provider_model_reasoning_can_disable),
-                                checked = reasoningCanDisable,
-                                onCheckedChange = { reasoningCanDisable = it }
-                            )
-                            EDITABLE_REASONING_LEVELS.forEach { level ->
-                                SettingsDivider()
-                                ReasoningLevelRow(
-                                    title = level.reasoningLabel(),
-                                    checked = level.apiValue in reasoningLevels,
-                                    onToggle = {
-                                        reasoningLevels = if (level.apiValue in reasoningLevels) {
-                                            reasoningLevels - level.apiValue
+                SectionLabel(stringResource(R.string.provider_model_section_reasoning))
+                Text(
+                    text = stringResource(R.string.provider_model_reasoning_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.semanticColors.mutedSurface
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        CapabilitySwitchRow(
+                            title = stringResource(R.string.provider_model_reasoning_can_disable),
+                            checked = fields.reasoningCanDisable,
+                            enabled = !form.saving,
+                            onCheckedChange = {
+                                form.edit { copy(reasoningCanDisable = it, supportsReasoning = supportsReasoning || it) }
+                            }
+                        )
+                        EDITABLE_REASONING_LEVELS.forEach { level ->
+                            SettingsDivider()
+                            ReasoningLevelRow(
+                                title = level.reasoningLabel(),
+                                checked = level.apiValue in fields.reasoningLevels,
+                                enabled = !form.saving,
+                                onToggle = {
+                                    form.edit {
+                                        if (level.apiValue in reasoningLevels) {
+                                            copy(reasoningLevels = reasoningLevels - level.apiValue)
                                         } else {
-                                            reasoningLevels + level.apiValue
+                                            copy(reasoningLevels = reasoningLevels + level.apiValue, supportsReasoning = true)
                                         }
                                     }
-                                )
-                            }
+                                }
+                            )
                         }
                     }
                 }
@@ -1415,30 +1601,7 @@ private fun AddModelSheet(
                 Button(
                     enabled = canSave,
                     onClick = {
-                        val input = inputTokens.trim().toIntOrNull()
-                        val output = outputTokens.trim().toIntOrNull()
-                        val meta = ModelMetadata(
-                            id = trimmedModel,
-                            displayName = trimmedModel,
-                            contextTokens = contextTokens.trim().toIntOrNull() ?: 0,
-                            inputTokens = input,
-                            outputTokens = output,
-                            inputCostUsdPerM = inputPrice.trim().toDoubleOrNull(),
-                            outputCostUsdPerM = outputPrice.trim().toDoubleOrNull(),
-                            cacheReadCostUsdPerM = cacheReadPrice.trim().toDoubleOrNull(),
-                            cacheWriteCostUsdPerM = cacheWritePrice.trim().toDoubleOrNull(),
-                            supportsVision = supportsVision,
-                            supportsImageOutput = supportsImageOutput,
-                            supportsTools = supportsTools,
-                            supportsReasoning = supportsReasoning,
-                            reasoningLevels = reasoningLevels.toList().takeIf { it.isNotEmpty() },
-                            reasoningCanDisable = reasoningCanDisable,
-                            // 预算范围与默认档沿用自动识别值，避免手填档位时丢掉预算型信息。
-                            reasoningBudgetMin = initial?.reasoningBudgetMin,
-                            reasoningBudgetMax = initial?.reasoningBudgetMax,
-                            reasoningDefaultLevel = initial?.reasoningDefaultLevel
-                        )
-                        onSave(trimmedModel, meta)
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { form.save(onSave, onSaved) }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1455,14 +1618,7 @@ private fun AddModelSheet(
 }
 
 /** 可手动标注的思考档位（不含「不思考」：能否关闭由单独开关表达）。 */
-private val EDITABLE_REASONING_LEVELS = listOf(
-    ReasoningEffort.MINIMAL,
-    ReasoningEffort.LOW,
-    ReasoningEffort.MEDIUM,
-    ReasoningEffort.HIGH,
-    ReasoningEffort.XHIGH,
-    ReasoningEffort.MAX
-)
+private val EDITABLE_REASONING_LEVELS = ReasoningEffort.entries.filter { it != ReasoningEffort.NONE }
 
 /** 档位显示名：中文 + 对应接口值（如「最高（max）」）。 */
 @Composable
@@ -1481,11 +1637,11 @@ private fun ReasoningEffort.reasoningLabelRes(): Int = when (this) {
 
 /** 思考档位多选行：勾选表示该模型真实支持这一档。 */
 @Composable
-private fun ReasoningLevelRow(title: String, checked: Boolean, onToggle: () -> Unit) {
+private fun ReasoningLevelRow(title: String, checked: Boolean, enabled: Boolean, onToggle: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onToggle)
+            .clickable(enabled = enabled, onClick = onToggle)
             .padding(horizontal = Spacing.lg, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1525,12 +1681,14 @@ private fun ModelSheetTextField(
     value: String,
     onValueChange: (String) -> Unit,
     keyboardType: KeyboardType = KeyboardType.Text,
-    isError: Boolean = false
+    isError: Boolean = false,
+    enabled: Boolean = true
 ) {
     AppTextField(
         value = value,
         onValueChange = onValueChange,
         label = label,
+        enabled = enabled,
         isError = isError,
         supportingText = if (isError) {
             { Text(stringResource(R.string.provider_model_window_invalid)) }
@@ -1548,6 +1706,7 @@ private fun ModelSheetTextField(
 private fun CapabilitySwitchRow(
     title: String,
     checked: Boolean,
+    enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -1564,6 +1723,7 @@ private fun CapabilitySwitchRow(
         )
         AppSwitch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange
         )
     }
@@ -1936,6 +2096,12 @@ private fun SkeletonBlock(
     )
 }
 
+internal fun parseProviderMaxConcurrentRequests(value: String): Int? {
+    if (value.isEmpty()) return DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
+    if (value.any { it !in '0'..'9' }) return null
+    return value.toIntOrNull()
+}
+
 internal fun defaultProviderBaseUrl(type: ProviderType): String = when (type) {
     ProviderType.ANTHROPIC -> "https://api.anthropic.com/"
     ProviderType.GEMINI -> "https://generativelanguage.googleapis.com/"
@@ -1951,6 +2117,8 @@ private fun ProviderTextFieldRow(
     placeholder: String = "",
     visualTransformation: VisualTransformation = VisualTransformation.None,
     keyboardType: KeyboardType = KeyboardType.Text,
+    isError: Boolean = false,
+    supportingText: String? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     AppTextField(
@@ -1961,6 +2129,8 @@ private fun ProviderTextFieldRow(
         singleLine = true,
         visualTransformation = visualTransformation,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        isError = isError,
+        supportingText = supportingText?.let { { Text(it) } },
         trailingIcon = trailing,
         modifier = Modifier
             .fillMaxWidth()
@@ -2135,7 +2305,7 @@ private fun keyRotationStrategyLabel(strategy: KeyRotationStrategy): String = st
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProviderKeysPage(
+internal fun ProviderKeysPage(
     keys: MutableList<ProviderKey>,
     strategy: KeyRotationStrategy,
     cooldownMinutes: Int,
@@ -2148,7 +2318,9 @@ private fun ProviderKeysPage(
     // 行稳定 id：Key 值可被就地编辑，不能拿它当 LazyColumn 的 key，否则每敲一个字都换一次身份、输入框会失焦。
     val rowIds = remember { mutableStateListOf<Int>().apply { keys.indices.forEach { add(it) } } }
     var nextRowId by remember { mutableIntStateOf(keys.size) }
-    var expandedIds by remember { mutableStateOf(emptySet<Int>()) }
+    var expandedIds by remember {
+        mutableStateOf(keys.indices.filter { !isValidProviderKeyBaseUrl(keys[it].baseUrl) }.toSet())
+    }
     val hapticFeedback = LocalHapticFeedback.current
 
     fun addKey() {
@@ -2257,6 +2429,7 @@ private fun ProviderKeysPage(
                                     expanded = rowId in expandedIds,
                                     onValueChange = { keys[index] = keys[index].copy(value = it) },
                                     onWeightChange = { keys[index] = keys[index].copy(weight = it) },
+                                    onBaseUrlChange = { keys[index] = keys[index].copy(baseUrl = it) },
                                     dragModifier = Modifier.longPressDraggableHandle(
                                         onDragStarted = {
                                             hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
@@ -2343,6 +2516,7 @@ private fun ProviderKeyCard(
     expanded: Boolean,
     onValueChange: (String) -> Unit,
     onWeightChange: (Int) -> Unit,
+    onBaseUrlChange: (String) -> Unit,
     dragModifier: Modifier
 ) {
     var valueVisible by remember { mutableStateOf(false) }
@@ -2403,6 +2577,17 @@ private fun ProviderKeyCard(
                                 .clickable { valueVisible = !valueVisible }
                         )
                     }
+                )
+                ProviderTextFieldRow(
+                    label = stringResource(R.string.provider_multi_key_base_url),
+                    value = key.baseUrl,
+                    onValueChange = onBaseUrlChange,
+                    keyboardType = KeyboardType.Uri,
+                    isError = !isValidProviderKeyBaseUrl(key.baseUrl),
+                    supportingText = stringResource(
+                        if (isValidProviderKeyBaseUrl(key.baseUrl)) R.string.provider_multi_key_base_url_hint
+                        else R.string.provider_multi_key_base_url_error
+                    )
                 )
                 ProviderTextFieldRow(
                     label = stringResource(R.string.provider_multi_key_weight),

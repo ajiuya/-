@@ -2,6 +2,7 @@ package com.aicode.feature.settings.presentation.component
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +64,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.core.theme.AppThemePreset
 import com.aicode.core.theme.Spacing
@@ -88,6 +93,8 @@ import com.aicode.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.presentation.SettingsViewModel
+import com.aicode.feature.settings.presentation.SessionManagementViewModel
+import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.settings.presentation.ContainerProfileAddition
 import com.aicode.feature.settings.presentation.ChrootSettingsViewModel
 import com.aicode.feature.settings.presentation.ShizukuViewModel
@@ -107,6 +114,7 @@ import compose.icons.feathericons.Cpu
 import compose.icons.feathericons.Download
 import compose.icons.feathericons.FileText
 import compose.icons.feathericons.Globe
+import compose.icons.feathericons.Github
 import compose.icons.feathericons.HardDrive
 import compose.icons.feathericons.Info
 import compose.icons.feathericons.Lock
@@ -175,8 +183,10 @@ internal enum class SettingsSection(@param:StringRes val titleRes: Int) {
     BackgroundRun(R.string.settings_category_background),
     RemoteServers(R.string.settings_remote_servers),
     Storage(R.string.settings_storage),
+    Sessions(R.string.session_mgmt_title),
     TokenStats(R.string.settings_token_stats_title),
     Backup(R.string.settings_backup),
+    Sponsor(R.string.settings_sponsor),
     About(R.string.settings_about)
 }
 
@@ -203,6 +213,28 @@ private fun SettingsSection.depth(): Int = when (this) {
     else -> 1
 }
 
+@Composable
+internal fun rememberLogViewerActive(visible: Boolean, onActiveChange: (Boolean) -> Unit): Boolean {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var resumed by remember(lifecycle) {
+        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycle, visible, onActiveChange) {
+        fun update() {
+            resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            onActiveChange(visible && resumed)
+        }
+        val observer = LifecycleEventObserver { _, _ -> update() }
+        lifecycle.addObserver(observer)
+        update()
+        onDispose {
+            lifecycle.removeObserver(observer)
+            onActiveChange(false)
+        }
+    }
+    return visible && resumed
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -210,11 +242,14 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onStopAllAndCloseTerminal: () -> Unit = {},
     onRerunOnboarding: () -> Unit = {},
+    onShowStarPrompt: () -> Unit = {},
     onboardingStep: OnboardingStep? = null,
     onOnboardingModelAdded: (() -> Unit)? = null,
     onOnboardingDismissFetchDialog: (() -> Unit)? = null,
     openMcpOnEntry: Boolean = false,
-    currentSessionId: String? = null
+    currentSessionId: String? = null,
+    onOpenManagedSession: (Workspace, String) -> Unit = { _, _ -> },
+    onManagedSessionsChanged: (Set<String>) -> Unit = {}
 ) {
     val providers by viewModel.providers.collectAsStateWithLifecycle()
     val logLevel by viewModel.logLevel.collectAsStateWithLifecycle()
@@ -244,6 +279,7 @@ fun SettingsScreen(
     val firstByteTimeoutSec by viewModel.firstByteTimeoutSec.collectAsStateWithLifecycle()
     val streamIdleTimeoutSec by viewModel.streamIdleTimeoutSec.collectAsStateWithLifecycle()
     val maxNetworkRetries by viewModel.maxNetworkRetries.collectAsStateWithLifecycle()
+    val sftpChannelLimit by viewModel.sftpChannelLimit.collectAsStateWithLifecycle()
     val enterToSend by viewModel.enterToSend.collectAsStateWithLifecycle()
     val typewriterCharsPerSecond by viewModel.typewriterCharsPerSecond.collectAsStateWithLifecycle()
     val autoExpandReasoning by viewModel.autoExpandReasoning.collectAsStateWithLifecycle()
@@ -280,6 +316,11 @@ fun SettingsScreen(
     val chrootUiState by chrootViewModel.uiState.collectAsStateWithLifecycle()
     val containerProfiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
+    val executionBackends by viewModel.executionBackends.collectAsStateWithLifecycle()
+    val activeExecutionBackend by viewModel.activeExecutionBackend.collectAsStateWithLifecycle()
+    val executionBackendRevision by viewModel.executionBackendRevisions.collectAsStateWithLifecycle()
+    val executionBackendError by viewModel.executionBackendError.collectAsStateWithLifecycle()
+    val nativeExecutionMode by viewModel.executionMode.collectAsStateWithLifecycle()
     val defaultContainerId by viewModel.defaultContainerId.collectAsStateWithLifecycle()
     val containerOsMap by viewModel.containerOsMap.collectAsStateWithLifecycle()
     val remoteConnections by viewModel.remoteConnections.collectAsStateWithLifecycle()
@@ -315,6 +356,28 @@ fun SettingsScreen(
 
     var section by remember(openMcpOnEntry) { mutableStateOf(if (openMcpOnEntry) SettingsSection.Mcp else SettingsSection.Menu) }
     var logReturnSection by remember { mutableStateOf(SettingsSection.Menu) }
+    var logEntryFilter by remember { mutableStateOf<String?>(null) }
+    var logEntryPending by remember { mutableStateOf(false) }
+    val logLifecycle = LocalLifecycleOwner.current.lifecycle
+    val logViewerActive = rememberLogViewerActive(section == SettingsSection.Log, viewModel::setLogViewerActive)
+    LaunchedEffect(logViewerActive, logEntryFilter, logEntryPending) {
+        if (logViewerActive && logEntryPending) {
+            viewModel.refreshLogs(filterServerName = logEntryFilter)
+            logEntryPending = false
+        }
+    }
+    val sharePreparedLog: (Intent) -> Unit = { intent ->
+        if (section == SettingsSection.Log && logLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            try {
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.log_share_chooser)))
+            } catch (_: RuntimeException) {
+                Toast.makeText(context, R.string.log_operation_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    val showLogShareError: (String) -> Unit = { error ->
+        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+    }
     // 各列表页的多选状态：顶栏「多选」开关在本页 Scaffold 里，所以状态必须提到这里统一持有。
     // 用普通 map（非 snapshot）新建容器，避免在组合期写快照状态；Compose 状态在 ListSelectionState 内部。
     val listSelections = remember { mutableMapOf<SettingsSection, ListSelectionState>() }
@@ -514,7 +577,8 @@ fun SettingsScreen(
             onOpen = {
                 if (it == SettingsSection.Log) {
                     logReturnSection = SettingsSection.Menu
-                    viewModel.refreshLogs(filterServerName = null)
+                    logEntryFilter = null
+                    logEntryPending = true
                 }
                 section = it
             }
@@ -685,6 +749,8 @@ fun SettingsScreen(
             // 它的构造即触发一次全盘统计，不能提到 SettingsScreen 顶层（那样每次进设置页都会扫盘）。
             val storageViewModel: com.aicode.feature.settings.presentation.StorageViewModel? =
                 if (current == SettingsSection.Storage) androidx.hilt.navigation.compose.hiltViewModel() else null
+            val sponsorViewModel: com.aicode.feature.settings.presentation.SponsorViewModel? =
+                if (current == SettingsSection.Sponsor) androidx.hilt.navigation.compose.hiltViewModel() else null
             Scaffold(
         containerColor = settingsPageBackground(),
         topBar = {
@@ -720,6 +786,19 @@ fun SettingsScreen(
                 },
                 actions = {
                     when (current) {
+                        SettingsSection.Sponsor -> {
+                            val sponsorState = sponsorViewModel?.uiState?.collectAsStateWithLifecycle()?.value
+                            IconButton(
+                                onClick = { sponsorViewModel?.refresh() },
+                                enabled = sponsorState?.isRefreshing != true
+                            ) {
+                                if (sponsorState?.isRefreshing == true) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(FeatherIcons.RefreshCw, contentDescription = stringResource(R.string.sponsor_refresh))
+                                }
+                            }
+                        }
                         SettingsSection.Providers -> {
                             if (providers.isNotEmpty()) {
                                 SelectionToggleAction(selectionFor(SettingsSection.Providers))
@@ -862,7 +941,7 @@ fun SettingsScreen(
                             }
                         }
                         SettingsSection.Log -> {
-                            IconButton(onClick = { viewModel.refreshLogs() }) {
+                            IconButton(onClick = { viewModel.refreshLogs() }, enabled = logViewerActive && !logViewerState.operationRunning) {
                                 Icon(FeatherIcons.RefreshCw, contentDescription = stringResource(R.string.settings_refresh_logs))
                             }
                         }
@@ -967,6 +1046,8 @@ fun SettingsScreen(
                     onSetStreamIdleTimeoutSec = { viewModel.setStreamIdleTimeoutSec(it) },
                     maxNetworkRetries = maxNetworkRetries,
                     onSetMaxNetworkRetries = { viewModel.setMaxNetworkRetries(it) },
+                    sftpChannelLimit = sftpChannelLimit,
+                    onSetSftpChannelLimit = viewModel::setSftpChannelLimit,
                     enterToSend = enterToSend,
                     onToggleEnterToSend = { viewModel.setEnterToSend(it) },
                     autoExpandReasoning = autoExpandReasoning,
@@ -1179,6 +1260,12 @@ fun SettingsScreen(
                     ContainerSection(
                         profiles = containerProfiles,
                         activeProfileId = activeProfileId,
+                        backends = executionBackends,
+                        activeBackend = activeExecutionBackend,
+                        backendRevision = executionBackendRevision,
+                        nativeMode = nativeExecutionMode,
+                        backendError = executionBackendError,
+                        onSelectBackend = { target, revision -> viewModel.selectExecutionBackend(target, revision, onStopAllAndCloseTerminal) },
                         defaultContainerId = defaultContainerId,
                         osMap = containerOsMap,
                         showAddSheetExternal = showContainerAddSheet,
@@ -1251,9 +1338,26 @@ fun SettingsScreen(
                     current = logLevel,
                     onSelect = { viewModel.setLogLevel(it) },
                     state = logViewerState,
-                    onSelectFile = { viewModel.selectLogFile(it) },
-                    onClearFilter = { viewModel.refreshLogs(filterServerName = null) },
-                    onRefresh = { viewModel.refreshLogs(silent = true) }
+                    onSelectSource = viewModel::selectLogSource,
+                    onSelectFile = viewModel::selectLogFile,
+                    onLevelFilterChange = viewModel::setLogLevelFilter,
+                    onTagFilterChange = viewModel::setLogTagFilter,
+                    onClearFilter = {
+                        logEntryFilter = null
+                        viewModel.refreshLogs(filterServerName = null)
+                    },
+                    onRefresh = { silent -> viewModel.refreshLogs(silent = silent) },
+                    onLoadEarlier = viewModel::loadEarlierLogs,
+                    onLoadAiDetail = viewModel::loadAiBlockDetail,
+                    onDeleteFile = viewModel::deleteLogFile,
+                    onClearLogs = viewModel::clearLogs,
+                    onShareCurrent = { includeRaw ->
+                        viewModel.prepareShareCurrentLog(includeRaw, sharePreparedLog, showLogShareError)
+                    },
+                    onShareAll = { includeRaw ->
+                        viewModel.prepareShareAllLogs(includeRaw, sharePreparedLog, showLogShareError)
+                    },
+                    isActive = logViewerActive && current == section
                 )
                 SettingsSection.Permissions -> PermissionsSection(
                     projectName = currentProjectName,
@@ -1312,9 +1416,18 @@ fun SettingsScreen(
                     onSelectModelPage = { viewModel.setModelStatsPage(it) },
                     onSelectFilterProvider = { viewModel.setFilterProviderId(it) },
                     onSelectFilterModel = { viewModel.setFilterModel(it) },
+                    onSelectFilterCallKind = { viewModel.setFilterCallKind(it) },
+                    onSelectFilterCallStatus = { viewModel.setFilterCallStatus(it) },
                     onClearFilters = { viewModel.clearTokenStatsFilters() }
                 )
                 SettingsSection.Storage -> storageViewModel?.let { StorageSectionHost(viewModel = it) }
+                SettingsSection.Sponsor -> sponsorViewModel?.let { SponsorSectionHost(viewModel = it) }
+                SettingsSection.Sessions -> SessionManagementSectionHost(
+                    viewModel = androidx.hilt.navigation.compose.hiltViewModel<SessionManagementViewModel>(),
+                    currentSessionId = currentSessionId,
+                    onOpenManagedSession = onOpenManagedSession,
+                    onManagedSessionsChanged = onManagedSessionsChanged
+                )
                 SettingsSection.Memory -> Unit
                 SettingsSection.ProviderEditor -> {} // 已在上方 early return 处理
                 SettingsSection.SkillEditor -> {} // 已在上方 early return 处理
@@ -1328,7 +1441,8 @@ fun SettingsScreen(
                     onToggleUpdateCheck = { viewModel.setUpdateCheckEnabled(it) },
                     onSelectChannel = { viewModel.setUpdateCheckChannel(it) },
                     onSelectMirror = { viewModel.setUpdateCheckMirror(it) },
-                    onCheckUpdate = { viewModel.checkUpdate(manual = true) }
+                    onCheckUpdate = { viewModel.checkUpdate(manual = true) },
+                    onShowStarPrompt = onShowStarPrompt
                 )
             }
         }
@@ -1390,7 +1504,8 @@ fun SettingsScreen(
                 {
                     showMcpDialog = false
                     logReturnSection = SettingsSection.Mcp
-                    viewModel.refreshLogs(filterServerName = existing.server.name)
+                    logEntryFilter = existing.server.name
+                    logEntryPending = true
                     section = SettingsSection.Log
                 }
             },
@@ -1840,7 +1955,14 @@ internal fun SettingsMenu(
             SettingsRow(
                 icon = FeatherIcons.Box,
                 title = stringResource(SettingsSection.Plugins.titleRes),
-                onClick = { onOpen(SettingsSection.Plugins) }
+                onClick = { onOpen(SettingsSection.Plugins) },
+                trailing = {
+                    McpPill(
+                        text = stringResource(R.string.common_beta),
+                        textColor = MaterialTheme.colorScheme.primary,
+                        backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    )
+                }
             )
             SettingsDivider()
             SettingsRow(
@@ -1919,6 +2041,12 @@ internal fun SettingsMenu(
         SettingsGroupHeader(text = stringResource(R.string.settings_category_data))
         SettingsGroup {
             SettingsRow(
+                icon = FeatherIcons.MessageSquare,
+                title = stringResource(SettingsSection.Sessions.titleRes),
+                onClick = { onOpen(SettingsSection.Sessions) }
+            )
+            SettingsDivider()
+            SettingsRow(
                 icon = FeatherIcons.BarChart2,
                 title = stringResource(SettingsSection.TokenStats.titleRes),
                 onClick = { onOpen(SettingsSection.TokenStats) }
@@ -1963,6 +2091,12 @@ internal fun SettingsMenu(
                 icon = FeatherIcons.Info,
                 title = stringResource(SettingsSection.About.titleRes),
                 onClick = { onOpen(SettingsSection.About) }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.Github,
+                title = stringResource(SettingsSection.Sponsor.titleRes),
+                onClick = { onOpen(SettingsSection.Sponsor) }
             )
         }
         com.aicode.feature.plugin.presentation.PluginSlotContent(com.aicode.feature.plugin.domain.PluginUiSlots.SETTINGS_HELP)

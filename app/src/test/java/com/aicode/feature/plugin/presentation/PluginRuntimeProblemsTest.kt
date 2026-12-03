@@ -65,6 +65,14 @@ class PluginRuntimeProblemsTest {
         }
     }
 
+    @Test fun missingContainerUsesInitializationGuidanceWithoutChangingRuntimeAndContextFailures(): Unit {
+        assertMapping("CONTAINER_NOT_INITIALIZED", R.string.common_container_not_initialized)
+        assertMapping("CONTAINER_NOT_INITIALIZED", R.string.common_container_not_initialized, "host.bash")
+        for (code in listOf("RUNTIME_UNAVAILABLE", "PLUGIN_START_FAILED", "HOST_ERROR", "ROOT_DISABLED", "CHROOT_INSTANCE_INVALID")) {
+            assertMapping(code, R.string.plugin_error_runtime)
+        }
+    }
+
     @Test fun missingRuntimeAndToolCodesKeepEnvironmentGuidance(): Unit {
         for (code in listOf("PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_DEPENDENCY_TOOL")) {
             assertMapping(code, R.string.plugin_error_runtime_missing)

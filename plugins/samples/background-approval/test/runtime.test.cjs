@@ -2,29 +2,33 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { isBuiltin } = require('node:module');
 const test = require('node:test');
 const vm = require('node:vm');
 const { buildSync } = require('esbuild');
 
 const source = buildSync({
   entryPoints: [path.resolve(__dirname, '../src/index.ts')],
-  bundle: true, platform: 'node', format: 'cjs', target: 'node12', write: false,
+  bundle: true, platform: 'node', format: 'cjs', target: 'node18', write: false,
   logLevel: 'silent',
   alias: { '@jieapi/plugin-sdk': path.resolve(__dirname, '../../../sdk/src/index.ts') }
 }).outputFiles[0].text;
 
 function loadRuntime() {
-  let onLine;
+  const readline = new EventEmitter();
   let seq = 0;
   const pending = new Map();
   const env = { calls: [], failCreate: false };
-  const receive = message => onLine(JSON.stringify({ jsonrpc: '2.0', ...message }));
+  const receive = message => readline.emit('line', JSON.stringify({ jsonrpc: '2.0', ...message }));
   vm.runInNewContext(source, {
     require(name) {
-      assert.equal(name, 'readline');
-      return { createInterface: () => ({ on: (_event, handler) => { onLine = handler; } }) };
+      if (name === 'node:readline') return { createInterface: () => readline };
+      assert.ok(isBuiltin(name), name);
+      return require(name);
     },
-    process: { stdin: {}, stdout: { write(line) {
+    Buffer, Uint8Array, Error, AbortController, setTimeout, clearTimeout, setImmediate,
+    process: { env: {}, stdin: {}, stdout: { write(line) {
       const message = JSON.parse(line);
       assert.equal(message.jsonrpc, '2.0');
       if (!message.method) {

@@ -1,6 +1,7 @@
 package com.aicode.feature.plugin.data.index
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import com.aicode.feature.plugin.data.PluginStoreSettingsRepository
 import com.aicode.feature.plugin.domain.SemVer
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -10,6 +11,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -19,8 +22,12 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -32,7 +39,14 @@ import okhttp3.Request
 import okhttp3.Response
 
 
+internal fun isPluginIndexCacheFresh(lastFetchedAt: Long, now: Long): Boolean =
+    lastFetchedAt > 0 && lastFetchedAt <= now && now - lastFetchedAt < TimeUnit.HOURS.toMillis(1)
+
+internal fun isPluginLogoCacheFresh(lastFetchedAt: Long, now: Long): Boolean =
+    lastFetchedAt > 0 && lastFetchedAt <= now && now - lastFetchedAt < TimeUnit.DAYS.toMillis(7)
+
 data class PluginIndexSnapshot(val index: PluginIndexDocument, val stale: Boolean, val fetchedAt: Long)
+data class PluginLogoCacheEntry(val file: File, val isFresh: Boolean, val lastModified: Long)
 data class PluginReleaseAsset(val version: String, val name: String, val url: String, val size: Long)
 data class DownloadedPluginPackage(val file: File, val asset: PluginReleaseAsset, val archiveSha256: String, val downloadUrl: String) : AutoCloseable {
     override fun close() { Files.deleteIfExists(file.toPath()) }
@@ -46,27 +60,96 @@ class PluginIndexClient @Inject constructor(
 ) {
     private val http = client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
         .callTimeout(120, TimeUnit.SECONDS).followSslRedirects(false).cache(null).build()
+    private val downloadHttp = http.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).build()
     private val cacheRoot = File(context.filesDir, "plugin-index-cache")
+    private val indexLocks = Array(16) { Mutex() }
+    private val logoCacheRoot = File(context.cacheDir, "plugin-store-icons")
+    private val logoLocks = Array(16) { Mutex() }
     private val hostVersion = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName?.let(SemVer::parse) }.getOrNull()
+
+    suspend fun readCachedIndex(source: PluginIndexSource): PluginIndexSnapshot? = withContext(Dispatchers.IO) {
+        readIndexCache(File(cacheRoot, "${PluginIndexSourceRepository.sourceId(source.indexUrl)}.json"))
+    }
 
     suspend fun fetchIndex(source: PluginIndexSource, forceRefresh: Boolean = false): PluginIndexSnapshot = withContext(Dispatchers.IO) {
         val cached = File(cacheRoot, "${PluginIndexSourceRepository.sourceId(source.indexUrl)}.json")
-        val bytes = try { transfer(accelerated(source.indexUrl), PluginIndexParser.MAX_INDEX_BYTES.toLong(), null, null).bytes!! }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (failure: IOException) {
-            if (forceRefresh || !cached.isFile || cached.length() > PluginIndexParser.MAX_INDEX_BYTES) throw failure
-            val fallback = runCatching { PluginIndexParser.parse(cached.readBytes()) }.getOrNull() ?: throw failure
-            return@withContext PluginIndexSnapshot(fallback, true, cached.lastModified())
+        indexLocks[cached.name.hashCode() and (indexLocks.size - 1)].withLock {
+            if (!forceRefresh) readIndexCache(cached)?.takeUnless { it.stale }?.let { return@withLock it }
+            try {
+                val bytes = transfer(accelerated(source.indexUrl), PluginIndexParser.MAX_INDEX_BYTES.toLong(), null, null).bytes!!
+                val index = PluginIndexParser.parse(bytes)
+                cacheRoot.mkdirs()
+                val temporary = File(cacheRoot, ".${UUID.randomUUID()}.tmp")
+                try {
+                    temporary.outputStream().use { it.write(bytes); it.fd.sync() }
+                    currentCoroutineContext().ensureActive()
+                    Files.move(temporary.toPath(), cached.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                } finally { Files.deleteIfExists(temporary.toPath()) }
+                PluginIndexSnapshot(index, false, cached.lastModified())
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: IOException) {
+                if (forceRefresh) throw failure
+                readIndexCache(cached)?.copy(stale = true) ?: throw failure
+            }
         }
-        val index = PluginIndexParser.parse(bytes)
-        cacheRoot.mkdirs()
-        val temporary = File(cacheRoot, ".${UUID.randomUUID()}.tmp")
-        try {
-            temporary.outputStream().use { it.write(bytes); it.fd.sync() }
-            Files.move(temporary.toPath(), cached.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-        } finally { Files.deleteIfExists(temporary.toPath()) }
-        PluginIndexSnapshot(index, false, System.currentTimeMillis())
     }
+
+    private fun readIndexCache(cached: File): PluginIndexSnapshot? = try {
+        if (!cached.isFile || cached.length() !in 1..PluginIndexParser.MAX_INDEX_BYTES.toLong()) null
+        else {
+            val fetchedAt = cached.lastModified()
+            val index = PluginIndexParser.parse(cached.readBytes())
+            PluginIndexSnapshot(index, !isPluginIndexCacheFresh(fetchedAt, System.currentTimeMillis()), fetchedAt)
+        }
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: IOException) { null }
+
+    suspend fun readPluginLogoCache(url: String): PluginLogoCacheEntry? = withContext(Dispatchers.IO) {
+        if (!isLogoUrl(url)) null else readLogoCache(logoFile(url))
+    }
+
+    suspend fun refreshPluginLogo(url: String): PluginLogoCacheEntry? = withContext(Dispatchers.IO) {
+        if (!isLogoUrl(url)) return@withContext null
+        logoLocks[url.hashCode() and (logoLocks.size - 1)].withLock {
+            val cached = logoFile(url)
+            val previous = readLogoCache(cached)
+            if (previous?.isFresh == true) return@withLock previous
+            try {
+                logoCacheRoot.mkdirs()
+                val temporary = File(logoCacheRoot, ".${UUID.randomUUID()}.tmp")
+                Files.createFile(temporary.toPath())
+                try {
+                    transfer(accelerated(url), MAX_LOGO_BYTES, null, temporary)
+                    if (!isValidLogo(temporary)) throw PluginIndexException("invalid plugin logo")
+                    currentCoroutineContext().ensureActive()
+                    Files.move(temporary.toPath(), cached.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                    val modified = cached.lastModified()
+                    PluginLogoCacheEntry(cached, isPluginLogoCacheFresh(modified, System.currentTimeMillis()), modified)
+                } finally { Files.deleteIfExists(temporary.toPath()) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: IOException) { previous }
+        }
+    }
+
+    private fun isLogoUrl(url: String): Boolean = url.length <= MAX_LOGO_URL_LENGTH && PluginIndexAddress.isHttps(url)
+    private fun logoFile(url: String): File = File(logoCacheRoot, MessageDigest.getInstance("SHA-256")
+        .digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) })
+
+    private fun readLogoCache(cached: File): PluginLogoCacheEntry? {
+        val modified = cached.lastModified()
+        return if (isValidLogo(cached)) PluginLogoCacheEntry(cached, isPluginLogoCacheFresh(modified, System.currentTimeMillis()), modified) else null
+    }
+
+    private fun isValidLogo(file: File): Boolean = try {
+        if (!file.isFile || file.length() !in 1..MAX_LOGO_BYTES) false
+        else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, bounds)
+            bounds.outWidth in 1..MAX_LOGO_EDGE && bounds.outHeight in 1..MAX_LOGO_EDGE &&
+                bounds.outWidth.toLong() * bounds.outHeight <= MAX_LOGO_PIXELS
+        }
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { false }
 
     fun isCompatible(plugin: PluginIndexPlugin): Boolean {
         val minimum = plugin.minAppVersion?.let { SemVer.parse(it) ?: return false } ?: return true
@@ -90,15 +173,21 @@ class PluginIndexClient @Inject constructor(
         return PluginReleaseAsset(assetVersion(plugin.id, asset.name) ?: throw NoMatchingReleaseException("invalid asset version"), asset.name, asset.browserDownloadUrl, asset.size)
     }
 
-    suspend fun download(asset: PluginReleaseAsset): DownloadedPluginPackage = withContext(Dispatchers.IO) {
-        if (asset.size !in 1..MAX_ARCHIVE_BYTES) throw PluginIndexException("archive size limit")
-        val address = accelerated(asset.url)
-        val temporary = File.createTempFile("plugin-download-", ".zip", context.cacheDir)
+    suspend fun download(asset: PluginReleaseAsset, onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }): DownloadedPluginPackage {
+        var temporary: File? = null
         var delivered = false
         try {
-            val result = transfer(address, MAX_ARCHIVE_BYTES, asset.size, temporary)
-            DownloadedPluginPackage(temporary, asset, result.sha256, address).also { delivered = true }
-        } finally { if (!delivered) Files.deleteIfExists(temporary.toPath()) }
+            val downloaded = withContext(Dispatchers.IO) {
+                if (asset.size !in 1..MAX_ARCHIVE_BYTES) throw PluginIndexException("archive size limit")
+                val address = accelerated(asset.url)
+                val file = File.createTempFile("plugin-download-", ".zip", context.cacheDir)
+                temporary = file
+                val result = transfer(address, MAX_ARCHIVE_BYTES, asset.size, file, downloadHttp, onProgress)
+                DownloadedPluginPackage(file, asset, result.sha256, address)
+            }
+            delivered = true
+            return downloaded
+        } finally { if (!delivered) temporary?.let { Files.deleteIfExists(it.toPath()) } }
     }
 
     suspend fun mirror(): String = storeSettings.downloadMirror.first()
@@ -113,11 +202,14 @@ class PluginIndexClient @Inject constructor(
     private suspend fun decodeRelease(url: String): GitHubRelease = PluginIndexJson.decodeFromString(GitHubRelease.serializer(), transfer(url, MAX_API_BYTES, null, null).bytes!!.toString(Charsets.UTF_8))
     private data class Transfer(val bytes: ByteArray?, val sha256: String)
 
-    private suspend fun transfer(url: String, max: Long, expected: Long?, destination: File?): Transfer = suspendCancellableCoroutine { continuation ->
+    private suspend fun transfer(
+        url: String, max: Long, expected: Long?, destination: File?, httpClient: OkHttpClient = http,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): Transfer = suspendCancellableCoroutine { continuation ->
         if (!PluginIndexAddress.isHttps(url)) { continuation.resumeWithException(PluginIndexException("HTTPS required")); return@suspendCancellableCoroutine }
         val request = Request.Builder().url(url).header("User-Agent", "aicode-plugin-index")
             .header("Accept", "application/vnd.github+json").cacheControl(CacheControl.Builder().noCache().build()).build()
-        val call = http.newCall(request)
+        val call = httpClient.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, failure: IOException) { if (continuation.isActive) continuation.resumeWithException(failure) }
@@ -131,8 +223,9 @@ class PluginIndexClient @Inject constructor(
                         val digest = MessageDigest.getInstance("SHA-256")
                         val memory = if (destination == null) ByteArrayOutputStream() else null
                         if (!continuation.isActive) throw IOException("download cancelled")
-                        val output = destination?.outputStream() ?: memory!!
+                        val output = destination?.let { file -> Files.newOutputStream(file.toPath(), WRITE, TRUNCATE_EXISTING) } ?: memory!!
                         output.use { stream ->
+                            onProgress(0, expected ?: length)
                             body.byteStream().use { input ->
                                 val buffer = ByteArray(64 * 1024)
                                 var total = 0L
@@ -140,10 +233,13 @@ class PluginIndexClient @Inject constructor(
                                     if (!continuation.isActive) throw IOException("download cancelled")
                                     val size = input.read(buffer)
                                     if (size < 0) break
+                                    if (!continuation.isActive) throw IOException("download cancelled")
+                                    if (size == 0) continue
                                     total += size
                                     if (total > max || (expected != null && total > expected)) throw IOException("response byte limit")
                                     stream.write(buffer, 0, size)
                                     digest.update(buffer, 0, size)
+                                    onProgress(total, expected ?: length)
                                 }
                                 if (expected != null && total != expected) throw IOException("response size mismatch")
                             }
@@ -163,6 +259,10 @@ class PluginIndexClient @Inject constructor(
         private const val GITHUB_API = "https://api.github.com"
         private const val MAX_API_BYTES = 4L * 1024 * 1024
         const val MAX_ARCHIVE_BYTES = 16L * 1024 * 1024
+        private const val MAX_LOGO_BYTES = 5L * 1024 * 1024
+        private const val MAX_LOGO_URL_LENGTH = 4096
+        private const val MAX_LOGO_EDGE = 8192
+        private const val MAX_LOGO_PIXELS = 16_000_000L
         private val MIRRORED_HOSTS = setOf("raw.githubusercontent.com", "github.com", "objects.githubusercontent.com", "codeload.github.com")
         fun assetName(id: String, version: String): String = "${id}_$version.zip"
         fun assetVersion(id: String, name: String): String? {

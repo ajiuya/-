@@ -1,5 +1,7 @@
 package com.aicode.feature.terminal.domain
 
+import com.aicode.feature.agent.domain.session.SessionExecutionGeneration
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -21,6 +23,8 @@ import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -69,6 +73,10 @@ class RemoteTerminalSessionManager @Inject constructor(
     override val tabFinishedEvents: SharedFlow<TabFinishedEvent> = _tabFinishedEvents.asSharedFlow()
 
     private val idCounter = AtomicInteger(0)
+    private val managementGate = Any()
+    private val closingTabs = linkedMapOf<String, TerminalTab>()
+    private val pendingFinishedTabs = linkedMapOf<String, Pair<TabInfo, Long?>>()
+    private val pendingFinishedDeliveries = linkedMapOf<String, TabFinishedEvent>()
 
     // 后台命令退出兜底监控（见 monitorBackgroundExit），随单例生命周期常驻。
     private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -188,6 +196,14 @@ class RemoteTerminalSessionManager @Inject constructor(
             terminal = termSession
             if (onOutput != null) termSession.setRawOutputListener { _, data, length -> onOutput(data.copyOf(length)) }
             termSession.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
+            currentCoroutineContext().ensureActive()
+            execution?.checkCurrent()
+            connection.checkIdentity(identity)
+            connection.gitCredentialEnvironmentPrefix(identity).takeIf { it.isNotEmpty() }?.let { prefix ->
+                execution?.checkCurrent()
+                connection.checkIdentity(identity)
+                termSession.write(prefix + "\n")
+            }
             val wsPath = execution?.remoteSource?.workspaceRoot ?: workspaceRepository.currentPath()
             if (wsPath.isNotBlank() && wsPath != "/") {
                 execution?.checkCurrent()
@@ -196,6 +212,7 @@ class RemoteTerminalSessionManager @Inject constructor(
                 } else {
                     "cd ${shellQuote(wsPath.trimEnd('/'))} || exit"
                 }
+                connection.checkIdentity(identity)
                 termSession.write(cd + "\n")
             }
             if (command != null) {
@@ -207,6 +224,7 @@ class RemoteTerminalSessionManager @Inject constructor(
                     "$command; ec=\$?; echo \"$EXIT_MARKER_PREFIX\$ec]\"; exec /bin/sh"
                 }
                 execution?.checkCurrent()
+                connection.checkIdentity(identity)
                 termSession.write(init + "\n")
             }
             val tab = TerminalTab(
@@ -222,8 +240,10 @@ class RemoteTerminalSessionManager @Inject constructor(
                 channelGeneration = channelGeneration,
                 ownerPluginId = owner?.pluginId,
                 ownerResourceId = owner?.resourceId,
-                capturedExecution = execution
+                capturedExecution = execution,
+                executionGeneration = currentCoroutineContext()[SessionExecutionGeneration]?.forSession(sourceSessionId)
             )
+            currentCoroutineContext().ensureActive()
             execution?.checkCurrent()
             connection.checkIdentity(identity)
             addTab(tab)
@@ -294,6 +314,31 @@ class RemoteTerminalSessionManager @Inject constructor(
         )
     }
 
+    override fun listAllOwnedTabs(owner: RuntimeOwner): List<TabInfo> = synchronized(managementGate) {
+        closingTabs.entries.removeAll { !it.value.session.isRunning }
+        val closing = closingTabs.values.filter { it.runtimeOwner == owner }.map {
+            TabInfo(it.id, it.title, it.isBackground, true, it.command, runtimeOwner = it.runtimeOwner, cleanupStatus = "PENDING")
+        }
+        listOwnedTabs(owner) + closing + pendingFinishedTabs.values.filter { it.first.runtimeOwner == owner }.map { it.first }
+    }
+
+    override fun pendingFinishedEvents(): List<TabFinishedEvent> = synchronized(managementGate) {
+        pendingFinishedDeliveries.values.toList()
+    }
+
+    override fun acknowledgeFinishedEvent(event: TabFinishedEvent) {
+        synchronized(managementGate) {
+            val pending = pendingFinishedTabs[event.tabId] ?: return
+            if (event.sourceMode == ExecutionMode.REMOTE_SSH.name &&
+                ((pending.first.runtimeOwner?.kind == RuntimeOwnerKind.AGENT && pending.first.runtimeOwner?.scopeId == event.sourceSessionId) ||
+                    (pending.first.runtimeOwner?.kind == RuntimeOwnerKind.TERMINAL && event.sourceSessionId == null)) &&
+                pending.second == event.executionGeneration && pendingFinishedDeliveries[event.tabId]?.deliveryId == event.deliveryId) {
+                pendingFinishedTabs.remove(event.tabId)
+                pendingFinishedDeliveries.remove(event.tabId)
+            }
+        }
+    }
+
     override fun resizeOwnedTab(id: String, owner: RuntimeOwner, columns: Int, rows: Int): Boolean {
         require(columns in 1..4096 && rows in 1..4096)
         val tab = tab(id)?.takeIf { it.runState is RunState.Running && it.isAccessibleTo(owner) } ?: return false
@@ -310,6 +355,7 @@ class RemoteTerminalSessionManager @Inject constructor(
         tab.onUserInput = {}
         tab.session.setRawOutputListener(null)
         runCatching { tab.session.finishIfRunning() }
+        if (tab.session.isRunning) synchronized(managementGate) { closingTabs[id] = tab }
         tab.view = null
         val remaining = _tabs.value.filterNot { it.id == id }
         _tabs.value = remaining
@@ -419,15 +465,20 @@ class RemoteTerminalSessionManager @Inject constructor(
         releaseKeepalive(tab.id)
         bumpRevision()
         if (tab.ownerPluginId == null && tab.notifyOnExit && !tab.finishedNotified) {
+            synchronized(managementGate) {
+                pendingFinishedTabs[tab.id] = TabInfo(tab.id, tab.title, tab.isBackground, false, tab.command,
+                    runtimeOwner = tab.runtimeOwner, cleanupStatus = "NOTIFICATION_PENDING") to tab.executionGeneration
+            }
             tab.finishedNotified = true
-            _tabFinishedEvents.tryEmit(
-                TabFinishedEvent(
-                    tab.id, tab.title, tab.command, completedExitCode, tab.sourceSessionId,
-                    tailOutput = getTabOutput(tab.id)?.takeTailLines(TAIL_LINES),
-                    sourceMode = tab.sourceMode,
-                    channelGeneration = tab.channelGeneration
-                )
+            val event = TabFinishedEvent(
+                tab.id, tab.title, tab.command, completedExitCode, tab.sourceSessionId,
+                tailOutput = getTabOutput(tab.id)?.takeTailLines(TAIL_LINES),
+                sourceMode = tab.sourceMode,
+                channelGeneration = tab.channelGeneration,
+                executionGeneration = tab.executionGeneration
             )
+            synchronized(managementGate) { pendingFinishedDeliveries[tab.id] = event }
+            _tabFinishedEvents.tryEmit(event)
         }
     }
 

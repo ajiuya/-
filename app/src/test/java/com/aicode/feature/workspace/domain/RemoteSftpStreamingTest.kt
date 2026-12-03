@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
 import io.mockk.coEvery
@@ -10,7 +11,6 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
-import kotlinx.coroutines.sync.Mutex
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.RemoteFile
@@ -35,6 +35,7 @@ class RemoteSftpStreamingTest {
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
     private val channel = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val file = mockk<RemoteFile>(relaxed = true)
     private val attributes = mockk<FileAttributes>()
     private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
@@ -55,13 +56,14 @@ class RemoteSftpStreamingTest {
         every { connection.checkIdentity(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed connection")
         }
-        every { connection.sftpOperationMutex } returns Mutex()
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
         every { workspace.currentPath() } answers { root }
         coEvery { connection.openReadChannel(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed connection")
             channel
         }
-        coEvery { connection.sftp() } returns channel
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { channel.statExistence(any()) } returns attributes
         every { attributes.type } returns FileMode.Type.REGULAR
         every { attributes.size } answers { backing.length() }
@@ -93,7 +95,7 @@ class RemoteSftpStreamingTest {
         input.close()
         verify(exactly = 1) { channel.open("/projects/one/image.bin") }
         coVerify(exactly = 1) { connection.openReadChannel(captured) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         verify(exactly = 1) { channel.close() }
         verify(exactly = 1) { file.close() }
     }
@@ -118,7 +120,7 @@ class RemoteSftpStreamingTest {
         verify(exactly = 1) { channel.close() }
         verify(exactly = 1) { file.close() }
         coVerify(exactly = 1) { connection.openReadChannel(any()) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
     }
 
     @Test
@@ -160,12 +162,12 @@ class RemoteSftpStreamingTest {
         every { file.read(any(), any(), any(), any()) } throws cancelled
         val input = access.openRead("/valid")
         assertEquals(cancelled, assertThrows(CancellationException::class.java) { input.read() })
-        coVerify(exactly = 0) { connection.invalidateSftp() }
-        coEvery { connection.sftp() } throws cancelled
+        verify(exactly = 0) { lease.invalidate() }
+        coEvery { connection.acquireSftp(any()) } throws cancelled
         val propagated = assertThrows(CancellationException::class.java) { access.readBytes("/valid") }
         assertEquals(cancelled.message, propagated.message)
         assertTrue(propagated === cancelled || propagated.cause === cancelled)
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test

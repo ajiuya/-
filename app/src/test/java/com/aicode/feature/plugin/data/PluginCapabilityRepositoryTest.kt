@@ -1,6 +1,10 @@
 package com.aicode.feature.plugin.data
 
 import com.aicode.feature.plugin.domain.*
+import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.plugin.runtime.PluginDependencyImage
+import com.aicode.feature.plugin.runtime.PluginDependencyStore
+import com.aicode.feature.plugin.runtime.PluginDependencyTarget
 import java.io.File
 import java.nio.file.Files
 import java.security.SecureRandom
@@ -199,7 +203,16 @@ class PluginCapabilityRepositoryTest {
         val capture = PluginCoreFixtures.activate(manager)
         val repository = repository(manager)
         manager.dependencyDirectory(capture)
-        assertEquals(PluginOperationResult.Success, manager.markDependenciesPrepared(capture))
+        val inputs = PluginDependencyImage.inputs(capture)
+        val target = PluginDependencyTarget(ContainerProfile.BUILTIN_ALPINE, "capability-fixture") {}
+        val store = PluginDependencyStore(manager.dependencyCacheDirectory(capture))
+        val generation = store.create(store.key(capture, inputs, target), inputs)
+        store.prepareInstallInputs(capture, generation, inputs)
+        store.complete(capture, generation, inputs, target)
+        val binding = store.bind(capture, generation, inputs, target)
+        assertEquals(PluginOperationResult.Success, manager.markDependenciesPrepared(capture, bindingHash = binding.bindingHash) {
+            store.verify(capture, binding.directory, target.fingerprint)
+        })
         assertTrue(manager.areDependenciesPrepared(capture))
         for (capability in PluginCapability.entries) assertFalse(repository.checkGranted(capture, capability))
         assertTrue(repository.grants.value.isEmpty())

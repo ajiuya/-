@@ -60,5 +60,9 @@ data class AIProviderEntity(
     val proxyUsername: String = "",
     val proxyPassword: String = "",
     /** 自定义面板 (DIY) 脚本参数（JSON 编码的 Map<String, String>，空为 ""）。 */
-    val scriptParams: String = ""
+    val scriptParams: String = "",
+    @ColumnInfo(defaultValue = "0")
+    val maxConcurrentRequests: Int = 0,
+    @ColumnInfo(defaultValue = "0")
+    val useResponseWebSocket: Boolean = false
 )

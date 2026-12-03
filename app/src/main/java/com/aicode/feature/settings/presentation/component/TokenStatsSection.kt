@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +45,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -62,6 +70,13 @@ import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
 import com.aicode.feature.agent.presentation.component.formatTokenCount
 import com.aicode.feature.settings.presentation.TokenStatsPeriod
 import com.aicode.feature.settings.presentation.TokenStatsUiState
+import com.aicode.feature.settings.presentation.TOKEN_STATS_CALLS_PAGE_SIZE
+import com.aicode.feature.settings.presentation.TOKEN_STATS_RANK_PAGE_SIZE
+import com.aicode.feature.settings.presentation.TokenStatsHealth
+import com.aicode.feature.settings.presentation.health
+import com.aicode.feature.settings.presentation.outputTokensAfterFirstTokenPerSecond
+import com.aicode.feature.settings.presentation.tokenStatsBucketDate
+import com.aicode.feature.settings.presentation.tokenStatsSuccessRate
 import com.patrykandpatrick.vico.compose.cartesian.CartesianChartHost
 import com.patrykandpatrick.vico.compose.cartesian.axis.rememberBottom
 import com.patrykandpatrick.vico.compose.cartesian.axis.rememberStart
@@ -89,11 +104,14 @@ private val OUTPUT_COLOR = TokenStatsPalette.Output
 private val CACHE_COLOR = TokenStatsPalette.Cache
 private val ERROR_COLOR = TokenStatsPalette.Error
 private val CANCELLED_COLOR = TokenStatsPalette.Cancelled
-private val SUCCESS_COLOR = Color(0xFF2E7D32)
-private val WARNING_COLOR = Color(0xFFE65100)
+private const val STATS_PAGE_SIZE = TOKEN_STATS_RANK_PAGE_SIZE
+private const val CALLS_PAGE_SIZE = TOKEN_STATS_CALLS_PAGE_SIZE
 
-private const val STATS_PAGE_SIZE = 5
-private const val CALLS_PAGE_SIZE = 10
+private enum class TokenStatsTab(val labelRes: Int) {
+    OVERVIEW(R.string.settings_token_stats_overview_tab),
+    CALLS(R.string.settings_token_stats_calls_tab),
+    ANALYSIS(R.string.settings_token_stats_analysis_tab)
+}
 
 /** Token 统计页：周期与维度筛选 + 概览 + 趋势图 + 渠道/模型排行 + 调用明细。使用 LazyColumn 实现虚拟化渲染，消除首帧卡顿。 */
 @Composable
@@ -105,19 +123,36 @@ internal fun TokenStatsSection(
     onSelectModelPage: (Int) -> Unit = {},
     onSelectFilterProvider: (String?) -> Unit = {},
     onSelectFilterModel: (String?) -> Unit = {},
+    onSelectFilterCallKind: (String?) -> Unit = {},
+    onSelectFilterCallStatus: (String?) -> Unit = {},
     onClearFilters: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lazyListState = rememberLazyListState()
+    var selectedTab by rememberSaveable { mutableStateOf(TokenStatsTab.OVERVIEW) }
+    LaunchedEffect(selectedTab, state.filterRevision) { lazyListState.scrollToItem(0) }
 
-    LazyColumn(
-        state = lazyListState,
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = Spacing.lg),
-        contentPadding = PaddingValues(top = Spacing.sm, bottom = Spacing.xl),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md)
-    ) {
+    Column(Modifier.fillMaxSize().padding(horizontal = Spacing.lg)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+        ) {
+            TokenStatsTab.entries.forEach { tab ->
+                FilterChip(
+                    selected = selectedTab == tab,
+                    onClick = { selectedTab = tab },
+                    label = { Text(stringResource(tab.labelRes)) },
+                    shape = RoundedCornerShape(Radius.mdLarge),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics { role = Role.Tab }
+                )
+            }
+        }
+        LazyColumn(
+            state = lazyListState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(top = Spacing.sm, bottom = Spacing.xl),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md)
+        ) {
         // ── 周期切换 ──
         item(key = "period_selector") {
             Row(
@@ -162,7 +197,7 @@ internal fun TokenStatsSection(
         }
 
         // ── 概览卡片（无数据时保留占位，值显示 -）──
-        item(key = "summary_cards") {
+        if (selectedTab == TokenStatsTab.OVERVIEW) item(key = "summary_cards") {
             val summary = state.summary
             val hasData = summary != null && summary.calls > 0
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
@@ -187,7 +222,7 @@ internal fun TokenStatsSection(
                 ) {
                     SummaryCard(
                         label = stringResource(R.string.settings_token_stats_cost),
-                        value = formatCostUsd(state.totalCostUsd),
+                        value = if (hasData) formatCostUsd(state.totalCostUsd) else "-",
                         modifier = Modifier.weight(1f)
                     )
                     SummaryCard(
@@ -197,11 +232,43 @@ internal fun TokenStatsSection(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    SummaryCard(
+                        label = stringResource(R.string.settings_token_stats_output_rate),
+                        value = formatRate(summary?.outputTokensPerSecond),
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryCard(
+                        label = stringResource(R.string.settings_token_stats_avg_ttfb),
+                        value = formatDuration(summary?.avgTtfbMillis),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    stringResource(R.string.settings_token_stats_client_timing_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
+        if (selectedTab == TokenStatsTab.OVERVIEW) {
+            if (state.period == TokenStatsPeriod.ALL) item(key = "chart_window") {
+                Text(
+                    stringResource(R.string.settings_token_stats_week_window),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            item(key = "recent_activity") { TokenActivityGrid(state.trend, state.period) }
+            item(key = "request_health") { RequestHealthGrid(state.trend, state.period) }
+        }
+
         // ── 趋势图（无数据或仅单点时整块不渲染，避免 Vico 空 series / 单点 xStep 异常）──
-        if (state.trend.size > 1) {
+        if (selectedTab == TokenStatsTab.OVERVIEW && state.trend.size > 1) {
             item(key = "trend_chart") {
                 Column {
                     SettingsGroupHeader(text = stringResource(R.string.settings_token_stats_trend))
@@ -209,7 +276,7 @@ internal fun TokenStatsSection(
                     SettingsGroup {
                         TokenTrendChart(
                             trend = state.trend,
-                            isHourly = state.period == TokenStatsPeriod.TODAY
+                            period = state.period
                         )
                         SettingsDivider()
                         Row(
@@ -227,7 +294,7 @@ internal fun TokenStatsSection(
             }
         }
 
-        // ── 渠道统计（无数据时显示占位）──
+        if (selectedTab == TokenStatsTab.ANALYSIS) {
         item(key = "provider_stats_header") {
             SettingsGroupHeader(text = stringResource(R.string.settings_token_stats_provider))
         }
@@ -300,27 +367,226 @@ internal fun TokenStatsSection(
             }
         }
 
-        // ── 调用明细（无数据时显示占位）──
+        }
+        if (selectedTab == TokenStatsTab.CALLS) {
+        item(key = "call_record_filters") {
+            CallRecordFilterBar(
+                state.filterCallKind, state.filterCallStatus,
+                onSelectFilterCallKind, onSelectFilterCallStatus, onClearFilters
+            )
+        }
         item(key = "calls_header") {
             SettingsGroupHeader(text = stringResource(R.string.settings_token_stats_recent_calls))
         }
         item(key = "calls_content") {
             SettingsGroup {
-                if (state.recentCalls.isEmpty()) {
-                    EmptyStatsPlaceholder()
-                } else {
-                    CallRecordsTable(
-                        calls = state.recentCalls,
+                if (state.recentCalls.isEmpty()) EmptyStatsPlaceholder()
+                CallRecordsTable(
+                        calls = state.recentCalls.take(CALLS_PAGE_SIZE),
                         costs = state.recentCallCosts,
                         page = state.callsPage,
                         total = state.callsTotal,
                         onSelectPage = onSelectPage
+                    )
+            }
+        }
+        }
+        }
+    }
+}
+
+@Composable
+private fun CallRecordFilterBar(
+    selectedKind: String?,
+    selectedStatus: String?,
+    onSelectKind: (String?) -> Unit,
+    onSelectStatus: (String?) -> Unit,
+    onClearFilters: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+            CallFilterMenu(
+                label = stringResource(R.string.settings_token_stats_call_kind),
+                options = listOf(
+                    null to R.string.settings_token_stats_call_kind_all,
+                    "chat" to R.string.settings_token_stats_kind_chat,
+                    "compaction" to R.string.settings_token_stats_kind_compaction,
+                    "title" to R.string.settings_token_stats_kind_title,
+                    "vision" to R.string.settings_token_stats_kind_vision
+                ),
+                selected = selectedKind,
+                onSelect = onSelectKind,
+                modifier = Modifier.weight(1f)
+            )
+            CallFilterMenu(
+                label = stringResource(R.string.settings_token_stats_call_status),
+                options = listOf(
+                    null to R.string.settings_token_stats_call_status_all,
+                    "success" to R.string.settings_token_stats_status_success,
+                    "error" to R.string.settings_token_stats_status_error,
+                    "cancelled" to R.string.settings_token_stats_status_cancelled
+                ),
+                selected = selectedStatus,
+                onSelect = onSelectStatus,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (selectedKind != null || selectedStatus != null) {
+            TextButton(onClick = onClearFilters) {
+                Text(stringResource(R.string.settings_token_stats_filter_clear))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallFilterMenu(
+    label: String,
+    options: List<Pair<String?, Int>>,
+    selected: String?,
+    onSelect: (String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val selectedLabel = options.firstOrNull { it.first == selected }?.second?.let { stringResource(it) } ?: selected.orEmpty()
+    Box(modifier) {
+        FilterChip(
+            selected = selected != null,
+            onClick = { expanded = true },
+            label = {
+                Text(
+                    stringResource(R.string.settings_token_stats_filter_value, label, selectedLabel),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailingIcon = { Icon(FeatherIcons.ChevronDown, null, Modifier.size(16.dp)) },
+            shape = RoundedCornerShape(Radius.mdLarge),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        )
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, labelRes) ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(labelRes)) },
+                    trailingIcon = if (selected == value) {
+                        { Icon(FeatherIcons.Check, null, Modifier.size(16.dp)) }
+                    } else null,
+                    onClick = { onSelect(value); expanded = false }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TokenActivityGrid(trend: List<DayCallStats>, period: TokenStatsPeriod) {
+    Column {
+        SettingsGroupHeader(text = stringResource(R.string.settings_token_stats_recent_activity))
+        SettingsGroup {
+            Column(Modifier.fillMaxWidth().padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Text(
+                    stringResource(
+                        R.string.settings_token_stats_activity_breakdown,
+                        formatTokenCount(trend.sumOf { it.inputTokens }), formatTokenCount(trend.sumOf { it.outputTokens })
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                StatsBucketGrid(trend, period, activity = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequestHealthGrid(trend: List<DayCallStats>, period: TokenStatsPeriod) {
+    val calls = trend.sumOf { it.calls }
+    val errors = trend.sumOf { it.errors }
+    val cancelled = trend.sumOf { it.cancelled }
+    val successes = (calls - errors - cancelled).coerceAtLeast(0)
+    Column {
+        SettingsGroupHeader(text = stringResource(R.string.settings_token_stats_health_timeline))
+        SettingsGroup {
+            Column(Modifier.fillMaxWidth().padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Text(
+                    text = formatSuccessRate(tokenStatsSuccessRate(calls, errors, cancelled)),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    stringResource(R.string.settings_token_stats_health_counts, successes, errors, cancelled),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                StatsBucketGrid(trend, period, activity = false)
+                Text(
+                    stringResource(R.string.settings_token_stats_health_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsBucketGrid(trend: List<DayCallStats>, period: TokenStatsPeriod, activity: Boolean) {
+    val bounded = trend.takeLast(if (period == TokenStatsPeriod.ALL) 52 else if (period == TokenStatsPeriod.TODAY) 24 else if (period == TokenStatsPeriod.LAST_7_DAYS) 7 else 30)
+    val maxTokens = bounded.maxOfOrNull { it.inputTokens + it.outputTokens }?.coerceAtLeast(1L) ?: 1L
+    val semantics = MaterialTheme.semanticColors
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+        bounded.chunked(26).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                row.forEach { point ->
+                    val tokens = point.inputTokens + point.outputTokens
+                    val color = if (activity) {
+                        if (point.calls == 0 || tokens <= 0) semantics.subtleBorder
+                        else INPUT_COLOR.copy(alpha = (0.2f + 0.8f * tokens.toFloat() / maxTokens).coerceIn(0.2f, 1f))
+                    } else when (point.health()) {
+                        TokenStatsHealth.EMPTY -> semantics.subtleBorder
+                        TokenStatsHealth.CANCELLED -> CANCELLED_COLOR
+                        TokenStatsHealth.SUCCESS -> semantics.success
+                        TokenStatsHealth.WARNING -> semantics.warning
+                        TokenStatsHealth.ERROR -> ERROR_COLOR
+                    }
+                    val healthLabel = when (point.health()) {
+                        TokenStatsHealth.EMPTY -> stringResource(R.string.settings_token_stats_no_data)
+                        TokenStatsHealth.CANCELLED -> stringResource(R.string.settings_token_stats_status_cancelled)
+                        TokenStatsHealth.SUCCESS -> stringResource(R.string.settings_token_stats_status_success)
+                        TokenStatsHealth.WARNING -> stringResource(R.string.settings_token_stats_health_mixed)
+                        TokenStatsHealth.ERROR -> stringResource(R.string.settings_token_stats_status_error)
+                    }
+                    val description = stringResource(
+                        R.string.settings_token_stats_bucket_description,
+                        formatBucketLabel(point.day, period),
+                        (point.calls - point.errors - point.cancelled).coerceAtLeast(0), point.errors, point.cancelled,
+                        formatTokenCount(point.inputTokens), formatTokenCount(point.outputTokens)
+                    )
+                    Box(
+                        Modifier.weight(1f).height(16.dp).clip(RoundedCornerShape(Radius.xs))
+                            .background(color).semantics {
+                                contentDescription = description
+                                if (!activity) stateDescription = healthLabel
+                            }
                     )
                 }
             }
         }
     }
 }
+
+private fun formatBucketLabel(key: Long, period: TokenStatsPeriod): String {
+    val date = tokenStatsBucketDate(key, period).format(java.time.format.DateTimeFormatter.ofPattern("M/d", Locale.getDefault()))
+    return if (period == TokenStatsPeriod.TODAY) "$date ${Math.floorMod(key, 24L)}:00" else date
+}
+
+private fun formatSuccessRate(rate: Double?): String =
+    rate?.let { String.format(Locale.getDefault(), "%.1f%%", it * 100) } ?: "-"
+
+@Composable
+private fun formatRate(rate: Double?): String =
+    rate?.takeIf { it.isFinite() && it > 0 }?.let {
+        stringResource(R.string.settings_token_stats_rate_value, String.format(Locale.getDefault(), "%.1f", it))
+    } ?: "-"
 
 /** 顶部筛选条：提供商下拉、模型下拉以及一键清除。 */
 @Composable
@@ -519,7 +785,7 @@ private fun TokenStatsFilterBar(
 private fun SummaryCard(label: String, value: String, sub: String? = null, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(Radius.lg),
         color = MaterialTheme.semanticColors.cardSurface
     ) {
         Column(modifier = Modifier.padding(horizontal = Spacing.md, vertical = 12.dp)) {
@@ -552,7 +818,7 @@ private fun SummaryCard(label: String, value: String, sub: String? = null, modif
 }
 
 @Composable
-private fun TokenTrendChart(trend: List<DayCallStats>, isHourly: Boolean) {
+private fun TokenTrendChart(trend: List<DayCallStats>, period: TokenStatsPeriod) {
     val modelProducer = remember { CartesianChartModelProducer() }
     val axisLabel = rememberTextComponent(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -563,13 +829,12 @@ private fun TokenTrendChart(trend: List<DayCallStats>, isHourly: Boolean) {
         CartesianValueFormatter { _, value, _ -> formatTokenCount(value.toLong()) }
     }
     val hourSuffix = stringResource(R.string.token_stats_hour_suffix)
-    val xAxisFormatter = remember(trend, isHourly, hourSuffix) {
+    val xAxisFormatter = remember(period, hourSuffix) {
         CartesianValueFormatter { _, value, _ ->
-            if (isHourly) {
-                "${value.toLong() % 24}$hourSuffix"
+            if (period == TokenStatsPeriod.TODAY) {
+                "${Math.floorMod(value.toLong(), 24L)}$hourSuffix"
             } else {
-                SimpleDateFormat("M/d", Locale.getDefault())
-                    .format(Date(value.toLong() * 86_400_000L + tzOffsetNow()))
+                formatBucketLabel(value.toLong(), period)
             }
         }
     }
@@ -620,9 +885,6 @@ private fun trendLine(color: Color): LineCartesianLayer.Line = LineCartesianLaye
     areaFill = LineCartesianLayer.AreaFill.single(Fill(color.copy(alpha = 0.18f).toArgb()))
 )
 
-private fun tzOffsetNow(): Long =
-    java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
-
 @Composable
 private fun EmptyStatsPlaceholder() {
     Box(
@@ -668,9 +930,14 @@ private fun ProviderStatsRow(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val successRateFloat = if (p.calls > 0) (p.calls - p.errors).toFloat() / p.calls else 0f
-    val successRatePercent = String.format(Locale.getDefault(), "%.1f%%", successRateFloat * 100f)
-    val successColor = if (successRateFloat >= 0.95f) SUCCESS_COLOR else WARNING_COLOR
+    val successRate = tokenStatsSuccessRate(p.calls, p.errors, p.cancelled)
+    val successRateFloat = successRate?.toFloat() ?: 0f
+    val successRatePercent = formatSuccessRate(successRate)
+    val successColor = when {
+        successRate == null -> MaterialTheme.colorScheme.onSurfaceVariant
+        successRate >= 0.95 -> MaterialTheme.semanticColors.success
+        else -> MaterialTheme.semanticColors.warning
+    }
 
     val backgroundColor = if (isSelected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
@@ -776,11 +1043,7 @@ private fun ModelStatsRow(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val successRate = if (m.calls > 0) {
-        String.format(Locale.getDefault(), "%.1f%%", (m.calls - m.errors) * 100.0 / m.calls)
-    } else {
-        "-"
-    }
+    val successRate = formatSuccessRate(tokenStatsSuccessRate(m.calls, m.errors, m.cancelled))
 
     val backgroundColor = if (isSelected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
@@ -884,6 +1147,8 @@ private val COL_TOKENS_W = 60.dp
 private val COL_DURATION_W = 62.dp
 private val COL_EFFORT_W = 72.dp
 private val COL_COST_W = 80.dp
+private val COL_RATE_W = 120.dp
+private val COL_KIND_W = 90.dp
 
 @Composable
 private fun CallRecordsTable(
@@ -905,6 +1170,7 @@ private fun CallRecordsTable(
                     TableCell(stringResource(R.string.settings_token_stats_col_model), mutedColor, COL_MODEL_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_reasoning_effort), mutedColor, COL_EFFORT_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_reasoning_wire), mutedColor, COL_EFFORT_W, FontWeight.Medium)
+                    TableCell(stringResource(R.string.settings_token_stats_call_kind), mutedColor, COL_KIND_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_status), mutedColor, COL_STATUS_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_input), mutedColor, COL_TOKENS_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_output), mutedColor, COL_TOKENS_W, FontWeight.Medium)
@@ -913,6 +1179,7 @@ private fun CallRecordsTable(
                     TableCell(stringResource(R.string.settings_token_stats_col_cache_hit_rate), mutedColor, COL_TOKENS_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_ttfb), mutedColor, COL_DURATION_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_duration), mutedColor, COL_DURATION_W, FontWeight.Medium)
+                    TableCell(stringResource(R.string.settings_token_stats_output_rate), mutedColor, COL_RATE_W, FontWeight.Medium)
                     TableCell(stringResource(R.string.settings_token_stats_col_cost), mutedColor, COL_COST_W, FontWeight.Medium)
                 }
                 calls.forEach { call ->
@@ -932,11 +1199,21 @@ private fun CallRecordsTable(
 @Composable
 private fun CallRecordRow(call: RecentCallRecord, cost: Double?, textColor: Color, mutedColor: Color) {
     val statusColor = when (call.record.status) {
+        "success" -> MaterialTheme.semanticColors.success
         "error" -> ERROR_COLOR
         "cancelled" -> CANCELLED_COLOR
-        else -> TokenStatsPalette.Progress
+        else -> mutedColor
     }
-    Row(modifier = Modifier.padding(horizontal = Spacing.md, vertical = 6.dp)) {
+    val statusLabel = callStatusLabel(call.record.status)
+    val kindLabel = callKindLabel(call.record.kind)
+    val rate = call.record.outputTokensAfterFirstTokenPerSecond()
+    val description = stringResource(
+        R.string.settings_token_stats_request_description,
+        formatCallTime(call.record.createdAt), call.providerName ?: call.record.providerId.orEmpty(),
+        call.record.model.orEmpty(), kindLabel, statusLabel
+    )
+    Row(modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = description }
+        .padding(horizontal = Spacing.md, vertical = Spacing.sm)) {
         TableCell(formatCallTime(call.record.createdAt), mutedColor, COL_TIME_W)
         TableCell(call.providerName ?: call.record.providerId ?: stringResource(R.string.settings_token_stats_unknown), textColor, COL_PROVIDER_W)
         TableCell(call.record.model ?: stringResource(R.string.settings_token_stats_unknown), textColor, COL_MODEL_W)
@@ -949,16 +1226,35 @@ private fun CallRecordRow(call: RecentCallRecord, cost: Double?, textColor: Colo
             mutedColor,
             COL_EFFORT_W
         )
-        TableCell(call.record.status, statusColor, COL_STATUS_W, FontWeight.Medium)
+        TableCell(kindLabel, mutedColor, COL_KIND_W)
+        TableCell(statusLabel, statusColor, COL_STATUS_W, FontWeight.Medium)
         TableCell(call.record.inputTokens.toString(), textColor, COL_TOKENS_W)
         TableCell(call.record.outputTokens.toString(), textColor, COL_TOKENS_W)
         TableCell(call.record.cachedInputTokens.toString(), textColor, COL_TOKENS_W)
         TableCell(call.record.cacheCreationTokens.toString(), textColor, COL_TOKENS_W)
         TableCell(formatRecordCacheHitRate(call.record), textColor, COL_TOKENS_W)
-        TableCell(formatDuration(call.record.ttfbMillis?.toDouble()), mutedColor, COL_DURATION_W)
+        TableCell(formatDuration(call.record.ttfbMillis?.takeIf { it >= 0 }?.toDouble()), mutedColor, COL_DURATION_W)
         TableCell(formatDuration(call.record.durationMillis?.toDouble()), mutedColor, COL_DURATION_W)
+        TableCell(formatRate(rate), textColor, COL_RATE_W)
         TableCell(if (cost == null) "-" else formatCostUsd(cost), textColor, COL_COST_W)
     }
+}
+
+@Composable
+private fun callStatusLabel(status: String): String = when (status) {
+    "success" -> stringResource(R.string.settings_token_stats_status_success)
+    "error" -> stringResource(R.string.settings_token_stats_status_error)
+    "cancelled" -> stringResource(R.string.settings_token_stats_status_cancelled)
+    else -> status
+}
+
+@Composable
+private fun callKindLabel(kind: String): String = when (kind) {
+    "chat" -> stringResource(R.string.settings_token_stats_kind_chat)
+    "compaction" -> stringResource(R.string.settings_token_stats_kind_compaction)
+    "title" -> stringResource(R.string.settings_token_stats_kind_title)
+    "vision" -> stringResource(R.string.settings_token_stats_kind_vision)
+    else -> kind
 }
 
 @Composable
@@ -1004,7 +1300,7 @@ private fun formatCacheHitRate(s: CallSummary): String {
 }
 
 private fun formatDuration(ms: Double?): String {
-    if (ms == null) return "-"
+    if (ms == null || !ms.isFinite() || ms < 0) return "-"
     return if (ms >= 1000) String.format(Locale.getDefault(), "%.1fs", ms / 1000)
     else "${ms.toInt()}ms"
 }

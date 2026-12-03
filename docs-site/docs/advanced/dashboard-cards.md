@@ -82,8 +82,8 @@ AI 助手与开发者可以依据此规范，编写面板脚本（Python / Node 
 | :--- | :--- | :--- |
 | `AICODE_PROVIDER_NAME` | `OpenAI API` | 供应商名称 |
 | `AICODE_PROVIDER_TYPE` | `OPENAI` | 上游格式（OPENAI / ANTHROPIC / GEMINI） |
-| `AICODE_PROVIDER_API_KEY` | `sk-...` | 供应商 API Key |
-| `AICODE_PROVIDER_BASE_URL` | `https://api.openai.com/` | 供应商 Base URL |
+| `AICODE_PROVIDER_API_KEY` | `sk-...` | 当前活动的供应商 API Key |
+| `AICODE_PROVIDER_BASE_URL` | `https://api.openai.com/` | 同一活动 Key 的自定义地址；留空时使用供应商 Base URL |
 
 #### 自定义脚本参数（面板 / DIY 脚本）
 
@@ -101,7 +101,7 @@ AI 助手与开发者可以依据此规范，编写面板脚本（Python / Node 
 | {{PROVIDER_ID}} | 供应商记录 ID |
 | {{PROVIDER_NAME}} | 供应商名称 |
 | {{PROVIDER_TYPE}} | 上游格式（OPENAI / ANTHROPIC / GEMINI） |
-| {{BASE_URL}} | 供应商 Base URL |
+| {{BASE_URL}} | 与当前活动 API Key 配对的有效地址，包含该 Key 的地址覆盖 |
 | {{DEFAULT_MODEL}} | 默认模型 |
 | {{SELECTED_MODEL}} | 当前选中的模型 |
 | {{MODEL}} | 实际生效的模型（优先选中，其次默认） |

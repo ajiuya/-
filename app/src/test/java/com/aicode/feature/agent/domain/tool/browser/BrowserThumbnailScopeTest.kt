@@ -23,6 +23,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -98,6 +99,36 @@ class BrowserThumbnailScopeTest {
         verify { view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
         verify(exactly = 0) { view.loadUrl(any<String>()) }
         verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+    }
+
+    @Test
+    fun observingAPausedTabDoesNotWakeItAcquireAutomationOrExportAnImage() = runTest(dispatcher) {
+        holder.javaClass.getDeclaredField("paused").apply { isAccessible = true }.set(holder, true)
+        every { view.layerType } returns View.LAYER_TYPE_NONE
+        val before = manager.state.value
+        val bitmap = manager.captureThumbnail("existing")!!
+        try {
+            assertEquals(before, manager.state.value)
+            assertTrue(holder.javaClass.getDeclaredField("paused").apply { isAccessible = true }.get(holder) as Boolean)
+            assertEquals(0, BrowserManager::class.java.getDeclaredField("activeAutomationCount").apply { isAccessible = true }.get(manager))
+            verify(exactly = 0) { view.onResume(); view.onPause(); view.loadUrl(any<String>()) }
+            verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+            verify { view.setLayerType(View.LAYER_TYPE_NONE, null) }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun missingThumbnailTargetNeverResolvesCreatesOrSelectsATab() = runTest(dispatcher) {
+        val before = manager.state.value
+        assertNull(manager.captureThumbnail("missing"))
+        assertNull(manager.captureThumbnail(""))
+        assertEquals(before, manager.state.value)
+        @Suppress("UNCHECKED_CAST")
+        val tabs = BrowserManager::class.java.getDeclaredField("tabs").apply { isAccessible = true }.get(manager) as List<Any>
+        assertEquals(listOf(holder), tabs)
+        verify(exactly = 0) { view.onResume(); view.draw(any()); files.writeBytes(any(), any(), any()) }
     }
 
     @Test

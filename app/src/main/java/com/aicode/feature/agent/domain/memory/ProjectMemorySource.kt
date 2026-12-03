@@ -14,8 +14,12 @@ class ProjectMemorySource(
     projectAicodeRoot: ProjectAicodeRoot
 ) : MemorySource {
     private val aicodeDirectory = containerInstaller.aicodeDir
+    private val workspaceRef = projectAicodeRoot.workspaceRefForPath(projectRoot)
+    internal val checkSource = workspaceRef?.let { projectAicodeRoot.capturePluginSource(projectRoot, it) }
     internal val rootDirectory: File = MemoryStoragePaths.withAppDirectory(
-        if (executionModeHolder.currentMode() == ExecutionMode.REMOTE_SSH) {
+        if (workspaceRef != null) {
+            File(File(aicodeDirectory, "memory/projects"), projectAicodeRoot.pluginProjectKey(workspaceRef, projectRoot))
+        } else if (executionModeHolder.currentMode() == ExecutionMode.REMOTE_SSH) {
             File(File(aicodeDirectory, "memory/projects"), projectAicodeRoot.projectKey(projectRoot))
         } else {
             File(projectRoot, ".aicode/memory")
@@ -24,11 +28,20 @@ class ProjectMemorySource(
     )
     private val store = MemoryFileStore(rootDirectory, MemoryScope.PROJECT)
 
-    override fun listMemories(): List<Memory> = if (projectRoot.isBlank()) emptyList() else store.listMemories()
-    override fun loadContent(name: String): String? = if (projectRoot.isBlank()) null else store.loadContent(name)
+    init { checkCurrent() }
+
+    internal fun checkCurrent() { checkSource?.invoke() }
+
+    private fun <T> withSource(action: () -> T): T {
+        checkCurrent()
+        return action().also { checkCurrent() }
+    }
+
+    override fun listMemories(): List<Memory> = if (projectRoot.isBlank()) emptyList() else withSource { store.listMemories() }
+    override fun loadContent(name: String): String? = if (projectRoot.isBlank()) null else withSource { store.loadContent(name) }
     override fun saveMemory(name: String, description: String, content: String): Boolean =
-        projectRoot.isNotBlank() && store.saveMemory(name, description, content)
+        projectRoot.isNotBlank() && withSource { store.saveMemory(name, description, content) }
     override fun editMemory(name: String, edits: List<MemoryEdit>): MemoryEditResult =
-        if (projectRoot.isBlank()) MemoryEditResult.NotFound(name) else store.editMemory(name, edits)
-    override fun deleteMemory(name: String): Boolean = projectRoot.isNotBlank() && store.deleteMemory(name)
+        if (projectRoot.isBlank()) MemoryEditResult.NotFound(name) else withSource { store.editMemory(name, edits) }
+    override fun deleteMemory(name: String): Boolean = projectRoot.isNotBlank() && withSource { store.deleteMemory(name) }
 }

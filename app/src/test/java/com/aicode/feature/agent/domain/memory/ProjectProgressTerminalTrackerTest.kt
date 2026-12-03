@@ -116,6 +116,52 @@ class ProjectProgressTerminalTrackerTest {
         assertEquals(0, f.journal.recoverProgress("restart"))
     }
 
+    @Test fun movingDetachesOldProgressAndAllowsTheSameSessionToRecordInItsNewProject() {
+        val f = fixture()
+        val previous = collector(f)
+        val tracker = ProjectProgressTerminalTracker()
+        tracker.register("session", previous)
+        previous.record("terminal", args, false, "old-call")
+        tracker.started("session", previous, args, result, false)
+        previous.save("completed")
+        val original = f.journal.listRecent(f.project.id).single()
+
+        tracker.clearSession("session", permanently = false)
+        val target = temporary.newFolder("target")
+        val identity = ProjectMemoryIdentity("local_proot", projectRoot = target.canonicalPath, profileId = "local")
+        val project = f.journal.registerProject(identity, "Target")
+        val current = ProjectProgressCollector(f.journal, identity, "next-turn", true, project.id,
+            sourceSessionId = "session")
+        tracker.register("session", current)
+        current.record("terminal", args, false, "new-call")
+        tracker.started("session", current, args, result.replace("tab-1", "tab-2"), false)
+        current.save("completed")
+        tracker.finished("session", "tab-1", 0, "local_proot")
+        previous.save("completed")
+        assertEquals(original, f.journal.read(original.id))
+        assertEquals("background_pending", f.journal.listRecent(project.id).single().status)
+
+        tracker.finished("session", "tab-2", 0, "local_proot")
+        val entry = f.journal.listRecent(project.id).single()
+        assertEquals("completed", entry.status)
+        assertTrue(entry.body.contains("exit_code=0"))
+        assertEquals(original, f.journal.read(original.id))
+    }
+
+    @Test fun nonPermanentCleanupCannotReviveADeletedSessionInANewCollector() {
+        val f = fixture()
+        val tracker = ProjectProgressTerminalTracker()
+        tracker.clearSession("session")
+        tracker.clearSession("session", permanently = false)
+        val current = collector(f, turn = "after-delete")
+        tracker.register("session", current)
+        current.record("terminal", args, false, "call")
+        tracker.started("session", current, args, result, false)
+        tracker.finished("session", "tab-1", 0, "local_proot")
+        current.save("completed")
+        assertTrue(f.journal.listRecent(f.project.id).isEmpty())
+    }
+
     @Test fun failedOrUnregisteredStartsCannotClaimTerminalOwnership() {
         val f = fixture()
         val collector = collector(f)

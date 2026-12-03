@@ -20,12 +20,8 @@
 // 基础类型
 // ---------------------------------------------------------------------------
 
-export type JsonPrimitive = string | number | boolean | null;
-
-/** 可 JSON 序列化的值，对应宿主与插件进程之间的数据。 */
-export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
-
-export type JsonObject = { [key: string]: JsonValue };
+import type { JsonObject, JsonValue } from './common';
+export type { JsonObject, JsonPrimitive, JsonValue, WorkspaceRef } from './common';
 
 export interface ToolBeforeHookResult {
   /** allow 仅表示继续处理；改写后的调用仍须经过宿主权限检查与原生本人确认。 */
@@ -129,6 +125,7 @@ export type AicodeErrorCode =
   | 'PAGE_CLOSED'
   | 'SERVICE_UNAVAILABLE'
   | 'RUNTIME_UNAVAILABLE'
+  | 'CONTAINER_NOT_INITIALIZED'
   // 文件
   | 'NOT_FOUND'
   | 'PATH_INVALID'
@@ -149,6 +146,25 @@ export type AicodeErrorCode =
   | 'NOT_REMEMBERABLE'
   | 'SESSION_SOURCE_NOT_FOUND'
   | 'SESSION_SOURCE_INVALID'
+  | 'SESSION_SOURCE_CONFLICT'
+  | 'SESSION_SOURCE_CHANGED'
+  | 'SESSION_EVENT_STALE'
+  | 'SESSION_CREATE_UNSUPPORTED'
+  | 'SESSION_OPERATION_UNSUPPORTED'
+  | 'SESSION_OPERATION_REJECTED'
+  | 'BACKEND_NOT_FOUND'
+  | 'BACKEND_NOT_READY'
+  | 'BACKEND_UNSUPPORTED'
+  | 'BACKEND_REJECTED'
+  | 'INVALID_RESPONSE'
+  | 'WORKFLOW_CONTEXT_REQUIRED'
+  | 'WORKFLOW_CONTEXT_MISMATCH'
+  | 'WORKFLOW_BUSY'
+  | 'WORKFLOW_TURN_NOT_FOUND'
+  | 'WORKFLOW_FORBIDDEN'
+  | 'WORKFLOW_TURN_FINISHED'
+  | 'WORKFLOW_EVENT_STALE'
+  | 'WORKFLOW_EVENT_BUSY'
   // 模型
   | 'MODEL_ACCESS_NOT_DECLARED'
   | 'MODEL_NOT_AVAILABLE'
@@ -824,6 +840,331 @@ export interface PortForwardOptions {
   host?: string;
 }
 
+export interface WorkspaceItem {
+  id: string;
+  name: string;
+  path: string;
+  group?: string;
+  available?: boolean;
+  capabilities?: { createChild?: boolean; delete?: boolean; git?: boolean };
+}
+
+export type LocalizedText = string | Record<string, string>;
+
+export interface PluginExecutionBackendCapabilitiesRef {
+  filesystem?: boolean;
+  command?: boolean;
+  terminal?: boolean;
+  fileWatch?: false;
+  portForward?: false;
+  isRemoteEnvironment?: boolean;
+  workspaceDiscovery?: 'scan' | 'register' | 'hybrid';
+  projectConfigLocation?: 'workspaceDir' | 'appPrivateDir';
+}
+
+export interface PluginExecutionBackendHandlersRef {
+  fs?: string;
+  exec?: string;
+  execStream?: string;
+  execHealth?: string;
+  terminal?: string;
+  workspaceList?: string;
+  workspaceCreate?: string;
+  workspaceDelete?: string;
+  workspaceSelect?: string;
+}
+
+export interface PluginExecutionBackendRef {
+  id: string;
+  title: LocalizedText;
+  description?: LocalizedText;
+  capabilities?: PluginExecutionBackendCapabilitiesRef;
+  handlers: PluginExecutionBackendHandlersRef;
+}
+
+export interface PluginWorkflowHandlersRef {
+  startTurn: string;
+  cancelTurn: string;
+  compact?: string;
+  generateTitle?: string;
+}
+
+export interface PluginWorkflowRef {
+  id: string;
+  title: LocalizedText;
+  description?: LocalizedText;
+  capabilities?: WorkflowCapabilities;
+  handlers: PluginWorkflowHandlersRef;
+}
+
+export interface PluginExternalSessionHandlersRef {
+  readMessages: string;
+  refresh?: string;
+  createSession?: string;
+  deleteSession?: string;
+  renameSession?: string;
+  pinSession?: string;
+}
+
+export interface PluginExternalSessionRef {
+  id: string;
+  title: LocalizedText;
+  description?: LocalizedText;
+  handlers: PluginExternalSessionHandlersRef;
+}
+
+export interface ExecutionBackendScope {
+  backendId: string;
+  workspaceId: string;
+}
+
+export type ExecutionBackendFsOp =
+  | 'readStream' | 'writeFile' | 'writeBytes' | 'writeStream' | 'listFiles'
+  | 'listFilesRecursive' | 'stat' | 'permissions' | 'resolvePath'
+  | 'delete' | 'deleteRecursively' | 'rename' | 'copy' | 'move' | 'mkdirs';
+
+export type ExecutionBackendFsParams = ExecutionBackendScope & { path: string } & (
+  | { op: 'readStream' }
+  | { op: 'listFiles' | 'stat' | 'permissions' | 'delete' | 'deleteRecursively' | 'mkdirs' }
+  | { op: 'writeFile'; overwrite: boolean; encoding: string }
+  | { op: 'writeBytes'; overwrite: boolean }
+  | { op: 'writeStream'; overwrite: boolean; writeId: string }
+  | { op: 'listFilesRecursive'; maxDepth: number }
+  | { op: 'resolvePath'; followFinalLink: boolean }
+  | { op: 'rename'; newPath: string }
+  | { op: 'copy' | 'move'; newPath: string; overwrite: boolean }
+);
+
+export interface ExecutionBackendExecParams extends ExecutionBackendScope {
+  command: string;
+  projectPath?: string;
+  timeoutMs: number;
+  unbounded: boolean;
+}
+
+export type ExecutionBackendTerminalOp =
+  | 'start' | 'status' | 'send' | 'write' | 'writeBytes' | 'read' | 'stream' | 'close';
+
+export type ExecutionBackendTerminalParams = ExecutionBackendScope & (
+  | { op: 'start'; command: string; title?: string; notify: boolean; sourceSessionId?: string; ownerPluginId?: string }
+  | { op: 'status' | 'writeBytes' | 'read' | 'stream' | 'close'; tabId: string }
+  | { op: 'send'; tabId: string; input: string; appendNewline: boolean }
+  | { op: 'write'; tabId: string; text: string }
+);
+
+export type ExecutionBackendWorkspaceParams =
+  | { backendId: string; workspaceId?: never }
+  | ExecutionBackendScope
+  | (ExecutionBackendScope & { name: string; parentId?: string });
+
+export interface ExecutionBackendHealthResult {
+  ready: boolean;
+}
+
+export interface ExecutionBackendCommandResult {
+  output?: string;
+  exitCode?: number | null;
+  truncated?: boolean;
+}
+
+export type ExecutionBackendCommandChunk = { text: string } | { type: 'exit'; exitCode: number | null };
+
+export interface ExecutionBackendFileStat {
+  exists?: boolean;
+  isDirectory?: boolean;
+  isFile?: boolean;
+  size?: number;
+  lastModified?: number;
+}
+
+export interface ExecutionBackendFileEntry {
+  name: string;
+  isDirectory?: boolean;
+  size?: number;
+  lastModified?: number;
+  permissions?: string;
+}
+
+export interface ExecutionBackendWriteStreamResult {
+  ok: true;
+  bytesWritten: number;
+}
+
+export interface ExecutionBackendInvokeParams<TArgs = JsonObject> {
+  handler: string;
+  args: TArgs;
+}
+
+export interface WorkflowCapabilities {
+  streaming?: boolean;
+  tools?: boolean;
+  compaction?: boolean;
+  titleGeneration?: boolean;
+}
+
+export interface WorkflowHistoryMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'tool';
+  content: string;
+  toolName?: string;
+}
+
+export interface WorkflowTurnIdentity {
+  sessionId: string;
+  turnId: string;
+  sourceKey?: string;
+  workflowId: string;
+  workspacePath: string;
+  providerId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  workflowState?: JsonValue;
+}
+
+export interface WorkflowTurnRequest extends WorkflowTurnIdentity {
+  userRequest: string;
+  recentMessages: WorkflowHistoryMessage[];
+}
+
+export interface WorkflowTurnCancelParams extends WorkflowTurnIdentity {
+  reason?: string;
+}
+
+export type WorkflowCompactParams = WorkflowTurnIdentity;
+
+export interface WorkflowCompactResult {
+  ok: boolean;
+  compacted?: boolean;
+  workflowState?: JsonValue;
+}
+
+export interface WorkflowGenerateTitleParams extends WorkflowTurnIdentity {
+  userRequest: string;
+}
+
+export interface WorkflowGenerateTitleResult {
+  title?: string;
+}
+
+export interface ExternalSessionSummary {
+  sessionId: string;
+  title?: string;
+  status?: string;
+  running?: boolean;
+  updatedAt?: number | null;
+  hostName?: string;
+  workspaceTitle?: string;
+  group?: string;
+  capabilities?: string[];
+  isPinned?: boolean;
+  workflowId?: string;
+  workflowState?: JsonValue;
+  backendInstanceId?: string;
+  workspaceId?: string;
+  providerId?: string;
+  model?: string;
+}
+
+export interface ExternalSessionPushScope {
+  sourceId: string;
+  revision: number;
+}
+
+export interface ExternalSessionReadParams {
+  sourceId: string;
+  sessionId: string;
+  cursor?: JsonValue;
+  maxMessages: number;
+}
+
+export interface ExternalSessionRefreshParams {
+  sourceId: string;
+}
+
+export interface ExternalSessionRefreshResult {
+  sessions?: ExternalSessionSummary[];
+}
+
+export interface ExternalSessionCreateParams {
+  sourceId: string;
+  title?: string;
+  workflowId?: string;
+  backendInstanceId?: string;
+  workspaceId?: string;
+  providerId?: string;
+  model?: string;
+}
+
+export interface ExternalSessionMutationParams {
+  sourceId: string;
+  sessionId: string;
+}
+
+export interface ExternalSessionRenameParams extends ExternalSessionMutationParams {
+  title: string;
+}
+
+export interface ExternalSessionPinParams extends ExternalSessionMutationParams {
+  pinned: boolean;
+}
+
+export type ExternalSessionMutationResult =
+  | { ok: true; session?: ExternalSessionSummary }
+  | { ok: false; code?: string };
+
+export type ExternalSessionCreateResult =
+  | { ok: true; session: ExternalSessionSummary }
+  | { ok: false; code?: string };
+
+export interface ExternalSessionMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'tool' | 'notice';
+  createdAt?: number;
+  status?: string;
+  blocks: Array<Record<string, unknown> & { type: string }>;
+}
+
+export interface ExternalSessionPage {
+  sessionId?: string;
+  title?: string;
+  status?: string;
+  messages: ExternalSessionMessage[];
+  hasMore?: boolean;
+  nextCursor?: JsonValue;
+}
+
+export interface WorkflowToolCall {
+  id: string;
+  name: string;
+  arguments: JsonObject;
+}
+
+export type WorkflowStreamEvent =
+  | { type: 'assistant.delta'; text?: string; delta?: string; accumulated?: string }
+  | { type: 'reasoning.delta'; text?: string; delta?: string; accumulated?: string }
+  | { type: 'assistant.message'; messageId: string; content?: string; reasoning?: string; toolCalls?: WorkflowToolCall[]; signature?: string; thinkingBlocksJson?: string; inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; workflowState?: JsonValue }
+  | { type: 'tool.preparing'; toolName: string }
+  | { type: 'tool.started'; callId: string; toolName: string; arguments?: JsonValue; argsPreview?: string; actionTitle?: string }
+  | { type: 'tool.progress'; callId: string; chunk?: string; text?: string; accumulated?: string }
+  | { type: 'tool.finished'; callId: string; status?: ToolResultStatus; isError?: boolean; result?: JsonValue; argsPreview?: string; actionTitle?: string }
+  | { type: 'retrying'; attempt: number; maxRetries: number }
+  | { type: 'keySwitched'; newIndex: number; total: number }
+  | { type: 'contextUsage'; inputTokens: number; inputBudget: number; estimated?: boolean }
+  | { type: 'compaction.started'; estimatedTokens?: number; attemptId?: string }
+  | { type: 'compaction.finished'; attemptId?: string; workflowState?: JsonValue }
+  | { type: 'compaction.failed'; message?: string; attemptId?: string }
+  | { type: 'workflowState'; workflowState: JsonValue }
+  | { type: 'completed'; workflowState?: JsonValue }
+  | { type: 'failed'; message?: string; reasonCode?: string };
+
+export interface WorkflowEmitParams {
+  turnId: string;
+  sessionId: string;
+  sourceKey?: string;
+  sequence: number;
+  event: WorkflowStreamEvent;
+}
+
 // ---------------------------------------------------------------------------
 // 方法表
 // ---------------------------------------------------------------------------
@@ -963,6 +1304,45 @@ export interface HostMethodMap {
     params: { sourceId: string; sessionId: string; visible: boolean; text?: string };
     result: OkResult;
   };
+
+  'host.workspaces.upsert': {
+    params: { backendId: string; workspaces: WorkspaceItem[] };
+    result: OkResult & { count: number };
+  };
+  'host.workspaces.set': {
+    params: { backendId: string; workspaces: WorkspaceItem[] };
+    result: OkResult & { count: number };
+  };
+  'host.workspaces.remove': {
+    params: { backendId: string; workspaceIds: string[] };
+    result: OkResult & { count: number };
+  };
+
+  'host.sessions.upsert': {
+    params: ExternalSessionPushScope & { sessions: ExternalSessionSummary[] };
+    result: OkResult;
+  };
+  'host.sessions.replaceAll': {
+    params: ExternalSessionPushScope & { sessions: ExternalSessionSummary[] };
+    result: OkResult;
+  };
+  'host.sessions.remove': {
+    params: ExternalSessionPushScope & { sessionIds: string[] };
+    result: OkResult;
+  };
+  'host.sessions.setLoading': {
+    params: ExternalSessionPushScope & { loading: boolean };
+    result: OkResult;
+  };
+  'host.sessions.setError': {
+    params: ExternalSessionPushScope & { error?: string | null };
+    result: OkResult;
+  };
+  'host.sessions.setThinking': {
+    params: ExternalSessionPushScope & { sessionId: string; visible: boolean; text?: string };
+    result: OkResult;
+  };
+  'host.workflow.emit': { params: WorkflowEmitParams; result: OkResult };
 
   // 模型句柄（需清单声明 contributes.modelAccess）
   'host.model.listProviders': {

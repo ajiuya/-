@@ -350,7 +350,7 @@ private fun ImageThumbnail(
     modifier: Modifier = Modifier.size(44.dp)
 ) {
     val base64Data = attachment.image?.base64Data.orEmpty()
-    val path = attachment.localPath.takeIf { it.isNotBlank() }
+    val path = attachment.localPath.takeIf { base64Data.isEmpty() && it.isNotBlank() }
     var bitmap by remember(path, base64Data) {
         mutableStateOf(path?.let(ThumbnailCache::peek) ?: ThumbnailCache.peekBase64(base64Data))
     }

@@ -3,8 +3,10 @@ package com.aicode.feature.agent.presentation
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.aicode.AIEditorApp
 import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.core.watch.FileChangeHub
@@ -12,6 +14,7 @@ import com.aicode.core.watch.asDirtySignal
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.TodoItemDao
+import com.aicode.feature.agent.data.local.dao.UserMessageAnchor
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.domain.command.SlashCommand
@@ -32,6 +35,7 @@ import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.model.TodoItem
 import com.aicode.feature.agent.domain.permission.PermissionChoice
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.AgentNotificationTimelineEntry
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
@@ -44,8 +48,17 @@ import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
 import com.aicode.feature.agent.domain.tool.question.UserQuestionAnswer
 import com.aicode.feature.agent.domain.workflow.AgentEvent
+import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
+import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.presentation.component.ReasoningScrollStateStore
 import com.aicode.feature.agent.presentation.component.RewindOption
+import com.aicode.feature.agent.presentation.component.PendingUploadAttachment
+import com.aicode.feature.agent.presentation.component.toPendingAttachment
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftController
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftKey
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftSourceResolver
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftState
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftStore
 import com.aicode.feature.agent.presentation.filebrowse.FileBrowseController
 import com.aicode.feature.agent.presentation.filebrowse.FileBrowseScope
 import com.aicode.feature.agent.presentation.preview.PreparingToolPreviewSnapshot
@@ -59,12 +72,15 @@ import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.data.repository.ModelReasoningEffortRepository
 import com.aicode.feature.settings.data.repository.StartupSessionMode
 import com.aicode.feature.workspace.domain.FileAccessProvider
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -82,6 +98,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -113,6 +130,43 @@ data class ChatNotificationTimelineEvent(
     val entry: AgentNotificationTimelineEntry,
     val sourceMessageId: String?,
 )
+
+internal fun chatNavigationPreview(content: String, truncated: Boolean = false): String {
+    val text = content.replace(Regex("[\\s\\p{Z}]+"), " ").trim()
+    val count = text.codePointCount(0, text.length)
+    return text.substring(0, text.offsetByCodePoints(0, minOf(count, 18))) +
+        if (count > 18 || truncated && text.isNotEmpty()) "…" else ""
+}
+
+internal fun chatNavigationMarkers(
+    anchors: List<UserMessageAnchor>,
+    timeline: List<ChatNotificationTimelineEvent>
+): List<ChatNavigationMarker> {
+    val sources = timeline.filter { it.sourceMessageId != null }.groupBy { it.sourceMessageId }
+    return anchors.mapNotNull { anchor ->
+        val events = sources[anchor.id]
+        val userInput = events?.firstOrNull { it.entry.notification.kind == AgentNotificationKind.USER_MESSAGE }
+        if (events != null && userInput == null || anchor.isBackgroundNotification && userInput == null) null
+        else {
+            val preview = if (anchor.isBackgroundNotification && userInput != null) {
+                val points = userInput.entry.notification.message.orEmpty().codePoints().limit(129).toArray()
+                chatNavigationPreview(String(points, 0, minOf(128, points.size)), points.size > 128)
+            } else chatNavigationPreview(anchor.preview, anchor.hasMorePreview)
+            ChatNavigationMarker(anchor.id, anchor.timestamp, preview)
+        }
+    }
+}
+
+internal fun sessionMatchesWorkspace(
+    session: ChatSessionEntity,
+    path: String,
+    ref: WorkspaceRef?,
+    allowLegacy: Boolean = true
+): Boolean = if (session.hasInvalidWorkspaceIdentity) false else when {
+    ref == null -> session.workspacePath == path && session.workspaceRef == null
+    session.workspaceRef == ref -> true
+    else -> allowLegacy && ref.backendKind != WorkspaceRef.BackendKind.PLUGIN && session.workspacePath == path && session.workspaceRef == null
+}
 
 internal data class RecoveryBubbleItem(val target: PendingRecoveryTarget, val environmentMatches: Boolean)
 
@@ -162,24 +216,87 @@ class AIAgentViewModel @Inject constructor(
     private val projectMemoryIdentityResolver: ProjectMemoryIdentityResolver,
     @param:ApplicationContext private val context: Context,
     private val agentRunManager: AgentRunManager,
+    private val savedStateHandle: SavedStateHandle,
+    private val attachmentDraftStore: AttachmentDraftStore,
+    private val attachmentDraftSources: AttachmentDraftSourceResolver,
     private val localRuntimeUserActions: LocalRuntimeUserActions? = null
 ) : ViewModel(), SlashCommandContext {
 
     private val recoveryCodec = Json { ignoreUnknownKeys = true }
     val recovering: StateFlow<Boolean> = agentRunManager.recovering
 
+    private data class WorkspaceSelection(val path: String, val id: String?, val ref: WorkspaceRef? = null) {
+        val storageKey: String get() = ref?.let { "workspace-ref:${it.stableKey}" } ?: path
+    }
+    private data class RestoredSelection(val workspace: WorkspaceSelection, val sessionId: String)
+
+    private val restoredSelection = if (savedStateHandle.get<String>(SAVED_PROCESS) == AIEditorApp.processInstanceId) {
+        val path = savedStateHandle.get<String>(SAVED_WORKSPACE)
+        val id = savedStateHandle.get<String>(SAVED_SESSION)
+        if (!path.isNullOrBlank() && !id.isNullOrBlank()) {
+            val backend = savedStateHandle.get<String>(SAVED_BACKEND)
+            val workspace = savedStateHandle.get<String>(SAVED_REF_WORKSPACE)
+            val ref = if (backend != null && workspace != null) runCatching { WorkspaceRef(backend, workspace) }.getOrNull() else null
+            RestoredSelection(WorkspaceSelection(path, savedStateHandle[SAVED_SELECTION], ref), id)
+        } else null
+    } else null
+    private var pendingRestoredSelection = restoredSelection
+    private val _workspaceSelection = MutableStateFlow(WorkspaceSelection("", null))
+    private val _sessionLoadRetry = MutableStateFlow(0L)
+    private val _sessionSelectionLoading = MutableStateFlow(false)
+    private val _sessionListLoading = MutableStateFlow(false)
+    private val _sessionsError = MutableStateFlow<String?>(null)
+    val sessionsError: StateFlow<String?> = _sessionsError.asStateFlow()
+    val sessionsLoading: StateFlow<Boolean> = combine(_sessionSelectionLoading, _sessionListLoading) { selection, list ->
+        selection || list
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     private val _currentSessionId = MutableStateFlow<String?>(null)
     @Volatile private var sessionSelectionRevision = 0L
-    private val sessionSelections = Channel<Pair<String, String>>(Channel.UNLIMITED)
+    private var managedSelectionRequest = 0L
+    private val _navigationScope = MutableStateFlow<ChatNavigationScope?>(null)
+    val navigationScope: StateFlow<ChatNavigationScope?> = _navigationScope.asStateFlow()
+    private val _navigationReload = MutableStateFlow(0L)
+    private var messageLocationJob: Job? = null
+    private var messageLocationRevision = 0L
+    private val _pendingScrollMessage = MutableStateFlow<ChatMessageLocationRequest?>(null)
+    val pendingScrollMessage: StateFlow<ChatMessageLocationRequest?> = _pendingScrollMessage.asStateFlow()
+    private val _messageLocationFailure = MutableStateFlow<ChatMessageLocationRequest?>(null)
+    val messageLocationFailure: StateFlow<ChatMessageLocationRequest?> = _messageLocationFailure.asStateFlow()
+    private val sessionSelections = Channel<Pair<WorkspaceSelection, String>>(Channel.UNLIMITED)
     private val sessionCreationMutex = Mutex()
     private val selectionLoadedWorkspace = MutableStateFlow<String?>(null)
     val currentSessionId: StateFlow<String?> = _currentSessionId.asStateFlow()
 
-    private fun updateSelectedSession(id: String?) {
+    private fun updateSelectedSession(id: String?, saveUiSelection: Boolean = true) {
+        if (_currentSessionId.value != id) attachmentDraftController.invalidate(loading = id != null)
         sessionSelectionRevision++
+        cancelLegacySessionAssociation()
+        mutableWorkflowBusy.value = false
+        mutableWorkflowProblem.value = null
+        messageLocationJob?.cancel()
+        _pendingScrollMessage.value = null
+        _messageLocationFailure.value = null
         _currentSessionId.value = id
+        attachmentDraftReload.value++
         val workspace = _currentWorkspace.value
-        if (id != null && workspace.isNotBlank()) sessionSelections.trySend(workspace to id)
+        _navigationScope.value = id?.let {
+            ChatNavigationScope(workspace, _workspaceSelection.value.id.orEmpty(), it, sessionSelectionRevision)
+        }
+        if (saveUiSelection) {
+            savedStateHandle[SAVED_PROCESS] = AIEditorApp.processInstanceId
+            savedStateHandle[SAVED_WORKSPACE] = workspace
+            savedStateHandle[SAVED_SELECTION] = _workspaceSelection.value.id
+            val ref = _workspaceSelection.value.ref
+            if (ref != null) {
+                savedStateHandle[SAVED_BACKEND] = ref.backendInstanceId
+                savedStateHandle[SAVED_REF_WORKSPACE] = ref.workspaceId
+            } else {
+                savedStateHandle.remove<String>(SAVED_BACKEND)
+                savedStateHandle.remove<String>(SAVED_REF_WORKSPACE)
+            }
+            savedStateHandle[SAVED_SESSION] = id
+        }
+        if (id != null && workspace.isNotBlank()) sessionSelections.trySend(_workspaceSelection.value to id)
     }
     val chatNotificationTimeline: StateFlow<Pair<String?, List<ChatNotificationTimelineEvent>>> = currentSessionId
         .flatMapLatest { sessionId ->
@@ -251,8 +368,44 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
+    private val draftListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { preferences, id ->
+        if (id != null) {
+            val value = preferences.getString(id, null)
+            _inputDrafts.value = if (value.isNullOrEmpty()) _inputDrafts.value - id else _inputDrafts.value + (id to value)
+        }
+    }
+    private val attachmentDraftController = AttachmentDraftController(attachmentDraftStore, viewModelScope)
+    internal val attachmentDraft = attachmentDraftController.state
+    private val attachmentDraftReload = MutableStateFlow(0L)
+
+    internal fun retryAttachmentDraft() {
+        if (attachmentDraft.value.key == null) attachmentDraftReload.value++
+        else attachmentDraftController.retry()
+    }
+
+    internal fun removeAttachmentDraft(index: Int) = attachmentDraftController.remove(index)
+
+    internal fun replaceAttachmentDraft(attachments: List<PendingUploadAttachment>) =
+        attachmentDraftController.replace(attachments)
+
+    internal fun restoreInputDraft(text: String, attachments: List<AgentAttachment>): Job {
+        val selected = captureAttachmentSelection()
+        val expected = attachmentDraft.value
+        val sid = _currentSessionId.value
+        val textRevision = inputDraftRevisions[sid] ?: 0L
+        return viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!expected.ready) return@launch
+            val pending = withContext(Dispatchers.IO) { attachments.map { it.toPendingAttachment() } }
+            selected()
+            if (attachmentDraft.value != expected || (inputDraftRevisions[sid] ?: 0L) != textRevision) return@launch
+            updateInputDraft(text)
+            attachmentDraftController.replace(pending)
+        }
+    }
+
     fun updateInputDraft(text: String) {
         val id = _currentSessionId.value ?: return
+        inputDraftRevisions[id] = (inputDraftRevisions[id] ?: 0L) + 1
         val editor = draftPrefs.edit()
         if (text.isEmpty()) {
             _inputDrafts.value = _inputDrafts.value - id
@@ -275,7 +428,7 @@ class AIAgentViewModel @Inject constructor(
         }
         val session = chatSessionDao.getById(target) ?: return false
         request.checkCurrent()
-        if (_currentWorkspace.value != request.workspacePath || session.workspacePath != request.workspacePath ||
+        if (_currentWorkspace.value != request.workspacePath || !sessionMatchesWorkspace(session, request.workspacePath, _workspaceSelection.value.ref) ||
             sessionSelectionRevision != revision || _currentSessionId.value != selected) return false
         when (val action = request.action) {
             is com.aicode.feature.plugin.runtime.PluginChatUiAction.Open -> selectSession(target)
@@ -291,8 +444,57 @@ class AIAgentViewModel @Inject constructor(
 
     fun clearInputDraft() {
         val id = _currentSessionId.value ?: return
+        inputDraftRevisions[id] = (inputDraftRevisions[id] ?: 0L) + 1
         _inputDrafts.value = _inputDrafts.value - id
         draftPrefs.edit().remove(id).apply()
+        attachmentDraftController.clear()
+    }
+
+    internal fun submitInputDraft(
+        expected: AttachmentDraftState,
+        text: String,
+        modelRequest: String,
+        currentFile: String?,
+        selectedCode: String?,
+        inputImages: List<AgentImage>,
+        inputAttachments: List<AgentAttachment>
+    ): Boolean {
+        val key = expected.key ?: return false
+        if (key.sessionId != _currentSessionId.value || key.workspacePath != _currentWorkspace.value ||
+            text != _inputDrafts.value[key.sessionId].orEmpty() ||
+            (text.isBlank() && expected.attachments.isEmpty())) return false
+        val submission = attachmentDraftController.beginSubmission(expected) ?: return false
+        val selection = captureAttachmentSelection()
+        val textRevision = inputDraftRevisions[key.sessionId] ?: 0L
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                selection()
+                submission.source.checkCurrent()
+                selection()
+                if (!attachmentDraftController.isPending(submission)) return@launch
+                enqueueAgentRequest(
+                    request = text.trim(), modelRequest = modelRequest, currentFile = currentFile,
+                    selectedCode = selectedCode, projectRoot = key.workspacePath, inputImages = inputImages,
+                    inputAttachments = inputAttachments, targetSessionId = key.sessionId,
+                    onAcceptance = { accepted ->
+                        CoroutineScope(Dispatchers.Main.immediate).launch {
+                            attachmentDraftController.finishSubmission(submission, accepted)
+                            if (accepted == key.sessionId && (inputDraftRevisions[key.sessionId] ?: 0L) == textRevision &&
+                                draftPrefs.getString(key.sessionId, "").orEmpty() == text) {
+                                inputDraftRevisions[key.sessionId] = textRevision + 1
+                                draftPrefs.edit().remove(key.sessionId).apply()
+                            }
+                        }
+                    }
+                )
+            } catch (cancelled: CancellationException) {
+                attachmentDraftController.finishSubmission(submission, null)
+                throw cancelled
+            } catch (_: Exception) {
+                attachmentDraftController.finishSubmission(submission, null)
+            }
+        }
+        return true
     }
 
     /**
@@ -356,12 +558,13 @@ class AIAgentViewModel @Inject constructor(
     val containerInit: StateFlow<ContainerInitState> = containerEngine.initProgress
 
     private val _currentWorkspace = MutableStateFlow<String>("")
-    private val scopedRecovery = combine(_currentWorkspace, currentSessionId, ::Pair).flatMapLatest { (workspace, sid) ->
+    private val scopedRecovery = combine(_workspaceSelection, currentSessionId, ::Pair).flatMapLatest { (selection, sid) ->
+        val workspace = selection.path
         flow {
             emit(RecoveryBubbleUi())
             if (sid == null || workspace.isBlank() || !agentRunManager.awaitReady()) return@flow
             emitAll(chatSessionDao.getByIdFlow(sid).map { session ->
-                session?.takeIf { it.workspacePath == workspace }?.let { RecoveryScope(it.id, workspace, it.executionGeneration) }
+                session?.takeIf { sessionMatchesWorkspace(it, workspace, selection.ref) }?.let { RecoveryScope(it.id, workspace, it.executionGeneration) }
             }.distinctUntilChanged().flatMapLatest { scope ->
                 if (scope == null) {
                     flowOf(RecoveryBubbleUi())
@@ -406,22 +609,54 @@ class AIAgentViewModel @Inject constructor(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RecoveryBubbleUi())
 
-    fun setWorkspace(path: String) {
-        if (path.isBlank() || _currentWorkspace.value == path) return
+    fun setWorkspace(path: String, selectionId: String? = null, workspaceRef: WorkspaceRef? = null) {
+        val selection = WorkspaceSelection(path, selectionId, workspaceRef)
+        if (_workspaceSelection.value == selection) return
+        managedSelectionRequest++
         selectionLoadedWorkspace.value = null
-        updateSelectedSession(null)
+        _sessionSelectionLoading.value = path.isNotBlank()
+        _sessionListLoading.value = path.isNotBlank()
+        _sessionsError.value = null
+        updateSelectedSession(null, saveUiSelection = path.isNotBlank() && pendingRestoredSelection?.workspace != selection)
         browseWorkspaceRevision.incrementAndGet()
         _currentWorkspace.value = path
+        _workspaceSelection.value = selection
         browseController.setScope(null)
         // 搜索限定当前工作区，切区后旧结果无意义，一并清空。
         _chatSearchQuery.value = ""
     }
 
-    val sessions: StateFlow<List<ChatSession>> = _currentWorkspace
-        .flatMapLatest { path ->
-            if (path.isBlank()) flowOf(emptyList())
-            else chatSessionDao.getRootSessionsByWorkspace(path)
-                .map { list -> list.map { it.toDomain() } }
+    fun retrySessionLoading() {
+        if (_workspaceSelection.value.path.isBlank()) return
+        _sessionsError.value = null
+        _sessionSelectionLoading.value = true
+        _sessionListLoading.value = true
+        _sessionLoadRetry.value++
+    }
+
+    val sessions: StateFlow<List<ChatSession>> = combine(_workspaceSelection, _sessionLoadRetry) { selection, _ -> selection }
+        .flatMapLatest { selection ->
+            val path = selection.path
+            if (path.isBlank()) {
+                if (_workspaceSelection.value == selection) _sessionListLoading.value = false
+                flowOf(emptyList())
+            } else workspaceSessionRows(selection, rootsOnly = true)
+                .map { list ->
+                    if (_workspaceSelection.value == selection) _sessionListLoading.value = false
+                    list.map { it.toDomain() }
+                }
+                .onStart {
+                    if (_workspaceSelection.value == selection) _sessionListLoading.value = true
+                    emit(emptyList())
+                }
+                .catch { failure ->
+                    if (failure is CancellationException) throw failure
+                    if (_workspaceSelection.value == selection) {
+                        _sessionListLoading.value = false
+                        _sessionsError.value = context.getString(R.string.chat_sessions_load_failed)
+                    }
+                    FileLogger.w(TAG, "会话列表加载失败", failure)
+                }
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -429,10 +664,23 @@ class AIAgentViewModel @Inject constructor(
      * 所有根会话的子代理，按父会话 id 分组，供侧边栏会话行就地展开。
      * 用全量查询而非逐行惰加载：同一张表一次读完，避开每展开一行开一个 Flow 的订阅风暴。
      */
-    val subSessionsByParent: StateFlow<Map<String, List<ChatSession>>> = _currentWorkspace
-        .flatMapLatest { path ->
-            if (path.isBlank()) flowOf(emptyMap())
-            else chatSessionDao.getAllSessionsByWorkspace(path).map { list ->
+    private fun workspaceSessionRows(selection: WorkspaceSelection, rootsOnly: Boolean): Flow<List<ChatSessionEntity>> {
+        val legacy = if (rootsOnly) chatSessionDao.getRootSessionsByWorkspace(selection.path)
+            else chatSessionDao.getAllSessionsByWorkspace(selection.path)
+        val ref = selection.ref ?: return legacy
+        val bound = if (rootsOnly) sessionUseCase.getSessionsOfWorkspace(ref)
+            else chatSessionDao.getAllSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+        if (ref.backendKind == WorkspaceRef.BackendKind.PLUGIN) return bound
+        return combine(bound, legacy) { exact, old ->
+            (exact + old.filter { it.backendInstanceId == null && it.workspaceId == null }).distinctBy { it.id }
+                .sortedWith(compareByDescending<ChatSessionEntity> { it.isPinned }.thenByDescending { it.updatedAt }.thenBy { it.id })
+        }
+    }
+
+    val subSessionsByParent: StateFlow<Map<String, List<ChatSession>>> = _workspaceSelection
+        .flatMapLatest { selection ->
+            if (selection.path.isBlank()) flowOf(emptyMap())
+            else workspaceSessionRows(selection, rootsOnly = false).map { list ->
                 list.filter { it.parentId != null }
                     .groupBy({ it.parentId!! }, { it.toDomain() })
             }
@@ -443,18 +691,15 @@ class AIAgentViewModel @Inject constructor(
     private val _chatSearchQuery = MutableStateFlow("")
     val chatSearchQuery: StateFlow<String> = _chatSearchQuery.asStateFlow()
 
-    /** 待定位的消息（会话 id to 消息 id）；聊天页滚动到位或确认无法定位后消费清除。 */
-    private val _pendingScrollMessage = MutableStateFlow<Pair<String, String>?>(null)
-    val pendingScrollMessage: StateFlow<Pair<String, String>?> = _pendingScrollMessage.asStateFlow()
-
     /**
      * 搜索状态：工作区与关键词变化时防抖后查询，命中映射为带片段的 UI 模型。
      * 查询走 IO 调度器，避免 LIKE 全表扫描卡住主线程。
      */
     val chatSearchState: StateFlow<ChatSearchState> =
-        combine(_currentWorkspace, _chatSearchQuery) { ws, q -> ws to q }
+        combine(_workspaceSelection, _chatSearchQuery) { ws, q -> ws to q }
             .debounce(chatSearchDebounceMs)
-            .flatMapLatest { (workspace, query) ->
+            .flatMapLatest { (selection, query) ->
+                val workspace = selection.path
                 val keyword = query.trim()
                 if (workspace.isBlank() || keyword.isEmpty()) {
                     flowOf(ChatSearchState(query = query))
@@ -462,11 +707,16 @@ class AIAgentViewModel @Inject constructor(
                     flow {
                         emit(ChatSearchState(query = query, loading = true))
                         val hits = withContext(Dispatchers.IO) {
-                            agentMessageDao.searchInWorkspace(
-                                workspace,
-                                escapeLike(keyword),
-                                chatSearchLimit
-                            ).map { m ->
+                            val ref = selection.ref
+                            val exact = if (ref == null) emptyList() else agentMessageDao.searchInWorkspaceRef(
+                                ref.backendInstanceId, ref.workspaceId, escapeLike(keyword), chatSearchLimit
+                            )
+                            val legacy = if (ref == null || ref.backendKind != WorkspaceRef.BackendKind.PLUGIN) {
+                                agentMessageDao.searchInWorkspace(workspace, escapeLike(keyword), chatSearchLimit)
+                            } else emptyList()
+                            (exact + legacy).distinctBy { it.messageId }.sortedWith(
+                                compareByDescending<com.aicode.feature.agent.data.local.dao.ChatSearchMatch> { it.timestamp }.thenByDescending { it.messageId }
+                            ).take(chatSearchLimit).map { m ->
                                 ChatSearchHit(
                                     sessionId = m.sessionId,
                                     sessionTitle = m.sessionTitle,
@@ -488,34 +738,146 @@ class AIAgentViewModel @Inject constructor(
 
     fun clearChatSearch() {
         _chatSearchQuery.value = ""
+        messageLocationJob?.cancel()
         _pendingScrollMessage.value = null
     }
 
-    /**
-     * 打开一条搜索命中：切到对应会话，把该会话分页上限抬到足够包含目标消息，并登记待定位消息。
-     * 实际滚动由聊天页在消息就绪后完成。搜索词与结果保留，重开侧边栏仍停在结果列表。
-     */
     fun openChatSearchHit(hit: ChatSearchHit) {
-        selectSession(hit.sessionId)
-        viewModelScope.launch {
-            val timestamp = withContext(Dispatchers.IO) {
-                agentMessageDao.getMessageById(hit.messageId)?.timestamp
-            }
-            if (timestamp != null) {
-                val needed = withContext(Dispatchers.IO) {
-                    agentMessageDao.countMessagesFromTimestamp(hit.sessionId, timestamp)
-                } + messageLimitMargin
-                val current = _messageLimit.value[hit.sessionId] ?: defaultLimit
-                if (needed > current) {
-                    _messageLimit.value = _messageLimit.value + (hit.sessionId to needed)
+        managedSelectionRequest++
+        val selection = _workspaceSelection.value
+        val revision = sessionSelectionRevision
+        val previousScope = _navigationScope.value
+        messageLocationJob?.cancel()
+        _pendingScrollMessage.value = null
+        val requestId = ++messageLocationRevision
+        messageLocationJob = viewModelScope.launch {
+            try {
+                val session = withContext(Dispatchers.IO) { chatSessionDao.getById(hit.sessionId) }
+                currentCoroutineContext().ensureActive()
+                if (_workspaceSelection.value != selection || sessionSelectionRevision != revision ||
+                    messageLocationRevision != requestId) return@launch
+                if (session == null || !sessionMatchesWorkspace(session, selection.path, selection.ref)) {
+                    previousScope?.let { _messageLocationFailure.value = ChatMessageLocationRequest(it, hit.messageId, requestId) }
+                    return@launch
+                }
+                messageLocationJob = null
+                selectSession(hit.sessionId)
+                _navigationScope.value?.let { locateMessage(it, hit.messageId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (_workspaceSelection.value == selection && sessionSelectionRevision == revision && messageLocationRevision == requestId) {
+                    previousScope?.let { _messageLocationFailure.value = ChatMessageLocationRequest(it, hit.messageId, requestId) }
                 }
             }
-            _pendingScrollMessage.value = hit.sessionId to hit.messageId
         }
     }
 
-    fun consumePendingScroll() {
+    fun openNavigationAnchor(scope: ChatNavigationScope, messageId: String) {
+        val state = navigationState.value
+        if (state.scope != scope || state.markers.none { it.messageId == messageId } ||
+            state.generation != currentSessionState.value?.takeIf { it.id == scope.sessionId }?.executionGeneration) return
+        locateMessage(scope, messageId)
+    }
+
+    fun isNavigationScopeCurrent(scope: ChatNavigationScope): Boolean =
+        scope == _navigationScope.value && scope.workspace == _currentWorkspace.value &&
+            scope.selectionId == _workspaceSelection.value.id.orEmpty() &&
+            scope.sessionId == _currentSessionId.value && scope.revision == sessionSelectionRevision
+
+    private fun locateMessage(scope: ChatNavigationScope, messageId: String) {
+        if (!isNavigationScopeCurrent(scope)) return
+        messageLocationJob?.cancel()
+        val generation = currentSessionState.value?.takeIf { it.id == scope.sessionId }?.executionGeneration
+        val request = ChatMessageLocationRequest(scope, messageId, ++messageLocationRevision, generation)
+        _messageLocationFailure.value = null
+        _pendingScrollMessage.value = request
+        messageLocationJob = viewModelScope.launch {
+            try {
+                val location = withContext(Dispatchers.IO) {
+                    val session = chatSessionDao.getById(scope.sessionId)
+                    if (session == null || !sessionMatchesWorkspace(session, scope.workspace, _workspaceSelection.value.ref) ||
+                        request.generation != null && session.executionGeneration != request.generation) null
+                    else agentMessageDao.getMessageLocation(scope.sessionId, messageId)?.let { target ->
+                        if (target.executionGeneration != session.executionGeneration) null
+                        else target to agentMessageDao.countMessagesFromTimestamp(scope.sessionId, target.timestamp)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (!isMessageLocationCurrent(request)) {
+                    failMessageLocation(request)
+                    return@launch
+                }
+                if (location == null) {
+                    failMessageLocation(request)
+                    return@launch
+                }
+                val (target, count) = location
+                val currentGeneration = currentSessionState.value?.takeIf { it.id == scope.sessionId }?.executionGeneration
+                if (currentGeneration != null && currentGeneration != target.executionGeneration) {
+                    failMessageLocation(request)
+                    return@launch
+                }
+                val current = _messageLimit.value[scope.sessionId] ?: defaultLimit
+                val needed = maxOf(current, (count.toLong() + messageLimitMargin).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                _messageLimit.value = _messageLimit.value + (scope.sessionId to needed)
+                _pendingScrollMessage.value = request.copy(generation = target.executionGeneration, prepared = true, messageLimit = needed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                failMessageLocation(request)
+            }
+        }
+    }
+
+    fun isMessageLocationCurrent(request: ChatMessageLocationRequest): Boolean {
+        if (_pendingScrollMessage.value != request || !isNavigationScopeCurrent(request.scope)) return false
+        val current = currentSessionState.value?.takeIf { it.id == request.scope.sessionId }
+        return request.generation == null || current == null || current.executionGeneration == request.generation
+    }
+
+    suspend fun confirmMessageLocation(request: ChatMessageLocationRequest): Boolean {
+        if (!request.prepared) return false
+        if (!isMessageLocationCurrent(request)) {
+            failMessageLocation(request)
+            return false
+        }
+        return try {
+            val location = withContext(Dispatchers.IO) {
+                agentMessageDao.getMessageLocation(request.scope.sessionId, request.messageId)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!isMessageLocationCurrent(request)) {
+                failMessageLocation(request)
+                false
+            } else if (location?.executionGeneration != request.generation) {
+                failMessageLocation(request)
+                false
+            } else true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failMessageLocation(request)
+            false
+        }
+    }
+
+    fun consumePendingScroll(request: ChatMessageLocationRequest) {
+        if (_pendingScrollMessage.value == request) _pendingScrollMessage.value = null
+    }
+
+    fun failMessageLocation(request: ChatMessageLocationRequest) {
+        if (_pendingScrollMessage.value != request) return
         _pendingScrollMessage.value = null
+        if (isNavigationScopeCurrent(request.scope)) _messageLocationFailure.value = request
+    }
+
+    fun consumeMessageLocationFailure(request: ChatMessageLocationRequest) {
+        if (_messageLocationFailure.value == request) _messageLocationFailure.value = null
+    }
+
+    fun retryNavigation() {
+        _navigationReload.value++
     }
 
     /** 转义 LIKE 通配符，配合 SQL 里的 ESCAPE '!'（转义字符本身需最先处理）。 */
@@ -582,7 +944,9 @@ class AIAgentViewModel @Inject constructor(
         val workspaceRevision = browseWorkspaceRevision.get()
         val modeRevision = executionModeHolder.modeSelectionRevision
         val profileRevision = containerSettingsRepository.activeProfileSelectionRevision
+        val draftUpload = attachmentDraftController.captureUpload()
         return {
+            if (draftUpload != null) attachmentDraftController.checkUpload(draftUpload)
             if (!browseOwnerActive.get() || _currentSessionId.value != session ||
                 sessionSelectionRevision != sessionRevision || _currentWorkspace.value != workspace ||
                 browseWorkspaceRevision.get() != workspaceRevision ||
@@ -596,6 +960,14 @@ class AIAgentViewModel @Inject constructor(
     internal suspend fun captureAttachmentFile(path: String, checkSelection: () -> Unit): WorkspaceExecutionContext =
         freezeFileExecution(listOf(path), checkSelection)
 
+    internal fun captureAttachmentUpload() = attachmentDraftController.captureUpload()
+
+    internal suspend fun verifyAttachmentUpload(upload: AttachmentDraftController.Upload) =
+        attachmentDraftController.verifyUpload(upload)
+
+    internal fun addAttachmentDraft(upload: AttachmentDraftController.Upload, attachment: PendingUploadAttachment) =
+        attachmentDraftController.add(upload, attachment)
+
     internal data class AttachmentPickerSelection(val checkCurrent: () -> Unit, val cameraUri: android.net.Uri?)
     private var pendingAttachmentSelection: AttachmentPickerSelection? = null
 
@@ -607,6 +979,8 @@ class AIAgentViewModel @Inject constructor(
         pendingAttachmentSelection.also { pendingAttachmentSelection = null }
 
     override fun onCleared() {
+        attachmentDraftController.close()
+        draftPrefs.unregisterOnSharedPreferenceChangeListener(draftListener)
         pendingAttachmentSelection = null
         browseOwnerActive.set(false)
         super.onCleared()
@@ -742,6 +1116,100 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    val availableWorkflows: StateFlow<List<WorkflowDescriptor>> get() = agentRunManager.availableWorkflows
+    val workflowSelection: StateFlow<String?> = currentSessionState.map { it?.workflowId }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val mutableWorkflowBusy = MutableStateFlow(false)
+    val workflowBusy: StateFlow<Boolean> = mutableWorkflowBusy.asStateFlow()
+    private val mutableWorkflowProblem = MutableStateFlow<Int?>(null)
+    val workflowProblem: StateFlow<Int?> = mutableWorkflowProblem.asStateFlow()
+    private data class LegacyAssociation(val session: ChatSession, val revision: Long, val workspace: WorkspaceSelection)
+    private var legacyAssociation: LegacyAssociation? = null
+    private val mutableLegacyAssociation = MutableStateFlow<ChatSession?>(null)
+    val legacyAssociationPending: StateFlow<ChatSession?> = mutableLegacyAssociation.asStateFlow()
+
+    fun selectSessionWorkflow(workflowId: String?) {
+        val session = currentSessionState.value?.takeIf { it.id == _currentSessionId.value } ?: return
+        if (mutableWorkflowBusy.value) return
+        if (session.hasInvalidWorkspaceIdentity) { mutableWorkflowProblem.value = R.string.chat_workspace_identity_invalid; return }
+        if (session.workspaceRef == null) { requestLegacySessionAssociation(); return }
+        val target = workflowId ?: AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID
+        if (availableWorkflows.value.none { it.id == target }) {
+            mutableWorkflowProblem.value = R.string.chat_workflow_unavailable
+            return
+        }
+        val revision = sessionSelectionRevision
+        mutableWorkflowBusy.value = true
+        mutableWorkflowProblem.value = null
+        viewModelScope.launch {
+            try {
+                val applied = agentRunManager.setSessionWorkflow(session.id, workflowId)
+                if (revision == sessionSelectionRevision && session.id == _currentSessionId.value && !applied) {
+                    mutableWorkflowProblem.value = R.string.chat_workflow_change_failed
+                }
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (revision == sessionSelectionRevision) mutableWorkflowProblem.value = R.string.chat_workflow_change_failed
+            } finally {
+                if (revision == sessionSelectionRevision) mutableWorkflowBusy.value = false
+            }
+        }
+    }
+
+    fun requestLegacySessionAssociation() {
+        val session = currentSessionState.value?.takeIf { it.id == _currentSessionId.value && it.workspaceRef == null } ?: return
+        if (session.hasInvalidWorkspaceIdentity) { mutableWorkflowProblem.value = R.string.chat_workspace_identity_invalid; return }
+        legacyAssociation = LegacyAssociation(session, sessionSelectionRevision, _workspaceSelection.value)
+        mutableLegacyAssociation.value = session
+        mutableWorkflowProblem.value = null
+    }
+
+    private fun checkCurrentSessionExecution(sessionId: String?): Boolean {
+        val session = currentSessionState.value?.takeIf { it.id == sessionId } ?: return true
+        if (session.hasInvalidWorkspaceIdentity) {
+            mutableWorkflowProblem.value = R.string.chat_workspace_identity_invalid
+            return false
+        }
+        if (_workspaceSelection.value.ref != null && session.workspaceRef == null) {
+            requestLegacySessionAssociation()
+            return false
+        }
+        if (!session.workflowId.isNullOrBlank() && availableWorkflows.value.none { it.id == session.workflowId }) {
+            mutableWorkflowProblem.value = R.string.chat_workflow_unavailable
+            return false
+        }
+        return true
+    }
+
+    fun cancelLegacySessionAssociation() {
+        legacyAssociation = null
+        mutableLegacyAssociation.value = null
+    }
+
+    fun confirmLegacySessionAssociation() {
+        val request = legacyAssociation ?: return
+        cancelLegacySessionAssociation()
+        if (request.revision != sessionSelectionRevision || request.workspace != _workspaceSelection.value ||
+            request.session.id != _currentSessionId.value || mutableWorkflowBusy.value) {
+            mutableWorkflowProblem.value = R.string.chat_legacy_association_failed
+            return
+        }
+        mutableWorkflowBusy.value = true
+        viewModelScope.launch {
+            try {
+                val applied = agentRunManager.associateLegacySession(request.session.id)
+                if (request.revision == sessionSelectionRevision) {
+                    mutableWorkflowProblem.value = if (applied) null else R.string.chat_legacy_association_failed
+                }
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (request.revision == sessionSelectionRevision) mutableWorkflowProblem.value = R.string.chat_legacy_association_failed
+            } finally {
+                if (request.revision == sessionSelectionRevision) mutableWorkflowBusy.value = false
+            }
+        }
+    }
+
     /** 当前会话的持续目标（goal）快照；null 表示未设定目标。 */
     val currentSessionGoal: StateFlow<SessionGoalUi?> = currentSessionState
         .map { s ->
@@ -793,6 +1261,35 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, ChatMessagesState(null, emptyList(), loaded = false))
 
+
+    val navigationState: StateFlow<ChatNavigationState> = combine(
+        _navigationScope, currentSessionState, _navigationReload
+    ) { scope, session, reload ->
+        Triple(scope, session?.takeIf {
+            scope != null && it.id == scope.sessionId && it.workspacePath == scope.workspace
+        }?.executionGeneration, reload)
+    }.distinctUntilChanged().flatMapLatest { (scope, generation, _) ->
+        when {
+            scope == null -> flowOf(ChatNavigationState())
+            generation == null -> flowOf(ChatNavigationState(scope = scope, loading = true))
+            else -> combine(
+                agentMessageDao.getUserMessageAnchors(scope.sessionId),
+                chatNotificationTimeline
+            ) { anchors, timeline ->
+                ChatNavigationState(
+                    scope = scope,
+                    generation = generation,
+                    markers = chatNavigationMarkers(anchors, timeline.takeIf { it.first == scope.sessionId }?.second.orEmpty())
+                )
+            }.distinctUntilChanged()
+                .onStart { emit(ChatNavigationState(scope = scope, generation = generation, loading = true)) }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(ChatNavigationState(scope = scope, generation = generation, failed = true))
+                }
+                .flowOn(Dispatchers.Default)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatNavigationState())
 
     val runningToolActivity: StateFlow<RunningToolActivity> = _currentSessionId
         .flatMapLatest { id ->
@@ -874,6 +1371,10 @@ class AIAgentViewModel @Inject constructor(
             if (id == null) flowOf(null)
             else agentRunManager.retryStates.map { it[id] }
         }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val requestQueueState: StateFlow<RequestQueueState?> = _currentSessionId
+        .flatMapLatest { id -> agentRunManager.requestQueueStates.map { it[id] } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val keySwitchState: StateFlow<KeySwitchState?> = _currentSessionId
@@ -1068,19 +1569,50 @@ class AIAgentViewModel @Inject constructor(
         }
     )
 
-    private data class BrowseSource(val workspace: String, val profile: String, val mode: ExecutionMode, val selectionRevision: Long,
+    private data class BrowseSource(val workspace: WorkspaceSelection, val profile: String, val mode: ExecutionMode, val selectionRevision: Long,
         val configurationRevision: Long)
 
     private companion object {
         const val TAG = "AIAgentViewModel"
+        const val SAVED_PROCESS = "chat_ui_process"
+        const val SAVED_WORKSPACE = "chat_ui_workspace"
+        const val SAVED_SELECTION = "chat_ui_selection"
+        const val SAVED_SESSION = "chat_ui_session"
+        const val SAVED_BACKEND = "chat_ui_backend"
+        const val SAVED_REF_WORKSPACE = "chat_ui_ref_workspace"
+        val inputDraftRevisions = mutableMapOf<String, Long>()
     }
 
     init {
+        draftPrefs.registerOnSharedPreferenceChangeListener(draftListener)
         agentRunManager.start()
+        viewModelScope.launch {
+            combine(_workspaceSelection, _currentSessionId, attachmentDraftReload) { selection, sid, _ ->
+                selection to sid
+            }.collectLatest { (selection, sid) ->
+                attachmentDraftController.invalidate(loading = sid != null && selection.path.isNotBlank())
+                if (sid == null || selection.path.isBlank()) return@collectLatest
+                try {
+                    attachmentDraftSources.changes.onStart { emit(Unit) }.collectLatest {
+                        attachmentDraftController.invalidate()
+                        val checkSelection = captureAttachmentSelection()
+                        val source = attachmentDraftSources.capture(selection.path)
+                        checkSelection()
+                        source.checkCurrent()
+                        attachmentDraftController.bind(AttachmentDraftKey(sid, selection.path, source.identity), source)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    attachmentDraftController.invalidate(loading = false)
+                    attachmentDraftController.failLoading()
+                }
+            }
+        }
         viewModelScope.launch { containerRootNode.collect(browseController::setRoot) }
         viewModelScope.launch {
             val selection = combine(
-                _currentWorkspace,
+                _workspaceSelection,
                 containerSettingsRepository.activeProfileIdFlow.distinctUntilChanged(),
                 executionModeHolder.mode,
                 containerSettingsRepository.activeProfileSelectionRevisions,
@@ -1110,7 +1642,8 @@ class AIAgentViewModel @Inject constructor(
                         runtimeChanges
                     ).onStart { emit(Unit) }.map { source }
                 }
-                .collectLatest { (workspace, profile, mode, selectionRevision, configurationRevision) ->
+                .collectLatest { (workspaceSelection, profile, mode, selectionRevision, configurationRevision) ->
+                    val workspace = workspaceSelection.path
                     if (workspace.isBlank()) return@collectLatest
                     try {
                         var grantedFolderScope = false
@@ -1146,7 +1679,7 @@ class AIAgentViewModel @Inject constructor(
 
         viewModelScope.launch {
             combine(
-                _currentWorkspace,
+                _workspaceSelection,
                 executionModeHolder.mode,
                 executionModeHolder.modeSelectionRevisions,
                 containerSettingsRepository.activeProfileSelectionRevisions,
@@ -1155,45 +1688,77 @@ class AIAgentViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            _currentWorkspace.collectLatest { path ->
-                if (path.isBlank()) return@collectLatest
-                val selectedBeforeLoad = _currentSessionId.value
-                val revisionBeforeLoad = sessionSelectionRevision
-                fun selectionUnchanged() = _currentWorkspace.value == path &&
-                    sessionSelectionRevision == revisionBeforeLoad && _currentSessionId.value == selectedBeforeLoad
-                val savedId = sessionSelectionStore.load(path)?.let { id ->
-                    sessionUseCase.getSessionById(id)?.takeIf { it.workspacePath == path }?.id
-                }
-                val alreadySelected = selectedBeforeLoad?.let { id ->
-                    sessionUseCase.getSessionById(id)?.takeIf { it.workspacePath == path }?.id
-                }
-                val recent = sessionUseCase.getMostRecentSessionOfWorkspace(path)
-                val mode = generalSettingsRepository.startupSessionMode()
-                if (!selectionUnchanged()) {
-                    if (_currentWorkspace.value == path) selectionLoadedWorkspace.value = path
+            combine(_workspaceSelection, _sessionLoadRetry) { selection, _ -> selection }.collectLatest { selection ->
+                val path = selection.path
+                if (path.isBlank()) {
+                    if (_workspaceSelection.value == selection) _sessionSelectionLoading.value = false
                     return@collectLatest
                 }
-                val targetId = when {
-                    alreadySelected != null -> alreadySelected
-                    savedId != null && agentRunManager.isSessionRunning(savedId) -> savedId
-                    mode == StartupSessionMode.RECENT_SESSION && savedId != null -> savedId
-                    recent == null -> createAndUpsertSession(path)
-                    mode == StartupSessionMode.RECENT_SESSION -> recent.id
-                    sessionUseCase.isSessionEmpty(recent.id) -> recent.id
-                    else -> sessionUseCase.getEmptySessionOfWorkspace(path)?.id
-                        ?: if (selectionUnchanged()) createAndUpsertSession(path) else null
+                if (_workspaceSelection.value != selection) return@collectLatest
+                if (selectionLoadedWorkspace.value == path && _currentSessionId.value != null) {
+                    _sessionSelectionLoading.value = false
+                    return@collectLatest
                 }
-                if (selectionUnchanged()) updateSelectedSession(targetId)
-                if (_currentWorkspace.value != path) return@collectLatest
-                selectionLoadedWorkspace.value = path
-
-                val keepId = _currentSessionId.value
-                if (recent != null && keepId != null && sessionSelectionRevision == revisionBeforeLoad + 1) {
-                    val selectedRevision = sessionSelectionRevision
-                    launch(Dispatchers.IO) {
-                        if (_currentWorkspace.value == path && _currentSessionId.value == keepId &&
-                            sessionSelectionRevision == selectedRevision) sessionUseCase.recycleEmptySessions(path, keepId = keepId)
+                _sessionSelectionLoading.value = true
+                try {
+                    val selectedBeforeLoad = _currentSessionId.value
+                    val revisionBeforeLoad = sessionSelectionRevision
+                    fun selectionUnchanged() = _workspaceSelection.value == selection &&
+                        sessionSelectionRevision == revisionBeforeLoad && _currentSessionId.value == selectedBeforeLoad
+                    val restored = pendingRestoredSelection?.takeIf { it.workspace == selection }
+                    val savedId = sessionSelectionStore.load(selection.storageKey)?.let { id ->
+                        sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }?.id
                     }
+                    val alreadySelected = selectedBeforeLoad?.let { id ->
+                        sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }?.id
+                    }
+                    val restoredId = restored?.sessionId?.let { id ->
+                        sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }?.id
+                    }
+                    val recent = recentWorkspaceSession(selection)
+                    val mode = generalSettingsRepository.startupSessionMode()
+                    currentCoroutineContext().ensureActive()
+                    pendingRestoredSelection = null
+                    if (!selectionUnchanged()) {
+                        if (_workspaceSelection.value == selection) selectionLoadedWorkspace.value = path
+                        return@collectLatest
+                    }
+                    val targetId = when {
+                        alreadySelected != null -> alreadySelected
+                        savedId != null && agentRunManager.isSessionRunning(savedId) -> savedId
+                        restoredId != null -> restoredId
+                        mode == StartupSessionMode.RECENT_SESSION && savedId != null -> savedId
+                        recent == null -> createAndUpsertSession(path, selection)
+                        mode == StartupSessionMode.RECENT_SESSION -> recent.id
+                        sessionUseCase.isSessionEmpty(recent.id) -> recent.id
+                        else -> emptyWorkspaceSession(selection)?.id
+                            ?: if (selectionUnchanged()) createAndUpsertSession(path, selection) else null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (selectionUnchanged()) updateSelectedSession(targetId)
+                    if (_workspaceSelection.value != selection) return@collectLatest
+                    selectionLoadedWorkspace.value = path
+
+                    val keepId = _currentSessionId.value
+                    if (restoredId == null && recent != null && keepId != null && sessionSelectionRevision == revisionBeforeLoad + 1) {
+                        val selectedRevision = sessionSelectionRevision
+                        launch(Dispatchers.IO) {
+                            if (_workspaceSelection.value == selection && _currentSessionId.value == keepId &&
+                                sessionSelectionRevision == selectedRevision) {
+                                if (selection.ref == null) sessionUseCase.recycleEmptySessions(path, keepId = keepId)
+                                else sessionUseCase.recycleEmptySessions(selection.ref, keepId = keepId)
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (_workspaceSelection.value == selection) {
+                        _sessionsError.value = context.getString(R.string.chat_sessions_load_failed)
+                    }
+                    FileLogger.w(TAG, "会话选择加载失败", failure)
+                } finally {
+                    if (_workspaceSelection.value == selection) _sessionSelectionLoading.value = false
                 }
             }
         }
@@ -1205,15 +1770,15 @@ class AIAgentViewModel @Inject constructor(
                 if (resolved != null && _currentWorkspace.value == workspace && _currentSessionId.value == null) {
                     val revision = sessionSelectionRevision
                     val session = sessionUseCase.getSessionById(resolved)
-                    if (session?.workspacePath == workspace && _currentWorkspace.value == workspace &&
+                    if (session != null && sessionMatchesWorkspace(session, workspace, _workspaceSelection.value.ref, allowLegacy = false) && _currentWorkspace.value == workspace &&
                         sessionSelectionRevision == revision && _currentSessionId.value == null) updateSelectedSession(resolved)
                 }
             }
         }
         viewModelScope.launch {
-            sessionSelections.receiveAsFlow().collect { (workspace, id) ->
+            sessionSelections.receiveAsFlow().collect { (selection, id) ->
                 val session = chatSessionDao.getById(id)
-                if (session?.workspacePath == workspace) sessionSelectionStore.save(id, workspace)
+                if (session != null && sessionMatchesWorkspace(session, selection.path, selection.ref)) sessionSelectionStore.save(id, selection.storageKey)
             }
         }
         viewModelScope.launch {
@@ -1257,6 +1822,9 @@ class AIAgentViewModel @Inject constructor(
     internal fun continueRecovery(snapshot: RecoveryBubbleUi, unknownToolsVerified: Boolean = false) {
         val scope = snapshot.scope ?: return
         if (snapshot.busy || scope.sessionId != _currentSessionId.value || scope.workspacePath != _currentWorkspace.value) return
+        val session = currentSessionState.value?.takeIf { it.id == scope.sessionId } ?: return
+        if (session.hasInvalidWorkspaceIdentity) { mutableWorkflowProblem.value = R.string.chat_workspace_identity_invalid; return }
+        if (session.workspaceRef == null) { requestLegacySessionAssociation(); return }
         agentRunManager.continueRecovery(scope, snapshot.continueTargets, unknownToolsVerified)
     }
 
@@ -1283,8 +1851,10 @@ class AIAgentViewModel @Inject constructor(
         isAutoTrigger: Boolean = false,
         persistUserMessage: Boolean = true,
         targetSessionId: String? = null,
-        subAgentInstructionId: String? = null
+        subAgentInstructionId: String? = null,
+        onAcceptance: ((String?) -> Unit)? = null
     ) {
+        if (!checkCurrentSessionExecution(targetSessionId ?: _currentSessionId.value)) { onAcceptance?.invoke(null); return }
         agentRunManager.enqueueAgentRequest(
             request = request,
             modelRequest = modelRequest,
@@ -1296,7 +1866,8 @@ class AIAgentViewModel @Inject constructor(
             isAutoTrigger = isAutoTrigger,
             persistUserMessage = persistUserMessage,
             targetSessionId = targetSessionId ?: _currentSessionId.value,
-            subAgentInstructionId = subAgentInstructionId
+            subAgentInstructionId = subAgentInstructionId,
+            onAcceptance = onAcceptance
         )
     }
 
@@ -1343,7 +1914,9 @@ class AIAgentViewModel @Inject constructor(
         acceptedCapture: ProjectMemoryCapture? = null,
         resuming: Boolean = false,
         expectedSubAgentEvent: SubAgentEvent? = null
-    ): Job = agentRunManager.executeAgentRequestStream(
+    ): Job {
+        if (!checkCurrentSessionExecution(targetSessionId ?: _currentSessionId.value)) return Job().apply { complete() }
+        return agentRunManager.executeAgentRequestStream(
         request = request,
         modelRequest = modelRequest,
         currentFile = currentFile,
@@ -1362,7 +1935,8 @@ class AIAgentViewModel @Inject constructor(
         acceptedCapture = acceptedCapture,
         resuming = resuming,
         expectedSubAgentEvent = expectedSubAgentEvent
-    )
+        )
+    }
 
     fun resolveToolPermission(id: String, choice: PermissionChoice) {
         agentRunManager.resolveToolPermission(id, choice)
@@ -1405,31 +1979,42 @@ class AIAgentViewModel @Inject constructor(
 
     // region 会话管理
 
-    private fun clearSessionUiState(sessionId: String) {
+    private fun clearSessionUiState(sessionId: String) = clearSessionUiState(sessionId, permanently = true)
+
+    private fun clearSessionUiState(sessionId: String, permanently: Boolean) {
         reasoningScrollStates.removeSession(sessionId)
         reasoningExpansionOverrides.remove(streamingReasoningKey(sessionId))
         turnMessageKeys.remove(sessionId)?.values?.toSet()?.forEach(turnExpansionOverrides::remove)
+        inputDraftRevisions[sessionId] = (inputDraftRevisions[sessionId] ?: 0L) + 1
+        if (permanently) attachmentDraftController.removeSession(sessionId)
+        else attachmentDraftController.clearSessionForMove(sessionId)
         _inputDrafts.value = _inputDrafts.value - sessionId
         draftPrefs.edit().remove(sessionId).apply()
         _messageLimit.value = _messageLimit.value - sessionId
         loadedMessageLimits.remove(sessionId)
         subAgentInteractionLimits.value -= sessionId
         subAgentExecutionLimits.value -= sessionId
-        if (_pendingScrollMessage.value?.first == sessionId) _pendingScrollMessage.value = null
+        if (_pendingScrollMessage.value?.scope?.sessionId == sessionId) {
+            messageLocationJob?.cancel()
+            _pendingScrollMessage.value = null
+        }
     }
 
     /** 新建会话；工作区里已有空会话时直接切过去复用（当前会话为空则优先），避免堆积空会话。 */
     fun newSession() = viewModelScope.launch {
+        managedSelectionRequest++
         val ws = _currentWorkspace.value
         if (ws.isBlank()) return@launch
+        val selection = _workspaceSelection.value
         val curId = _currentSessionId.value
         val revision = sessionSelectionRevision
-        val reusableId = if (curId != null && sessionUseCase.getSessionById(curId)?.workspacePath == ws && sessionUseCase.isSessionEmpty(curId)) {
+        val current = curId?.let { sessionUseCase.getSessionById(it) }
+        val reusableId = if (current != null && sessionMatchesWorkspace(current, ws, selection.ref, allowLegacy = false) && sessionUseCase.isSessionEmpty(current.id)) {
             curId
         } else {
-            sessionUseCase.getEmptySessionOfWorkspace(ws)?.id
+            emptyWorkspaceSession(selection)?.id
         }
-        if (_currentWorkspace.value != ws || sessionSelectionRevision != revision) return@launch
+        if (_workspaceSelection.value != selection || sessionSelectionRevision != revision) return@launch
         if (reusableId != null) {
             agentRunManager.resetIdle(reusableId)
             updateSelectedSession(reusableId)
@@ -1438,11 +2023,12 @@ class AIAgentViewModel @Inject constructor(
         // 新会话时异步重连未连接的 MCP server，让 manageMcp 新增的配置真正生效；
         // 不阻塞会话创建——MCP 环境未就绪/超时时不能卡住「新建会话」。
         mcpManager.reconnectUnconnectedAsync()
-        val sid = createAndUpsertSession(ws)
-        if (_currentWorkspace.value == ws && sessionSelectionRevision == revision) updateSelectedSession(sid)
+        val sid = createAndUpsertSession(ws, selection)
+        if (_workspaceSelection.value == selection && sessionSelectionRevision == revision) updateSelectedSession(sid)
     }
 
     fun setCurrentSessionId(id: String) {
+        managedSelectionRequest++
         updateSelectedSession(id)
     }
 
@@ -1522,11 +2108,13 @@ class AIAgentViewModel @Inject constructor(
 
     /** /init —— 触发 agent 回合，分析代码库并生成/改进项目规则文件。 */
     override fun initProject(prompt: String) {
+        if (!checkCurrentSessionExecution(_currentSessionId.value)) return
         agentRunManager.initProject(_currentSessionId.value, _currentWorkspace.value, prompt)
     }
 
     /** 技能触发 —— 把技能正文作为本轮指令执行。 */
     override fun runSkill(skill: Skill, args: String) {
+        if (!checkCurrentSessionExecution(_currentSessionId.value)) return
         agentRunManager.runSkill(_currentSessionId.value, _currentWorkspace.value, skill, args)
     }
 
@@ -1538,12 +2126,14 @@ class AIAgentViewModel @Inject constructor(
     /** /goal —— 管理当前会话的持续目标。 */
     override fun setSessionGoal(rawArgs: String) {
         val sid = _currentSessionId.value ?: return
+        if (!checkCurrentSessionExecution(sid)) return
         agentRunManager.setSessionGoal(sid, rawArgs)
     }
 
     /** UI：暂停/恢复当前会话的 goal 自主循环。 */
     fun setGoalPaused(paused: Boolean) {
         val sid = _currentSessionId.value ?: return
+        if (!paused && !checkCurrentSessionExecution(sid)) return
         agentRunManager.setGoalPaused(sid, paused)
     }
 
@@ -1556,16 +2146,52 @@ class AIAgentViewModel @Inject constructor(
     /** /compress —— 手动触发当前会话的上下文压缩。 */
     override fun compactCurrentSession() {
         val sid = _currentSessionId.value ?: return
+        if (!checkCurrentSessionExecution(sid)) return
         agentRunManager.compactSession(sid, workspacePath = _currentWorkspace.value)
     }
 
     fun compactSession(sid: String, currentFile: String? = null, selectedCode: String? = null) {
+        if (!checkCurrentSessionExecution(sid)) return
         agentRunManager.compactSession(sid, workspacePath = _currentWorkspace.value,
             currentFile = currentFile, selectedCode = selectedCode)
     }
 
     fun selectSession(id: String) {
+        managedSelectionRequest++
         updateSelectedSession(id)
+    }
+
+    internal suspend fun openManagedSession(
+        sessionId: String,
+        workspacePath: String,
+        selectionId: String,
+        checkSelection: () -> Unit
+    ): Boolean {
+        val selection = _workspaceSelection.value
+        if (selection.path != workspacePath || selection.id != selectionId) return false
+        val request = ++managedSelectionRequest
+        checkSelection()
+        val session = withContext(Dispatchers.IO) { sessionUseCase.getSessionById(sessionId) }
+        currentCoroutineContext().ensureActive()
+        checkSelection()
+        if (managedSelectionRequest != request || _workspaceSelection.value != selection ||
+            session == null || !sessionMatchesWorkspace(session, workspacePath, selection.ref) || session.parentId != null) return false
+        updateSelectedSession(sessionId)
+        selectionLoadedWorkspace.value = workspacePath
+        _sessionSelectionLoading.value = false
+        return true
+    }
+
+    internal fun onManagedSessionsChanged(ids: Set<String>) {
+        if (ids.isNotEmpty()) managedSelectionRequest++
+        ids.forEach { clearSessionUiState(it, permanently = false) }
+        val selected = _currentSessionId.value
+        if (selected in ids) {
+            updateSelectedSession(null)
+            selectionLoadedWorkspace.value = null
+            _sessionLoadRetry.value++
+        }
+        _chatSearchQuery.value = ""
     }
 
     fun deleteSessions(ids: Set<String>) = viewModelScope.launch {
@@ -1583,13 +2209,14 @@ class AIAgentViewModel @Inject constructor(
     private suspend fun selectAfterDeletion(deletedIds: Set<String>) {
         val selected = _currentSessionId.value ?: return
         if (selected !in deletedIds) return
-        val ws = _currentWorkspace.value
+        val selection = _workspaceSelection.value
+        val ws = selection.path
         val revision = sessionSelectionRevision
         val fallback = if (ws.isBlank()) null
-            else sessionUseCase.getFirstSessionOfWorkspace(ws)?.id ?: createAndUpsertSession(ws)
-        if (_currentSessionId.value == selected && _currentWorkspace.value == ws && sessionSelectionRevision == revision) {
+            else firstWorkspaceSession(selection)?.id ?: createAndUpsertSession(ws, selection)
+        if (_currentSessionId.value == selected && _workspaceSelection.value == selection && sessionSelectionRevision == revision) {
             updateSelectedSession(fallback)
-            if (fallback == null) sessionSelectionStore.clear(ws)
+            if (fallback == null) sessionSelectionStore.clear(selection.storageKey)
         }
     }
 
@@ -1624,11 +2251,15 @@ class AIAgentViewModel @Inject constructor(
         onFillPrompt: (String, List<AgentAttachment>) -> Unit
     ): Job {
         val sessionId = _currentSessionId.value
+        val selection = captureAttachmentSelection()
+        val draftRevision = inputDraftRevisions[sessionId] ?: 0L
+        val attachmentRevision = attachmentDraft.value
         dismissRewindMenu()
         return viewModelScope.launch {
             if (sessionId == null) return@launch
             val result = agentRunManager.rewind(sessionId, messageId, option) ?: return@launch
-            if (_currentSessionId.value != sessionId) return@launch
+            selection()
+            if ((inputDraftRevisions[sessionId] ?: 0L) != draftRevision || attachmentDraft.value != attachmentRevision) return@launch
             _rewindConflicts.value = result.conflicts
             result.fillPrompt?.let { onFillPrompt(it, result.attachments) }
         }
@@ -1660,20 +2291,35 @@ class AIAgentViewModel @Inject constructor(
         }
     }
 
+    private suspend fun firstWorkspaceSession(selection: WorkspaceSelection): ChatSessionEntity? = selection.ref?.let {
+        sessionUseCase.getFirstSessionOfWorkspace(it)
+    } ?: if (selection.ref == null) sessionUseCase.getFirstSessionOfWorkspace(selection.path) else null
+
+    private suspend fun recentWorkspaceSession(selection: WorkspaceSelection): ChatSessionEntity? = selection.ref?.let {
+        sessionUseCase.getMostRecentSessionOfWorkspace(it)
+    } ?: if (selection.ref == null) sessionUseCase.getMostRecentSessionOfWorkspace(selection.path) else null
+
+    private suspend fun emptyWorkspaceSession(selection: WorkspaceSelection): ChatSessionEntity? = selection.ref?.let {
+        sessionUseCase.getEmptySessionOfWorkspace(it)
+    } ?: if (selection.ref == null) sessionUseCase.getEmptySessionOfWorkspace(selection.path) else null
+
     private suspend fun ensureSession(): String {
         _currentSessionId.value?.let { return it }
-        val ws = _currentWorkspace.value
+        val selection = _workspaceSelection.value
+        val ws = selection.path
         if (ws.isBlank()) return ""
         val revision = sessionSelectionRevision
-        val id = sessionUseCase.getFirstSessionOfWorkspace(ws)?.id ?: createAndUpsertSession(ws)
-        if (_currentWorkspace.value == ws && sessionSelectionRevision == revision) updateSelectedSession(id)
+        val id = firstWorkspaceSession(selection)?.id ?: createAndUpsertSession(ws, selection)
+        if (_workspaceSelection.value == selection && sessionSelectionRevision == revision) updateSelectedSession(id)
         return id
     }
 
     /** 新建会话并落库，返回 id。 */
-    private suspend fun createAndUpsertSession(workspacePath: String): String = sessionCreationMutex.withLock {
-        sessionUseCase.getEmptySessionOfWorkspace(workspacePath)?.let { return@withLock it.id }
-        val s = createSession(workspacePath)
+    private suspend fun createAndUpsertSession(workspacePath: String, selection: WorkspaceSelection = _workspaceSelection.value): String = sessionCreationMutex.withLock {
+        if (_workspaceSelection.value != selection || selection.path != workspacePath) throw CancellationException("Workspace selection changed")
+        emptyWorkspaceSession(selection)?.let { return@withLock it.id }
+        val s = createSession(workspacePath, selection.ref)
+        if (_workspaceSelection.value != selection) throw CancellationException("Workspace selection changed")
         sessionUseCase.upsertSession(s)
         s.id
     }
@@ -1682,7 +2328,7 @@ class AIAgentViewModel @Inject constructor(
      * 创建新会话并按「新会话默认模型」绑定 provider/model；未设置默认时回退全局 active provider。
      * 所有新建会话的入口（冷启动、新建、删除兜底、ensureSession）都走这里。
      */
-    private suspend fun createSession(workspacePath: String): ChatSessionEntity {
+    private suspend fun createSession(workspacePath: String, workspaceRef: WorkspaceRef? = _workspaceSelection.value.ref): ChatSessionEntity {
         val providerId = defaultModelSettingsRepository.getDefaultProviderId().takeIf { it.isNotBlank() }
         val model = defaultModelSettingsRepository.getDefaultModel().takeIf { it.isNotBlank() }
         val effort = if (providerId != null && model != null) {
@@ -1690,7 +2336,13 @@ class AIAgentViewModel @Inject constructor(
         } else {
             ReasoningEffort.MEDIUM.name
         }
-        return sessionUseCase.newSessionEntity(
+        return if (workspaceRef == null) sessionUseCase.newSessionEntity(
+            workspacePath = workspacePath,
+            providerId = providerId,
+            model = model,
+            reasoningEffort = effort
+        ) else sessionUseCase.newSessionEntity(
+            workspaceRef = workspaceRef,
             workspacePath = workspacePath,
             providerId = providerId,
             model = model,

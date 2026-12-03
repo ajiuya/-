@@ -3,6 +3,7 @@ package com.aicode.feature.plugin.presentation
 import android.net.Uri
 import android.webkit.WebView
 import com.aicode.feature.plugin.domain.PluginCaptureException
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.plugin.domain.PluginJson
 import com.aicode.feature.plugin.runtime.PluginProcessException
 import com.aicode.feature.plugin.runtime.PluginHostException
@@ -55,14 +56,18 @@ internal class PluginPageBridge(
         scope.launch {
             try {
                 val response = withContext(ioDispatcher) {
+                    checkOpen(owner)
                     checkCurrent()
+                    checkOpen(owner)
                     val result = call(method, params)
+                    checkOpen(owner)
                     checkCurrent()
                     buildJsonObject { put("ok", true); put("data", result) }
                 }
                 deliver(owner, id, response)
             } catch (cancelled: CancellationException) {
-                if (isActive) onInvalid() else throw cancelled
+                if (!isActive) throw cancelled
+                if (!closed.get() && generation.get() == owner) onInvalid()
             } catch (_: PluginCaptureException) {
                 onInvalid()
             } catch (failure: PluginProcessException) {
@@ -71,12 +76,18 @@ internal class PluginPageBridge(
             } catch (failure: PluginHostException) {
                 if (failure.code in STALE_CODES) onInvalid()
                 else deliver(owner, id, error(failure.code, method))
+            } catch (_: ContainerNotInitializedException) {
+                deliver(owner, id, error(ContainerNotInitializedException.CODE, method))
             } catch (_: Exception) {
                 deliver(owner, id, error("INTERNAL", method))
             } finally {
                 activeIds -= id
             }
         }
+    }
+
+    private fun checkOpen(owner: Long) {
+        if (closed.get() || generation.get() != owner) throw CancellationException("Plugin page is closed")
     }
 
     private suspend fun deliver(owner: Long, id: String, response: JsonObject) {

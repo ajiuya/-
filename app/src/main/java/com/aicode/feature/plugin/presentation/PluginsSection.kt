@@ -107,8 +107,11 @@ fun PluginsSection(
 
     storeState.preview?.let { preview ->
         PluginPreviewDialog(preview.preview, languageTag, state.busy || storeState.downloading != null,
-            onInstall = { token -> if (!viewModel.state.value.busy) store.install(token) },
-            onDismiss = store::dismissPreview)
+            onInstall = {}, onDismiss = store::dismissPreview,
+            repositoryToConfirm = preview.preview.manifest.repository,
+            onRepositoryInstall = { token, input ->
+                if (!viewModel.state.value.busy) store.install(token, input)
+            })
     }
     state.preview?.let { PluginPreviewDialog(it, languageTag, busy, viewModel::install, viewModel::dismissPreview) }
     state.capability?.let { PluginCapabilityDialog(it, state.busy, viewModel::confirmCapability, viewModel::dismissCapability) }

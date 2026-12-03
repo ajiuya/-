@@ -1,5 +1,7 @@
 package com.aicode.feature.agent.domain.model
 
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+
 /**
  * 会话级持续目标（goal）的生命周期状态；[goal] 为 null 时无意义。
  * ACTIVE 表示自主循环进行中；其余为停止态。
@@ -43,5 +45,9 @@ data class ChatSession(
     /** 子代理会话：派生子代理的类型（如 coder / researcher）；null 表示普通根会话。 */
     val subagentType: String? = null,
     val executionGeneration: Long = 0,
-    val autoDispatchBlockedReason: String? = null
+    val autoDispatchBlockedReason: String? = null,
+    val workflowId: String? = null,
+    val workflowState: String? = null,
+    val workspaceRef: WorkspaceRef? = null,
+    val hasInvalidWorkspaceIdentity: Boolean = false
 )

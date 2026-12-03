@@ -2,7 +2,11 @@ package com.aicode.feature.terminal.domain
 
 import android.content.Context
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.session.SessionExecutionGeneration
+import kotlinx.coroutines.currentCoroutineContext
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.R
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
@@ -95,6 +99,12 @@ class TerminalSessionManager @Inject constructor(
 
     private val idCounter = AtomicInteger(0)
     private var pendingInteractiveTabId: String? = null
+    private val managementGate = Any()
+    private data class ClosingRuntimeTask(val info: TabInfo, val task: LocalRuntimeProcess)
+    private val closingRuntimeTasks = linkedMapOf<String, ClosingRuntimeTask>()
+    private val closingLegacyTabs = linkedMapOf<String, TerminalTab>()
+    private val pendingFinishedTabs = linkedMapOf<String, Pair<TabInfo, Long?>>()
+    private val pendingFinishedDeliveries = linkedMapOf<String, TabFinishedEvent>()
 
     private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -270,7 +280,8 @@ class TerminalSessionManager @Inject constructor(
                     sourceMode = ExecutionMode.LOCAL_PROOT.name,
                     channelGeneration = null,
                     historyId = historyId,
-                    capturedExecution = execution
+                    capturedExecution = execution,
+                    executionGeneration = currentCoroutineContext()[SessionExecutionGeneration]?.forSession(sourceSessionId)
                 )
             )
             if (historyId != null && !session.isRunning) finishTab(requireNotNull(tab(id)), session.exitStatus)
@@ -330,7 +341,8 @@ class TerminalSessionManager @Inject constructor(
                 runState = RunState.Running, sourceMode = ExecutionMode.LOCAL_PROOT.name,
                 runtimeOwner = owner, runtimeTask = task,
                 ownerPluginId = pluginOwner?.pluginId, ownerResourceId = pluginOwner?.resourceId,
-                capturedExecution = execution
+                capturedExecution = execution,
+                executionGeneration = currentCoroutineContext()[SessionExecutionGeneration]?.forSession(sourceSessionId)
             )
             addTab(tab)
             if (pluginOwner == null && _activeTabId.value == null) _activeTabId.value = id
@@ -357,7 +369,8 @@ class TerminalSessionManager @Inject constructor(
         if (isChrootExecution(execution)) {
             return createChrootTab(nextId(), command, title, false, null, runtimeOwner, execution, owner, onOutput)
         }
-        ensureContainer()
+        execution.checkCurrent()
+        containerEngine.requireInitialized()
         execution.checkCurrent()
         val id = nextId()
         val shell = containerEngine.defaultShell()
@@ -503,6 +516,44 @@ class TerminalSessionManager @Inject constructor(
         )
     }
 
+    override fun listAllOwnedTabs(owner: RuntimeOwner): List<TabInfo> = synchronized(managementGate) {
+        closingRuntimeTasks.entries.removeAll { it.value.task.cleanupState.value == LocalRuntimeCleanup.VERIFIED }
+        closingLegacyTabs.entries.removeAll { !it.value.session.isRunning }
+        val closing = closingRuntimeTasks.values.filter { it.info.runtimeOwner == owner }.map { entry ->
+            entry.info.copy(
+                running = entry.task.taskState.value == null,
+                taskStatus = when (entry.task.taskState.value) {
+                    null -> "RUNNING"
+                    LocalRuntimeTaskResult.Unknown -> "UNKNOWN"
+                    is LocalRuntimeTaskResult.Exited -> "EXITED"
+                },
+                cleanupStatus = entry.task.cleanupState.value?.name ?: "PENDING"
+            )
+        }
+        val legacy = closingLegacyTabs.values.filter { it.runtimeOwner == owner }.map {
+            TabInfo(it.id, it.title, it.isBackground, true, it.command, runtimeOwner = it.runtimeOwner, cleanupStatus = "PENDING")
+        }
+        val pending = pendingFinishedTabs.values.filter { it.first.runtimeOwner == owner }.map { it.first }
+        listOwnedTabs(owner) + closing + legacy + pending
+    }
+
+    override fun pendingFinishedEvents(): List<TabFinishedEvent> = synchronized(managementGate) {
+        pendingFinishedDeliveries.values.toList()
+    }
+
+    override fun acknowledgeFinishedEvent(event: TabFinishedEvent) {
+        synchronized(managementGate) {
+            val pending = pendingFinishedTabs[event.tabId] ?: return
+            if (event.sourceMode == ExecutionMode.LOCAL_PROOT.name &&
+                ((pending.first.runtimeOwner?.kind == RuntimeOwnerKind.AGENT && pending.first.runtimeOwner?.scopeId == event.sourceSessionId) ||
+                    (pending.first.runtimeOwner?.kind == RuntimeOwnerKind.TERMINAL && event.sourceSessionId == null)) &&
+                pending.second == event.executionGeneration && pendingFinishedDeliveries[event.tabId]?.deliveryId == event.deliveryId) {
+                pendingFinishedTabs.remove(event.tabId)
+                pendingFinishedDeliveries.remove(event.tabId)
+            }
+        }
+    }
+
     override fun resizeOwnedTab(id: String, owner: RuntimeOwner, columns: Int, rows: Int): Boolean {
         require(columns in 1..4096 && rows in 1..4096)
         val tab = runningTab(id)?.takeIf { it.isAccessibleTo(owner) } ?: return false
@@ -550,8 +601,26 @@ class TerminalSessionManager @Inject constructor(
         tab.onUserInput = {}
         tab.session.setRawOutputListener(null)
         runCatching { tab.session.finishIfRunning() }
-        tab.runtimeTask?.let { task ->
-            monitorScope.launch { task.awaitCleanup() }
+        val runtimeTask = tab.runtimeTask
+        if (runtimeTask != null) {
+            synchronized(managementGate) {
+                if (runtimeTask.cleanupState.value != LocalRuntimeCleanup.VERIFIED) {
+                    closingRuntimeTasks[id] = ClosingRuntimeTask(
+                        TabInfo(tab.id, tab.title, tab.isBackground, tab.runState is RunState.Running, tab.command,
+                            runtimeOwner = tab.runtimeOwner), runtimeTask
+                    )
+                }
+            }
+            monitorScope.launch {
+                val cleanup = runCatching { runtimeTask.awaitCleanup() }.getOrNull()
+                if (cleanup == LocalRuntimeCleanup.VERIFIED) withContext(Dispatchers.Main.immediate) {
+                    synchronized(managementGate) {
+                        if (closingRuntimeTasks[id]?.task === runtimeTask) closingRuntimeTasks.remove(id)
+                    }
+                }
+            }
+        } else if (tab.session.isRunning) {
+            synchronized(managementGate) { closingLegacyTabs[id] = tab }
         }
         tab.view = null
         val remaining = _tabs.value.filterNot { it.id == id }
@@ -582,8 +651,11 @@ class TerminalSessionManager @Inject constructor(
         }
         val startedAt = System.currentTimeMillis()
         containerEngine.ensureInstalled()
-        if (!containerEngine.isContainerInstalled()) {
-            throw IllegalStateException("容器未安装（缺少 rootfs/proot）")
+        WorkspaceExecutionContext.current()?.checkCurrent()
+        val installed = containerEngine.isContainerInstalled()
+        WorkspaceExecutionContext.current()?.checkCurrent()
+        if (!installed) {
+            throw ContainerNotInitializedException(appContext.getString(R.string.common_container_not_initialized))
         }
         FileLogger.i(TAG, "容器就绪（耗时 ${System.currentTimeMillis() - startedAt}ms）")
     }
@@ -667,7 +739,13 @@ class TerminalSessionManager @Inject constructor(
         releaseKeepalive(tab.id)
         bumpRevision()
         val notify = tab.ownerPluginId == null && tab.notifyOnExit && !tab.finishedNotified
-        if (notify) tab.finishedNotified = true
+        if (notify) {
+            synchronized(managementGate) {
+                pendingFinishedTabs[tab.id] = TabInfo(tab.id, tab.title, tab.isBackground, false, tab.command,
+                    runtimeOwner = tab.runtimeOwner, cleanupStatus = "NOTIFICATION_PENDING") to tab.executionGeneration
+            }
+            tab.finishedNotified = true
+        }
         if (tab.historyId == null) {
             if (notify) emitFinished(tab, completedExitCode, output)
             return
@@ -688,15 +766,18 @@ class TerminalSessionManager @Inject constructor(
     }
 
     private fun emitFinished(tab: TerminalTab, exitCode: Int, output: String) {
-        _tabFinishedEvents.tryEmit(TabFinishedEvent(
+        val event = TabFinishedEvent(
             tab.id, tab.title, tab.command, exitCode, tab.sourceSessionId,
             tailOutput = output.takeTailLines(TAIL_LINES),
             sourceMode = tab.sourceMode,
             channelGeneration = tab.channelGeneration,
             historyId = tab.historyId,
             historyError = tab.historyError,
-            exitKnown = (tab.runState as? RunState.Finished)?.exitKnown ?: true
-        ))
+            exitKnown = (tab.runState as? RunState.Finished)?.exitKnown ?: true,
+            executionGeneration = tab.executionGeneration
+        )
+        synchronized(managementGate) { pendingFinishedDeliveries[tab.id] = event }
+        _tabFinishedEvents.tryEmit(event)
     }
 
     private fun addTab(tab: TerminalTab) {

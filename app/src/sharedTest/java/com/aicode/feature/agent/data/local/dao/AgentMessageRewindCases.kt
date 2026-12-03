@@ -145,11 +145,76 @@ abstract class AgentMessageRewindCases {
 
         dao.rewindConversation("session", 10)
 
-        assertEquals(legacySource, dao.getMessageById("legacy-source"))
+        assertEquals(legacySource.copy(isCompacted = false), dao.getMessageById("legacy-source"))
         assertEquals(danglingSource, dao.getMessageById("dangling-source"))
         assertEquals(knownSource.copy(isCompacted = false, compactedBySummaryId = null), dao.getMessageById("known-source"))
         assertEquals(beforeCutoffMarker, dao.getMessageById(beforeCutoffMarker.id))
         assertNull(dao.getMessageById("legacy-summary"))
+        assertEquals(4, rows().size)
+    }
+
+    @Test
+    fun removedOuterSummaryRestoresEarlierSummaryWithItsMetadataAndKeepsOriginalCoverage() = runBlocking {
+        val original = row("original", 1).copy(modelInputSnapshotJson = "{\"input\":1}", inputTokens = 17)
+        val earlier = compactionRows("earlier", 10).map {
+            it.copy(toolActionTitle = "Saved title", turnDurationMs = 25, contextInputTokens = 77)
+        }
+        dao.insert(original)
+        dao.commitCompaction("session", listOf(original.id), earlier, "earlier")
+        dao.commitCompaction("session", earlier.map { it.id }, compactionRows("outer", 20), "outer")
+
+        dao.rewindConversation("session", 20)
+
+        assertEquals(original.copy(isCompacted = true, compactedBySummaryId = "earlier"), dao.getMessageById(original.id))
+        earlier.forEach { assertEquals(it, dao.getMessageById(it.id)) }
+        assertNull(dao.getMessageById("outer"))
+        assertNull(dao.getMessageById("outer-marker"))
+    }
+
+    @Test
+    fun retainedActiveSummaryKeepsLegacyUnownedMessagesCompactedAcrossUnrelatedDeletion() = runBlocking {
+        val legacy = row("legacy", 1).copy(isCompacted = true, modelInputSnapshotJson = "{\"frozen\":true}")
+        val retained = compactionRows("retained", 10)
+        dao.insertAll(listOf(legacy) + retained + compactionRows("removed", 20))
+
+        dao.rewindConversation("session", 20)
+
+        assertEquals(legacy, dao.getMessageById(legacy.id))
+        retained.forEach { assertEquals(it, dao.getMessageById(it.id)) }
+        assertNull(dao.getMessageById("removed"))
+    }
+
+    @Test
+    fun deletingLastActiveSummaryRestoresOnlyUnownedLegacyMessagesWithoutInventingOwners() = runBlocking {
+        val legacy = row("legacy", 1).copy(isCompacted = true, inputTokens = 45, modelInputSnapshotJson = "{\"frozen\":true}")
+        val excluded = row("excluded", 2).copy(isCompacted = true, isContextExcluded = true)
+        val dangling = row("dangling", 3).copy(isCompacted = true, compactedBySummaryId = "missing")
+        val foreign = row("foreign", 1, "other").copy(isCompacted = true)
+        dao.insertAll(listOf(legacy, excluded, dangling, foreign) + compactionRows())
+
+        dao.rewindConversation("session", 10)
+
+        assertEquals(legacy.copy(isCompacted = false), dao.getMessageById(legacy.id))
+        assertEquals(excluded, dao.getMessageById(excluded.id))
+        assertEquals(dangling, dao.getMessageById(dangling.id))
+        assertEquals(foreign, dao.getMessageById(foreign.id))
+        assertEquals(setOf("legacy", "excluded", "dangling"), rows().keys)
+    }
+
+    @Test
+    fun restoredEarlierSummaryPreventsLegacyFallbackAfterOuterSummaryIsDeleted() = runBlocking {
+        val legacy = row("legacy", 1).copy(isCompacted = true)
+        val original = row("original", 2)
+        val earlier = compactionRows("earlier", 10)
+        dao.insertAll(listOf(legacy, original))
+        dao.commitCompaction("session", listOf(original.id), earlier, "earlier")
+        dao.commitCompaction("session", earlier.map { it.id }, compactionRows("outer", 20), "outer")
+
+        dao.rewindConversation("session", 20)
+
+        assertEquals(legacy, dao.getMessageById(legacy.id))
+        assertEquals(original.copy(isCompacted = true, compactedBySummaryId = "earlier"), dao.getMessageById(original.id))
+        earlier.forEach { assertEquals(it, dao.getMessageById(it.id)) }
         assertEquals(4, rows().size)
     }
 

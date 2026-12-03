@@ -4,6 +4,7 @@ import android.system.Os
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import java.io.File
 import java.nio.file.Files
@@ -39,6 +40,9 @@ class PluginInvocationContext internal constructor(
     internal val backgroundAuthority: Any? = null,
     val runtimeOwner: RuntimeOwner? = null,
     private val invocationAuthority: Any = Any(),
+    val workspaceRef: WorkspaceRef? = null,
+    val launchCapture: PluginLaunchCapture? = null,
+    internal val hostExecutionAllowed: Boolean = true,
     private val sourceCheck: () -> Unit
 ) : AutoCloseable {
     val invocationId: String = UUID.randomUUID().toString()
@@ -49,12 +53,13 @@ class PluginInvocationContext internal constructor(
     internal fun retainSource(): PluginInvocationContext {
         checkCurrent()
         return PluginInvocationContext(capture, execution, workspacePath, sessionId, dataDirectory,
-            sourceChanges, allowsTool, sourceIdentity, background, persistentIdentity, allowIdleCallbacks, backgroundAuthority, runtimeOwner, invocationAuthority, sourceCheck)
+            sourceChanges, allowsTool, sourceIdentity, background, persistentIdentity, allowIdleCallbacks, backgroundAuthority, runtimeOwner,
+            invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, sourceCheck)
     }
 
     internal fun child(): PluginInvocationContext = PluginInvocationContext(capture, execution, workspacePath, sessionId,
         dataDirectory, changes, allowsTool, sourceIdentity, background, persistentIdentity, allowIdleCallbacks, backgroundAuthority,
-        runtimeOwner, invocationAuthority, ::checkCurrent)
+        runtimeOwner, invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, ::checkCurrent)
 
     private val dataIdentity = directoryIdentity()
 
@@ -70,6 +75,10 @@ class PluginInvocationContext internal constructor(
         capture.checkActive()
         execution?.checkCurrent()
         execution?.localFolderSnapshot?.checkCurrent()
+        if (workspaceRef != null && execution != null && execution.workspaceRef != workspaceRef) {
+            throw CancellationException("Plugin target workspace reference changed")
+        }
+        launchCapture?.checkCurrent()
         sourceCheck()
         capture.checkActive()
     }
@@ -96,7 +105,7 @@ class PluginInvocationContext internal constructor(
         val chatSession = sessionId?.takeIf { it.isNotBlank() }
         return PluginSessionApprovalScope(capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch,
             chatSession, invocationAuthority.takeIf { chatSession == null },
-            listOf(sourceIdentity, dataIdentity, execution?.localRuntimeCapture?.digest), target, policyIdentity)
+            listOf(sourceIdentity, workspaceRef, dataIdentity, execution?.localRuntimeCapture?.digest, launchCapture?.sourceFingerprint), target, policyIdentity)
     }
 
     internal fun approvalDetails(action: String): String {
@@ -117,13 +126,20 @@ class PluginInvocationContext internal constructor(
     }
 
     private val runtimeAuthority by lazy {
-        val owner = runtimeOwner ?: throw PluginHostException("CONTEXT_REQUIRED", "A plugin runtime source owner is required")
+        val launch = launchCapture
+        if (workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN && launch == null) {
+            throw PluginHostException("CONTEXT_REQUIRED", "An independent native plugin launch capture is required")
+        }
+        val owner = launch?.runtimeOwner ?: runtimeOwner
+            ?: throw PluginHostException("CONTEXT_REQUIRED", "A plugin runtime source owner is required")
         if (sourceIdentity === MISSING_SOURCE) throw PluginHostException("CONTEXT_REQUIRED", "A plugin execution source is required")
+        val profile = launch?.profile ?: execution?.profileSnapshot?.activeProfile?.takeIf {
+            it.mode == com.aicode.feature.settings.data.repository.ExecutionMode.LOCAL_PROOT
+        } ?: execution?.localMapping?.profile
         val authority = PluginRuntimeContext(workspacePath, sessionId, invocationId, ::checkCurrent)
-            .withExecutionSource(sourceIdentity, owner, execution?.localRuntimeCapture, execution?.profileSnapshot?.activeProfile?.takeIf {
-                it.mode == com.aicode.feature.settings.data.repository.ExecutionMode.LOCAL_PROOT
-            } ?: execution?.localMapping?.profile)
-        val bound = authority.withBackgroundAuthority(backgroundAuthority ?: invocationAuthority)
+            .withExecutionSource(sourceIdentity, owner, if (launch != null) launch.localRuntimeCapture else execution?.localRuntimeCapture, profile)
+        val native = if (launch != null) authority.withNativeLaunchRoot(launch.nativeLaunchRoot) else authority
+        val bound = native.withBackgroundAuthority(backgroundAuthority ?: invocationAuthority)
         if (allowIdleCallbacks) bound.withIdleCallbacks() else bound
     }
     internal fun runtimeContext(): PluginRuntimeContext = runtimeAuthority.also { checkCurrent() }

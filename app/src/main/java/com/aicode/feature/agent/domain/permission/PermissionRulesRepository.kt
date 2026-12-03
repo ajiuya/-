@@ -14,6 +14,7 @@ import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.ProjectAicodeRoot
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -94,6 +95,13 @@ class PermissionRulesRepository @Inject constructor(
 
     private sealed interface SourceKey {
         data class Global(val anchor: Anchor) : SourceKey
+        data class PluginProject(
+            val anchor: Anchor,
+            val ref: WorkspaceRef,
+            val workspacePath: String,
+            val sourceIdentity: Any,
+            val rootPath: String
+        ) : SourceKey
         data class Project(
             val anchor: Anchor,
             val selection: WorkspaceRepository.Selection,
@@ -118,6 +126,8 @@ class PermissionRulesRepository @Inject constructor(
         class LocalProject(anchor: Anchor, directory: File, val stamp: ProjectStamp, key: SourceKey.Project) :
             PolicySource(anchor, directory, key)
         class RemoteProject(anchor: Anchor, directory: File, val stamp: ProjectStamp, key: SourceKey.Project) :
+            PolicySource(anchor, directory, key)
+        class PluginProject(anchor: Anchor, directory: File, key: SourceKey.PluginProject, val checkCurrent: () -> Unit) :
             PolicySource(anchor, directory, key)
     }
 
@@ -223,6 +233,23 @@ class PermissionRulesRepository @Inject constructor(
         return source
     }
 
+    private suspend fun capturePluginProjectSource(
+        ref: WorkspaceRef,
+        workspacePath: String,
+        sourceIdentity: Any,
+        checkCurrent: () -> Unit
+    ): PolicySource.PluginProject {
+        require(ref.backendKind == WorkspaceRef.BackendKind.PLUGIN) { "Plugin permission policy requires a plugin workspace reference" }
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
+        val projectKey = projectAicodeRoot.pluginProjectKey(ref, workspacePath)
+        require(Regex("plugin-[0-9a-f]{64}").matches(projectKey)) { "Invalid plugin permission policy root" }
+        val anchor = captureAnchor(context.filesDir)
+        val directory = File(File(File(anchor.root, "aicode"), "projects"), projectKey)
+        val key = SourceKey.PluginProject(anchor, ref, workspacePath, sourceIdentity, directory.absolutePath)
+        return PolicySource.PluginProject(anchor, directory, key, checkCurrent).also { checkSource(it) }
+    }
+
     private suspend fun captureGlobalSource(): PolicySource.Global =
         PolicySource.Global(captureAnchor(context.filesDir)).also { checkSource(it) }
 
@@ -230,6 +257,14 @@ class PermissionRulesRepository @Inject constructor(
         currentCoroutineContext().ensureActive()
         when (source) {
             is PolicySource.Global -> if (context.filesDir.absoluteFile != source.anchor.source) throw SourceChanged()
+            is PolicySource.PluginProject -> {
+                source.checkCurrent()
+                val key = source.key as SourceKey.PluginProject
+                val currentKey = projectAicodeRoot.pluginProjectKey(key.ref, key.workspacePath)
+                val directory = File(File(File(source.anchor.root, "aicode"), "projects"), currentKey)
+                if (context.filesDir.absoluteFile != source.anchor.source || directory.absolutePath != key.rootPath) throw SourceChanged()
+                source.checkCurrent()
+            }
             is PolicySource.LocalProject -> {
                 checkStamp(source.stamp)
                 if (projectAicodeRoot.forPath(source.stamp.workspacePath).absolutePath !=
@@ -535,6 +570,37 @@ class PermissionRulesRepository @Inject constructor(
             val projectRules = loadLocked(project)
             checkSource(global)
             checkSource(project)
+            projectRules + globalRules
+        }
+    }
+
+    suspend fun loadEffectiveForPlugin(
+        workspaceRef: WorkspaceRef?,
+        workspacePath: String?,
+        sourceIdentity: Any,
+        checkCurrent: () -> Unit,
+        globalOnly: Boolean
+    ): List<PermissionRule> {
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
+        val project = if (globalOnly) null else capturePluginProjectSource(
+            requireNotNull(workspaceRef) { "Plugin permission policy workspace reference is missing" },
+            requireNotNull(workspacePath?.takeIf { it.isNotBlank() }) { "Plugin permission policy workspace path is missing" },
+            sourceIdentity, checkCurrent
+        )
+        checkCurrent()
+        val global = captureGlobalSource()
+        checkCurrent()
+        return mutex.withLock {
+            checkCurrent()
+            val globalRules = loadLocked(global)
+            checkCurrent()
+            val projectRules = project?.let { loadLocked(it) }.orEmpty()
+            checkCurrent()
+            checkSource(global)
+            project?.let { checkSource(it) }
+            checkCurrent()
+            currentCoroutineContext().ensureActive()
             projectRules + globalRules
         }
     }

@@ -1,6 +1,8 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.plugin.domain.PluginSessionSourceDefinition
+import com.aicode.feature.plugin.domain.PluginExternalSessionDefinition
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -77,6 +79,75 @@ class PluginSessionHostService @Inject constructor(
         events.publish(context, "${source.key}|$id", params)
         return ok()
     }
+
+    fun upsert(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "sessions", "revision"))
+        val source = requireExternal(context, params)
+        val parsed = PluginSessionCodec.sessions(context, source, params["sessions"])
+        val ids = parsed.mapTo(hashSetOf()) { it.sessionId }
+        registry.publishExternal(context, source.key, revision(params)) { current -> current.filterNot { it.sessionId in ids } + parsed }
+        return ok()
+    }
+
+    fun replaceAll(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "sessions", "revision"))
+        val source = requireExternal(context, params)
+        val parsed = PluginSessionCodec.sessions(context, source, params["sessions"])
+        registry.publishExternal(context, source.key, revision(params)) { parsed }
+        return ok()
+    }
+
+    fun remove(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "sessionIds", "revision"))
+        val source = requireExternal(context, params)
+        val raw = params["sessionIds"] as? JsonArray ?: PluginConversationJson.invalid("sessionIds must be an array")
+        if (raw.size > 1000) PluginConversationJson.invalid("Too many session IDs")
+        val ids = raw.map { value ->
+            (value as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() && it.content.length <= 256 && '|' !in it.content }
+                ?.content ?: PluginConversationJson.invalid("Invalid session ID")
+        }.toSet()
+        registry.publishExternal(context, source.key, revision(params)) { current -> current.filterNot { it.sessionId in ids } }
+        return ok()
+    }
+
+    fun setExternalLoading(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "loading", "revision"))
+        val source = requireExternal(context, params)
+        val loading = PluginConversationJson.boolean(params, "loading") ?: PluginConversationJson.invalid("loading is required")
+        registry.publishExternalSignal(context, source.key, revision(params)) { registry.setLoading(context, source.key, loading) }
+        return ok()
+    }
+
+    fun setExternalError(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "error", "revision"))
+        val source = requireExternal(context, params)
+        val error = PluginConversationJson.optionalString(params, "error", 1000)
+        registry.publishExternalSignal(context, source.key, revision(params)) { registry.setError(context, source.key, error) }
+        return ok()
+    }
+
+    fun setExternalThinking(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        PluginConversationJson.keys(params, setOf("sourceId", "sessionId", "visible", "text", "revision"))
+        val source = requireExternal(context, params)
+        val id = PluginConversationJson.string(params, "sessionId", 256)
+        val visible = PluginConversationJson.boolean(params, "visible") ?: PluginConversationJson.invalid("visible is required")
+        val text = if (visible) PluginConversationJson.optionalString(params, "text", 200)
+            ?: source.title.resolve(Locale.getDefault().toLanguageTag()) else null
+        registry.publishExternalSignal(context, source.key, revision(params)) { registry.setThinking(context, source.key, id, text) }
+        return ok()
+    }
+
+    private fun requireExternal(context: PluginInvocationContext, params: JsonObject): PluginExternalSessionDefinition {
+        context.checkIntegrity()
+        val id = PluginConversationJson.string(params, "sourceId", 64)
+        val source = context.capture.content.externalSessions.firstOrNull { it.localId == id }
+            ?: throw PluginHostException("SESSION_SOURCE_NOT_FOUND", "Session source is not declared by this plugin")
+        registry.ensureExternalSource(context, source)
+        return source
+    }
+
+    private fun revision(params: JsonObject): Long = PluginConversationJson.long(params, "revision")
+        ?.takeIf { it >= 0 } ?: PluginConversationJson.invalid("revision must be a non-negative integer")
 
     private fun requireSource(context: PluginInvocationContext, params: JsonObject): PluginSessionSourceDefinition {
         context.checkCurrent()

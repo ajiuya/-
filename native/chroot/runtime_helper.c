@@ -59,12 +59,17 @@ static const char *const anchor_names[ANCHORS] = { NULL, NULL, "root", "manifest
     NULL, NULL, "cgroup.procs", "cgroup.kill", "cgroup.events", "cgroup.threads", "cgroup.type" };
 enum { MSG_ENROLL = 256, MSG_GATED, MSG_PREPARED, MSG_EXITED, MSG_QUIET, MSG_UNMOUNTED, MSG_FAILURE, MSG_FINISH, MSG_ENROLL_ABORTED };
 struct anchor { int fd; bool valid; struct stat st; uint64_t mount_id; };
+enum supervision_stage {
+    SUPERVISION_NONE, SUPERVISION_MEMBER_STAT, SUPERVISION_MEMBER_CGROUP,
+    SUPERVISION_MEMBER_NAMESPACE, SUPERVISION_MEMBER_IDENTITY, SUPERVISION_WORKER_PROOF,
+    SUPERVISION_ANCHORS, SUPERVISION_CONTROLLER_IDENTITY, SUPERVISION_FINISH_PREDICATES
+};
 struct shared {
     pid_t bootstrap;
     uint64_t start;
     dev_t guest_ns_dev;
     ino_t guest_ns_ino;
-    unsigned int enrolled, dropped, executing, unsafe, namespace_closed, guest_ns_ready;
+    unsigned int enrolled, dropped, executing, unsafe, namespace_closed, guest_ns_ready, first_error;
 };
 struct task { pid_t pid; int fd; uint64_t start; };
 struct registry { struct task *tasks; size_t count, capacity; };
@@ -90,6 +95,32 @@ static volatile sig_atomic_t interrupted;
 
 static unsigned int load(const unsigned int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void store(unsigned int *p, unsigned int value) { __atomic_store_n(p, value, __ATOMIC_RELEASE); }
+
+static const char *supervision_stage_name(enum supervision_stage point)
+{
+    static const char *const names[] = {
+        "supervision", "supervision_member_stat", "supervision_member_cgroup",
+        "supervision_member_namespace", "supervision_member_identity", "supervision_worker_proof",
+        "supervision_anchors", "supervision_controller_identity", "supervision_finish_predicates"
+    };
+    return point > SUPERVISION_NONE && point <= SUPERVISION_FINISH_PREDICATES ? names[point] : names[0];
+}
+
+static void remember_failure(struct shared *shared, enum supervision_stage point, int error)
+{
+    if (point <= SUPERVISION_NONE || point > SUPERVISION_FINISH_PREDICATES) return;
+    if (error <= 0 || error >= 4096) error = EIO;
+    unsigned int expected = 0, value = ((unsigned int)point << 12) | (unsigned int)error;
+    (void)__atomic_compare_exchange_n(&shared->first_error, &expected, value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void remember_member_failure(struct shared *shared, int error)
+{
+    for (enum supervision_stage point = SUPERVISION_MEMBER_STAT; point <= SUPERVISION_WORKER_PROOF; ++point)
+        if (!strcmp(stage, supervision_stage_name(point))) { remember_failure(shared, point, error); return; }
+    remember_failure(shared, SUPERVISION_MEMBER_IDENTITY, error);
+}
+
 static void stop_signal(int sig) { (void)sig; interrupted = 1; }
 
 static int64_t now_ms(void)
@@ -522,9 +553,24 @@ static int thread_read_failure(pid_t tid, int error)
     errno = ESTALE; return -1;
 }
 
+/* A task's namespace entry can disappear before its stat entry during normal exit. */
+static int thread_namespace_failure(pid_t tid, int error, uint64_t expected_start, int64_t exit_deadline)
+{
+    if (error != ENOENT && error != ESRCH) return thread_read_failure(tid, error);
+    for (;;) {
+        uint64_t start; pid_t parent;
+        if (proc_start(tid, &start, &parent) < 0) return errno == ENOENT || errno == ESRCH ? 2 : -1;
+        if (start != expected_start || exit_deadline <= 0) { errno = ESTALE; return -1; }
+        int64_t now = now_ms();
+        if (now < 0) return -1;
+        if (now >= exit_deadline) { errno = ESTALE; return -1; }
+        if (poll(NULL, 0, 1) < 0 && errno != EINTR) return -1;
+    }
+}
+
 /* 0=stable launch member, 1=another TGID, 2=confirmed naturally gone, -1=unsafe/error. */
 static int thread_candidate_snapshot(const struct runtime *r, pid_t pid, pid_t tid,
-                                     bool bootstrap, struct identity *id)
+                                     bool bootstrap, struct identity *id, int64_t exit_deadline)
 {
     struct identity candidate, again;
     if (identity(tid, &candidate) < 0) return thread_read_failure(tid, errno);
@@ -532,13 +578,13 @@ static int thread_candidate_snapshot(const struct runtime *r, pid_t pid, pid_t t
     if (!member_credentials(r, &candidate, bootstrap)) { errno = ESTALE; return -1; }
     if (process_group(tid, r->group_name, true) < 0) return thread_read_failure(tid, errno);
     struct stat before, after;
-    if (process_namespace(tid, &before) < 0) return thread_read_failure(tid, errno);
+    if (process_namespace(tid, &before) < 0) return thread_namespace_failure(tid, errno, candidate.start, exit_deadline);
     if (!guest_namespace_matches(r->shared, &before)) { errno = ESTALE; return -1; }
     if (identity(tid, &again) < 0) return thread_read_failure(tid, errno);
     if (again.tgid != pid || again.start != candidate.start || !member_credentials(r, &again, bootstrap)) {
         errno = ESTALE; return -1;
     }
-    if (process_namespace(tid, &after) < 0) return thread_read_failure(tid, errno);
+    if (process_namespace(tid, &after) < 0) return thread_namespace_failure(tid, errno, candidate.start, exit_deadline);
     if (before.st_dev != after.st_dev || before.st_ino != after.st_ino) { errno = ESTALE; return -1; }
     if (process_group(tid, r->group_name, true) < 0) return thread_read_failure(tid, errno);
     *id = again;
@@ -546,7 +592,8 @@ static int thread_candidate_snapshot(const struct runtime *r, pid_t pid, pid_t t
 }
 
 static int live_thread_snapshot(const struct runtime *r, pid_t pid, uint64_t process_start,
-                                pid_t process_parent, bool bootstrap, struct identity *id, bool *no_witness)
+                                pid_t process_parent, bool bootstrap, struct identity *id, bool *no_witness,
+                                int64_t exit_deadline)
 {
     *no_witness = false;
     /* The group anchor and THREADS inode are pinned/root-owned by group_guard before registry scans.
@@ -580,14 +627,14 @@ static int live_thread_snapshot(const struct runtime *r, pid_t pid, uint64_t pro
             if (now < 0 || now >= deadline) { error = ETIMEDOUT; break; }
             if (tids[i] == pid) continue;
             struct identity candidate;
-            int rc = thread_candidate_snapshot(r, pid, tids[i], bootstrap, &candidate);
+            int rc = thread_candidate_snapshot(r, pid, tids[i], bootstrap, &candidate, exit_deadline);
             if (rc < 0) { error = errno; break; }
             if (!rc && chosen < 0) { chosen = tids[i]; chosen_start = candidate.start; }
         }
         if (error) break;
         if (chosen < 0) continue; /* Bounded re-snapshot if all candidates naturally vanished. */
         struct identity stable;
-        int rc = thread_candidate_snapshot(r, pid, chosen, bootstrap, &stable);
+        int rc = thread_candidate_snapshot(r, pid, chosen, bootstrap, &stable, exit_deadline);
         if (rc == 2) continue;
         if (rc != 0 || stable.start != chosen_start) { error = rc < 0 ? errno : ESTALE; break; }
         /* Registry identity remains the TGID/start, never a candidate thread's birth time. */
@@ -603,42 +650,73 @@ static int live_thread_snapshot(const struct runtime *r, pid_t pid, uint64_t pro
 }
 
 /* A UID transition or a dead thread-group leader is not loss of process ownership. */
-static int member_snapshot_until(const struct runtime *r, pid_t pid, uint64_t expected_start,
-                                 bool bootstrap, struct identity *id, int64_t exit_deadline)
+static int member_snapshot_checked(const struct runtime *r, pid_t pid, uint64_t expected_start,
+    bool bootstrap, struct identity *id, int64_t exit_deadline, enum supervision_stage *failure)
 {
+    *failure = SUPERVISION_MEMBER_STAT;
     int fd = (int)syscall(SYS_pidfd_open, pid, 0);
     if (fd < 0) return -1;
     uint64_t start = 0, again; pid_t parent = 0, parent_again;
     int error = 0;
-    if (pidfd_dead(fd) != 0 || proc_start(pid, &start, &parent) < 0 ||
-        (expected_start && start != expected_start) || process_group(pid, r->group_name, true) < 0) error = ESTALE;
-    struct stat before, after;
-    bool fallback = false;
+    if (pidfd_dead(fd) != 0) error = ESTALE;
+    else if (proc_start(pid, &start, &parent) < 0) error = errno;
+    else if (expected_start && start != expected_start) error = ESTALE;
     if (!error) {
-        if (process_namespace(pid, &before) < 0) {
-            if (errno == ENOENT || errno == ESRCH) fallback = true; else error = ESTALE;
-        } else if (!guest_namespace_matches(r->shared, &before) || identity(pid, id) < 0 ||
-            id->tgid != pid || id->start != start || !member_credentials(r, id, bootstrap) ||
-            process_group(pid, r->group_name, true) < 0) error = ESTALE;
-        else if (process_namespace(pid, &after) < 0) {
-            /* pthread_exit may occur after the first successful namespace sample. The TGID
-             * pidfd/start/group still have to survive the same bounded worker-TID validation. */
-            if (errno == ENOENT || errno == ESRCH) fallback = true; else error = ESTALE;
-        } else if (before.st_dev != after.st_dev || before.st_ino != after.st_ino) error = ESTALE;
+        *failure = SUPERVISION_MEMBER_CGROUP;
+        if (process_group(pid, r->group_name, true) < 0) error = errno;
     }
-    if (!error && fallback) {
-        bool no_witness;
-        if (live_thread_snapshot(r, pid, start, parent, bootstrap, id, &no_witness) < 0) {
-            error = errno;
-            /* exit_task_namespaces can precede pidfd readiness. Never accept the
-             * missing identity: allow the caller's pinned pidfd to prove death. */
-            if (no_witness) observe_exit_until(fd, exit_deadline);
+    struct stat before, after;
+    struct identity candidate;
+    bool fallback = false, no_witness = false;
+    if (!error) {
+        *failure = SUPERVISION_MEMBER_NAMESPACE;
+        if (process_namespace(pid, &before) < 0) {
+            if (errno == ENOENT || errno == ESRCH) fallback = true; else error = errno;
+        } else if (!guest_namespace_matches(r->shared, &before)) error = ESTALE;
+    }
+    if (!error && !fallback) {
+        *failure = SUPERVISION_MEMBER_IDENTITY;
+        if (identity(pid, &candidate) < 0) error = errno ? errno : ESTALE;
+        else if (candidate.tgid != pid || candidate.start != start || !member_credentials(r, &candidate, bootstrap)) error = ESTALE;
+        if (!error) {
+            *failure = SUPERVISION_MEMBER_CGROUP;
+            if (process_group(pid, r->group_name, true) < 0) error = errno;
+        }
+        if (!error) {
+            *failure = SUPERVISION_MEMBER_NAMESPACE;
+            if (process_namespace(pid, &after) < 0) {
+                if (errno == ENOENT || errno == ESRCH) fallback = true; else error = errno;
+            } else if (before.st_dev != after.st_dev || before.st_ino != after.st_ino) error = ESTALE;
         }
     }
-    if (!error && (proc_start(pid, &again, &parent_again) < 0 || again != start || pidfd_dead(fd) != 0 ||
-        process_group(pid, r->group_name, true) < 0)) error = ESTALE;
+    if (!error && fallback) {
+        *failure = SUPERVISION_WORKER_PROOF;
+        if (live_thread_snapshot(r, pid, start, parent, bootstrap, &candidate, &no_witness, exit_deadline) < 0) error = errno;
+    }
+    if (!error) {
+        *failure = SUPERVISION_MEMBER_STAT;
+        if (proc_start(pid, &again, &parent_again) < 0) error = errno;
+        else if (again != start || pidfd_dead(fd) != 0) error = ESTALE;
+    }
+    if (!error) {
+        *failure = SUPERVISION_MEMBER_CGROUP;
+        if (process_group(pid, r->group_name, true) < 0) error = errno;
+    }
+    if (error && (no_witness || error == ENOENT || error == ESRCH)) observe_exit_until(fd, exit_deadline);
     close(fd);
-    return error ? (errno = error, -1) : 0;
+    if (error) { errno = error; return -1; }
+    *failure = SUPERVISION_NONE;
+    *id = candidate;
+    return 0;
+}
+
+static int member_snapshot_until(const struct runtime *r, pid_t pid, uint64_t expected_start,
+                                 bool bootstrap, struct identity *id, int64_t exit_deadline)
+{
+    enum supervision_stage failure;
+    int rc = member_snapshot_checked(r, pid, expected_start, bootstrap, id, exit_deadline, &failure);
+    if (rc < 0) stage = supervision_stage_name(failure);
+    return rc;
 }
 
 static int member_snapshot(const struct runtime *r, pid_t pid, uint64_t expected_start,
@@ -1112,12 +1190,22 @@ static int track(struct runtime *r, pid_t pid, uint64_t expected_start, bool boo
         close(registry->tasks[i].fd); registry->tasks[i] = registry->tasks[--registry->count]; break;
     }
     int fd = (int)syscall(SYS_pidfd_open, pid, 0);
-    if (fd < 0) return errno == ESRCH ? 0 : -1;
+    if (fd < 0) {
+        int error = errno;
+        if (error == ESRCH) return 0;
+        remember_failure(r->shared, SUPERVISION_MEMBER_STAT, error);
+        errno = error; return -1;
+    }
     struct identity id;
-    bool ok = member_snapshot_until(r, pid, expected_start, bootstrap, &id, exit_deadline) == 0;
+    enum supervision_stage failure;
+    bool ok = member_snapshot_checked(r, pid, expected_start, bootstrap, &id, exit_deadline, &failure) == 0;
+    int error = ok ? 0 : errno;
     int dead = pidfd_dead(fd);
     if (dead > 0) { close(fd); return 0; }
-    if (!ok || dead < 0) { close(fd); errno = ESTALE; return -1; }
+    if (!ok || dead < 0) {
+        remember_failure(r->shared, dead < 0 ? SUPERVISION_MEMBER_STAT : failure, dead < 0 ? ESTALE : error);
+        close(fd); errno = ESTALE; return -1;
+    }
     if (registry->count == MAX_TASKS) { close(fd); errno = EOVERFLOW; return -1; }
     if (registry->count == registry->capacity) {
         size_t capacity = registry->capacity ? registry->capacity * 2 : 32;
@@ -1131,37 +1219,44 @@ static int track(struct runtime *r, pid_t pid, uint64_t expected_start, bool boo
 
 static int members_guard_until(struct runtime *r, int64_t exit_deadline)
 {
-    if (group_guard(r) < 0) goto unsafe;
+    enum supervision_stage failure = SUPERVISION_ANCHORS;
+    int error = 0;
+    if (group_guard(r) < 0) { error = errno; goto unsafe; }
     for (size_t i = 0; i < r->registry.count;) {
         struct task *task = &r->registry.tasks[i];
         int dead = pidfd_dead(task->fd);
         if (dead > 0) { close(task->fd); *task = r->registry.tasks[--r->registry.count]; continue; }
-        if (dead < 0) goto unsafe;
+        failure = SUPERVISION_MEMBER_STAT;
+        if (dead < 0) { error = ESTALE; goto unsafe; }
         struct identity id;
         bool bootstrap = load(&r->shared->enrolled) && task->pid == r->shared->bootstrap && task->start == r->shared->start;
-        bool ok = member_snapshot_until(r, task->pid, task->start, bootstrap, &id, exit_deadline) == 0;
+        bool ok = member_snapshot_checked(r, task->pid, task->start, bootstrap, &id, exit_deadline, &failure) == 0;
+        error = ok ? 0 : errno;
         dead = pidfd_dead(task->fd);
         if (dead > 0) { close(task->fd); *task = r->registry.tasks[--r->registry.count]; continue; }
+        if (dead < 0) { failure = SUPERVISION_MEMBER_STAT; error = ESTALE; }
         if (!ok || dead < 0) goto unsafe;
         ++i;
     }
+    failure = SUPERVISION_MEMBER_CGROUP;
     char *buffer = malloc(MAX_TASKS * 12U + 1);
-    if (!buffer) goto unsafe;
-    if (text(r->a[PROCS].fd, buffer, MAX_TASKS * 12U + 1) < 0) { free(buffer); goto unsafe; }
+    if (!buffer) { error = errno; goto unsafe; }
+    if (text(r->a[PROCS].fd, buffer, MAX_TASKS * 12U + 1) < 0) { error = errno; free(buffer); goto unsafe; }
     size_t count = 0;
     for (char *p = buffer; *p;) {
         char *end; errno = 0;
         long pid = strtol(p, &end, 10);
         if (errno || p == end || *p < '1' || *p > '9' || pid <= 1 || pid > INT_MAX || *end != '\n' || ++count > MAX_TASKS) {
-            free(buffer); goto unsafe;
+            error = EPROTO; free(buffer); goto unsafe;
         }
         bool bootstrap = load(&r->shared->enrolled) && (pid_t)pid == r->shared->bootstrap;
-        if (track(r, (pid_t)pid, bootstrap ? r->shared->start : 0, bootstrap, exit_deadline) < 0) { free(buffer); goto unsafe; }
+        if (track(r, (pid_t)pid, bootstrap ? r->shared->start : 0, bootstrap, exit_deadline) < 0) { error = errno; free(buffer); goto unsafe; }
         p = end + 1;
     }
     free(buffer);
     return 0;
 unsafe:
+    remember_failure(r->shared, failure, error ? error : ESTALE);
     store(&r->shared->unsafe, 1); errno = ESTALE; return -1;
 }
 
@@ -1175,11 +1270,16 @@ static int signal_task(struct runtime *r, const struct task *task, int sig, int6
     int dead = pidfd_dead(task->fd);
     if (dead > 0) return 0;
     struct identity id;
+    enum supervision_stage failure = SUPERVISION_MEMBER_STAT;
     bool bootstrap = load(&r->shared->enrolled) && task->pid == r->shared->bootstrap && task->start == r->shared->start;
-    bool valid = dead == 0 && member_snapshot_until(r, task->pid, task->start, bootstrap, &id, exit_deadline) == 0;
+    bool valid = dead == 0 && member_snapshot_checked(r, task->pid, task->start, bootstrap, &id, exit_deadline, &failure) == 0;
+    int error = valid ? 0 : errno;
     dead = pidfd_dead(task->fd);
     if (dead > 0) return 0;
-    if (!valid || dead < 0) { store(&r->shared->unsafe, 1); errno = ESTALE; return -1; }
+    if (!valid || dead < 0) {
+        remember_failure(r->shared, dead < 0 ? SUPERVISION_MEMBER_STAT : failure, dead < 0 ? ESTALE : error);
+        store(&r->shared->unsafe, 1); errno = ESTALE; return -1;
+    }
     if (syscall(SYS_pidfd_send_signal, task->fd, sig, NULL, 0) < 0 && errno != ESRCH) return -1;
     return 0;
 }
@@ -1611,6 +1711,8 @@ static int flush_input(struct controller_io *io, unsigned char *pending, size_t 
     return 0;
 }
 
+enum { PTY_TEMP_HANGUP = 1 };
+
 static int output_step(int socket, int *fd, uint32_t type, bool pty, bool discard)
 {
     if (*fd < 0) return 0;
@@ -1619,8 +1721,52 @@ static int output_step(int socket, int *fd, uint32_t type, bool pty, bool discar
     if (n > 0) return discard ? 0 : send_packet(socket, type, bytes, (uint32_t)n, FRAME_WAIT);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     if (n < 0 && !(pty && errno == EIO)) return -1;
+    if (pty) return PTY_TEMP_HANGUP;
     close(*fd); *fd = -1;
     return 0;
+}
+
+static int controller_output_step(int socket, struct controller_io *io, bool pty, bool discard,
+    bool terminal, bool *pty_paused, int64_t *pty_probe_at, int64_t now)
+{
+    if (pty && *pty_paused && !terminal && now < *pty_probe_at) return 0;
+    int rc = output_step(socket, &io->output, AJIU_STDOUT, pty, discard);
+    if (rc < 0) return -1;
+    if (pty) {
+        *pty_paused = rc == PTY_TEMP_HANGUP;
+        if (*pty_paused) {
+            /* Only a fresh read after all tasks are gone can end PTY output; quiet owns the master close. */
+            if (terminal) io->output = -1;
+            else *pty_probe_at = now + 20;
+        }
+    }
+    return 0;
+}
+
+static int controller_output_pollfd(const struct controller_io *io, bool pty, bool pty_paused)
+{
+    return pty && pty_paused ? -1 : io->output;
+}
+
+static int controller_resize(const struct packet *packet, const struct controller_io *io,
+    bool pty, bool running, bool stopped)
+{
+    if (!pty || !running || packet->type != AJIU_RESIZE || packet->length != 4) { errno = EPROTO; return -1; }
+    struct winsize size = { .ws_col = (unsigned short)(((unsigned int)packet->body[0] << 8) | packet->body[1]),
+        .ws_row = (unsigned short)(((unsigned int)packet->body[2] << 8) | packet->body[3]) };
+    if (!size.ws_col || !size.ws_row || size.ws_col > 4096 || size.ws_row > 4096) { errno = EPROTO; return -1; }
+    if (stopped || io->output < 0) return 0;
+    if (io->master < 0 || ioctl(io->master, TIOCSWINSZ, &size) < 0) { errno = EPROTO; return -1; }
+    return 0;
+}
+
+static void controller_failure(int socket, int error, bool *reported, bool *stopped, int64_t *stop_at, int64_t now)
+{
+    if (!error || *reported) return;
+    uint32_t code = (uint32_t)(error > 0 && error < 4096 ? error : EIO);
+    (void)send_packet(socket, MSG_FAILURE, &code, sizeof(code), FRAME_WAIT);
+    *reported = true;
+    if (!*stopped) { *stopped = true; *stop_at = now; }
 }
 
 static void controller(struct runtime *r, int socket, pid_t parent, int parentfd, uint64_t parent_start)
@@ -1632,8 +1778,9 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
     pid_t pid = -1;
     bool prepared = false, running = false, stopped = false, killed = false, exited = false, no_children = false;
     bool input_eof = false, peer_dead = false, quiet = false, exit_sent = false, migration_resolved = false;
+    bool pty_paused = false, failure_sent = false;
     int error = 0, result_status = 0;
-    int64_t start = now_ms(), stop_at = 0, last_parent = start;
+    int64_t start = now_ms(), stop_at = 0, last_parent = start, pty_probe_at = 0;
     unsigned char pending[AJIU_MAX_FRAME_BYTES]; size_t pending_used = 0, pending_offset = 0;
     int nullfd = open_at(AT_FDCWD, "/dev/null", O_RDWR, 0);
     struct stat nullstat;
@@ -1665,16 +1812,13 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
         if (guestfd < 0 || proc_start(pid, &enroll.start, &ppid) < 0 || ppid != getpid() ||
             send_packet(socket, MSG_ENROLL, &enroll, sizeof(enroll), FRAME_WAIT) < 0) error = errno ? errno : ESTALE;
     }
-    if (error) {
-        uint32_t code = (uint32_t)(error > 0 && error < 4096 ? error : EIO);
-        (void)send_packet(socket, MSG_FAILURE, &code, sizeof(code), FRAME_WAIT);
-        stopped = true; stop_at = now_ms();
-    }
+    controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now_ms());
     struct packet packet;
     for (;;) {
         int64_t now = now_ms();
         if (now < 0) { now = start + r->launch->lease_ms + CLEANUP_WAIT; error = EIO; }
         int parent_state = protected_role(r, parent, parentfd, parent_start);
+        if (parent_state < 0) remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, errno);
         if ((r->instance_locked && !stopped && removal_receipt_absent(r->instance_lock) < 0) ||
             parent_state != 0 || interrupted || now - last_parent >= r->launch->lease_ms ||
             (!prepared && now - start >= 15000) || (running && r->launch->command_timeout_ms &&
@@ -1701,10 +1845,8 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                 } else if (packet.type == AJIU_STDIN || packet.type == AJIU_STDIN_EOF) {
                     if (controller_queue_input(&packet, &io, pending, &pending_used, running, stopped,
                         &input_eof, r->launch->io_mode == AJIU_IO_PTY) < 0) error = errno;
-                } else if (packet.type == AJIU_RESIZE && packet.length == 4 && running && !stopped && io.master >= 0) {
-                    struct winsize size = { .ws_col = (unsigned short)(((unsigned int)packet.body[0] << 8) | packet.body[1]),
-                        .ws_row = (unsigned short)(((unsigned int)packet.body[2] << 8) | packet.body[3]) };
-                    if (!size.ws_col || !size.ws_row || size.ws_col > 4096 || size.ws_row > 4096 || ioctl(io.master, TIOCSWINSZ, &size) < 0) error = EPROTO;
+                } else if (packet.type == AJIU_RESIZE) {
+                    if (controller_resize(&packet, &io, r->launch->io_mode == AJIU_IO_PTY, running, stopped) < 0) error = errno;
                 } else if (packet.type == AJIU_STOP && !packet.length) {
                     if (!stopped) { stopped = true; stop_at = now; }
                 } else if (packet.type == MSG_FINISH && !packet.length && quiet) break;
@@ -1716,10 +1858,13 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             ssize_t n = read(report[0], &result, sizeof(result));
             if (n == (ssize_t)sizeof(result) && result.magic == IPC_MAGIC && result.kind == 0 && !result.error && !result.status) {
                 struct identity id;
-                if (!load(&r->shared->enrolled) ||
-                    member_snapshot(r, pid, r->shared->start, true, &id) < 0 ||
-                    !guest_initial_identity(r, &id)) error = ESTALE;
-                else {
+                if (!load(&r->shared->enrolled)) {
+                    remember_failure(r->shared, SUPERVISION_MEMBER_IDENTITY, ESTALE); error = ESTALE;
+                } else if (member_snapshot(r, pid, r->shared->start, true, &id) < 0) {
+                    remember_member_failure(r->shared, errno); error = ESTALE;
+                } else if (!guest_initial_identity(r, &id)) {
+                    remember_failure(r->shared, SUPERVISION_MEMBER_IDENTITY, ESTALE); error = ESTALE;
+                } else {
                     store(&r->shared->dropped, 1); prepared = true;
                     if (send_packet(socket, MSG_PREPARED, NULL, 0, FRAME_WAIT) < 0) error = errno;
                 }
@@ -1729,19 +1874,14 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             if (!n) { close(report[0]); report[0] = -1; }
             else if (n > 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) error = EPROTO;
         }
-        if (error && !stopped) {
-            uint32_t code = (uint32_t)(error > 0 && error < 4096 ? error : EIO);
-            (void)send_packet(socket, MSG_FAILURE, &code, sizeof(code), FRAME_WAIT);
-            stopped = true; stop_at = now;
-        }
+        controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now);
         if (stopped) can_receive = controller_input_ready(&io, pending, &pending_used, &pending_offset, true);
         if (flush_input(&io, pending, &pending_used, &pending_offset, input_eof, r->launch->io_mode == AJIU_IO_PTY) < 0) error = errno;
         bool discard = peer_dead || (stopped && error);
-        if (output_step(socket, &io.output, AJIU_STDOUT, r->launch->io_mode == AJIU_IO_PTY, discard) < 0 ||
-            output_step(socket, &io.error, AJIU_STDERR, false, discard) < 0) {
+        if (controller_output_step(socket, &io, r->launch->io_mode == AJIU_IO_PTY, discard, false,
+            &pty_paused, &pty_probe_at, now) < 0 || output_step(socket, &io.error, AJIU_STDERR, false, discard) < 0) {
             peer_dead = true; if (!stopped) { stopped = true; stop_at = now; }
         }
-        if (r->launch->io_mode == AJIU_IO_PTY && io.output < 0) io.master = io.input = -1;
         if (!migration_resolved && pidfd_dead(parentfd) == 1) migration_resolved = true;
         for (size_t i = 0; (pid < 0 || migration_resolved) && i < MAX_TASKS + 1; ++i) {
             int status; pid_t got = waitpid(-1, &status, WNOHANG);
@@ -1764,6 +1904,9 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                 else killed = true;
             }
             int pop = r->group_made && !load(&r->shared->unsafe) ? populated(r) : -1;
+            if (r->launch->io_mode == AJIU_IO_PTY && no_children && pop == 0 &&
+                controller_output_step(socket, &io, true, discard, true, &pty_paused, &pty_probe_at, now) < 0) peer_dead = true;
+            controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now);
             bool io_done = io.output < 0 && io.error < 0;
             if (exited && !exit_sent && (io_done || error || peer_dead)) {
                 unsigned char exit_body[8] = {0};
@@ -1781,7 +1924,10 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                     if (!duplicate) close(io_fds[i]);
                 }
                 io.input = io.output = io.error = io.master = io.slave = -1;
-                if (restore_namespace(r, &original, view) < 0) { error = errno; store(&r->shared->unsafe, 1); }
+                if (restore_namespace(r, &original, view) < 0) {
+                    error = errno; remember_failure(r->shared, SUPERVISION_ANCHORS, error);
+                    store(&r->shared->unsafe, 1);
+                }
                 else {
                     view = -1; quiet = true;
                     if (!peer_dead && send_packet(socket, MSG_QUIET, NULL, 0, FRAME_WAIT) < 0) peer_dead = true;
@@ -1794,7 +1940,8 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             if (now - stop_at >= CLEANUP_WAIT) break;
         }
         struct pollfd pf[5] = { { can_receive ? socket : -1, POLLIN, 0 }, { parentfd, POLLIN, 0 },
-            { io.output, POLLIN, 0 }, { io.error, POLLIN, 0 }, { pending_used ? io.input : -1, POLLOUT, 0 } };
+            { controller_output_pollfd(&io, r->launch->io_mode == AJIU_IO_PTY, pty_paused), POLLIN, 0 },
+            { io.error, POLLIN, 0 }, { pending_used && !pty_paused ? io.input : -1, POLLOUT, 0 } };
         if (poll(pf, 5, 20) < 0 && errno != EINTR) { error = errno; if (!stopped) { stopped = true; stop_at = now; } }
     }
     close_runtime(r);
@@ -1823,6 +1970,13 @@ static void public_error(bool *usable, const char *code, const char *where, int 
         ssize_t diagnostic_written = write(STDERR_FILENO, diagnostic, (size_t)diagnostic_size);
         (void)diagnostic_written;
     }
+}
+
+static void supervision_error(struct runtime *r, bool *usable, int error)
+{
+    unsigned int first = load(&r->shared->first_error);
+    public_error(usable, "runtime_failed", supervision_stage_name((enum supervision_stage)(first >> 12)),
+        first ? (int)(first & 4095U) : error);
 }
 
 static int enroll_bootstrap(struct runtime *r, const struct enrollment *enroll, pid_t controller_pid)
@@ -1992,6 +2146,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     controllerfd = (int)syscall(SYS_pidfd_open, controller_pid, 0);
     pid_t ppid;
     if (controllerfd < 0 || proc_start(controller_pid, &controller_start, &ppid) < 0 || ppid != parent) {
+        remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, ESTALE);
         error = ESTALE; stopped = true; stop_at = now_ms(); controller_ok = false;
     }
     struct packet packet;
@@ -2003,6 +2158,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         if (controller_ok && !controller_exited) {
             int state = protected_role(r, controller_pid, controllerfd, controller_start);
             if (state < 0) {
+                remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, errno);
                 controller_ok = false; store(&r->shared->unsafe, 1);
                 if (!error) error = ESTALE;
                 if (!stopped) { stopped = true; stop_at = now; }
@@ -2133,10 +2289,11 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     if (!controller_exited || !no_children || load(&r->shared->unsafe) || members_guard(r) < 0 ||
         populated(r) != 0 || r->registry.count || !load(&r->shared->namespace_closed) ||
         !WIFEXITED(controller_status) || WEXITSTATUS(controller_status)) {
+        remember_failure(r->shared, SUPERVISION_FINISH_PREDICATES, ESTALE);
         store(&r->shared->unsafe, 1);
         if (!error) error = ESTALE;
     }
-    if (error) public_error(output_ok, "runtime_failed", "supervision", error);
+    if (error) supervision_error(r, output_ok, error);
     if (controllerfd >= 0) close(controllerfd);
     if (sockets[0] >= 0) close(sockets[0]);
     errno = error;

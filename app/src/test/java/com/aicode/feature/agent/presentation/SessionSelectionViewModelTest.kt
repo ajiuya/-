@@ -62,12 +62,12 @@ class SessionSelectionViewModelTest {
         fixture = SubAgentViewModelQueueFixture(ApplicationProvider.getApplicationContext<Context>())
         fixture.sessionRows[OTHER] = row(OTHER)
         fixture.sessionRows[FOREIGN] = row(FOREIGN, "/other")
-        coEvery { fixture.sessions.getFirstSessionOfWorkspace(any()) } coAnswers {
+        coEvery { fixture.sessions.getFirstSessionOfWorkspace(any<String>()) } coAnswers {
             val workspace = firstArg<String>()
             fixture.sessionRows.values.firstOrNull { it.workspacePath == workspace && it.parentId == null }
         }
-        coEvery { fixture.sessions.getEmptySessionOfWorkspace(any()) } returns null
-        every { fixture.sessions.newSessionEntity(any(), any(), any(), any()) } answers {
+        coEvery { fixture.sessions.getEmptySessionOfWorkspace(any<String>()) } returns null
+        every { fixture.sessions.newSessionEntity(any<String>(), any(), any(), any()) } answers {
             row("created-${fixture.sessionRows.size}", firstArg())
         }
         coEvery { fixture.sessions.upsertSession(any()) } coAnswers {

@@ -153,6 +153,8 @@ object ThumbnailCache {
         decodeSampledBitmap(Base64.getDecoder().decode(data), THUMBNAIL_MAX_EDGE)
     }
 
+    internal fun trim(clearAll: Boolean) = cache.trim(clearAll)
+
     internal fun stats() = cache.stats()
 }
 

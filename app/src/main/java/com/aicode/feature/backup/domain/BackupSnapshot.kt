@@ -188,7 +188,9 @@ data class ProviderDto(
     /** 自定义面板 (DIY) 脚本参数（JSON 编码）；null 表示旧备份无此字段，导入时回退为空。 */
     val scriptParams: String? = null,
     /** 多 Key 自动切换状态码（逗号分隔）；null 表示旧备份无此字段，导入时回退空串（即默认码表）。 */
-    val keySwitchStatusCodes: String? = null
+    val keySwitchStatusCodes: String? = null,
+    val maxConcurrentRequests: Int? = null,
+    val useResponseWebSocket: Boolean = false
 )
 
 @Serializable
@@ -229,7 +231,11 @@ data class ChatSessionDto(
     val isPinned: Boolean = false,
     /** 子代理会话的父会话 id；丢了它恢复后子会话会变成一堆根会话。 */
     val parentId: String? = null,
-    val subagentType: String? = null
+    val subagentType: String? = null,
+    val workflowId: String? = null,
+    val workflowState: String? = null,
+    val backendInstanceId: String? = null,
+    val workspaceId: String? = null
 )
 
 @Serializable
@@ -264,7 +270,12 @@ data class AgentMessageDto(
     val turnDurationMs: Long? = null,
     val modelInputSnapshotJson: String? = null,
     val continuationOfMessageId: String? = null,
-    val continuationDraft: String? = null
+    val continuationDraft: String? = null,
+    val ttfbMillis: Int? = null,
+    val generationWindowMillis: Int? = null,
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val cachedInputTokens: Int = 0
 )
 
 @Serializable

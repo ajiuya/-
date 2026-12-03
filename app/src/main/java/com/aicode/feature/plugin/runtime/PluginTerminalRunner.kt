@@ -1,6 +1,7 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.terminal.domain.TerminalResourceOwner
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.terminal.domain.TerminalSessionProvider
 import com.aicode.feature.terminal.domain.TerminalTabStatus
@@ -161,6 +162,10 @@ class PluginTerminalRunner @Inject constructor(private val provider: TerminalSes
             return buildJsonObject { put("tabId", run.id) }
         } catch (failure: Throwable) {
             retire(run)
+            withContext(NonCancellable) { run.job?.join() }
+            if (failure is ContainerNotInitializedException) {
+                throw PluginHostException(ContainerNotInitializedException.CODE, requireNotNull(failure.message))
+            }
             throw failure
         }
     }

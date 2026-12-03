@@ -713,14 +713,15 @@ class ProviderDashboardRunner @Inject constructor(
         val effectiveModel = context?.model?.ifBlank { null }
             ?: provider.selectedModel.ifBlank { provider.defaultModel }
         // 多 Key 模式下查当前活动的 Key，否则面板会报一个已被切走的 Key 的余额。
-        val effectiveApiKey = keyRotator.currentKey(provider) ?: provider.apiKey
+        val effectiveApiKey = keyRotator.currentKey(provider) ?: provider.firstUsableApiKey
+        val effectiveBaseUrl = provider.effectiveBaseUrl(effectiveApiKey)
 
         val envs = mutableListOf(
             "AICODE_PROVIDER_ID=${escape(provider.id)}",
             "AICODE_PROVIDER_NAME=${escape(provider.name)}",
             "AICODE_PROVIDER_TYPE=${escape(provider.type.name)}",
             "AICODE_PROVIDER_API_KEY=${escape(effectiveApiKey)}",
-            "AICODE_PROVIDER_BASE_URL=${escape(provider.baseUrl)}",
+            "AICODE_PROVIDER_BASE_URL=${escape(effectiveBaseUrl)}",
             "AICODE_PROVIDER_DEFAULT_MODEL=${escape(provider.defaultModel)}",
             "AICODE_PROVIDER_SELECTED_MODEL=${escape(provider.selectedModel)}",
             "AICODE_MODEL=${escape(effectiveModel)}"
@@ -732,7 +733,7 @@ class ProviderDashboardRunner @Inject constructor(
             if (key.isBlank()) return@forEach
             val envKey = "AICODE_KEY_" + sanitizeEnvKey(key)
             if (envKey == PREFIX_SCRIPT_PARAM) return@forEach
-            val resolved = resolveScriptParamPlaceholders(rawValue, provider, effectiveApiKey, effectiveModel)
+            val resolved = resolveScriptParamPlaceholders(rawValue, provider, effectiveApiKey, effectiveBaseUrl, effectiveModel)
             envs.add("$envKey=${escape(resolved)}")
         }
 
@@ -772,6 +773,7 @@ class ProviderDashboardRunner @Inject constructor(
         raw: String,
         provider: AIProviderConfig,
         effectiveApiKey: String,
+        effectiveBaseUrl: String,
         effectiveModel: String
     ): String {
         var out = raw
@@ -780,7 +782,7 @@ class ProviderDashboardRunner @Inject constructor(
             "{{PROVIDER_ID}}" to provider.id,
             "{{PROVIDER_NAME}}" to provider.name,
             "{{PROVIDER_TYPE}}" to provider.type.name,
-            "{{BASE_URL}}" to provider.baseUrl,
+            "{{BASE_URL}}" to effectiveBaseUrl,
             "{{DEFAULT_MODEL}}" to provider.defaultModel,
             "{{SELECTED_MODEL}}" to provider.selectedModel,
             "{{MODEL}}" to effectiveModel

@@ -1,0 +1,301 @@
+package com.aicode.feature.plugin.runtime
+
+import com.aicode.feature.agent.domain.container.CommandEvent
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import com.aicode.feature.terminal.domain.TerminalResourceOwner
+import com.aicode.feature.plugin.domain.LocalizedText
+import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginExecutionBackendCapabilitiesRef
+import com.aicode.feature.plugin.domain.PluginExecutionBackendDefinition
+import com.aicode.feature.plugin.domain.PluginExecutionBackendHandlersRef
+import com.aicode.feature.plugin.domain.PluginRuntime
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.FileReadTooLargeException
+import com.aicode.feature.workspace.domain.model.WorkspaceType
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.spyk
+import java.io.File
+import javax.inject.Provider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+
+class PluginExecutionBackendAdapterTest {
+    @get:Rule val temporary = TemporaryFolder()
+    private val capture = mockk<PluginCapture>(relaxed = true) {
+        every { id } returns "sample.plugin"
+        every { installRevision } returns "installation"
+        every { contentHash } returns "content"
+        every { activationEpoch } returns 4L
+    }
+    private val pluginRuntime = PluginRuntime("sample.plugin", "javascript", File("/plugin"), File("/plugin/main.js"), listOf("node", "main.js"))
+    private val definition = PluginExecutionBackendDefinition("sample.plugin", "remote", LocalizedText.single("Remote"), LocalizedText.single(""),
+        PluginExecutionBackendCapabilitiesRef(), PluginExecutionBackendHandlersRef(fs = "fs", exec = "exec", execStream = "stream", workspaceList = "list"), pluginRuntime, "1.0.0")
+    private val runtime = mockk<PluginRuntimeManager>()
+    private val gateway = mockk<PluginHostGateway>(relaxed = true)
+    private val ref = WorkspaceRef.plugin("sample.plugin", "remote", "workspace")
+    private var active = true
+    private val adapter = PluginExecutionBackendAdapter(definition, capture, runtime, Provider { gateway }, {
+        if (!active) throw CancellationException("publication revoked")
+    })
+
+    private fun context(): PluginInvocationContext {
+        val context = spyk(PluginInvocationContext(capture, null, "/logical/workspace", "session", temporary.newFolder(),
+            MutableSharedFlow(), sourceIdentity = Any(), workspaceRef = ref, sourceCheck = {}))
+        every { context.runtimeContext() } returns mockk(relaxed = true)
+        return context
+    }
+
+    @Test fun publishedMetadataHasNoExecutableProviderUntilAnExactContextIsBound() {
+        assertThrows(PluginHostException::class.java) { adapter.commandEngine }
+        assertThrows(PluginHostException::class.java) { adapter.fileAccess }
+        val context = context()
+        assertNotNull(adapter.bind(context, ref).commandEngine)
+        every { context.workspaceRef } returns WorkspaceRef.plugin("sample.plugin", "remote", "another")
+        assertThrows(PluginHostException::class.java) { adapter.bind(context, ref) }
+    }
+
+    @Test fun missingCommandExitRemainsUnknownAndNeverInvokesTheSyncCommand() = runBlocking<Unit> {
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(
+            BinaryStreamChunk(buildJsonObject { put("text", "output") }),
+            BinaryStreamChunk(buildJsonObject { put("ok", true) }, ended = true))
+        val events = adapter.bind(context(), ref).commandEngine.runCommandStream("command").toList()
+        assertEquals(listOf(CommandEvent.Line("output"), CommandEvent.Exit(null)), events)
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun commandPayloadKeepsUtf8AndLineBoundariesAcrossFrames() = runBlocking<Unit> {
+        val text = "汉字\r\nlast".toByteArray()
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(
+            BinaryStreamChunk(payload = text.copyOfRange(0, 2)),
+            BinaryStreamChunk(payload = text.copyOfRange(2, 5)),
+            BinaryStreamChunk(payload = text.copyOfRange(5, text.size)),
+            BinaryStreamChunk(buildJsonObject { put("type", "exit"); put("exitCode", 12) }, ended = true))
+        assertEquals(listOf(CommandEvent.Line("汉字"), CommandEvent.Line("last"), CommandEvent.Exit(12)),
+            adapter.bind(context(), ref).commandEngine.runCommandStream("command").toList())
+    }
+
+    @Test fun deliveredOutputThenDisconnectNeverReplaysTheCommand() = runBlocking<Unit> {
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flow {
+            emit(BinaryStreamChunk(buildJsonObject { put("text", "already executed") }))
+            throw PluginProcessException("PLUGIN_EXITED", "closed")
+        }
+        val events = mutableListOf<CommandEvent>()
+        val error = runCatching { adapter.bind(context(), ref).commandEngine.runCommandStream("mutation").collect { events += it } }.exceptionOrNull()
+        assertTrue(error is PluginProcessException)
+        assertEquals(listOf(CommandEvent.Line("already executed")), events)
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun aLocalUnsentProofAllowsOneFiniteJsonCallButRemoteErrorCodesDoNot() = runBlocking<Unit> {
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flow { throw PluginRequestNotSentException() }
+        coEvery { runtime.invoke(any(), any(), "exec", any(), any(), any(), "backend.invoke", any()) } returns buildJsonObject {
+            put("output", "fallback"); put("exitCode", 9)
+        }
+        val events = adapter.bind(context(), ref).commandEngine.runCommandStream("command").toList()
+        assertEquals(listOf(CommandEvent.Line("fallback"), CommandEvent.Exit(9)), events)
+        coVerify(exactly = 1) { runtime.invoke(any(), any(), "exec", any(), any(), any(), "backend.invoke", any()) }
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flow {
+            throw PluginProcessException("PLUGIN_IPC_UNAVAILABLE", "peer forged error")
+        }
+        assertTrue(runCatching { adapter.bind(context(), ref).commandEngine.runCommandStream("different").toList() }.exceptionOrNull() is PluginProcessException)
+        coVerify(exactly = 1) { runtime.invoke(any(), any(), "exec", any(), any(), any(), "backend.invoke", any()) }
+    }
+
+    @Test fun replacingPublicationInvalidatesBoundViewsBeforeAnyHandlerCall() = runBlocking<Unit> {
+        val bound = adapter.bind(context(), ref)
+        active = false
+        assertThrows(CancellationException::class.java) { bound.fileAccess.exists("/logical/file") }
+        assertTrue(runCatching { bound.commandEngine.runCommandSyncWithExit("must not execute") }.exceptionOrNull() is CancellationException)
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun delegatedPluginOwnerIsKeptSeparateFromBackendProviderAndUnknownCleanupKeepsItsHandle() = runBlocking<Unit> {
+        val terminalAdapter = PluginExecutionBackendAdapter(definition.copy(
+            capabilities = definition.capabilities.copy(terminal = true), handlers = definition.handlers.copy(terminal = "terminal")),
+            capture, runtime, Provider { gateway }, {})
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(BinaryStreamChunk(ended = true))
+        coEvery { runtime.invoke(any(), any(), "terminal", any(), any(), any(), "backend.invoke", any()) } answers {
+            val values = arg<JsonObject>(3)
+            when ((values["op"] as JsonPrimitive).content) {
+                "start" -> buildJsonObject { put("tabId", "raw-tab") }
+                "status" -> buildJsonObject { put("running", false); put("taskStatus", "UNKNOWN"); put("cleanupStatus", "UNKNOWN") }
+                "close" -> buildJsonObject { put("ok", true); put("cleanupStatus", "UNKNOWN") }
+                else -> error("Unexpected terminal operation")
+            }
+        }
+        val provider = terminalAdapter.bind(context(), ref).terminalSessionProvider!!
+        val caller = TerminalResourceOwner("caller.plugin", "resource")
+        val id = provider.startPluginCommand("command", null, caller) {}
+        assertNull(provider.pluginTabStatus(id, TerminalResourceOwner(caller.pluginId, "other")))
+        assertFalse(provider.writePluginInput(id, TerminalResourceOwner("another.plugin", caller.resourceId), "bad", true))
+        assertTrue(provider.listTabs().isEmpty())
+        assertEquals(false, provider.pluginTabStatus(id, caller)?.exitKnown)
+        assertFalse(provider.closePluginTab(id, caller))
+        assertNotNull(provider.pluginTabStatus(id, caller))
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), "terminal", match { it["op"] == JsonPrimitive("send") }, any(), any(), any(), any()) }
+    }
+
+    @Test fun terminalCloseRequiresExplicitVerifiedCleanupAndAcknowledgementBeforeRemovingItsHandle() = runBlocking<Unit> {
+        val terminalAdapter = PluginExecutionBackendAdapter(definition.copy(
+            capabilities = definition.capabilities.copy(terminal = true), handlers = definition.handlers.copy(terminal = "terminal")),
+            capture, runtime, Provider { gateway }, {})
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(BinaryStreamChunk(ended = true))
+        var closeResult = buildJsonObject { put("ok", true) }
+        coEvery { runtime.invoke(any(), any(), "terminal", any(), any(), any(), "backend.invoke", any()) } answers {
+            when ((arg<JsonObject>(3)["op"] as JsonPrimitive).content) {
+                "start" -> buildJsonObject { put("tabId", "raw-tab") }
+                "status" -> buildJsonObject { put("running", false); put("exitCode", 0) }
+                "close" -> closeResult
+                else -> error("Unexpected terminal operation")
+            }
+        }
+        val provider = terminalAdapter.bind(context(), ref).terminalSessionProvider!!
+        val owner = TerminalResourceOwner("caller.plugin", "resource")
+        val id = provider.startPluginCommand("command", null, owner) {}
+        for (result in listOf(
+            buildJsonObject { put("ok", true) },
+            buildJsonObject { put("ok", true); put("cleanupStatus", "UNKNOWN") },
+            buildJsonObject { put("ok", true); put("cleanupStatus", "PENDING") },
+            buildJsonObject { put("ok", false); put("cleanupStatus", "VERIFIED") },
+            buildJsonObject { put("cleanupStatus", "VERIFIED") }
+        )) {
+            closeResult = result
+            assertFalse(result.toString(), provider.closePluginTab(id, owner))
+            assertNotNull(provider.pluginTabStatus(id, owner))
+        }
+        closeResult = buildJsonObject { put("ok", true); put("cleanupStatus", "VERIFIED") }
+        assertTrue(provider.closePluginTab(id, owner))
+        assertNull(provider.pluginTabStatus(id, owner))
+        assertFalse(provider.closePluginTab(id, owner))
+    }
+
+    @Test fun agentOwnedUnknownCompletionRetainsItsOriginAndWaitsForExactAcknowledgement() = runBlocking<Unit> {
+        val terminalAdapter = PluginExecutionBackendAdapter(definition.copy(
+            capabilities = definition.capabilities.copy(terminal = true), handlers = definition.handlers.copy(terminal = "terminal")),
+            capture, runtime, Provider { gateway }, {})
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(BinaryStreamChunk(ended = true))
+        coEvery { runtime.invoke(any(), any(), "terminal", any(), any(), any(), "backend.invoke", any()) } answers {
+            if ((arg<JsonObject>(3)["op"] as JsonPrimitive).content == "start") buildJsonObject { put("tabId", "remote") }
+            else buildJsonObject { put("running", false); put("taskStatus", "UNKNOWN") }
+        }
+        val provider = terminalAdapter.bind(context(), ref).terminalSessionProvider!!
+        val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "agent-origin")
+        val completion = async(start = CoroutineStart.UNDISPATCHED) { provider.tabFinishedEvents.first() }
+        val id = provider.startOwnedBackgroundCommand("command", "Title", true, owner)
+        val event = withTimeout(5_000) { completion.await() }
+        assertEquals(id, event.tabId)
+        assertEquals("agent-origin", event.sourceSessionId)
+        assertFalse(event.exitKnown)
+        assertNotEquals(0, event.exitCode)
+        assertEquals(owner, provider.listOwnedTabs(owner).single().runtimeOwner)
+        assertTrue(provider.listOwnedTabs(RuntimeOwner(RuntimeOwnerKind.AGENT, "other")).isEmpty())
+        assertEquals(listOf(event), provider.pendingFinishedEvents())
+        provider.acknowledgeFinishedEvent(event.copy())
+        assertEquals(listOf(event), provider.pendingFinishedEvents())
+        provider.acknowledgeFinishedEvent(event)
+        assertTrue(provider.pendingFinishedEvents().isEmpty())
+    }
+
+    @Test fun explicitUnknownStreamEvidenceOverridesLaterExitCodesInBothStatusAndCompletion() = runBlocking<Unit> {
+        val terminalAdapter = PluginExecutionBackendAdapter(definition.copy(
+            capabilities = definition.capabilities.copy(terminal = true), handlers = definition.handlers.copy(terminal = "terminal")),
+            capture, runtime, Provider { gateway }, {})
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(
+            BinaryStreamChunk(buildJsonObject { put("exitCode", 0); put("exitKnown", false) }),
+            BinaryStreamChunk(buildJsonObject { put("exitCode", 0); put("exitKnown", true) }, ended = true))
+        coEvery { runtime.invoke(any(), any(), "terminal", any(), any(), any(), "backend.invoke", any()) } answers {
+            if ((arg<JsonObject>(3)["op"] as JsonPrimitive).content == "start") buildJsonObject { put("tabId", "remote") }
+            else buildJsonObject {}
+        }
+        val provider = terminalAdapter.bind(context(), ref).terminalSessionProvider!!
+        val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "origin")
+        val completion = async(start = CoroutineStart.UNDISPATCHED) { provider.tabFinishedEvents.first() }
+        val id = provider.startOwnedBackgroundCommand("command", "Title", true, owner)
+        val event = withTimeout(5_000) { completion.await() }
+        assertEquals(id, event.tabId)
+        assertFalse(event.exitKnown)
+        assertEquals(-1, event.exitCode)
+        val tab = provider.listOwnedTabs(owner).single()
+        assertFalse(tab.exitKnown)
+        assertNull(tab.exitCode)
+        assertEquals("UNKNOWN", tab.taskStatus)
+    }
+
+    @Test fun completedTerminalStreamsRequireAnExitCodeBeforeReportingKnownCompletion() = runBlocking<Unit> {
+        for ((result, code) in listOf(
+            buildJsonObject { put("exitKnown", true) } to null,
+            buildJsonObject { put("exitCode", 0); put("exitKnown", true) } to 0,
+            buildJsonObject { put("exitCode", 7) } to 7
+        )) {
+            val terminalAdapter = PluginExecutionBackendAdapter(definition.copy(
+                capabilities = definition.capabilities.copy(terminal = true), handlers = definition.handlers.copy(terminal = "terminal")),
+                capture, runtime, Provider { gateway }, {})
+            every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(BinaryStreamChunk(result, ended = true))
+            coEvery { runtime.invoke(any(), any(), "terminal", any(), any(), any(), "backend.invoke", any()) } answers {
+                if ((arg<JsonObject>(3)["op"] as JsonPrimitive).content == "start") buildJsonObject { put("tabId", "remote") }
+                else buildJsonObject {}
+            }
+            val provider = terminalAdapter.bind(context(), ref).terminalSessionProvider!!
+            val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "origin")
+            val completion = async(start = CoroutineStart.UNDISPATCHED) { provider.tabFinishedEvents.first() }
+            provider.startOwnedBackgroundCommand("command", "Title", true, owner)
+            val event = withTimeout(5_000) { completion.await() }
+            assertEquals(code != null, event.exitKnown)
+            assertEquals(code ?: -1, event.exitCode)
+            val tab = provider.listOwnedTabs(owner).single()
+            assertEquals(code != null, tab.exitKnown)
+            assertEquals(code, tab.exitCode)
+            assertEquals(if (code == null) "UNKNOWN" else "EXITED", tab.taskStatus)
+        }
+    }
+
+    @Test fun copiedDestinationPolicyIsCheckedBeforeTheBackendCanMutateEitherPath() {
+        coEvery { gateway.authorize(any(), any(), any(), any(), any(), any()) } coAnswers { arg<suspend () -> Unit>(5).invoke() }
+        coEvery { gateway.checkPolicy(any(), "writeFile", match { it["path"] == JsonPrimitive("/protected") }) } throws PluginHostException("SYSTEM_DENIED", "protected destination")
+        val files = adapter.bind(context(), ref).fileAccess
+        assertThrows(PluginHostException::class.java) { files.copy("/source", "/protected", true) }
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun streamReadEnforcesTheConsumersActualBoundWithoutLoadingTheWholeResponse() {
+        every { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns flowOf(
+            BinaryStreamChunk(payload = ByteArray(64 * 1024) { 7 }), BinaryStreamChunk(ended = true))
+        val files = adapter.bind(context(), ref).fileAccess
+        assertThrows(FileReadTooLargeException::class.java) { files.readBytes("/large", 17) }
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun nestedWorkspaceCapabilitiesRemainModelFactsAndNeverMapPathsToNativeFiles() {
+        val workspace = adapter.parseWorkspaces(JsonArray(listOf(buildJsonObject {
+            put("id", "opaque"); put("name", "Project"); put("path", "/native/looking/path")
+            put("capabilities", buildJsonObject { put("createChild", false); put("delete", false); put("git", false) })
+        }))).single()
+        assertEquals(WorkspaceType.PLUGIN, workspace.type)
+        assertFalse(workspace.canCreateChild)
+        assertFalse(workspace.canDelete)
+        assertFalse(workspace.canGit)
+        assertEquals(WorkspaceRef.plugin("sample.plugin", "remote", "opaque"), workspace.ref)
+        assertThrows(PluginHostException::class.java) { adapter.parseWorkspaces(JsonArray(listOf(JsonObject(mapOf("name" to JsonPrimitive("Missing identity")))))) }
+    }
+}

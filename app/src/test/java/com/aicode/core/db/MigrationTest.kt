@@ -177,7 +177,8 @@ class MigrationTest {
             assertEquals(
                 originalColumns + listOf(
                     "contextInputTokens", "contextInputBudget", "contextEstimated", "contextBreakdownJson", "toolActionTitle",
-                    "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson"
+                    "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson",
+                    "continuationOfMessageId", "continuationDraft", "ttfbMillis", "generationWindowMillis"
                 ),
                 columns.keys.toList()
             )
@@ -245,7 +246,8 @@ class MigrationTest {
                 }
             }
             assertEquals(
-                originalColumns + listOf("contextBreakdownJson", "toolActionTitle", "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson"),
+                originalColumns + listOf("contextBreakdownJson", "toolActionTitle", "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson",
+                    "continuationOfMessageId", "continuationDraft", "ttfbMillis", "generationWindowMillis"),
                 columns.keys.toList()
             )
             assertEquals(listOf("TEXT", "0", null), columns["contextBreakdownJson"])
@@ -315,7 +317,8 @@ class MigrationTest {
                 }
             }
             assertEquals(
-                originalColumns + listOf("toolActionTitle", "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson"),
+                originalColumns + listOf("toolActionTitle", "toolStartedAtMs", "toolDurationMs", "turnDurationMs", "modelInputSnapshotJson",
+                    "continuationOfMessageId", "continuationDraft", "ttfbMillis", "generationWindowMillis"),
                 columns.keys.toList()
             )
             assertEquals(listOf("TEXT", "0", null), columns["toolActionTitle"])
@@ -380,7 +383,8 @@ class MigrationTest {
                 }
             }
             val timingColumns = listOf("toolStartedAtMs", "toolDurationMs", "turnDurationMs")
-            assertEquals(originalColumns + timingColumns + "modelInputSnapshotJson", columns.keys.toList())
+            assertEquals(originalColumns + timingColumns + listOf("modelInputSnapshotJson", "continuationOfMessageId",
+                "continuationDraft", "ttfbMillis", "generationWindowMillis"), columns.keys.toList())
             timingColumns.forEach { assertEquals(listOf("INTEGER", "0", null), columns[it]) }
             sqlite.query("SELECT * FROM agent_messages WHERE id = 'tool_call'").use { cursor ->
                 assertTrue(cursor.moveToFirst())
@@ -551,7 +555,8 @@ class MigrationTest {
             sqlite.query("PRAGMA table_info(subagent_interactions)").use { cursor ->
                 val columns = mutableListOf<String>()
                 while (cursor.moveToNext()) columns += cursor.getString(1)
-                assertEquals(listOf("id", "parentSessionId", "subSessionId", "kind", "content", "timestamp", "origin", "sourceMessageId", "title", "model", "instructionId"), columns)
+                assertEquals(listOf("id", "parentSessionId", "subSessionId", "kind", "content", "timestamp", "origin", "sourceMessageId", "title", "model", "instructionId",
+                    "generation", "parentGeneration", "runId", "agentName"), columns)
             }
             sqlite.query("PRAGMA foreign_key_list(subagent_interactions)").use { assertFalse(it.moveToFirst()) }
             sqlite.query("PRAGMA index_list(subagent_interactions)").use { cursor ->
@@ -620,7 +625,8 @@ class MigrationTest {
                 while (cursor.moveToNext()) {
                     columns[cursor.getString(1)] = listOf(cursor.getString(2), cursor.getInt(3).toString(), cursor.getString(4))
                 }
-                assertEquals(messageColumns + "modelInputSnapshotJson", columns.keys.toList())
+                assertEquals(messageColumns + listOf("modelInputSnapshotJson", "continuationOfMessageId",
+                    "continuationDraft", "ttfbMillis", "generationWindowMillis"), columns.keys.toList())
                 assertEquals(listOf("TEXT", "0", null), columns["modelInputSnapshotJson"])
             }
             sqlite.query("SELECT * FROM agent_messages WHERE id = 'saved'").use { cursor ->
@@ -630,16 +636,21 @@ class MigrationTest {
             }
             sqlite.query("SELECT * FROM chat_sessions WHERE id = 'session'").use { cursor ->
                 assertTrue(cursor.moveToFirst())
-                assertEquals(sessionColumns + listOf("executionGeneration", "autoDispatchBlockedReason"), cursor.columnNames.toList())
+                assertEquals(sessionColumns + listOf("executionGeneration", "autoDispatchBlockedReason", "workflowId",
+                    "workflowState", "backendInstanceId", "workspaceId"), cursor.columnNames.toList())
                 assertEquals(sessionValues, sessionColumns.indices.map { cursor.getString(it) })
                 assertEquals(0L, cursor.getLong(cursor.getColumnIndexOrThrow("executionGeneration")))
                 assertTrue(cursor.isNull(cursor.getColumnIndexOrThrow("autoDispatchBlockedReason")))
+                assertTrue(cursor.isNull(cursor.getColumnIndexOrThrow("workflowId")))
+                assertTrue(cursor.isNull(cursor.getColumnIndexOrThrow("workflowState")))
+                assertTrue(cursor.isNull(cursor.getColumnIndexOrThrow("backendInstanceId")))
+                assertTrue(cursor.isNull(cursor.getColumnIndexOrThrow("workspaceId")))
             }
             val expectedTables = mapOf(
                 "agent_recovery_requests" to listOf("id", "sessionId", "generation", "environment", "inputMessageId", "queueOrder",
                     "payloadJson", "status", "activeRunId", "continuationCount", "continuationOutputTokens", "continuationChars", "createdAt", "updatedAt"),
                 "agent_recovery_runs" to listOf("id", "requestId", "sessionId", "generation", "ownerFence", "status", "step", "revision",
-                    "committedStep", "createdAt", "updatedAt", "endedAt"),
+                    "committedStep", "createdAt", "updatedAt", "endedAt", "resumeSnapshotJson"),
                 "agent_recovery_tools" to listOf("runId", "toolCallId", "toolName", "step", "revision", "status",
                     "assistantMessageId", "resultMessageId", "updatedAt"),
                 "agent_recovery_drafts" to listOf("runId", "step", "revision", "text", "updatedAt")

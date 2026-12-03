@@ -5,27 +5,41 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.credentials.data.CredentialInjectSettingsRepository
 import com.aicode.feature.credentials.data.remote.GitHubDeviceFlowClient
 import com.aicode.feature.credentials.data.remote.GitHubTokenPollResult
 import com.aicode.feature.credentials.domain.model.GitCredential
 import com.aicode.feature.credentials.domain.repository.CredentialRepository
+import com.aicode.feature.git.domain.FrozenGitOperation
+import com.aicode.feature.git.domain.GitOperationExpiredException
 import com.aicode.feature.git.domain.GitRepository
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /** 快速登录（设备码流）界面状态。 */
@@ -52,6 +66,8 @@ class CredentialViewModel @Inject constructor(
     private val remoteSshConnection: RemoteSshConnection,
     private val workspaceRepository: WorkspaceRepository,
     private val gitHubDeviceFlow: GitHubDeviceFlowClient,
+    private val executionFactory: WorkspaceExecutionContextFactory,
+    private val modeHolder: ExecutionModeHolder,
     @param:ApplicationContext private val context: Context
 ) : ViewModel() {
 
@@ -129,25 +145,69 @@ class CredentialViewModel @Inject constructor(
     /** 设备码轮询协程；取消或重开时替换。 */
     private var pollJob: Job? = null
 
+    private val injectionMutex = Mutex()
+
     init {
         refreshIdentity()
         refreshAutoInjectState()
+        viewModelScope.launch {
+            combine(workspaceRepository.selection, remoteSshConnection.identityState, modeHolder.mode) { selection, identity, mode ->
+                Triple(selection, identity, mode)
+            }.collect {
+                _extra.update { extra ->
+                    extra.copy(userName = "", userEmail = "", globalUserName = "", repoUrl = "", toast = null)
+                }
+                refreshIdentity()
+                refreshAutoInjectState()
+            }
+        }
     }
 
     /** 从容器 git config 读取当前署名与仓库地址刷新 UI（编辑框初值 + 实际值回显）。可重入，进凭据页时调一次兜住终端改动。 */
     fun refreshIdentity() {
-        viewModelScope.launch {
-            runCatching {
-                _extra.update {
-                    it.copy(
-                        userName = gitRepository.getUserName(),
-                        userEmail = gitRepository.getUserEmail(),
-                        globalUserName = gitRepository.getUserName(),
-                        repoUrl = gitRepository.getRepoUrl()
-                    )
-                }
-            }.onFailure { FileLogger.w(TAG, "读取 git 全局署名失败: ${it.message}") }
+        val operation = try {
+            gitRepository.captureOperation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
         }
+        val checkCurrent = identityCheck(operation)
+        viewModelScope.launch {
+            try {
+                refreshIdentity(operation, checkCurrent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: GitOperationExpiredException) {
+                return@launch
+            } catch (_: Exception) {
+                FileLogger.w(TAG, "读取 git 署名失败")
+            }
+        }
+    }
+
+    private fun identityCheck(operation: FrozenGitOperation): () -> Unit {
+        val identity = remoteSshConnection.identityState.value
+        return {
+            operation.checkCurrent()
+            if (operation.mode == ExecutionMode.REMOTE_SSH) {
+                if (remoteSshConnection.identityState.value !== identity) {
+                    throw CancellationException("Git identity connection changed")
+                }
+                identity?.let(remoteSshConnection::checkIdentity)
+            }
+        }
+    }
+
+    private suspend fun refreshIdentity(operation: FrozenGitOperation, checkCurrent: () -> Unit) {
+        checkCurrent()
+        operation.execution()
+        checkCurrent()
+        val name = gitRepository.getUserName(operation)
+        val email = gitRepository.getUserEmail(operation)
+        val url = gitRepository.getRepoUrl(operation)
+        checkCurrent()
+        _extra.update { it.copy(userName = name, userEmail = email, globalUserName = name, repoUrl = url) }
     }
 
     fun saveCredential(credential: GitCredential) {
@@ -156,6 +216,8 @@ class CredentialViewModel @Inject constructor(
                 credentialRepository.save(credential)
                 syncInjectionIfEnabled() // 凭据变更后重新同步到已开启注入的远程服务器
                 toast(context.getString(R.string.credential_toast_saved))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 FileLogger.e(TAG, "保存凭据失败", e)
                 toast(context.getString(R.string.credential_toast_save_failed, e.message))
@@ -175,8 +237,36 @@ class CredentialViewModel @Inject constructor(
 
     /** 当前远程服务器标识（host:port 哈希）；本地模式/未连接时为 null。 */
     private fun currentServerKey(): String? {
+        if (modeHolder.currentMode() != ExecutionMode.REMOTE_SSH) return null
         val cfg = remoteSshConnection.config ?: return null
         return injectSettings.serverKey(cfg.host, cfg.port)
+    }
+
+    private class InjectionTarget(
+        val serverKey: String,
+        val workspaceRoot: String,
+        val identity: RemoteConnectionIdentity?,
+        val checkCurrent: () -> Unit
+    )
+
+    private fun captureInjectionTarget(): InjectionTarget? {
+        if (modeHolder.currentMode() != ExecutionMode.REMOTE_SSH) return null
+        val config = remoteSshConnection.config ?: return null
+        val key = injectSettings.serverKey(config.host, config.port)
+        val selection = workspaceRepository.selection.value
+        val modeRevision = modeHolder.modeSelectionRevision
+        val identity = remoteSshConnection.identityState.value
+        val root = selection.workspace?.takeIf { it.available }?.path
+            ?.takeIf { it.isNotBlank() && it != "/" }
+            ?: config.remoteWorkspacePath.trimEnd('/')
+        return InjectionTarget(key, root, identity) {
+            if (modeHolder.currentMode() != ExecutionMode.REMOTE_SSH || modeHolder.modeSelectionRevision != modeRevision ||
+                workspaceRepository.selection.value !== selection || remoteSshConnection.config !== config ||
+                remoteSshConnection.identityState.value !== identity) {
+                throw CancellationException("Credential injection source changed")
+            }
+            identity?.let(remoteSshConnection::checkIdentity)
+        }
     }
 
     /** 按当前服务器刷新开关状态与「是否首次询问」。进入凭据页/连接变化时调用。 */
@@ -192,54 +282,105 @@ class CredentialViewModel @Inject constructor(
     }
 
     /** 用户切换开关：持久化 + 立即注入/撤销。 */
-    fun setAutoInject(enabled: Boolean) {
-        viewModelScope.launch {
-            val key = currentServerKey() ?: return@launch
-            injectSettings.setAutoInject(key, enabled)
-            applyInjection(key, enabled)
-            refreshAutoInjectState()
-        }
-    }
+    fun setAutoInject(enabled: Boolean) = updateAutoInject(enabled, markAsked = false)
 
     /** 首次询问弹窗选择后调用：标记已询问 + 应用选择。 */
-    fun dismissAutoInjectPrompt(enabled: Boolean) {
+    fun dismissAutoInjectPrompt(enabled: Boolean) = updateAutoInject(enabled, markAsked = true)
+
+    private fun updateAutoInject(enabled: Boolean, markAsked: Boolean) {
+        val target = captureInjectionTarget() ?: return
         viewModelScope.launch {
-            val key = currentServerKey() ?: return@launch
-            injectSettings.markAsked(key)
-            injectSettings.setAutoInject(key, enabled)
-            applyInjection(key, enabled)
-            refreshAutoInjectState()
+            injectionMutex.withLock {
+                target.checkCurrent()
+                if (markAsked) injectSettings.markAsked(target.serverKey)
+                val applied = applyInjection(target, enabled)
+                currentCoroutineContext().ensureActive()
+                target.checkCurrent()
+                injectSettings.setAutoInject(target.serverKey, enabled && applied)
+                if (enabled && !applied) toast(context.getString(R.string.credential_toast_auto_inject_failed))
+                refreshAutoInjectState()
+            }
         }
     }
 
     /** 开启时上传远程注入配置（凭据 + includeIf 限定的 gitconfig），关闭时撤销。 */
-    private suspend fun applyInjection(key: String, enabled: Boolean) {
-        if (!enabled) {
-            remoteSshConnection.removeGitCredentialConfig()
-            return
+    private suspend fun applyInjection(target: InjectionTarget, enabled: Boolean): Boolean {
+        target.checkCurrent()
+        val identity = target.identity ?: return false
+        return try {
+            currentCoroutineContext().ensureActive()
+            if (!enabled) return remoteSshConnection.removeGitCredentialConfig(identity, target.checkCurrent)
+            if (target.workspaceRoot.isBlank() || target.workspaceRoot == "/") return false
+            val execution = executionFactory.freeze(checkSource = target.checkCurrent)
+            execution.requireMode(ExecutionMode.REMOTE_SSH)
+            val source = execution.remoteSource ?: throw CancellationException("Remote execution source missing")
+            if (source.identity !== identity || source.workspaceRoot != target.workspaceRoot) {
+                throw CancellationException("Credential injection workspace changed")
+            }
+            withContext(execution) {
+                val coroutine = currentCoroutineContext()
+                val checkCurrent = {
+                    coroutine.ensureActive()
+                    target.checkCurrent()
+                    execution.checkCurrent()
+                }
+                val creds = credentialRepository.getAll().first()
+                checkCurrent()
+                remoteSshConnection.uploadGitCredentialConfig(creds, target.workspaceRoot, identity, checkCurrent)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            target.checkCurrent()
+            FileLogger.w(TAG, "远程凭据注入操作失败")
+            false
         }
-        val creds = credentialRepository.getAll().first()
-        val workspaceRoot = workspaceRepository.currentPath()
-            .takeIf { it.isNotBlank() && it != "/" }
-            ?: remoteSshConnection.config?.remoteWorkspacePath.orEmpty()
-        remoteSshConnection.uploadGitCredentialConfig(creds, workspaceRoot)
     }
 
     /** 凭据增删后若当前服务器已开启注入，重新同步到远程。 */
     private suspend fun syncInjectionIfEnabled() {
-        val key = currentServerKey() ?: return
-        if (injectSettings.isAutoInjectEnabled(key)) applyInjection(key, true)
+        val target = captureInjectionTarget() ?: return
+        injectionMutex.withLock {
+            target.checkCurrent()
+            if (injectSettings.isAutoInjectEnabled(target.serverKey) && !applyInjection(target, true)) {
+                FileLogger.w(TAG, "凭据已变更，但远程注入同步失败")
+            }
+        }
     }
 
     /** 保存提交署名与仓库地址：跑 `git config` 写入对应 key 真源 + 刷新回显。UI 与命令行同一文件。 */
     fun saveUserIdentity(name: String, email: String, repoUrl: String) {
+        val operation = try {
+            gitRepository.captureOperation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            toast(context.getString(R.string.credential_toast_save_failed, e.message))
+            return
+        }
+        val checkCurrent = identityCheck(operation)
         viewModelScope.launch {
             try {
-                gitRepository.setUserIdentity(name, email)
-                gitRepository.setRepoUrl(repoUrl)
-                refreshIdentity()
+                checkCurrent()
+                operation.execution()
+                checkCurrent()
+                gitRepository.setUserIdentity(name, email, operation)
+                checkCurrent()
+                gitRepository.setRepoUrl(repoUrl, operation)
+                refreshIdentity(operation, checkCurrent)
+                checkCurrent()
                 toast(context.getString(R.string.credential_toast_identity_saved))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: GitOperationExpiredException) {
+                return@launch
             } catch (e: Exception) {
+                try {
+                    checkCurrent()
+                } catch (_: GitOperationExpiredException) {
+                    return@launch
+                }
                 FileLogger.e(TAG, "保存署名失败", e)
                 toast(context.getString(R.string.credential_toast_save_failed, e.message))
             }

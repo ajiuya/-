@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -403,8 +404,15 @@ internal fun PluginPreviewDialog(
     languageTag: String,
     busy: Boolean,
     onInstall: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    repositoryToConfirm: String? = null,
+    onRepositoryInstall: ((String, String) -> Unit)? = null
 ) {
+    var repositoryConfirmation by rememberSaveable(preview.token) { mutableStateOf("") }
+    val repositoryMatches = repositoryToConfirm?.let {
+        isPluginRepositoryConfirmed(repositoryConfirmation, it)
+    } ?: true
+    val canInstall = !busy && repositoryMatches && (repositoryToConfirm == null || onRepositoryInstall != null)
     val currentBusy by rememberUpdatedState(busy)
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
@@ -444,7 +452,30 @@ internal fun PluginPreviewDialog(
                 SettingsGroup {
                     SettingsRow(title = stringResource(R.string.plugin_publisher), subtitle = preview.manifest.publisher)
                     SettingsDivider()
-                    SettingsRow(title = stringResource(R.string.plugin_repository), subtitle = preview.manifest.repository)
+                    SelectionContainer {
+                        SettingsRow(
+                            title = stringResource(R.string.plugin_repository),
+                            subtitle = repositoryToConfirm ?: preview.manifest.repository,
+                            modifier = Modifier.testTag("plugin-preview-repository")
+                        )
+                    }
+                }
+                if (repositoryToConfirm != null) {
+                    AppTextField(
+                        repositoryConfirmation, { repositoryConfirmation = it },
+                        label = stringResource(R.string.plugin_store_repository_confirm_label),
+                        placeholder = stringResource(R.string.plugin_store_repository_confirm_hint),
+                        enabled = !busy, isError = repositoryConfirmation.isNotBlank() && !repositoryMatches,
+                        colors = dialogTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth().testTag("plugin-store-repository-confirmation")
+                    )
+                    if (repositoryConfirmation.isNotBlank() && !repositoryMatches) {
+                        Text(
+                            stringResource(R.string.plugin_store_repository_confirm_mismatch),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("plugin-store-repository-mismatch")
+                        )
+                    }
                 }
                 Text(stringResource(R.string.plugin_metadata_warning), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(stringResource(R.string.plugin_source_change_warning), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.semanticColors.warning)
@@ -479,7 +510,15 @@ internal fun PluginPreviewDialog(
             ) {
                 if (busy) CircularProgressIndicator(Modifier.weight(1f, fill = false))
                 TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text(stringResource(R.string.plugin_cancel)) }
-                Button(onClick = { if (!busy) onInstall(preview.token) }, enabled = !busy) {
+                Button(
+                    onClick = {
+                        if (canInstall) {
+                            if (repositoryToConfirm == null) onInstall(preview.token)
+                            else onRepositoryInstall?.invoke(preview.token, repositoryConfirmation)
+                        }
+                    },
+                    enabled = canInstall, modifier = Modifier.testTag("plugin-preview-install")
+                ) {
                     Text(stringResource(if (preview.installedVersion == null) R.string.plugin_install else R.string.plugin_replace))
                 }
             }

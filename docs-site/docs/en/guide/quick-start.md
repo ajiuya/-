@@ -72,11 +72,28 @@ The first-time container preparation (extracting the system, installing base too
 
 Type in the input box and hit send. There is no Agent work-mode selector. Local containers and remote SSH remain available as execution environments.
 
-Ordinary tools run automatically, subject to explicit project/global deny rules. When Shizuku, explicit `sudo`/`su`, or high-risk commands require approval, the dialog offers **Reject**, **Allow once**, and **Always allow in this session**.
+Ordinary tools run automatically, subject to explicit project/global deny rules. Root and Shizuku operations that modify Android host files, or whose behavior cannot be confirmed as read-only, require approval. Applicable PRoot/SSH elevation checks remain separate. Depending on the request, the dialog offers **Reject**, **Allow once**, and **Always allow in this session**.
 
-Session approvals are kept in private app storage and survive an app restart for the same chat session. They are not inherited by other chats or subagents. Shizuku is remembered per tool; root and elevated high-risk commands are matched against the exact full command, not a command prefix. High-risk commands still require `elevate: true` even when remembered. Deny rules always take precedence, and old project/global allow rules no longer affect decisions.
+Session approvals are held in memory and cleared when the app process restarts. They belong to the requesting chat, tool and execution source; they are not inherited by other chats or subagents. A host-operation session approval covers later operations only while the source and Root/Shizuku identity remain the same. PRoot/SSH command approvals continue to match the exact full command. Source, profile, instance or connection changes require fresh checks; explicit deny rules always take precedence. The `elevate` flag does not replace host-operation approval or actual system authorization.
+
+For complex or high-risk tasks, the AI can submit an independent plan for review. Open the plan, read it, then approve or reject it. Plan approval does not grant tool or system permissions; rejection ends that turn and does not automatically resume queued work. Finish running tasks, queued requests and pending approvals before switching a session's workflow. After a switch, tool permissions are checked against the current workspace and execution source.
 
 Automatic tool approval does not authorize out-of-scope, irreversible, or shared-state operations. Pushing, deleting, and similar actions still require your explicit confirmation for the operation.
+
+### Slash commands
+
+Type `/` in the chat input to choose a built-in command or an enabled skill:
+
+- `/compress` compresses the current conversation's context.
+- `/usage` shows today's and total token usage and estimated costs.
+- `/init` asks the AI to inspect the current project and create or improve its rules file; optional text can specify the focus.
+- `/goal` sets, shows, pauses, resumes or clears a continuing goal.
+
+Leading whitespace is allowed: `  /usage` still opens the usage summary. Commands are recognized in direct or queued user input. Unknown names, file paths such as `/etc/hosts`, and arguments attached to a command that accepts none, such as `/usage now`, are sent to the AI as ordinary text.
+
+Skill and `/init` bodies, automatic goal continuation, background notices, automatically spawned subagent tasks and instructions sent from a subagent card remain ordinary text, even when they start with a registered command name. They do not trigger another local command. Commands submitted while the AI is busy wait in the queue; rejecting a plan does not start that queue automatically.
+
+When you confirm continuing a user command that has not started, the saved command can still run once. Saved automatic requests keep their original text behavior. A request that already started continues from saved history without re-running its original slash command or restoring earlier tool approvals.
 
 ## Useful Tips
 

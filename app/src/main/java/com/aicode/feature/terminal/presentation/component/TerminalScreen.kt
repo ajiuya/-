@@ -2,6 +2,7 @@ package com.aicode.feature.terminal.presentation.component
 
 import android.content.Context
 import android.graphics.Typeface
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -168,7 +169,11 @@ fun TerminalScreen(
             when (val state = prepareState) {
                 is TerminalViewModel.PrepareState.Loading -> StatusView(
                     loading = true,
-                    message = containerInitMessage(context, containerInit)
+                    message = if (executionMode == ExecutionMode.REMOTE_SSH) {
+                        stringResource(R.string.terminal_connecting_remote)
+                    } else {
+                        containerInitMessage(context, containerInit)
+                    }
                 )
 
                 is TerminalViewModel.PrepareState.Error -> StatusView(
@@ -427,12 +432,16 @@ private fun applyTerminalColors(
 
 /** Termux TerminalView 的 Compose 包装：渲染与输入全部由该开源组件负责。 */
 @Composable
-private fun TerminalSurface(
+internal fun TerminalSurface(
     tab: TerminalTab,
     viewModel: TerminalViewModel,
     settings: TerminalSettings,
     effectiveTheme: TerminalThemePreset = settings.theme
-) {
+) = key(tab, viewModel) {
+    val focus = remember { TerminalSurfaceFocus(tab, viewModel) }
+    DisposableEffect(focus) {
+        onDispose { focus.release() }
+    }
     val preset = effectiveTheme
     val bgColor = Color(preset.background)
     var liveFontSizeSp by remember { mutableIntStateOf(settings.fontSizeSp) }
@@ -472,7 +481,7 @@ private fun TerminalSurface(
             view.attachSession(tab.session)
 
             applyTerminalColors(view, tab, settings, effectiveTheme)
-            view.requestFocus()
+            focus.post(view)
             view
         },
         update = { view ->
@@ -486,10 +495,42 @@ private fun TerminalSurface(
 
             applyTerminalColors(view, tab, settings, effectiveTheme)
         },
-        onRelease = { view ->
-            if (tab.view === view) tab.view = null
-        }
+        onRelease = { focus.release() }
     )
+}
+
+internal class TerminalSurfaceFocus(
+    private val tab: TerminalTab,
+    private val viewModel: TerminalViewModel
+) {
+    private var view: TerminalView? = null
+    private var valid = true
+    private val request = Runnable {
+        if (!valid) return@Runnable
+        valid = false
+        val view = view ?: return@Runnable
+        if (!view.isAttachedToWindow || tab.view !== view ||
+            viewModel.activeTabId.value != tab.id || viewModel.tabs.value.none { it === tab }) {
+            return@Runnable
+        }
+        view.requestFocus()
+        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.restartInput(view)
+    }
+
+    fun post(view: TerminalView) {
+        if (!valid || this.view != null) return
+        this.view = view
+        view.post(request)
+    }
+
+    fun release() {
+        valid = false
+        val view = view ?: return
+        view.removeCallbacks(request)
+        if (tab.view === view) tab.view = null
+        this.view = null
+    }
 }
 
 @Composable

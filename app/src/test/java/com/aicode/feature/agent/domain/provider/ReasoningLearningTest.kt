@@ -2,6 +2,8 @@ package com.aicode.feature.agent.domain.provider
 
 import com.aicode.feature.agent.domain.model.ReasoningCapability
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.agent.domain.model.ReasoningWire
+import io.mockk.mockk
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,6 +51,20 @@ class ReasoningLearningTest {
     }
 
     @Test
+    fun parse_unorderedRepeatedWhitelist_sortsKnownValuesAndKeepsNoneOnce() {
+        val expected = listOf(
+            ReasoningEffort.NONE, ReasoningEffort.MINIMAL, ReasoningEffort.LOW, ReasoningEffort.MEDIUM,
+            ReasoningEffort.HIGH, ReasoningEffort.XHIGH, ReasoningEffort.MAX
+        )
+        for (message in listOf(
+            "valid levels: max, none, high, low, high, custom, medium, minimal, none, xhigh",
+            "Supported values are: 'max', 'none', 'high', 'low', 'high', 'custom', 'medium', 'minimal', 'none', 'xhigh'"
+        )) {
+            assertEquals(expected, ReasoningLearning.parseSupportedLevels(message))
+        }
+    }
+
+    @Test
     fun parse_unrelatedMessage_returnsNull() {
         assertNull(ReasoningLearning.parseSupportedLevels("401 invalid api key"))
         assertNull(ReasoningLearning.parseSupportedLevels(""))
@@ -75,6 +91,29 @@ class ReasoningLearningTest {
         // 错误文案里读不到「能否关闭」，沿用已知能力。
         assertTrue(learned.canDisable)
         assertEquals(ReasoningCapability.Source.LEARNED, learned.source)
+    }
+
+    @Test
+    fun observe_unorderedWhitelist_preservesIndependentDisableBudgetAndDefault() {
+        for (disableKind in listOf(
+            ReasoningCapability.DisableKind.TOGGLE_FIELD,
+            ReasoningCapability.DisableKind.BUDGET_ZERO,
+            ReasoningCapability.DisableKind.BETWEEN_TOOLS
+        )) {
+            val current = ReasoningCapability(
+                levels = listOf(ReasoningEffort.MAX, ReasoningEffort.MEDIUM, ReasoningEffort.LOW),
+                canDisable = true, disableKind = disableKind, effortWhileDisabled = ReasoningEffort.LOW,
+                budgetMin = 128, budgetMax = 8192, defaultLevel = ReasoningEffort.MEDIUM,
+                source = ReasoningCapability.Source.MODELS_DEV
+            )
+            ReasoningLearning.observe("p1", "custom-model", IllegalStateException(
+                "Supported values are: 'high', 'low', 'high', 'medium'"
+            ), current)
+            assertEquals(current.copy(
+                levels = listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+                source = ReasoningCapability.Source.LEARNED
+            ), ReasoningLearning.recall("p1", "custom-model"))
+        }
     }
 
     @Test
@@ -155,5 +194,147 @@ class ReasoningLearningTest {
         assertFalse(ReasoningLearning.recall("p1", "m") == null)
         ReasoningLearning.clear(providerId = "p1")
         assertNull(ReasoningLearning.recall("p1", "m"))
+    }
+
+    @Test
+    fun observe_keepsEndpointAndLegacyScopesIndependent() {
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: low"), null)
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: high"), null,
+            "https://first.invalid")
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: max"), null,
+            "https://second.invalid")
+
+        assertEquals(listOf(ReasoningEffort.LOW), ReasoningLearning.recall("p1", "model")!!.levels)
+        assertEquals(listOf(ReasoningEffort.HIGH),
+            ReasoningLearning.recall("p1", "model", "https://first.invalid")!!.levels)
+        assertEquals(listOf(ReasoningEffort.MAX),
+            ReasoningLearning.recall("p1", "model", "https://second.invalid")!!.levels)
+        assertNull(ReasoningLearning.recall("p1", "model", "https://third.invalid"))
+        assertNull(ReasoningLearning.recall("p2", "model", "https://first.invalid"))
+        assertNull(ReasoningLearning.recall("p1", "other-model", "https://first.invalid"))
+    }
+
+    @Test
+    fun observe_distinguishesPathsAndQueriesOnTheSameHost() {
+        val endpoints = listOf("https://proxy.invalid/first", "https://proxy.invalid/second",
+            "https://proxy.invalid/first?route=alternate")
+        val levels = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX)
+        endpoints.zip(levels).forEach { (endpoint, level) ->
+            ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: ${level.apiValue}"),
+                null, endpoint)
+        }
+
+        endpoints.zip(levels).forEach { (endpoint, level) ->
+            assertEquals(listOf(level), ReasoningLearning.recall("p1", "model", endpoint)!!.levels)
+        }
+        assertNull(ReasoningLearning.recall("p1", "model"))
+    }
+
+    @Test
+    fun reasoningPlanUsesCurrentEndpointWithoutFallingBackToLegacyLearning() {
+        val declared = ReasoningCapability(levels = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH),
+            source = ReasoningCapability.Source.MANUAL)
+        val provider = OpenAIAdapter(mockk()).apply {
+            providerId = "p1"
+            model = "custom-model"
+            baseUrl = "https://first.invalid"
+            reasoningCapability = declared
+        }
+        ReasoningLearning.observe("p1", "custom-model", IllegalStateException("valid levels: low"), declared)
+
+        assertEquals(ReasoningWire.Effort("high"), reasoningPlanFor(provider, "high").wire)
+        ReasoningLearning.observe("p1", "custom-model", IllegalStateException("valid levels: low"), declared,
+            provider.baseUrl)
+        assertEquals(ReasoningWire.Effort("low"), reasoningPlanFor(provider, "high").wire)
+
+        provider.baseUrl = "https://second.invalid"
+        assertEquals(ReasoningWire.Effort("high"), reasoningPlanFor(provider, "high").wire)
+        ReasoningLearning.clear("p1", "custom-model")
+        provider.baseUrl = "https://first.invalid"
+        assertEquals(ReasoningWire.Effort("high"), reasoningPlanFor(provider, "high").wire)
+    }
+
+    @Test
+    fun clearModelRemovesEveryEndpointAndLegacyEntryWithoutTouchingOtherModelsOrProviders() {
+        val endpoints = listOf(null, "https://first.invalid", "https://second.invalid")
+        for (endpoint in endpoints) {
+            ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: low"), null, endpoint)
+            ReasoningLearning.observe("p1", "other", IllegalStateException("valid levels: high"), null, endpoint)
+            ReasoningLearning.observe("p2", "model", IllegalStateException("valid levels: max"), null, endpoint)
+        }
+
+        ReasoningLearning.clear("p1", "model")
+
+        for (endpoint in endpoints) {
+            assertNull(ReasoningLearning.recall("p1", "model", endpoint))
+            assertEquals(listOf(ReasoningEffort.HIGH), ReasoningLearning.recall("p1", "other", endpoint)!!.levels)
+            assertEquals(listOf(ReasoningEffort.MAX), ReasoningLearning.recall("p2", "model", endpoint)!!.levels)
+        }
+    }
+
+    @Test
+    fun clearProviderRemovesAllItsModelsAndEndpointsWithoutMatchingProviderPrefixes() {
+        val endpoints = listOf(null, "https://first.invalid", "https://second.invalid")
+        for (endpoint in endpoints) {
+            for (model in listOf("model", "other")) {
+                ReasoningLearning.observe("p1", model, IllegalStateException("valid levels: low"), null, endpoint)
+            }
+            ReasoningLearning.observe("p1:child", "model", IllegalStateException("valid levels: high"), null, endpoint)
+        }
+
+        ReasoningLearning.clear("p1")
+
+        for (endpoint in endpoints) {
+            assertNull(ReasoningLearning.recall("p1", "model", endpoint))
+            assertNull(ReasoningLearning.recall("p1", "other", endpoint))
+            assertEquals(listOf(ReasoningEffort.HIGH),
+                ReasoningLearning.recall("p1:child", "model", endpoint)!!.levels)
+        }
+    }
+
+    @Test
+    fun clearAllRemovesEveryEndpointIncludingLegacyScope() {
+        val endpoints = listOf(null, "https://first.invalid", "https://second.invalid")
+        for (provider in listOf("p1", "p2")) {
+            for (endpoint in endpoints) {
+                ReasoningLearning.observe(provider, "model", IllegalStateException("valid levels: low"), null, endpoint)
+            }
+        }
+
+        ReasoningLearning.clear()
+
+        for (provider in listOf("p1", "p2")) {
+            for (endpoint in endpoints) assertNull(ReasoningLearning.recall(provider, "model", endpoint))
+        }
+    }
+
+    @Test
+    fun unparseableEndpointFailurePreservesExistingLearningAndOtherScopes() {
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: low"), null,
+            "https://first.invalid")
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: high"), null)
+        ReasoningLearning.observe("p1", "model", IllegalStateException("HTTP 429 rate limited"), null,
+            "https://first.invalid")
+        ReasoningLearning.observe("p1", "model", null, null, "https://second.invalid")
+
+        assertEquals(listOf(ReasoningEffort.LOW),
+            ReasoningLearning.recall("p1", "model", "https://first.invalid")!!.levels)
+        assertEquals(listOf(ReasoningEffort.HIGH), ReasoningLearning.recall("p1", "model")!!.levels)
+        assertNull(ReasoningLearning.recall("p1", "model", "https://second.invalid"))
+    }
+
+    @Test
+    fun endpointLearningKeepsIndependentDisableBudgetsAndDefaultMetadata() {
+        val current = ReasoningCapability(levels = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH),
+            canDisable = true, disableKind = ReasoningCapability.DisableKind.BUDGET_ZERO,
+            budgetMin = 128, budgetMax = 8192, defaultLevel = ReasoningEffort.HIGH,
+            source = ReasoningCapability.Source.MANUAL)
+
+        ReasoningLearning.observe("p1", "model", IllegalStateException("valid levels: high, low"), current,
+            "https://first.invalid")
+
+        assertEquals(current.copy(source = ReasoningCapability.Source.LEARNED),
+            ReasoningLearning.recall("p1", "model", "https://first.invalid"))
+        assertNull(ReasoningLearning.recall("p1", "model"))
     }
 }

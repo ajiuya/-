@@ -88,7 +88,12 @@ data class AIResponse(
 /**
  * 一次 Key 切换的结果：新 Key 与其在候选列表中的序号（1 起），供 adapter 改写凭据并通知 UI。
  */
-data class KeySwitchOutcome(val newKey: String, val newIndex: Int, val total: Int)
+data class KeySwitchOutcome(
+    val newKey: String,
+    val newIndex: Int,
+    val total: Int,
+    val newBaseUrl: String? = null
+)
 
 /**
  * 所有候选 Key 都失败时抛出。文案已包含原始失败原因，交由上层原样展示。
@@ -103,6 +108,8 @@ class AllKeysFailedException(message: String, cause: Throwable? = null) : Except
  * [KeySwitched] 在多 Key 自动切换时推送，供 UI 提示本次请求已改用的 Key。
  */
 sealed class AIStreamChunk {
+    data class RequestQueued(val requestsAhead: Int) : AIStreamChunk()
+    data object RequestStarted : AIStreamChunk()
     data class TextDelta(val text: String) : AIStreamChunk()
     /** 模型新吐出的一小段思考过程（增量，非累积）。仅用于 UI 实时展示，不进入上下文回放。 */
     data class ReasoningDelta(val text: String) : AIStreamChunk()
@@ -122,7 +129,11 @@ sealed class AIStreamChunk {
         val totalAsciiChars: Int = accumulated.count { it.code < 128 },
         val totalOtherChars: Int = accumulated.length - totalAsciiChars
     ) : AIStreamChunk()
-    data class Final(val response: AIResponse, val requestDurationMillis: Long? = null) : AIStreamChunk()
+    data class Final(
+        val response: AIResponse,
+        val requestDurationMillis: Long? = null,
+        val firstContentLatencyMillis: Long? = null
+    ) : AIStreamChunk()
     /** 网络请求正在重试。仅用于 UI 实时展示，不进入上下文回放。[error] 为触发重试的错误摘要，供 UI 展示具体原因。 */
     data class Retrying(val attempt: Int, val maxRetries: Int, val error: RetryErrorInfo) : AIStreamChunk()
     /** 当前 Key 不可用，已自动切到第 [newIndex]/[total] 个 Key 并重发本次请求。仅用于 UI 提示。 */
@@ -146,6 +157,22 @@ interface AIProvider {
      * 调用前由工作流设置；为空时元数据解析回退纯自动（拉取/内置/默认）。
      */
     var providerId: String
+
+    var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter?
+    var maxConcurrentRequests: Int
+
+    suspend fun <T> withRequestPermit(
+        onQueued: suspend (Int) -> Unit = {},
+        onAdmitted: suspend () -> Unit = {},
+        block: suspend () -> T
+    ): T {
+        val limiter = requestConcurrencyLimiter
+        if (limiter == null) {
+            onAdmitted()
+            return block()
+        }
+        return limiter.withPermit(providerId, maxConcurrentRequests, onQueued, onAdmitted, block)
+    }
 
     /**
      * 当前会话 id，仅用于日志归档：调用前由工作流设置，[com.aicode.core.util.AILogger]
@@ -208,6 +235,8 @@ interface AIProvider {
      * 默认 6；0 表示失败即抛出、不重试。
      */
     var maxNetworkRetries: Int
+
+    suspend fun close() {}
 
     /**
      * 单轮补全。[tools] 会以提供商的 function-calling 格式真正发给模型，
@@ -303,6 +332,7 @@ suspend fun AIProvider.switchKeyOnFailure(error: Throwable, triedKeys: MutableSe
     val switcher = keySwitcher ?: return null
     val outcome = switcher(error, apiKey, triedKeys) ?: return null
     apiKey = outcome.newKey
+    outcome.newBaseUrl?.let { baseUrl = it }
     triedKeys += outcome.newKey
     return outcome
 }

@@ -1,5 +1,6 @@
 import type {
   AicodeBridge,
+  AicodeErrorCode,
   AicodeContext,
   AicodeOverlayContext,
   AicodePageContext,
@@ -15,6 +16,11 @@ import type { GlobalComponents } from 'vue';
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
+
+export type ContainerNotInitializedCode = Assert<Equal<
+  Extract<AicodeErrorCode, 'CONTAINER_NOT_INITIALIZED'>,
+  'CONTAINER_NOT_INITIALIZED'
+>>;
 
 type Overlay = AicodeBridge['overlay'];
 

@@ -86,8 +86,8 @@ class CompactionViewModelTest {
         context = ApplicationProvider.getApplicationContext()
         fixture = SubAgentViewModelQueueFixture(context)
         fixture.sessionRows[OTHER] = fixture.sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other")
-        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(any()) } answers { fixture.sessionRows[PARENT] }
-        coEvery { fixture.sessions.getFirstSessionOfWorkspace(any()) } answers {
+        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(any<String>()) } answers { fixture.sessionRows[PARENT] }
+        coEvery { fixture.sessions.getFirstSessionOfWorkspace(any<String>()) } answers {
             fixture.sessionRows.values.firstOrNull { it.workspacePath == firstArg<String>() && it.parentId == null }
         }
         coEvery { fixture.sessions.isSessionEmpty(any()) } returns true

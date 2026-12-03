@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.data.PluginDevPackageBuilder
 import com.aicode.feature.plugin.domain.PluginCapability
@@ -25,6 +26,7 @@ import com.aicode.feature.plugin.domain.PluginPreview
 import com.aicode.feature.plugin.domain.PluginPreviewResult
 import com.aicode.feature.plugin.domain.PluginTrustPreview
 import com.aicode.feature.plugin.domain.PluginUiEntry
+import com.aicode.feature.plugin.overlay.PluginOverlayManager
 import com.aicode.feature.plugin.runtime.PluginActions
 import com.aicode.feature.plugin.runtime.PluginHostGateway
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
@@ -79,7 +81,8 @@ class NativePluginViewModel @Inject constructor(
     private val capabilities: PluginCapabilityRepository,
     private val operationGrants: com.aicode.feature.plugin.data.PluginOperationGrantRepository,
     private val installer: ContainerInstaller,
-    @param:ApplicationContext private val context: Context
+    @param:ApplicationContext private val context: Context,
+    private val overlays: PluginOverlayManager
 ) : ViewModel() {
     val snapshot = manager.snapshot
     val capabilityGrants = capabilities.grants
@@ -139,7 +142,9 @@ class NativePluginViewModel @Inject constructor(
         if (mutableState.value.capability?.nativeToken != token) return
         perform { operation(capabilities.confirmGrant(token)); dismissCapability() }
     }
-    internal fun revokeCapability(id: String, capability: PluginCapability) = perform { operation(capabilities.revoke(id, capability)) }
+    internal fun revokeCapability(id: String, capability: PluginCapability) = perform(start = CoroutineStart.UNDISPATCHED) {
+        operation(if (capability == PluginCapability.OVERLAY) overlays.revokePermissionAndClosePlugin(id) else capabilities.revoke(id, capability))
+    }
     internal fun isCapabilityGranted(id: String, capability: PluginCapability): Boolean = manager.capture(id)?.let { capabilities.checkGranted(it, capability) } == true
 
     internal fun previewDirectory(path: String) {
@@ -333,6 +338,9 @@ class NativePluginViewModel @Inject constructor(
             } catch (failure: PluginProcessException) {
                 if (owner !== currentOwner || operationGeneration != generation) return@launch
                 mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem(failure.code, failure.message))) }
+            } catch (failure: ContainerNotInitializedException) {
+                if (owner !== currentOwner || operationGeneration != generation) return@launch
+                mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem(ContainerNotInitializedException.CODE, failure.message.orEmpty()))) }
             } catch (_: Exception) {
                 if (owner !== currentOwner || operationGeneration != generation) return@launch
                 mutableState.update { it.copy(action = null, problems = listOf(PluginProblem("OPERATION_FAILED", R.string.plugin_error_unexpected))) }
@@ -355,6 +363,7 @@ internal fun runtimeProblem(code: String, detail: String, method: String? = null
     "OVERLAY_LIMIT" -> R.string.plugin_error_overlay_limit
     "OVERLAY_SERVICE_FAILED" -> R.string.plugin_error_overlay_failed
     "METHOD_NOT_SUPPORTED", "TOOL_NOT_ALLOWED", "TOOL_NOT_FOUND", "HANDLER_NOT_FOUND", "RUNTIME_REQUIRED", "PLUGIN_METHOD_NOT_SUPPORTED" -> R.string.plugin_error_not_supported
+    ContainerNotInitializedException.CODE -> R.string.common_container_not_initialized
     "PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_DEPENDENCY_TOOL" -> R.string.plugin_error_runtime_missing
     "PLUGIN_DEPENDENCIES_REQUIRED", "DEPENDENCIES_NOT_READY" -> R.string.plugin_error_dependencies
     "PLUGIN_CONFIRMATION_REQUIRED", "PLUGIN_DEPENDENCY_CHANGED" -> R.string.plugin_error_dependency_confirmation

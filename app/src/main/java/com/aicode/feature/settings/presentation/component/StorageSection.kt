@@ -148,6 +148,7 @@ internal fun StorageSection(
             state.freedBytes?.let { freed ->
                 FootNote(stringResource(R.string.storage_freed, formatStorageSize(freed)))
             }
+            state.error?.let { FootNote(stringResource(it)) }
         }
 
         Surface(color = MaterialTheme.semanticColors.pageBackground) {

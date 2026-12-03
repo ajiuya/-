@@ -111,9 +111,65 @@ class AIProviderConfigSanitizeTest {
     }
 
     @Test
+    fun maxConcurrentRequests_defaultsToUnlimited() {
+        assertEquals(0, DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS)
+        assertEquals(0, config().maxConcurrentRequests)
+        assertEquals(0, config().sanitized().maxConcurrentRequests)
+    }
+
+    @Test
+    fun maxConcurrentRequests_negativeValuesBecomeUnlimited() {
+        for (value in listOf(-1, Int.MIN_VALUE)) {
+            assertEquals(0, config().copy(maxConcurrentRequests = value).sanitized().maxConcurrentRequests)
+        }
+    }
+
+    @Test
+    fun maxConcurrentRequests_preservesEveryNonnegativeIntWithoutAnArbitraryCap() {
+        for (value in listOf(0, 1, 128, 1_000_001, Int.MAX_VALUE)) {
+            assertEquals(value, config().copy(maxConcurrentRequests = value).sanitized().maxConcurrentRequests)
+        }
+    }
+
+    @Test
     fun cleanConfig_unchanged() {
         val clean = config()
 
         assertEquals(clean, clean.sanitized())
+    }
+
+    @Test
+    fun keyBaseUrls_trimOnlyOuterWhitespaceAndKeepCompletePairs() {
+        val sanitized = config().copy(apiKeys = listOf(
+            ProviderKey(" first ", -2, " \nhttps://first.test/v1 \t"),
+            ProviderKey("second", MAX_KEY_WEIGHT + 1, "https://second.test/path?x=a%7Cb")
+        )).sanitized()
+
+        assertEquals(listOf(
+            ProviderKey("first", 0, "https://first.test/v1"),
+            ProviderKey("second", MAX_KEY_WEIGHT, "https://second.test/path?x=a%7Cb")
+        ), sanitized.apiKeys)
+    }
+
+    @Test
+    fun keyBaseUrls_doNotDeleteInvalidCharactersOrInternalWhitespace() {
+        val sanitized = config().copy(apiKeys = listOf(
+            ProviderKey("first", 1, " https://first.test/a|b "),
+            ProviderKey("second", 1, "https://second.test/a b")
+        )).sanitized()
+
+        assertEquals("https://first.test/a|b", sanitized.apiKeys[0].baseUrl)
+        assertEquals("https://second.test/a b", sanitized.apiKeys[1].baseUrl)
+    }
+
+    @Test
+    fun keyBaseUrls_valueDeduplicationKeepsFirstUrlAndWeight() {
+        val sanitized = config().copy(apiKeys = listOf(
+            ProviderKey(" first ", 2, "https://first.test/v1"),
+            ProviderKey("first", 9, "https://duplicate.test/v9"),
+            ProviderKey(" \n", 7, "https://empty.test/v1")
+        )).sanitized()
+
+        assertEquals(listOf(ProviderKey("first", 2, "https://first.test/v1")), sanitized.apiKeys)
     }
 }

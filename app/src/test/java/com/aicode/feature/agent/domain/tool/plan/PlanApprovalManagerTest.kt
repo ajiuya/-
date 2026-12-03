@@ -1,8 +1,12 @@
 package com.aicode.feature.agent.domain.tool.plan
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -249,5 +253,44 @@ class PlanApprovalManagerTest {
         assertTrue(manager.resolve(original.id, PlanApprovalDecision(true)))
         assertEquals(PlanApprovalDecision(true), originalResult.await())
         assertNull(manager.pendingPlan.value)
+    }
+
+    @Test
+    fun aPublishedPlanCanBeRejectedImmediatelyWithItsOwningSessionAlreadyAwaiting() = runTest {
+        val plan = request("publication-request", "publication-session")
+        val rejection = PlanApprovalDecision(false, "Revise the plan")
+        var awaitingAtPublication: Set<String>? = null
+        var ownerAtPublication: String? = null
+        var resolvedAtPublication = false
+        var publicationCount = 0
+        val observer = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            manager.pendingPlan.collect { pending ->
+                if (pending?.id == plan.id) {
+                    val awaiting = manager.awaitingSessionIds.value.toSet()
+                    awaitingAtPublication = awaiting
+                    ownerAtPublication = awaiting.firstOrNull { sessionId ->
+                        manager.pendingForSession(sessionId)?.id == pending.id
+                    }
+                    publicationCount++
+                    resolvedAtPublication = manager.resolve(plan.id, rejection)
+                }
+            }
+        }
+        try {
+            val result = async(start = CoroutineStart.UNDISPATCHED) { manager.awaitApproval(plan) }
+            val decision = result.await()
+
+            assertEquals(plan.sessionId, ownerAtPublication)
+            assertEquals(setOf(plan.sessionId), awaitingAtPublication)
+            assertEquals(1, publicationCount)
+            assertTrue(resolvedAtPublication)
+            assertEquals(rejection, decision)
+            assertFalse(decision.approved)
+            assertNull(manager.pendingPlan.value)
+            assertTrue(manager.awaitingSessionIds.value.isEmpty())
+            assertNull(manager.pendingForSession(plan.sessionId))
+        } finally {
+            observer.cancelAndJoin()
+        }
     }
 }

@@ -85,7 +85,10 @@ data class PluginContent(
     val shizuku: PluginShizukuDefinition? = null,
     val overlay: PluginOverlayDefinition? = null,
     val backup: PluginBackupDefinition? = null,
-    val modelAccess: PluginModelAccessDefinition? = null
+    val modelAccess: PluginModelAccessDefinition? = null,
+    val executionBackends: List<PluginExecutionBackendDefinition> = emptyList(),
+    val workflows: List<PluginWorkflowDefinition> = emptyList(),
+    val externalSessions: List<PluginExternalSessionDefinition> = emptyList()
 ) {
     val pages: List<PluginPage> get() = uiEntries.mapNotNull { it.page } +
         workspaceTools.map {

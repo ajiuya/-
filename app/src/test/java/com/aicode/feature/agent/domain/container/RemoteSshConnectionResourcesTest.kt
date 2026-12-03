@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -11,6 +12,9 @@ import io.mockk.mockkObject
 import io.mockk.unmockkConstructor
 import io.mockk.unmockkObject
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
@@ -25,7 +29,10 @@ import org.junit.Test
 import java.io.IOException
 
 class RemoteSshConnectionResourcesTest {
-    private val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk())
+    private val settings = mockk<GeneralSettingsRepository> {
+        every { sftpChannelLimitFlow } returns flowOf(3)
+    }
+    private val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk(), settings)
 
     @Before
     fun prepare() {
@@ -36,8 +43,14 @@ class RemoteSshConnectionResourcesTest {
 
     @After
     fun release() {
-        unmockkConstructor(SSHClient::class)
-        unmockkObject(FileLogger)
+        try {
+            runBlocking { connection.disconnect() }
+        } finally {
+            (connection.javaClass.getDeclaredField("sftpScope").apply { isAccessible = true }
+                .get(connection) as CoroutineScope).cancel()
+            unmockkConstructor(SSHClient::class)
+            unmockkObject(FileLogger)
+        }
     }
 
     @Test

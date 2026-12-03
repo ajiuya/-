@@ -117,7 +117,9 @@ class MessagePersistenceUseCase @Inject constructor(
         recoveryPlaceholder: Boolean = false,
         recoverySupplemental: Boolean = false,
         continuationOfMessageId: String? = null,
-        notificationSeqs: List<Long> = emptyList()
+        notificationSeqs: List<Long> = emptyList(),
+        ttfbMillis: Int? = null,
+        generationWindowMillis: Int? = null
     ) {
         val message = AgentMessageEntity(
             id = id,
@@ -147,7 +149,9 @@ class MessagePersistenceUseCase @Inject constructor(
             toolStartedAtMs = toolStartedAtMs.takeIf { role == MessageRole.TOOL },
             toolDurationMs = toolDurationMs.takeIf { role == MessageRole.TOOL },
             turnDurationMs = turnDurationMs.takeIf { role == MessageRole.ASSISTANT },
-            continuationOfMessageId = continuationOfMessageId
+            continuationOfMessageId = continuationOfMessageId,
+            ttfbMillis = ttfbMillis.takeIf { role == MessageRole.ASSISTANT },
+            generationWindowMillis = generationWindowMillis.takeIf { role == MessageRole.ASSISTANT }
         )
         if (recoveryRunId != null) {
             val repository = checkNotNull(recoveryRepository)
@@ -200,6 +204,21 @@ class MessagePersistenceUseCase @Inject constructor(
         agentMessageDao.updateTurnDuration(sessionId, messageId, durationMs)
     }
 
+    suspend fun clearThinkingSnapshots(
+        sessionId: String,
+        runId: String,
+        step: com.aicode.feature.agent.domain.recovery.RecoveryStep,
+        messageIds: List<String>
+    ): Boolean = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        invalidateHistory(sessionId)
+        try {
+            checkNotNull(recoveryRepository).clearThinkingSnapshots(runId, sessionId, step, messageIds)
+        } finally {
+            invalidateHistory(sessionId)
+        }
+    }
+
     fun invalidateHistory(sessionId: String) {
         synchronized(historyCache) {
             dbVersion.incrementAndGet()
@@ -246,6 +265,7 @@ class MessagePersistenceUseCase @Inject constructor(
         private const val MAX_IMAGE_CACHE_ENTRIES = 12
         /** 图片 base64 缓存总字节上限（base64 为原始大小的 ~4/3，48MB 约可存 36MB 原始图片）。 */
         private const val MAX_IMAGE_CACHE_BYTES = 48L * 1024 * 1024
+        private const val MAX_HISTORY_IMAGE_BYTES = 40L * 1024 * 1024
 
         /** 内嵌 base64 图片 data URL（`data:image/...;base64,...`）。 */
         private val INLINE_BASE64_IMAGE = Regex("""data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+""")
@@ -504,9 +524,11 @@ class MessagePersistenceUseCase @Inject constructor(
         return result
     }
 
-    private fun AgentAttachment.toAgentImage(
+    private suspend fun AgentAttachment.toAgentImage(
         pendingImages: MutableMap<String, CachedImage>
     ): com.aicode.feature.agent.domain.model.AgentImage? {
+        val operation = currentCoroutineContext()
+        operation.ensureActive()
         if (!isImage || localPath.isBlank()) return null
         val file = java.io.File(localPath)
         if (!file.exists() || !file.isFile || file.length() <= 0) return null
@@ -520,9 +542,13 @@ class MessagePersistenceUseCase @Inject constructor(
             )
         }
         return try {
-            val (mime, base64) = com.aicode.core.util.ImageDownscaler.downscaleToBase64(
-                file.readBytes(), mimeType.ifBlank { "image/jpeg" }
-            )
+            val (mime, base64) = com.aicode.core.util.ImageDownscaler.downscaleFileToBase64(
+                file, mimeType.ifBlank { "image/jpeg" },
+                maxFallbackBytes = MAX_HISTORY_IMAGE_BYTES,
+                maxSourceBytes = MAX_HISTORY_IMAGE_BYTES,
+                checkActive = { operation.ensureActive() }
+            ) ?: return null
+            operation.ensureActive()
             pendingImages[key] = CachedImage(mime, base64)
             com.aicode.feature.agent.domain.model.AgentImage(
                 mimeType = mime,

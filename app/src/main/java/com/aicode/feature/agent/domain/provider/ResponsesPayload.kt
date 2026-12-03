@@ -6,6 +6,7 @@ import com.aicode.feature.agent.data.remote.openai.ResponsesToolDefinition
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.tool.AgentTool
+import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.modelToolResultText
 import com.google.gson.JsonParser
 import kotlinx.serialization.json.Json
@@ -87,49 +88,7 @@ internal fun buildResponsesInput(
                     consumed[resultIndex] = true
                     call to (messages[resultIndex] as AgentMessage.ToolResultMessage)
                 }
-                // 思考模式的服务要求上一轮的思考内容原样回传，缺了报 400：
-                // The `reasoning_text` in the thinking mode must be passed back to the API。
-                val hasBody = message.content.isNotBlank() || paired.isNotEmpty()
-                val encryptedReasoning = decodeResponsesEncryptedReasoning(message.thinkingBlocksJson)
-                if (hasBody) {
-                    if (encryptedReasoning != null) {
-                        // 优先回传 OpenAI 官方/通用 Responses 加密快照（含 summary 与 encrypted_content）
-                        items.add(encryptedReasoning)
-                    } else if (includeReasoningItems) {
-                        // DeepSeek 思考模式：回传明文 reasoning_text
-                        items.add(
-                            mapOf(
-                                "type" to ResponsesItem.REASONING,
-                                "content" to listOf(
-                                    mapOf(
-                                        "type" to ResponsesPart.REASONING_TEXT,
-                                        "text" to message.reasoning
-                                    )
-                                )
-                            )
-                        )
-                    }
-                }
-                if (message.content.isNotBlank()) {
-                    items.add(
-                        mapOf(
-                            "role" to "assistant",
-                            "content" to listOf(
-                                mapOf("type" to ResponsesPart.OUTPUT_TEXT, "text" to message.content)
-                            )
-                        )
-                    )
-                }
-                for ((call, _) in paired) {
-                    items.add(
-                        mapOf(
-                            "type" to ResponsesItem.FUNCTION_CALL,
-                            "call_id" to call.id,
-                            "name" to call.name,
-                            "arguments" to JsonObject(call.arguments).toString()
-                        )
-                    )
-                }
+                items.addAll(encodeResponsesAssistant(message, paired.map { it.first }, includeReasoningItems))
                 for ((call, result) in paired) {
                     items.add(
                         mapOf(
@@ -145,6 +104,53 @@ internal fun buildResponsesInput(
         }
     }
     return items
+}
+
+internal fun buildResponsesConfirmedAssistant(
+    response: AIResponse,
+    includeReasoningItems: Boolean = false
+): List<Map<String, Any?>> = encodeResponsesAssistant(
+    AgentMessage.AssistantMessage(
+        content = response.content,
+        toolCalls = response.toolCalls,
+        reasoning = response.reasoning.orEmpty(),
+        thinkingBlocksJson = response.thinkingBlocksJson.orEmpty(),
+        images = response.images
+    ),
+    response.toolCalls,
+    includeReasoningItems
+)
+
+private fun encodeResponsesAssistant(
+    message: AgentMessage.AssistantMessage,
+    selectedToolCalls: List<ToolCall>,
+    includeReasoningItems: Boolean
+): List<Map<String, Any?>> = buildList {
+    if (message.content.isNotBlank() || selectedToolCalls.isNotEmpty()) {
+        val encryptedReasoning = decodeResponsesEncryptedReasoning(message.thinkingBlocksJson)
+        if (encryptedReasoning != null) {
+            add(encryptedReasoning)
+        } else if (includeReasoningItems) {
+            add(mapOf(
+                "type" to ResponsesItem.REASONING,
+                "content" to listOf(mapOf("type" to ResponsesPart.REASONING_TEXT, "text" to message.reasoning))
+            ))
+        }
+    }
+    if (message.content.isNotBlank()) {
+        add(mapOf(
+            "role" to "assistant",
+            "content" to listOf(mapOf("type" to ResponsesPart.OUTPUT_TEXT, "text" to message.content))
+        ))
+    }
+    selectedToolCalls.forEach { call ->
+        add(mapOf(
+            "type" to ResponsesItem.FUNCTION_CALL,
+            "call_id" to call.id,
+            "name" to call.name,
+            "arguments" to JsonObject(call.arguments).toString()
+        ))
+    }
 }
 
 /**

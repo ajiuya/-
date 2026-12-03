@@ -155,7 +155,7 @@ class RemoteSftpTransferTest {
             assertEquals(file.length(), version.nodes.single().bytes)
             assertTrue(readSizes.all { it <= TRANSFER_BUFFER_BYTES })
         }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         verify(atLeast = 1) { channel.close() }
     }
 
@@ -217,7 +217,7 @@ class RemoteSftpTransferTest {
             assertThrows(CancellationException::class.java) { transferVersion(reader) {} }
         }
         coVerify(exactly = 0) { connection.openReadChannel(match { it !== captured }) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
     }
 
     @Test

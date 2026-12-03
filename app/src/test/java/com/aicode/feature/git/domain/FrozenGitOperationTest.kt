@@ -5,6 +5,7 @@ import com.aicode.feature.agent.domain.container.CommandResult
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import com.aicode.feature.git.domain.model.GraphCommit
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -17,6 +18,8 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -130,6 +133,145 @@ class FrozenGitOperationTest {
             try { block(); fail("Expected owner authorization") } catch (_: LocalRuntimeAuthorizationRequired) { }
         }
         coVerify(exactly = 0) { f.engine.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    private suspend fun Fixture.loadGraph(append: Boolean, operation: FrozenGitOperation) =
+        if (append) repo.graphAppend(
+            listOf(GraphCommit("head1111", "head1111", "Alice", "d", "head", parents = listOf("root1111"))),
+            limit = 2,
+            operation = operation
+        ) else repo.graph(limit = 2, operation = operation)
+
+    @Test fun graphAndAppendRejectRepositoryChangesBeforeDispatch() = runTest {
+        for (append in listOf(false, true)) {
+            val f = Fixture()
+            f.repo.setRepoPath("/work/A/repo")
+            val operation = f.repo.captureOperation()
+            f.repo.setRepoPath("/work/A/other")
+
+            val observed = runCatching { f.loadGraph(append, operation) }.exceptionOrNull()
+
+            assertTrue(observed is GitOperationExpiredException)
+            assertTrue(f.commands.isEmpty())
+            coVerify(exactly = 0) { f.factory.freeze(any(), any(), any()) }
+            coVerify(exactly = 0) { f.engine.runCommandSyncUnbounded(any(), any(), any()) }
+        }
+    }
+
+    @Test fun graphAndAppendRejectWorkspaceChangesWhileFreezeIsSuspended() = runTest {
+        for (append in listOf(false, true)) {
+            val f = Fixture()
+            val operation = f.repo.captureOperation()
+            val freezeEntered = CompletableDeferred<Unit>()
+            val resumeFreeze = CompletableDeferred<Unit>()
+            coEvery { f.factory.freeze(any(), any(), any()) } coAnswers {
+                val mode = f.modes.currentMode()
+                val owner = secondArg<RuntimeOwner?>()
+                val check = thirdArg<(() -> Unit)?>() ?: {}
+                freezeEntered.complete(Unit)
+                resumeFreeze.await()
+                WorkspaceExecutionContext(mode, "old-source", mockk(), null, null,
+                    runtimeOwner = owner, checkSource = check)
+            }
+            val pending = async { runCatching { f.loadGraph(append, operation) }.exceptionOrNull() }
+            freezeEntered.await()
+            f.selection.value = WorkspaceRepository.Selection(Workspace("B", "/work/B", WorkspaceType.INTERNAL))
+            resumeFreeze.complete(Unit)
+
+            assertTrue(pending.await() is GitOperationExpiredException)
+            assertTrue(f.commands.isEmpty())
+            coVerify(exactly = 1) { f.factory.freeze(any(), any(), any()) }
+            coVerify(exactly = 0) { f.engine.runCommandSyncUnbounded(any(), any(), any()) }
+        }
+    }
+
+    @Test fun graphAndAppendRejectResultsAfterWorkspaceChangesDuringDispatch() = runTest {
+        for (append in listOf(false, true)) {
+            val f = Fixture()
+            f.repo.setRepoPath("/work/A/repo")
+            val operation = f.repo.captureOperation()
+            val commandEntered = CompletableDeferred<Unit>()
+            val resumeCommand = CompletableDeferred<Unit>()
+            coEvery { f.engine.runCommandSyncUnbounded(any(), any(), any()) } coAnswers {
+                val execution = requireNotNull(WorkspaceExecutionContext.current())
+                assertEquals(operation.owner, execution.runtimeOwner)
+                f.commands += firstArg<String>() to secondArg<String?>()
+                commandEntered.complete(Unit)
+                resumeCommand.await()
+                CommandResult("root1111\u001froot1111\u001fAlice\u001fd\u001froot\u001f\u001f", 0)
+            }
+            val pending = async { runCatching { f.loadGraph(append, operation) }.exceptionOrNull() }
+            commandEntered.await()
+            f.selection.value = WorkspaceRepository.Selection(Workspace("B", "/work/B", WorkspaceType.INTERNAL))
+            resumeCommand.complete(Unit)
+
+            assertTrue(pending.await() is GitOperationExpiredException)
+            assertEquals(1, f.commands.size)
+            assertEquals("/work/A/repo", f.commands.single().second)
+            assertTrue(f.commands.single().first.contains("--topo-order"))
+            coVerify(exactly = 1) { f.engine.runCommandSyncUnbounded(any(), "/work/A/repo", any()) }
+            coVerify(exactly = 0) { f.engine.runCommandSyncUnbounded(any(), "/work/B", any()) }
+        }
+    }
+
+    @Test fun graphAndAppendPropagateCancellationInsteadOfReturningAnEmptyGraph() = runTest {
+        for (append in listOf(false, true)) {
+            val f = Fixture()
+            val operation = f.repo.captureOperation()
+            val cancelled = CancellationException("Graph query cancelled")
+            coEvery { f.engine.runCommandSyncUnbounded(any(), any(), any()) } throws cancelled
+
+            val observed = runCatching { f.loadGraph(append, operation) }.exceptionOrNull()
+
+            assertTrue(observed is CancellationException)
+            assertSame(cancelled, generateSequence(observed) { it.cause }.lastOrNull())
+            coVerify(exactly = 1) { f.engine.runCommandSyncUnbounded(any(), "/work/A", any()) }
+        }
+    }
+
+    @Test fun graphAndAppendPreserveRuntimeAuthorizationFailures() = runTest {
+        for (append in listOf(false, true)) {
+            val f = Fixture()
+            val operation = f.repo.captureOperation()
+            coEvery { f.factory.freeze(any(), any(), any()) } throws LocalRuntimeAuthorizationRequired()
+
+            val observed = runCatching { f.loadGraph(append, operation) }.exceptionOrNull()
+
+            assertTrue(observed is LocalRuntimeAuthorizationRequired)
+            coVerify(exactly = 0) { f.engine.runCommandSyncUnbounded(any(), any(), any()) }
+        }
+    }
+
+    @Test fun captureUsesOnlyAnExactOrDescendantRepositoryInTheSelectedWorkspace() {
+        val f = Fixture()
+        for (path in listOf("/work/A", "/work/A/", "/work/A/repo", "/work/A/repo/")) {
+            f.repo.setRepoPath(path)
+            assertEquals(path.trimEnd('/'), f.repo.captureOperation().repoRoot)
+        }
+        for (path in listOf("/work/A-other", "/work/B/repo", "/work", "/", "relative/repo", "/work/A/../B")) {
+            f.repo.setRepoPath(path)
+            assertEquals("/work/A", f.repo.captureOperation().repoRoot)
+        }
+    }
+
+    @Test fun aRepositorySelectedForAnOldWorkspaceNeverBecomesTheNewWorkspaceRepository() {
+        val f = Fixture()
+        f.repo.setRepoPath("/work/A/repo")
+        val operation = f.repo.captureOperation()
+        f.selection.value = WorkspaceRepository.Selection(Workspace("B", "/work/B", WorkspaceType.INTERNAL))
+        assertEquals("/work/B", f.repo.captureOperation().repoRoot)
+        assertTrue(runCatching { operation.checkCurrent() }.exceptionOrNull() is GitOperationExpiredException)
+        f.selection.value = WorkspaceRepository.Selection(Workspace("A", "/work/A", WorkspaceType.INTERNAL))
+        assertEquals("/work/A", f.repo.captureOperation().repoRoot)
+    }
+
+    @Test fun trailingWorkspaceSlashAndDotSegmentsDoNotBroadenRepositoryScope() {
+        val f = Fixture()
+        f.selection.value = WorkspaceRepository.Selection(Workspace("A", "/work/A/", WorkspaceType.INTERNAL))
+        f.repo.setRepoPath("/work/A/child/../repo")
+        assertEquals("/work/A/repo", f.repo.captureOperation().repoRoot)
+        f.repo.setRepoPath("/work/A/../B/repo")
+        assertEquals("/work/A/", f.repo.captureOperation().repoRoot)
     }
 
     @Test fun missingWorkspaceCannotCreateAGitOwner() {

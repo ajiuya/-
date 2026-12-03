@@ -101,6 +101,7 @@ internal object HierarchicalCompaction {
             checkLeafBudget(pending)
             val summary = streamSession.summarize(
                 stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = "none") },
+                retryLocalTimeouts = (provider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                 onUpdate = { onStreamUpdate(CompactionPhase.SUMMARIZING, it) },
                 onAttempt = onAttempt,
                 requestFingerprint = { CompactionFingerprint().add(system).add((pending.request.single() as AgentMessage.UserMessage).content).finish() },
@@ -200,6 +201,7 @@ internal object HierarchicalCompaction {
                     checkMergeBudget(pending)
                     val summary = streamSession.summarize(
                         stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = "none") },
+                        retryLocalTimeouts = (provider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                         onUpdate = { onStreamUpdate(CompactionPhase.MERGING, it) },
                         onAttempt = onAttempt,
                         requestFingerprint = { CompactionFingerprint().add(system).add((pending.request.single() as AgentMessage.UserMessage).content).finish() },

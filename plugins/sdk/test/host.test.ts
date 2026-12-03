@@ -1,6 +1,7 @@
 import { hostCall } from '@jieapi/plugin-sdk';
 import type {
   AppInfo,
+  AicodeErrorCode,
   FsReadResult,
   HostMethod,
   HostParamsOf,
@@ -11,6 +12,11 @@ import type {
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
+
+export type ContainerNotInitializedCode = Assert<Equal<
+  Extract<AicodeErrorCode, 'CONTAINER_NOT_INITIALIZED'>,
+  'CONTAINER_NOT_INITIALIZED'
+>>;
 
 // ---------------------------------------------------------------------------
 // 方法表

@@ -204,6 +204,57 @@ class BrowserDocumentLifetimeTest {
     }
 
     @Test
+    fun clickNavigationOwnerSurvivesDocumentHandoffWhileNormalOperationsAreCancelled() = runTest {
+        val lifetime = BrowserDocumentLifetime()
+        val release = CompletableDeferred<Unit>()
+        val click = async { lifetime.navigationOperation { release.await(); lifetime.generation } }
+        val normal = async { lifetime.operation { awaitCancellation() } }
+        runCurrent()
+        lifetime.invalidate()
+        runCurrent()
+        assertTrue(normal.isCancelled)
+        assertFalse(click.isCompleted)
+        release.complete(Unit)
+        assertEquals(1L, click.await())
+    }
+
+    @Test
+    fun rendererFailureCancelsBothDocumentAndClickOwnersWithTheRecognizableFailure() = runTest {
+        val lifetime = BrowserDocumentLifetime()
+        val failure = BrowserRenderProcessGoneException("synthetic renderer exit")
+        val normal = async { runCatching { lifetime.operation { awaitCancellation() } }.exceptionOrNull() }
+        val click = async { runCatching { lifetime.navigationOperation { awaitCancellation() } }.exceptionOrNull() }
+        runCurrent()
+        lifetime.close(failure)
+        for (actual in listOf(normal.await(), click.await())) {
+            assertTrue(actual is BrowserRenderProcessGoneException)
+            assertEquals(failure.message, actual?.message)
+            assertTrue(generateSequence(actual) { it.cause }.any { it === failure })
+        }
+        assertTrue(lifetime.destroyed)
+    }
+
+    @Test
+    fun ordinaryCloseAndExternalCancellationNeverProduceARendererFailure() = runTest {
+        val lifetime = BrowserDocumentLifetime()
+        val click = async { lifetime.navigationOperation { awaitCancellation() } }
+        runCurrent()
+        lifetime.close()
+        runCurrent()
+        assertTrue(click.isCancelled)
+
+        val other = BrowserDocumentLifetime()
+        var returned = false
+        val external = launch { other.navigationOperation { awaitCancellation() }; returned = true }
+        runCurrent()
+        external.cancel()
+        other.close(BrowserRenderProcessGoneException("simultaneous renderer exit"))
+        external.join()
+        assertTrue(external.isCancelled)
+        assertFalse(returned)
+    }
+
+    @Test
     fun externalPreviewCancellationStillPropagatesToItsCaller() = runTest {
         val lifetime = BrowserDocumentLifetime()
         var returned = false

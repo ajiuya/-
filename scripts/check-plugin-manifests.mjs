@@ -15,9 +15,11 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { collectStringSet, collectWhenMethods } from './check-host-methods.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SCHEMA = 'plugins/schema/plugin.schema.json';
+const PARSER = 'app/src/main/java/com/aicode/feature/plugin/domain/PluginManifestParser.kt';
 
 /** 被校验的清单：仓库自己维护的那些。plugin-official 是外部仓库源码，不在此列。 */
 function collectManifests() {
@@ -74,6 +76,15 @@ export function validate(node, value, at, errors, schema) {
     return;
   }
 
+  if (node.anyOf) {
+    const matches = node.anyOf.some((branch) => {
+      const branchErrors = [];
+      validate(branch, value, at, branchErrors, schema);
+      return branchErrors.length === 0;
+    });
+    if (!matches) errors.push(`${at}: 不满足 anyOf 中至少一个分支`);
+  }
+
   if (node.oneOf) {
     const passes = node.oneOf.filter((branch) => {
       const branchErrors = [];
@@ -124,6 +135,9 @@ export function validate(node, value, at, errors, schema) {
   }
 
   if (Array.isArray(value)) {
+    if (node.minItems != null && value.length < node.minItems) {
+      errors.push(`${at}: 条数 ${value.length} 小于下限 ${node.minItems}`);
+    }
     if (node.maxItems != null && value.length > node.maxItems) {
       errors.push(`${at}: 条数 ${value.length} 超过上限 ${node.maxItems}`);
     }
@@ -184,8 +198,33 @@ export function checkRefs(schema) {
   return broken;
 }
 
+export function checkNativeSupport(schema, parserSource) {
+  const problems = [];
+  const compare = (label, host, node) => {
+    if (!node || node.type !== 'object' || node.additionalProperties !== false || !node.properties) {
+      problems.push(`${label}: schema 必须声明严格对象及 properties`);
+      return;
+    }
+    const declared = new Set(Object.keys(node.properties));
+    for (const key of host) if (!declared.has(key)) problems.push(`${label}.${key}: 原生支持但 schema 未声明`);
+    for (const key of declared) if (!host.has(key)) problems.push(`${label}.${key}: schema 声明但原生不支持`);
+  };
+  compare('contributes', collectStringSet(parserSource, 'SUPPORTED'), schema.properties?.contributes);
+  const permissions = collectWhenMethods(parserSource, 'key');
+  if (!permissions.size) throw new Error(`Unable to parse native permission support: ${PARSER}`);
+  compare('permissions', permissions, schema.properties?.permissions);
+  return problems;
+}
+
 function main() {
   const schema = JSON.parse(readFileSync(join(root, SCHEMA), 'utf8'));
+  const supportProblems = checkNativeSupport(schema, readFileSync(join(root, PARSER), 'utf8'));
+  if (supportProblems.length) {
+    console.error(`${SCHEMA} 与原生支持矩阵不一致：`);
+    for (const problem of supportProblems) console.error(`  - ${problem}`);
+    process.exitCode = 1;
+    return;
+  }
 
   const brokenRefs = checkRefs(schema);
   if (brokenRefs.length > 0) {
@@ -220,7 +259,7 @@ function main() {
     process.exit(1);
   }
 
-  console.log(`插件清单全部合法：${manifests.length} 份，schema $ref 无断链`);
+  console.log(`插件清单全部合法：${manifests.length} 份，schema $ref 无断链，贡献与权限支持矩阵和原生一致`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) main();

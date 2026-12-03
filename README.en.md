@@ -12,6 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Android-green.svg" alt="Android Platform" />
   <a href="https://github.com/jieapi/aicode/releases"><img src="https://img.shields.io/github/v/release/jieapi/aicode?display_name=tag&include_prereleases" alt="Latest Release" /></a>
+  <a href="https://ifdian.net/a/jieapi"><img src="https://img.shields.io/badge/Afdian-Support%20upstream%20AiCode-946ce6" alt="Afdian: support upstream AiCode" /></a>
 </p>
 
 <p align="center">
@@ -43,14 +44,16 @@ AiCode is a universal AI coding agent that runs on Android, packing a full Linux
 
 There is nothing to set up beforehand: install the app, configure a model under AI Vendors, and you can start coding — no computer, no environment to build yourself. AiCode ships no models and locks you into no vendor: it supports the OpenAI / Anthropic / Gemini protocols plus custom providers, with models, keys and endpoints all configured by you.
 
-## Sponsors
+## Upstream AiCode Sponsors
+
+The following sponsorship and promotional information is published by upstream AiCode. It does not imply sponsorship of Ajiu Workbench.
 
 | Icon | Description |
 |------|-------------|
-| <img src="https://www.rainyun.com/favicon.ico" width="24" alt="RainYun" /> | **[RainYun](https://www.rainyun.com/logins_)** — Sponsor of this project's server; a Chinese cloud provider specializing in VPS and game hosting (one-click Minecraft and other game servers), plus bare-metal machines and object storage; discounts for new users |
+| <img src="https://www.rainyun.com/favicon.ico" width="24" alt="RainYun" /> | **[RainYun](https://www.rainyun.com/logins_)** — Sponsor of upstream AiCode's server; a Chinese cloud provider specializing in VPS and game hosting (one-click Minecraft and other game servers), plus bare-metal machines and object storage; discounts for new users |
 | <img src="https://ai.onyxaxis.org/api/site/logo" width="24" alt="Axis AI" /> | **[Axis AI](https://ai.onyxaxis.org/register?invite=FOAICODE)** — A free non-profit AI platform offering frontier models; register with invite code `FOAICODE` for 7 days of Go benefits |
 
-## Advertisement
+## Upstream Advertisement
 
 | Icon | Description |
 |------|-------------|
@@ -67,6 +70,7 @@ There is nothing to set up beforehand: install the app, configure a model under 
 - **Checkpoints & Undo** — Snapshots are recorded before the agent edits code; one-tap rollback of code, chat history, or both
 - **Skills & Auto Memory** — Global/project-level skills and long-term memory let the AI reuse experience and project conventions across sessions
 - **MCP Protocol** — Connect to local (stdio) or remote (HTTP) MCP servers to dynamically extend AI tool capabilities
+- **Plugin system (Beta)** — Add skills, subagents, tools, pages, model providers, execution backends and session workflows through discovery, a local ZIP or a development directory. Review the installation preview first; new and updated plugins remain disabled until you separately confirm trust and enable them. Node.js / Python scripts run as trusted real processes with direct access to networking, subprocesses and files visible to their runtime; they are not sandboxed. See the [plugin user guide](docs-site/docs/guide/plugins.md) and [plugin development guide](docs-site/docs/advanced/plugin/index.md) (currently in Chinese)
 - **Tool permissions & custom prompts** — Per-tool authorization rules; system prompts can be overridden by the user and survive app upgrades
 
 ### Models & Providers
@@ -102,9 +106,11 @@ There is nothing to set up beforehand: install the app, configure a model under 
 | Changelog | [Releases](https://github.com/jieapi/aicode/releases) (all versions & notes) |
 | User guide | [Online docs](https://aicode.murk.top): quick start, user manual and advanced guides (same content as the in-app docs) |
 
-## Star
+## Support Upstream AiCode
 
-If AiCode is helpful to you, give it a [Star](https://github.com/jieapi/aicode) — it helps more developers discover the project.
+Ajiu Workbench builds on upstream AiCode. If it helps you, consider [starring upstream AiCode](https://github.com/jieapi/aicode) or supporting its author on [Afdian](https://ifdian.net/a/jieapi). These sponsorship links belong to upstream AiCode and do not collect support for Ajiu Workbench.
+
+In the app, open Settings → Help → Support upstream AiCode to see the available options. See [About & Star reminders](docs-site/docs/en/guide/about.md) and the [support guide](docs-site/docs/en/guide/sponsor.md) for details.
 
 ## Star History
 

@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -17,7 +18,6 @@ import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
@@ -124,8 +124,10 @@ class RemoteAgentConfigSourceFenceTest {
         root = "/other"
         snapshot(access)
         val channel = mockk<SFTPClient>(relaxed = true)
-        every { connection.sftpOperationMutex } returns Mutex()
-        coEvery { connection.sftp() } returns channel
+        val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { channel.statExistence(any()) } returns null
         every { channel.open(any<String>(), any<Set<net.schmizz.sshj.sftp.OpenMode>>()) } returns mockk(relaxed = true)
         access.writeFile("~/.aicode/agents/one.md", "changed")
@@ -154,6 +156,10 @@ class RemoteAgentConfigSourceFenceTest {
         val file = mockk<net.schmizz.sshj.sftp.RemoteFile>(relaxed = true)
         val text = "---\nname: linked\n---\noriginal provider body".toByteArray()
         coEvery { connection.openReadChannel(any()) } returns channel
+        val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { channel.statExistence(any()) } answers {
             val fileType = if (firstArg<String>().endsWith(".md")) net.schmizz.sshj.sftp.FileMode.Type.REGULAR else net.schmizz.sshj.sftp.FileMode.Type.DIRECTORY
             mockk<net.schmizz.sshj.sftp.FileAttributes> {
@@ -184,8 +190,10 @@ class RemoteAgentConfigSourceFenceTest {
         val frozen = frozen(access)
         val snapshot = snapshot(access)
         val channel = mockk<SFTPClient>(relaxed = true)
-        every { connection.sftpOperationMutex } returns Mutex()
-        coEvery { connection.sftp() } returns channel
+        val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { channel.statExistence(any()) } returns null
         every { channel.open(any<String>(), any<Set<net.schmizz.sshj.sftp.OpenMode>>()) } returns mockk(relaxed = true)
         access.writeFile("~/workspace/readme.txt", "unrelated")

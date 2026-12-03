@@ -16,7 +16,9 @@ internal class BrowserDocumentLifetime(
 ) {
     private val pendingCallbacks = mutableSetOf<CompletableDeferred<*>>()
     private val operationJobs = mutableSetOf<Job>()
+    private val navigationJobs = mutableSetOf<Job>()
     private val captureMutex = Mutex()
+    private var closeFailure: RuntimeException? = null
     var generation = 0L
         private set
     var destroyed = false
@@ -34,13 +36,22 @@ internal class BrowserDocumentLifetime(
         operationJobs.clear()
     }
 
-    fun close() {
+    fun close(failure: RuntimeException? = null) {
+        closeFailure = closeFailure ?: failure
         destroyed = true
         invalidate()
+        navigationJobs.toList().forEach { it.cancel() }
+        navigationJobs.clear()
+    }
+
+    suspend fun checkOpen() {
+        currentCoroutineContext().ensureActive()
+        closeFailure?.let { throw it }
+        if (destroyed) throw CancellationException("Browser tab closed")
     }
 
     suspend fun check(expectedGeneration: Long) {
-        currentCoroutineContext().ensureActive()
+        checkOpen()
         if (!isCurrent(expectedGeneration)) throw CancellationException("Browser document changed")
     }
 
@@ -59,18 +70,43 @@ internal class BrowserDocumentLifetime(
         deferred.cancel()
     }
 
-    suspend fun <T> operation(block: suspend (Long) -> T): T = coroutineScope {
-        val expectedGeneration = generation
-        val job = currentCoroutineContext()[Job]!!
-        operationJobs.add(job)
-        try {
-            check(expectedGeneration)
-            val result = block(expectedGeneration)
-            check(expectedGeneration)
-            result
-        } finally {
-            operationJobs.remove(job)
+    suspend fun <T> operation(block: suspend (Long) -> T): T = withCloseFailure {
+        coroutineScope {
+            val expectedGeneration = generation
+            val job = currentCoroutineContext()[Job]!!
+            operationJobs.add(job)
+            try {
+                check(expectedGeneration)
+                val result = block(expectedGeneration)
+                check(expectedGeneration)
+                result
+            } finally {
+                operationJobs.remove(job)
+            }
         }
+    }
+
+    suspend fun <T> navigationOperation(block: suspend (Long) -> T): T = withCloseFailure {
+        coroutineScope {
+            val job = currentCoroutineContext()[Job]!!
+            navigationJobs.add(job)
+            try {
+                checkOpen()
+                val result = block(generation)
+                checkOpen()
+                result
+            } finally {
+                navigationJobs.remove(job)
+            }
+        }
+    }
+
+    private suspend fun <T> withCloseFailure(block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        closeFailure?.let { throw it }
+        throw e
     }
 
     suspend fun <T> capture(block: suspend (Long) -> T): T = operation { expectedGeneration ->

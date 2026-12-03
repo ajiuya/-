@@ -12,8 +12,11 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 
-/** 目录在主线程捕获，后续 IO 不再查询工作区、执行模式或 SSH 连接。 */
-data class MemoryStorageTarget(val globalRoot: File, val projectRoot: File?)
+data class MemoryStorageTarget(
+    val globalRoot: File,
+    val projectRoot: File?,
+    val checkCurrent: () -> Unit = {}
+)
 
 data class MemoryEntry(
     val scope: MemoryScope,

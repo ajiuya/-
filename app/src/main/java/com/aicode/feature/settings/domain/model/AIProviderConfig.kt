@@ -1,5 +1,7 @@
 package com.aicode.feature.settings.domain.model
 
+import java.net.URI
+
 data class AIProviderConfig(
     val id: String,
     val name: String,
@@ -54,7 +56,9 @@ data class AIProviderConfig(
      * 执行面板脚本时注入为额外环境变量 `AICODE_KEY_<KEY>`，
      * 值支持引用提供商配置占位符，如 `{{PROVIDER_API_KEY}}`、`{{BASE_URL}}`。
      */
-    val scriptParams: Map<String, String> = emptyMap()
+    val scriptParams: Map<String, String> = emptyMap(),
+    val maxConcurrentRequests: Int = DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS,
+    val useResponseWebSocket: Boolean = false
 ) {
     /** 实际生效的模型：优先 selectedModel，其次 defaultModel。 */
     val effectiveModel: String
@@ -81,6 +85,14 @@ data class AIProviderConfig(
 
     /** 拉取模型列表 / 连通性测试等无会话上下文的请求用第一个可用 Key。 */
     val firstUsableApiKey: String get() = effectiveApiKeys.firstOrNull()?.value ?: ""
+
+    fun effectiveBaseUrl(key: String = firstUsableApiKey): String {
+        if (!multiKeyEnabled || key.isBlank()) return baseUrl
+        val overrideUrl = apiKeys.firstOrNull { it.value == key }?.baseUrl?.trim().orEmpty()
+        if (overrideUrl.isEmpty()) return baseUrl
+        require(isValidProviderKeyBaseUrl(overrideUrl)) { "Invalid provider key base URL" }
+        return overrideUrl
+    }
 }
 
 /**
@@ -90,12 +102,26 @@ data class AIProviderConfig(
  */
 data class ProviderKey(
     val value: String,
-    val weight: Int = DEFAULT_KEY_WEIGHT
+    val weight: Int = DEFAULT_KEY_WEIGHT,
+    val baseUrl: String = ""
 )
+
+internal fun isValidProviderKeyBaseUrl(value: String): Boolean {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+    return runCatching {
+        val uri = URI(trimmed)
+        uri.isAbsolute && (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)) &&
+            !uri.host.isNullOrEmpty() && uri.rawUserInfo == null && uri.rawFragment == null &&
+            (uri.port == -1 || uri.port in 1..65535)
+    }.getOrDefault(false)
+}
 
 /** 调度权重默认值与上限。 */
 const val DEFAULT_KEY_WEIGHT: Int = 1
 const val MAX_KEY_WEIGHT: Int = 1_000_000
+const val DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS: Int = 0
 
 /** 绝不包含空白的字段（API Key / URL / 代理主机）：连中间空白一并去掉。 */
 private fun String.stripAllWhitespace(): String = filterNot { it.isWhitespace() }
@@ -113,7 +139,13 @@ fun AIProviderConfig.sanitized(): AIProviderConfig = copy(
     name = name.stripLineBreaks(),
     apiKey = apiKey.stripAllWhitespace(),
     apiKeys = apiKeys
-        .map { it.copy(value = it.value.stripAllWhitespace(), weight = it.weight.coerceIn(0, MAX_KEY_WEIGHT)) }
+        .map {
+            it.copy(
+                value = it.value.stripAllWhitespace(),
+                weight = it.weight.coerceIn(0, MAX_KEY_WEIGHT),
+                baseUrl = it.baseUrl.trim()
+            )
+        }
         .filter { it.value.isNotEmpty() }
         .distinctBy { it.value },
     keySwitchStatusCodes = keySwitchStatusCodes.filter { it in 100..599 }.distinct(),
@@ -132,7 +164,8 @@ fun AIProviderConfig.sanitized(): AIProviderConfig = copy(
     scriptParams = scriptParams
         .mapKeys { (k, _) -> k.trim() }
         .mapValues { (_, v) -> v.stripLineBreaks() }
-        .filterKeys { it.isNotEmpty() }
+        .filterKeys { it.isNotEmpty() },
+    maxConcurrentRequests = maxConcurrentRequests.coerceAtLeast(DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS)
 )
 
 enum class ProviderType {

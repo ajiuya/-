@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.RemoteSshEngine
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
 import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
@@ -32,7 +33,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
@@ -63,6 +63,8 @@ class WorkspaceRemoteExecutionContextTest {
     private val newOwner = mockk<SSHClient>()
     private val channel = mockk<SFTPClient>(relaxed = true)
     private val newChannel = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
+    private val browserLease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val file = mockk<RemoteFile>(relaxed = true)
     private val session = mockk<Session>(relaxed = true)
     private val command = mockk<Session.Command>(relaxed = true)
@@ -93,14 +95,20 @@ class WorkspaceRemoteExecutionContextTest {
             if (firstArg<RemoteConnectionIdentity>() !== current) throw CancellationException("Changed connection")
         }
         every { connection.isConnected() } returns true
-        every { connection.gitCredentialWorkspaceRoot } returns null
-        every { connection.sftpOperationMutex } returns Mutex()
+        every { connection.gitCredentialEnvironmentPrefix(any()) } returns ""
+        every { lease.client } returns channel
+        every { lease.identity } returns captured
+        every { browserLease.client } returns newChannel
+        every { browserLease.identity } answers { current }
         every { workspace.currentPath() } answers { root }
         coEvery { connection.openReadChannel(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== current) throw CancellationException("Changed connection")
             channel
         }
-        coEvery { connection.sftp() } returns newChannel
+        coEvery { connection.acquireSftp(any()) } answers {
+            if (firstArg<RemoteConnectionIdentity>() !== current) throw CancellationException("Changed connection")
+            if (WorkspaceExecutionContext.current() == null) browserLease else lease
+        }
         every { channel.statExistence(any()) } returns attributes
         every { attributes.type } returns FileMode.Type.REGULAR
         every { attributes.size } returns data.size.toLong()
@@ -150,26 +158,35 @@ class WorkspaceRemoteExecutionContextTest {
             assertArrayEquals(data, access.openRead("~/workspace/in").use { it.readBytes() })
             assertEquals(listOf("captured"), access.readLines("~/workspace/in").toList())
         }
-        coVerify(exactly = 4) { connection.openReadChannel(captured) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 2) { connection.openReadChannel(captured) }
+        coVerify(exactly = 2) { connection.acquireSftp(captured) }
+        verify(exactly = 2) { lease.close() }
+        verify(exactly = 0) { lease.invalidate() }
         coVerify(exactly = 0) { connection.connect() }
-        verify(exactly = 1) { channel.rename("/projects/one/out.aicode-part", "/projects/one/out") }
+        verify(exactly = 1) {
+            channel.rename(match {
+                val prefix = "/projects/one/out.aicode-part-"
+                it.startsWith(prefix) && runCatching { java.util.UUID.fromString(it.removePrefix(prefix)) }.isSuccess
+            }, "/projects/one/out")
+        }
         verify(exactly = 0) { newChannel.open(any<String>(), any<Set<net.schmizz.sshj.sftp.OpenMode>>()) }
     }
 
     @Test
     fun reconnectWhileAcquiringChannelCannotWriteToEitherNewTransportOrReturnedStaleChannel() = runBlocking {
         val execution = factory.freeze()
-        coEvery { connection.openReadChannel(captured) } answers {
+        coEvery { connection.acquireSftp(captured) } answers {
             current = RemoteConnectionIdentity(newOwner, "/home/alice")
-            channel
+            lease
         }
         val failure = runCatching { withContext(execution) { access.writeFile("~/workspace/out", "no") } }.exceptionOrNull()
         assertTrue(failure is CancellationException)
         verify(exactly = 0) { channel.open(any<String>(), any<Set<net.schmizz.sshj.sftp.OpenMode>>()) }
-        verify(exactly = 1) { channel.close() }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.openReadChannel(match { it !== captured }) }
+        verify(exactly = 1) { lease.close() }
+        verify(exactly = 0) { lease.invalidate() }
+        coVerify(exactly = 1) { connection.acquireSftp(captured) }
+        coVerify(exactly = 0) { connection.acquireSftp(match { it !== captured }) }
+        coVerify(exactly = 0) { connection.openReadChannel(any()) }
     }
 
     @Test
@@ -194,7 +211,8 @@ class WorkspaceRemoteExecutionContextTest {
 
     @Test
     fun syncAndStreamUseCapturedExecOwnerAndNeverLiveConnectionSessionRouting() = runBlocking {
-        every { connection.gitCredentialWorkspaceRoot } returns root
+        every { connection.gitCredentialEnvironmentPrefix(captured) } returns
+            "GIT_CONFIG_COUNT='1' GIT_CONFIG_KEY_0='includeIf.gitdir:/projects/one/.path' GIT_CONFIG_VALUE_0='/home/alice/.gitconfig-aicode' "
         val execution = factory.freeze()
         withContext(execution) {
             assertEquals("captured\n", engine.runCommandSync("identity", root, 1_000))
@@ -206,6 +224,8 @@ class WorkspaceRemoteExecutionContextTest {
             it.contains("cd '/projects/one' && identity") && !it.contains("cd ~/workspace") &&
                 it.contains("includeIf.gitdir:/projects/one/.path") && !it.contains("GIT_CONFIG_GLOBAL")
         }) }
+        verify(exactly = 2) { connection.gitCredentialEnvironmentPrefix(captured) }
+        verify(exactly = 0) { connection.gitCredentialEnvironmentPrefix(match { it !== captured }) }
         coVerify(exactly = 0) { connection.connect() }
         current = RemoteConnectionIdentity(newOwner, "/home/alice")
         assertTrue(runCatching { withContext(execution) { engine.runCommandSync("late", root, 1_000) } }.exceptionOrNull() is CancellationException)
@@ -237,7 +257,9 @@ class WorkspaceRemoteExecutionContextTest {
         every { newChannel.statExistence("/projects/one/in") } returns attributes
         every { newChannel.open("/projects/one/in") } returns file
         assertArrayEquals(data, access.readBytes("~/workspace/in"))
-        coVerify(exactly = 1) { connection.sftp() }
+        coVerify(exactly = 1) { connection.acquireSftp(captured) }
+        verify(exactly = 1) { browserLease.close() }
+        verify(exactly = 0) { browserLease.invalidate() }
         coVerify(exactly = 0) { connection.openReadChannel(any()) }
     }
 
@@ -255,7 +277,7 @@ class WorkspaceRemoteExecutionContextTest {
         job.cancelAndJoin()
         verify(exactly = 1) { channel.close() }
         verify(exactly = 1) { file.close() }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
     }
 
     @Test

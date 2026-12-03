@@ -24,7 +24,9 @@ import com.aicode.feature.backup.domain.BackupSnapshot
 import com.aicode.feature.backup.domain.ChatSessionDto
 import com.aicode.feature.backup.domain.SubAgentInteractionDto
 import com.aicode.feature.backup.domain.TodoItemDto
+import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifyOrder
@@ -68,6 +70,7 @@ class SubAgentInteractionBackupTest {
     private val mcpManager = mockk<McpManager>(relaxed = true)
     private val projectMemoryJournal = mockk<ProjectMemoryJournal>(relaxed = true)
     private val recoveryRepository = mockk<RecoveryRepository>(relaxed = true)
+    private val themeSettings = mockk<ThemeSettingsRepository>(relaxed = true)
     private val agentDatabase = mockk<AgentDatabase>()
     private var restoreTransactionDepth = 0
     private val sessions = linkedMapOf<String, ChatSessionEntity>()
@@ -83,7 +86,7 @@ class SubAgentInteractionBackupTest {
         mcpConfigRepository = mockk(relaxed = true),
         mcpManager = mcpManager,
         permissionRulesRepository = mockk(relaxed = true),
-        themeSettingsRepository = mockk(relaxed = true),
+        themeSettingsRepository = themeSettings,
         keepaliveSettingsRepository = mockk(relaxed = true),
         liveNotificationSettingsRepository = mockk(relaxed = true),
         approvalNotificationSettingsRepository = mockk(relaxed = true),
@@ -838,6 +841,294 @@ class SubAgentInteractionBackupTest {
         assertTrue(manager.import(ByteArrayInputStream(input), null).isFailure)
 
         assertEquals("Concurrent note", target.listRecent(project.id).single().summary)
+    }
+
+    @Test
+    fun workflowIdentityRoundtripsFullAndSingleSessionExportsWithoutChangingOpaqueStateOrPaths() = runTest {
+        val ref = WorkspaceRef.plugin("fixture.backend", "backend", "workspace")
+        val parent = session("parent").copy(workspacePath = "/same/path", workflowId = "workflow",
+            workflowState = "{\"step\":2,\"unknown\":\"keep\"}", backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        val child = parent.copy(id = "child", title = "Child", parentId = parent.id, subagentType = "coder")
+        sessions[parent.id] = parent
+        sessions[child.id] = child
+        val outputs = listOf(ByteArrayOutputStream(), ByteArrayOutputStream())
+        manager.export(null, options, outputs[0])
+        manager.exportSession(parent.id, outputs[1])
+        for (output in outputs) {
+            val dtos = readArchive(output.toByteArray()).getValue("chatSessions.jsonl").lineSequence()
+                .filter { it.isNotBlank() }.map { json.decodeFromString(ChatSessionDto.serializer(), it) }.toList()
+            assertEquals(setOf(parent.id, child.id), dtos.map { it.id }.toSet())
+            dtos.forEach {
+                assertEquals(ref.backendInstanceId, it.backendInstanceId)
+                assertEquals(ref.workspaceId, it.workspaceId)
+                assertEquals(parent.workflowId, it.workflowId)
+                assertEquals(parent.workflowState, it.workflowState)
+                assertEquals("/same/path", it.workspacePath)
+            }
+            sessions.clear()
+            assertEquals(2, manager.import(ByteArrayInputStream(output.toByteArray()), null).getOrThrow().chatSessions)
+            assertEquals(mapOf(parent.id to parent, child.id to child), sessions)
+        }
+        coVerify(exactly = 0) { workspaceRepository.captureBackupLocalWorkspaces() }
+        verify(exactly = 0) { workspaceRepository.currentPath() }
+        coVerify(exactly = 0) { recoveryRepository.enqueue(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun legacySnapshotWorkflowIdentityAndOldMissingOrNullDefaultsRestoreInBothFormats() = runTest {
+        val ref = WorkspaceRef.plugin("fixture.backend", "backend", "workspace")
+        val expected = sessionDto("parent").copy(workspacePath = "/plugin/path", workflowId = "workflow",
+            workflowState = "{\"future\":true}", backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        assertEquals(expected, json.decodeFromString(ChatSessionDto.serializer(), json.encodeToString(ChatSessionDto.serializer(), expected)))
+        val snapshot = BackupSnapshot(AgentDatabase.SCHEMA_VERSION, createdAt = 1, chatSessions = listOf(expected))
+        val boundInput = archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), snapshot))
+        manager.import(ByteArrayInputStream(boundInput), null).getOrThrow()
+        assertEquals(ref, sessions.getValue("parent").workspaceRef)
+        assertEquals(expected.workflowId, sessions.getValue("parent").workflowId)
+        assertEquals(expected.workflowState, sessions.getValue("parent").workflowState)
+        assertEquals(expected.workspacePath, sessions.getValue("parent").workspacePath)
+        assertEquals(0L, sessions.getValue("parent").executionGeneration)
+        assertNull(sessions.getValue("parent").autoDispatchBlockedReason)
+        for (fields in listOf("", ",\"workflowId\":null,\"workflowState\":null,\"backendInstanceId\":null,\"workspaceId\":null")) {
+            val old = """{"id":"old","title":"Old","createdAt":1,"updatedAt":2$fields}"""
+            val dto = json.decodeFromString(ChatSessionDto.serializer(), old)
+            assertNull(dto.workflowId)
+            assertNull(dto.workflowState)
+            assertNull(dto.backendInstanceId)
+            assertNull(dto.workspaceId)
+            for (input in listOf(
+                archive("metadata.json" to metadata(), "chatSessions.jsonl" to old),
+                archive("snapshot.json" to """{"schemaVersion":72,"createdAt":1,"chatSessions":[$old]}""")
+            )) {
+                sessions.clear()
+                manager.import(ByteArrayInputStream(input), null).getOrThrow()
+                val restored = sessions.getValue("old")
+                assertNull(restored.workflowId)
+                assertNull(restored.workflowState)
+                assertNull(restored.backendInstanceId)
+                assertNull(restored.workspaceId)
+            }
+        }
+    }
+
+    @Test
+    fun invalidHalfBlankAndMalformedIdentityIsRejectedBeforeAnyRestoreInBothFormats() = runTest {
+        val ref = WorkspaceRef.plugin("fixture.backend", "backend", "workspace")
+        val invalid = listOf(
+            sessionDto("parent").copy(backendInstanceId = ref.backendInstanceId),
+            sessionDto("parent").copy(workspaceId = ref.workspaceId),
+            sessionDto("parent").copy(backendInstanceId = "", workspaceId = ref.workspaceId),
+            sessionDto("parent").copy(backendInstanceId = ref.backendInstanceId, workspaceId = " "),
+            sessionDto("parent").copy(backendInstanceId = "malformed", workspaceId = ref.workspaceId)
+        )
+        val existing = session("parent").copy(executionGeneration = 51, autoDispatchBlockedReason = "PLAN_REJECTED")
+        sessions[existing.id] = existing
+        for (dto in invalid) {
+            val encoded = json.encodeToString(ChatSessionDto.serializer(), dto)
+            for (input in listOf(
+                archive("metadata.json" to metadata(), "messages.jsonl" to json.encodeToString(AgentMessageDto.serializer(),
+                    AgentMessageDto("input", "parent", "USER", "must not restore", 1)), "chatSessions.jsonl" to encoded),
+                archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), BackupSnapshot(
+                    AgentDatabase.SCHEMA_VERSION, createdAt = 1, chatSessions = listOf(dto))))
+            )) {
+                assertTrue(manager.import(ByteArrayInputStream(input), null).isFailure)
+                assertEquals(mapOf(existing.id to existing), sessions)
+                assertTrue(messages.isEmpty())
+            }
+        }
+        coVerify(exactly = 0) { sessionDao.upsertAll(any()) }
+        coVerify(exactly = 0) { messageDao.insertAll(any()) }
+        coVerify(exactly = 0) { recoveryRepository.invalidateSession(any(), any(), any()) }
+        verify(exactly = 0) { workspaceRepository.currentPath() }
+    }
+
+    @Test
+    fun backupSessionIdCannotOverwriteAnExistingDifferentWorkspaceIdentity() = runTest {
+        val first = WorkspaceRef.plugin("fixture.first", "backend", "same-workspace")
+        val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
+        val original = session("parent").copy(workspacePath = "/same/path", backendInstanceId = first.backendInstanceId,
+            workspaceId = first.workspaceId, executionGeneration = 31, workflowState = "keep")
+        sessions[original.id] = original
+        for (dto in listOf(
+            sessionDto("parent").copy(workspacePath = "/same/path", backendInstanceId = second.backendInstanceId, workspaceId = second.workspaceId),
+            sessionDto("parent")
+        )) {
+            for (input in listOf(
+                archive("metadata.json" to metadata(), "messages.jsonl" to json.encodeToString(AgentMessageDto.serializer(),
+                    AgentMessageDto("input", "parent", "USER", "must not restore", 1)),
+                    "chatSessions.jsonl" to json.encodeToString(ChatSessionDto.serializer(), dto)),
+                archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), BackupSnapshot(
+                    AgentDatabase.SCHEMA_VERSION, createdAt = 1, chatSessions = listOf(dto),
+                    agentMessages = listOf(AgentMessageDto("input", "parent", "USER", "must not restore", 1)))))
+            )) {
+                assertTrue(manager.import(ByteArrayInputStream(input), null).isFailure)
+                assertEquals(mapOf(original.id to original), sessions)
+            }
+        }
+        coVerify(exactly = 0) { recoveryRepository.invalidateSession(any(), any(), any()) }
+        coVerify(exactly = 0) { sessionDao.upsertAll(any()) }
+        coVerify(exactly = 0) { messageDao.insertAll(any()) }
+        assertTrue(messages.isEmpty())
+    }
+
+    @Test
+    fun identityChangeAfterSessionRestoreBlocksSubsequentMessageWritesEvenAtTheSameGeneration() = runTest {
+        val first = WorkspaceRef.plugin("fixture.first", "backend", "same-workspace")
+        val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
+        val dto = sessionDto("parent").copy(backendInstanceId = first.backendInstanceId, workspaceId = first.workspaceId)
+        coEvery { sessionDao.upsertAll(any()) } answers {
+            firstArg<List<ChatSessionEntity>>().forEach {
+                sessions[it.id] = it.copy(backendInstanceId = second.backendInstanceId, workspaceId = second.workspaceId)
+            }
+        }
+        val input = archive(
+            "metadata.json" to metadata(),
+            "chatSessions.jsonl" to json.encodeToString(ChatSessionDto.serializer(), dto),
+            "messages.jsonl" to json.encodeToString(AgentMessageDto.serializer(), AgentMessageDto("input", "parent", "USER", "reject", 1))
+        )
+
+        assertTrue(manager.import(ByteArrayInputStream(input), null).isFailure)
+
+        assertEquals(second, sessions.getValue("parent").workspaceRef)
+        assertEquals(0L, sessions.getValue("parent").executionGeneration)
+        assertTrue(messages.isEmpty())
+        coVerify(exactly = 0) { messageDao.insertAll(any()) }
+    }
+
+    @Test
+    fun workflowRestoreUsesCurrentGenerationAndHoldInsteadOfArchivedAuthorityFields() = runTest {
+        val ref = WorkspaceRef.plugin("fixture.backend", "backend", "workspace")
+        val original = session("parent").copy(backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId,
+            executionGeneration = 91, autoDispatchBlockedReason = "PLAN_REJECTED")
+        val dto = sessionDto("parent").copy(workflowId = "workflow", workflowState = "history",
+            backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        val encoded = json.encodeToString(ChatSessionDto.serializer(), dto).removeSuffix("}") +
+            ",\"executionGeneration\":0,\"autoDispatchBlockedReason\":null,\"pluginEnabled\":true,\"capture\":{\"approved\":true}}"
+        for (input in listOf(
+            archive("metadata.json" to metadata(), "chatSessions.jsonl" to encoded),
+            archive("snapshot.json" to """{"schemaVersion":73,"createdAt":1,"chatSessions":[$encoded]}""")
+        )) {
+            sessions[original.id] = original
+            manager.import(ByteArrayInputStream(input), null).getOrThrow()
+            val restored = sessions.getValue(original.id)
+            assertEquals(ref, restored.workspaceRef)
+            assertEquals("workflow", restored.workflowId)
+            assertEquals("history", restored.workflowState)
+            assertEquals(92L, restored.executionGeneration)
+            assertEquals("backup_restore", restored.autoDispatchBlockedReason)
+        }
+        coVerify(exactly = 0) { recoveryRepository.enqueue(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { mcpManager.reload() }
+    }
+
+    @Test
+    fun crossPageParentIdentityMismatchRejectsMessagesFirstAndLegacyArchivesBeforeAnyRestoreWrites() = runTest {
+        val first = WorkspaceRef.plugin("fixture.first", "backend", "same-workspace")
+        val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
+        val existing = session("existing").copy(executionGeneration = 77, autoDispatchBlockedReason = "PLAN_REJECTED",
+            backendInstanceId = second.backendInstanceId, workspaceId = second.workspaceId)
+        sessions[existing.id] = existing
+        val saved = AgentMessageEntity("saved", existing.id, "USER", "keep", 1)
+        messages[saved.id] = saved
+        fun bound(id: String, ref: WorkspaceRef, parent: String? = null) = sessionDto(id, parent).copy(
+            workspacePath = "/same/path", backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        val dtos = listOf(bound("existing", second), bound("child", second, "parent")) +
+            (1..499).map { bound("filler-$it", second) } + bound("parent", first)
+        assertEquals(502, dtos.size)
+        assertEquals("child", dtos[1].id)
+        assertEquals("parent", dtos.last().id)
+        val incoming = AgentMessageDto("incoming", existing.id, "USER", "must not restore", 2)
+        val todo = TodoItemDto("todo", existing.id, "must not restore", createdAt = 1, updatedAt = 1)
+        val meta = BackupMetadata(AgentDatabase.SCHEMA_VERSION, createdAt = 1, themeMode = "DARK", includesAppSettings = true)
+        val snapshot = BackupSnapshot(AgentDatabase.SCHEMA_VERSION, createdAt = 1, themeMode = "DARK",
+            chatSessions = dtos, agentMessages = listOf(incoming), todoItems = listOf(todo))
+        val encoded = dtos.joinToString("\n") { json.encodeToString(ChatSessionDto.serializer(), it) }
+        for (input in listOf(
+            archive("metadata.json" to json.encodeToString(BackupMetadata.serializer(), meta),
+                "messages.jsonl" to json.encodeToString(AgentMessageDto.serializer(), incoming),
+                "todoItems.jsonl" to json.encodeToString(TodoItemDto.serializer(), todo),
+                "chatSessions.jsonl" to encoded),
+            archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), snapshot))
+        )) {
+            val failure = manager.import(ByteArrayInputStream(input), null).exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+            assertTrue(failure?.message.orEmpty().contains("does not match archived parent"))
+            assertEquals(mapOf(existing.id to existing), sessions)
+            assertEquals(mapOf(saved.id to saved), messages)
+            assertNoRestoreWrites()
+        }
+    }
+
+    @Test
+    fun preflightRejectsCrossSourceExistingParentsAndChildrenBeforeWorkspaceSettingsOrHistoryWrites() = runTest {
+        val first = WorkspaceRef.plugin("fixture.first", "backend", "same-workspace")
+        val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
+        fun entity(id: String, ref: WorkspaceRef, parent: String? = null) = session(id, parent).copy(
+            backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId, executionGeneration = 41)
+        fun dto(id: String, ref: WorkspaceRef, parent: String? = null) = sessionDto(id, parent).copy(
+            backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        for ((current, incoming) in listOf(
+            entity("parent", first) to dto("child", second, "parent"),
+            entity("child", second, "parent") to dto("parent", first)
+        )) {
+            sessions.clear()
+            sessions[current.id] = current
+            val expectedMessage = if (current.parentId == null) "does not match existing parent" else "does not match existing children"
+            val meta = BackupMetadata(AgentDatabase.SCHEMA_VERSION, createdAt = 1, themeMode = "DARK", includesAppSettings = true)
+            val snapshot = BackupSnapshot(AgentDatabase.SCHEMA_VERSION, createdAt = 1, themeMode = "DARK", chatSessions = listOf(incoming))
+            for (input in listOf(
+                archive("metadata.json" to json.encodeToString(BackupMetadata.serializer(), meta),
+                    "workspaces/project/file.txt" to "must not write",
+                    "chatSessions.jsonl" to json.encodeToString(ChatSessionDto.serializer(), incoming)),
+                archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), snapshot))
+            )) {
+                val failure = manager.import(ByteArrayInputStream(input), null).exceptionOrNull()
+                assertTrue(failure is IllegalStateException)
+                assertTrue(failure?.message.orEmpty().contains(expectedMessage))
+                assertEquals(mapOf(current.id to current), sessions)
+                assertTrue(messages.isEmpty())
+                assertNoRestoreWrites()
+            }
+        }
+    }
+
+    @Test
+    fun laterSameSourceParentAcrossPagesAndDanglingHistoricalParentRemainRestorableInBothFormats() = runTest {
+        val ref = WorkspaceRef.plugin("fixture.backend", "backend", "workspace")
+        fun dto(id: String, parent: String? = null) = sessionDto(id, parent).copy(workspacePath = "/same/path",
+            backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        val dtos = listOf(dto("child", "parent")) + (1..499).map { dto("filler-$it") } +
+            listOf(dto("parent"), dto("dangling-child", "missing-historical-parent"))
+        assertEquals(502, dtos.size)
+        val snapshot = BackupSnapshot(AgentDatabase.SCHEMA_VERSION, createdAt = 1, chatSessions = dtos)
+        for (input in listOf(
+            archive("metadata.json" to metadata(), "chatSessions.jsonl" to dtos.joinToString("\n") {
+                json.encodeToString(ChatSessionDto.serializer(), it) }),
+            archive("snapshot.json" to json.encodeToString(BackupSnapshot.serializer(), snapshot))
+        )) {
+            sessions.clear()
+            assertEquals(502, manager.import(ByteArrayInputStream(input), null).getOrThrow().chatSessions)
+            assertEquals(dtos.map { it.id }.toSet(), sessions.keys)
+            assertEquals("parent", sessions.getValue("child").parentId)
+            assertEquals("missing-historical-parent", sessions.getValue("dangling-child").parentId)
+            assertNull(sessions["missing-historical-parent"])
+            assertTrue(sessions.values.all { it.workspaceRef == ref && it.executionGeneration == 0L && it.autoDispatchBlockedReason == null })
+        }
+        verify(exactly = 0) { workspaceRepository.currentPath() }
+        coVerify(exactly = 0) { workspaceRepository.captureBackupLocalWorkspaces() }
+    }
+
+    private fun assertNoRestoreWrites() {
+        coVerify(exactly = 0) { sessionDao.upsertAll(any()) }
+        coVerify(exactly = 0) { messageDao.insertAll(any()) }
+        coVerify(exactly = 0) { todoDao.upsertAll(any()) }
+        coVerify(exactly = 0) { interactionDao.insertIgnore(any()) }
+        coVerify(exactly = 0) { recoveryRepository.invalidateSession(any(), any(), any()) }
+        coVerify(exactly = 0) { themeSettings.restore(any()) }
+        coVerify(exactly = 0) { mcpManager.reload() }
+        coVerify(exactly = 0) { workspaceRepository.captureBackupLocalWorkspaces() }
+        verify(exactly = 0) { workspaceRepository.currentPath() }
+        coVerify(exactly = 0) { agentDatabase.withTransaction(any<suspend () -> Unit>()) }
     }
 
     private fun useProjectJournal(journal: ProjectMemoryJournal) {

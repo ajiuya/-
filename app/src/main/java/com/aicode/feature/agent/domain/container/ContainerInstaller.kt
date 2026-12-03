@@ -10,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
@@ -20,6 +22,7 @@ import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.zip.GZIPInputStream
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -247,6 +250,41 @@ class ContainerInstaller @Inject constructor(
         private const val DELETE_PROGRESS_STEP = 2000
     }
 
+    private val rootfsLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun rootfsLock(profile: ContainerProfile): Mutex =
+        rootfsLocks.getOrPut(rootfsDirFor(profile).absoluteFile.normalize().path) { Mutex() }
+
+    internal suspend fun withInstalledRootfs(
+        profile: ContainerProfile,
+        checkSource: () -> Unit,
+        block: suspend () -> Unit
+    ): Boolean = withContext(Dispatchers.IO) {
+        rootfsLock(profile).withLock {
+            checkSource()
+            if (!isInstalledFor(profile)) return@withLock false
+            repairRootfsCompatibility(rootfsDirFor(profile))
+            checkSource()
+            block()
+            checkSource()
+            true
+        }
+    }
+
+    internal suspend fun replaceCustomRootfs(
+        profile: ContainerProfile,
+        checkSource: () -> Unit,
+        onProgress: (Int) -> Unit,
+        publish: suspend () -> Unit
+    ) = withContext(Dispatchers.IO) {
+        rootfsLock(profile).withLock {
+            checkSource()
+            deleteCustomRootfsLocked(profile, onProgress)
+            checkSource()
+            publish()
+        }
+    }
+
     /** assets 内的架构特定目录 */
     val ASSET_DIR: String
         get() {
@@ -341,9 +379,15 @@ class ContainerInstaller @Inject constructor(
     suspend fun installRootfsIfNeed(
         onProgress: (ContainerInitState) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
+        rootfsLock(ContainerProfile.BUILTIN_ALPINE).withLock {
+            installBuiltinRootfsLocked(onProgress)
+        }
+    }
+
+    private fun installBuiltinRootfsLocked(onProgress: (ContainerInitState) -> Unit) {
         if (isInstalled()) {
             FileLogger.d(TAG, "rootfs 已是当前版本（$INSTALL_VERSION），跳过解压")
-            return@withContext
+            return
         }
 
         val startedAt = System.currentTimeMillis()
@@ -418,21 +462,29 @@ class ContainerInstaller @Inject constructor(
      */
     suspend fun installRootfsIfNeed(
         profile: ContainerProfile,
+        checkSource: () -> Unit = {},
         onProgress: (ContainerInitState) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
-        requireProotProfile(profile)
-        if (isInstalledFor(profile)) return@withContext
+        rootfsLock(profile).withLock {
+            checkSource()
+            installRootfsLocked(profile, onProgress)
+            onProgress(ContainerInitState.Ready)
+        }
+    }
+
+    private fun installRootfsLocked(profile: ContainerProfile, onProgress: (ContainerInitState) -> Unit) {
+        if (isInstalledFor(profile)) return
 
         // rootfs 将被重新解压，容器系统可能变化，清掉旧的识别缓存让下次运行重新检测。
         containerOsDetector.clear(profile.id)
 
         if (profile.isBuiltin) {
-            installRootfsIfNeed(onProgress)
-            return@withContext
+            installBuiltinRootfsLocked(onProgress)
+            return
         }
 
         // 远程 SSH profile：无本地 rootfs 可解压，视为就绪。
-        if (profile.rootfsSource is RootfsSource.RemoteSsh) return@withContext
+        if (profile.rootfsSource is RootfsSource.RemoteSsh) return
 
         val dest = rootfsDirFor(profile)
         FileLogger.i(TAG, "安装自定义容器 rootfs：${profile.id} -> ${dest.absolutePath}")
@@ -523,11 +575,16 @@ class ContainerInstaller @Inject constructor(
         profile: ContainerProfile,
         onProgress: (Int) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
-        requireProotProfile(profile)
+        rootfsLock(profile).withLock {
+            deleteCustomRootfsLocked(profile, onProgress)
+        }
+    }
+
+    private fun deleteCustomRootfsLocked(profile: ContainerProfile, onProgress: (Int) -> Unit) {
         // profile 被删除或换镜像，缓存随之作废（重新运行时重新检测）。
         containerOsDetector.clear(profile.id)
-        if (profile.isBuiltin) return@withContext
-        if (profile.rootfsSource is RootfsSource.RemoteSsh) return@withContext
+        if (profile.isBuiltin) return
+        if (profile.rootfsSource is RootfsSource.RemoteSsh) return
         purgeRootfs(rootfsDirFor(profile), customInstalledMarker(profile), onProgress)
     }
 
@@ -536,7 +593,10 @@ class ContainerInstaller @Inject constructor(
      * 下次 [ensureInstalled] 会重新解压；进入终端时由初始化菜单重新引导安装。供内置镜像「重置」按钮调用。
      */
     suspend fun resetBuiltinRootfs(onProgress: (Int) -> Unit = {}) = withContext(Dispatchers.IO) {
-        purgeRootfs(rootfsDir, installedMarker, onProgress)
+        rootfsLock(ContainerProfile.BUILTIN_ALPINE).withLock {
+            containerOsDetector.clear(ContainerProfile.BUILTIN_ID)
+            purgeRootfs(rootfsDir, installedMarker, onProgress)
+        }
     }
 
     /** 按 [profile] 统一重置 rootfs：内置走 [resetBuiltinRootfs]，自定义本地删其 rootfs 目录，远程 SSH 无本地数据不操作。 */

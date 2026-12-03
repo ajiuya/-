@@ -292,7 +292,7 @@ class SshPortMappingTransportTest {
             assertTrue(resource.localPort in 1..65535)
             assertEquals(resource.localPort, client.parameters!!.localPort)
             coVerify(exactly = 1) { connection.openForwardingClient(owner, any(), any()) }
-            coVerify(exactly = 0) { connection.sftp(); connection.openReadChannel(any()) }
+            coVerify(exactly = 0) { connection.acquireSftp(any()); connection.openReadChannel(any()) }
             verify(exactly = 0) { connection.startExecSession(any()); connection.startShellSession() }
         } finally { resource.close() }
         assertTrue(client.server!!.isClosed)

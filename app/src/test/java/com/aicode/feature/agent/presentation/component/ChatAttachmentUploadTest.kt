@@ -22,10 +22,14 @@ import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import io.mockk.every
 import io.mockk.mockk
-import java.io.ByteArrayInputStream
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.Base64
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
@@ -67,7 +71,7 @@ class ChatAttachmentUploadTest {
 
         val uploaded = fixture.upload(includeImageData = true)
 
-        fixture.assertOperations("exists", "writeBytes", "copyToLocal")
+        fixture.assertOperations("exists", "writeStream", "copyToLocal")
         fixture.assertUploaded(uploaded)
         val image = requireNotNull(uploaded.image)
         assertEquals(uploaded.containerPath, image.path)
@@ -108,7 +112,7 @@ class ChatAttachmentUploadTest {
 
         val uploaded = fixture.upload(includeImageData = true)
 
-        fixture.assertOperations("exists", "writeBytes", "copyToLocal")
+        fixture.assertOperations("exists", "writeStream", "copyToLocal")
         fixture.assertUploaded(uploaded)
         val image = requireNotNull(uploaded.image)
         assertEquals("image/jpeg", image.mimeType)
@@ -129,7 +133,7 @@ class ChatAttachmentUploadTest {
             }
         }
 
-        fixture.assertOperations("exists", "writeBytes", "copyToLocal")
+        fixture.assertOperations("exists", "writeStream", "copyToLocal")
         fixture.assertUploaded(uploaded)
         assertArrayEquals(fixture.source.bytes, Base64.getDecoder().decode(requireNotNull(uploaded.image).base64Data))
         assertNull(WorkspaceExecutionContext.current())
@@ -177,7 +181,7 @@ class ChatAttachmentUploadTest {
             for (point in SourceChangePoint.entries) {
                 val fixture = if (image) UploadFixture(temporary, imageBytes())
                     else UploadFixture(temporary, "streamed document".toByteArray(), "notes.txt", "text/plain")
-                val write = if (image) "writeBytes" else "writeStream"
+                val write = "writeStream"
                 val label = "image=$image, change=$point"
                 when (point) {
                     SourceChangePoint.CAPTURE_RETURN -> fixture.onCapture = { fixture.current.set(false) }
@@ -268,7 +272,7 @@ class ChatAttachmentUploadTest {
 
         val uploaded = fixture.upload(includeImageData = true)
 
-        fixture.assertOperations("exists", "exists", "exists", "writeBytes", "copyToLocal")
+        fixture.assertOperations("exists", "exists", "exists", "writeStream", "copyToLocal")
         assertEquals(
             listOf("$ATTACHMENTS_DIR/image.png", "$ATTACHMENTS_DIR/image-1.png", "$ATTACHMENTS_DIR/image-2.png"),
             fixture.operations.filter { it.first == "exists" }.map { it.second }
@@ -280,6 +284,234 @@ class ChatAttachmentUploadTest {
         assertArrayEquals(existingSuffix, fixture.stored["$ATTACHMENTS_DIR/image-1.png"])
         assertEquals(3, fixture.stored.size)
         assertNull(WorkspaceExecutionContext.current())
+    }
+
+    @Test
+    fun unknownAndUnderreportedSizesEnforceTheActualFortyMiBBoundary() = runBlocking {
+        for (declared in listOf(null, 1L)) {
+            for (size in listOf(SOURCE_LIMIT - 1, SOURCE_LIMIT, SOURCE_LIMIT + 1)) {
+                val fixture = UploadFixture(temporary, imageBytes())
+                fixture.source.declaredSize = declared
+                RandomAccessFile(fixture.source.originalFile, "rw").use { it.setLength(size) }
+
+                if (size > SOURCE_LIMIT) {
+                    assertThrows(IllegalStateException::class.java) {
+                        runBlocking { fixture.upload(includeImageData = true) }
+                    }
+                    fixture.assertOperations("exists")
+                    assertTrue(fixture.stored.isEmpty())
+                } else {
+                    val uploaded = fixture.upload(includeImageData = true)
+                    fixture.assertOperations("exists", "writeStream", "copyToLocal")
+                    assertEquals(size, uploaded.sizeBytes)
+                    assertEquals(size, requireNotNull(fixture.stored[uploaded.containerPath]).size.toLong())
+                    assertTrue(Base64.getDecoder().decode(requireNotNull(uploaded.image).base64Data).size <= UPLOAD_LIMIT)
+                    assertEquals(size, File(uploaded.localPath).length())
+                }
+                assertEquals(1, fixture.source.opens.get())
+                assertEquals(1, fixture.source.closes.get())
+                assertEquals(size, fixture.source.originalFile.length())
+                assertTrue("Even rejected streams read no more than the first over-budget byte", fixture.source.bytesRead.get() <= SOURCE_LIMIT + 1)
+            }
+        }
+    }
+
+    @Test
+    fun declaredOversizeIsRejectedBeforeOpeningTheUriOrAllocatingStagingFiles() {
+        val fixture = UploadFixture(temporary, imageBytes())
+        fixture.source.declaredSize = SOURCE_LIMIT + 1
+
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { fixture.upload(includeImageData = true) }
+        }
+
+        fixture.assertOperations("exists")
+        assertEquals(0, fixture.source.opens.get())
+        assertEquals(0, fixture.source.closes.get())
+    }
+
+    @Test
+    fun imageReadsUseFileDecodingAndNeverPassOriginalBytesToTheDecoder() = runBlocking {
+        val fixture = UploadFixture(temporary, imageBytes())
+        val decodedFiles = mutableListOf<File>()
+        mockkObject(ImageDownscaler)
+        try {
+            every { ImageDownscaler.downscale(any<ByteArray>(), any()) } throws AssertionError("Original URI bytes must stay on disk")
+            every { ImageDownscaler.downscaleFile(any<File>(), any(), UPLOAD_LIMIT, SOURCE_LIMIT, any()) } answers {
+                val staged = firstArg<File>()
+                decodedFiles += staged
+                assertTrue(staged.isFile)
+                assertEquals(fixture.context.cacheDir.canonicalFile, staged.parentFile?.parentFile?.canonicalFile)
+                assertTrue(requireNotNull(staged.parentFile).name.startsWith("aicode-img-"))
+                assertSame(fixture.execution, WorkspaceExecutionContext.current())
+                assertEquals(1, fixture.source.opens.get())
+                assertEquals(1, fixture.source.closes.get())
+                arg<() -> Unit>(4).invoke()
+                callOriginal()
+            }
+
+            val uploaded = fixture.upload(includeImageData = true)
+
+            fixture.assertUploaded(uploaded)
+            assertEquals("Decode and original upload must use the very same staged file", decodedFiles, fixture.decodedFiles)
+            verify(exactly = 1) { ImageDownscaler.downscaleFile(any<File>(), any(), UPLOAD_LIMIT, SOURCE_LIMIT, any()) }
+            verify(exactly = 0) { ImageDownscaler.downscale(any<ByteArray>(), any()) }
+        } finally {
+            unmockkObject(ImageDownscaler)
+        }
+    }
+
+    @Test
+    fun sourceChangeAndCancellationDuringUriReadStopBeforeDecodeOrWrite() {
+        mockkObject(ImageDownscaler)
+        try {
+            for (cancel in listOf(false, true)) {
+                val fixture = UploadFixture(temporary, ByteArray(3 * 4096))
+                val operation = Job()
+                val cancelled = CancellationException("chunk owner cancelled")
+                fixture.source.onRead = {
+                    if (cancel) operation.cancel(cancelled) else fixture.current.set(false)
+                }
+                try {
+                    val failure = assertThrows(CancellationException::class.java) {
+                        runBlocking { withContext(operation) { fixture.upload(includeImageData = true) } }
+                    }
+                    assertEquals(if (cancel) cancelled.message else SOURCE_CHANGED, failure.message)
+                    assertEquals(4096, fixture.source.bytesRead.get())
+                    assertEquals(1, fixture.source.reads.get())
+                    assertEquals(1, fixture.source.closes.get())
+                    fixture.assertOperations("exists")
+                } finally {
+                    operation.cancel()
+                }
+            }
+            verify(exactly = 0) { ImageDownscaler.downscaleFile(any<File>(), any(), any(), any(), any()) }
+        } finally {
+            unmockkObject(ImageDownscaler)
+        }
+    }
+
+    @Test
+    fun sourceChangeAndCancellationDuringModelDecodeStopBeforeWorkspaceWrite() {
+        for (cancel in listOf(false, true)) {
+            val fixture = UploadFixture(temporary, imageBytes())
+            val operation = Job()
+            val cancelled = CancellationException("decoder owner cancelled")
+            mockkObject(ImageDownscaler)
+            try {
+                every { ImageDownscaler.downscaleFile(any<File>(), any(), UPLOAD_LIMIT, SOURCE_LIMIT, any()) } answers {
+                    if (cancel) operation.cancel(cancelled) else fixture.current.set(false)
+                    arg<() -> Unit>(4).invoke()
+                    throw AssertionError("A cancelled decoder must not proceed")
+                }
+
+                val failure = assertThrows(CancellationException::class.java) {
+                    runBlocking { withContext(operation) { fixture.upload(includeImageData = true) } }
+                }
+
+                assertEquals(if (cancel) cancelled.message else SOURCE_CHANGED, failure.message)
+                fixture.assertOperations("exists")
+                assertEquals(1, fixture.source.closes.get())
+            } finally {
+                operation.cancel()
+                unmockkObject(ImageDownscaler)
+            }
+        }
+    }
+
+    @Test
+    fun sourceChangeAndCancellationDuringOriginalUploadStopBeforeAnotherReadOrLocalCopy() {
+        for (cancel in listOf(false, true)) {
+            val fixture = UploadFixture(temporary, "GIF89a".toByteArray() + ByteArray(3 * 8192), "animated.gif", "image/gif")
+            val operation = Job()
+            val cancelled = CancellationException("stream owner cancelled")
+            var writes = 0
+            fixture.duringWrite = {
+                writes++
+                if (cancel) operation.cancel(cancelled) else fixture.current.set(false)
+            }
+            try {
+                val failure = assertThrows(CancellationException::class.java) {
+                    runBlocking { withContext(operation) { fixture.upload(includeImageData = true) } }
+                }
+
+                assertEquals(if (cancel) cancelled.message else SOURCE_CHANGED, failure.message)
+                fixture.assertOperations("exists", "writeStream")
+                assertEquals(1, writes)
+                assertTrue(fixture.stored.isEmpty())
+            } finally {
+                operation.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun modelBudgetRejectsOversizeGifAndOversizeEncodedResultsBeforeUploading() {
+        val gif = UploadFixture(temporary, "GIF89a".toByteArray(), "large.gif", "image/gif")
+        RandomAccessFile(gif.source.originalFile, "rw").use { it.setLength(UPLOAD_LIMIT + 1) }
+        assertThrows(IllegalStateException::class.java) { runBlocking { gif.upload(includeImageData = true) } }
+        gif.assertOperations("exists")
+        assertTrue(gif.stored.isEmpty())
+
+        val fixture = UploadFixture(temporary, imageBytes())
+        mockkObject(ImageDownscaler)
+        try {
+            every { ImageDownscaler.downscaleFile(any<File>(), any(), UPLOAD_LIMIT, SOURCE_LIMIT, any()) } returns
+                ImageDownscaler.Result("image/png", ByteArray((UPLOAD_LIMIT + 1).toInt()))
+            assertThrows(IllegalStateException::class.java) { runBlocking { fixture.upload(includeImageData = true) } }
+            fixture.assertOperations("exists")
+            assertTrue(fixture.stored.isEmpty())
+        } finally {
+            unmockkObject(ImageDownscaler)
+        }
+    }
+
+    @Test
+    fun resolverWorkspaceWriteAndLocalCopyFailuresAllRemoveOnlyOwnedStagingFiles() {
+        for (stage in listOf("read", "writeStream", "copyToLocal")) {
+            val fixture = UploadFixture(temporary, imageBytes())
+            val expected = IOException("synthetic $stage failure")
+            if (stage == "read") fixture.source.onRead = { throw expected }
+            else fixture.afterOperation = { if (it == stage) throw expected }
+
+            val failure = assertThrows(IOException::class.java) {
+                runBlocking { fixture.upload(includeImageData = true) }
+            }
+
+            assertEquals(expected.javaClass, failure.javaClass)
+            assertEquals(expected.message, failure.message)
+            val original = generateSequence<Throwable>(failure) { current ->
+                current.cause?.takeIf { it.javaClass == current.javaClass && it.message == current.message }
+            }.take(16).last()
+            assertSame(expected, original)
+            val operations = when (stage) {
+                "read" -> arrayOf("exists")
+                "writeStream" -> arrayOf("exists", "writeStream")
+                else -> arrayOf("exists", "writeStream", "copyToLocal")
+            }
+            fixture.assertOperations(*operations)
+            assertEquals(1, fixture.source.opens.get())
+            assertEquals(1, fixture.source.closes.get())
+        }
+    }
+
+    @Test
+    fun stagingCleanupPreservesProviderOriginalLocalPathAndUnrelatedCacheFiles() = runBlocking {
+        val fixture = UploadFixture(temporary, imageBytes())
+        fixture.returnPickedSourceAsLocal = true
+        val unrelated = File(fixture.context.cacheDir, "aicode-img-unrelated").apply { mkdirs() }
+        val sentinel = File(unrelated, "keep-original").apply { writeText("provider-owned") }
+        try {
+            val uploaded = fixture.upload(includeImageData = true)
+
+            fixture.assertUploaded(uploaded)
+            assertEquals(fixture.source.originalFile.absolutePath, uploaded.localPath)
+            assertEquals("provider-owned", sentinel.readText())
+            assertArrayEquals(fixture.source.bytes, File(uploaded.localPath).readBytes())
+        } finally {
+            sentinel.delete()
+            unrelated.delete()
+        }
     }
 
     private enum class SourceChangePoint {
@@ -294,8 +526,9 @@ class ChatAttachmentUploadTest {
         uri: Uri = Uri.parse("content://chat.attachment.tests/document/1")
     ) {
         val context = RuntimeEnvironment.getApplication()
-        val source = ResolverSource(context, uri, name, mimeType, bytes)
         private val localRoot = temporary.newFolder()
+        val source = ResolverSource(context, uri, name, mimeType, bytes,
+            File(localRoot, "picked-source").apply { writeBytes(bytes) })
         private val owner = RuntimeOwner(RuntimeOwnerKind.FILE, "attachment-session")
         private val identity = "chroot:attachment:${localRoot.name}"
         val current = AtomicBoolean(true)
@@ -309,6 +542,9 @@ class ChatAttachmentUploadTest {
         var expectedCaptureContext: WorkspaceExecutionContext? = null
         var onCapture: () -> Unit = {}
         var afterOperation: (String) -> Unit = {}
+        var duringWrite: () -> Unit = {}
+        var returnPickedSourceAsLocal: Boolean = false
+        val decodedFiles = mutableListOf<File>()
 
         init {
             every { access.exists(any()) } answers {
@@ -316,21 +552,35 @@ class ChatAttachmentUploadTest {
                 record("exists", path)
                 stored.containsKey(path).also { afterOperation("exists") }
             }
-            every { access.writeBytes(any(), any(), any()) } answers {
-                val path = firstArg<String>()
-                record("writeBytes", path)
-                assertTrue("Images retain the helper's overwrite contract", thirdArg<Boolean>())
-                stored[path] = secondArg<ByteArray>().copyOf()
-                afterOperation("writeBytes")
-            }
+            every { access.writeBytes(any(), any(), any()) } throws AssertionError("Uploads must stream their original files")
             every { access.writeStream(any(), any(), any()) } answers {
                 val path = firstArg<String>()
                 record("writeStream", path)
                 assertTrue(thirdArg<Boolean>())
-                assertEquals("Ordinary files must not be read eagerly", 0, source.reads.get())
-                assertEquals("The stream must stay open throughout writeStream", 0, source.closes.get())
+                if (source.closes.get() == 0) {
+                    assertEquals("Ordinary files must not be read eagerly", 0, source.reads.get())
+                } else {
+                    assertEquals(1, source.closes.get())
+                    assertEquals("Images must be copied completely before upload", source.originalFile.length(), source.bytesRead.get().toLong())
+                    val temporarySources = context.cacheDir.listFiles().orEmpty()
+                        .filter { it.name.startsWith("aicode-img-") }
+                        .flatMap { it.listFiles().orEmpty().toList() }
+                        .filter { it.name == "source.upload" }
+                    assertEquals(1, temporarySources.size)
+                    decodedFiles += temporarySources.single()
+                    assertEquals(source.originalFile.length(), temporarySources.single().length())
+                }
                 val output = ByteArrayOutputStream()
-                val count = secondArg<InputStream>().copyTo(output)
+                val input = secondArg<InputStream>()
+                val buffer = ByteArray(8192)
+                var count = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    count += read
+                    duringWrite()
+                }
                 stored[path] = output.toByteArray()
                 afterOperation("writeStream")
                 count
@@ -339,7 +589,7 @@ class ChatAttachmentUploadTest {
                 val path = firstArg<String>()
                 record("copyToLocal", path)
                 assertEquals("The source must be closed before copying to local", 1, source.closes.get())
-                val file = File(localRoot, path.substringAfterLast('/'))
+                val file = if (returnPickedSourceAsLocal) source.originalFile else File(localRoot, path.substringAfterLast('/'))
                 file.writeBytes(requireNotNull(stored[path]) { "Local copy must use the uploaded path: $path" })
                 localCopies[path] = file
                 afterOperation("copyToLocal")
@@ -372,9 +622,18 @@ class ChatAttachmentUploadTest {
             return execution
         }
 
-        suspend fun upload(includeImageData: Boolean = false): UploadedWorkspaceFile = copyUriToWorkspace(
-            context, source.uri, access, captureFile = ::capture, includeImageData = includeImageData
-        )
+        suspend fun upload(includeImageData: Boolean = false): UploadedWorkspaceFile {
+            val before = context.cacheDir.walkTopDown().map { it.absolutePath }.toSet()
+            try {
+                return copyUriToWorkspace(context, source.uri, access, captureFile = ::capture, includeImageData = includeImageData)
+            } finally {
+                assertEquals("The helper must remove only its own cache staging files", before,
+                    context.cacheDir.walkTopDown().map { it.absolutePath }.toSet())
+                assertTrue("The picked source must never be deleted", source.originalFile.isFile)
+                assertTrue("Published local files must remain owned by their provider", localCopies.values.all { it.isFile })
+                assertTrue("Staging files must not survive any attempt", decodedFiles.none { it.exists() })
+            }
+        }
 
         private fun record(operation: String, path: String) {
             val installed = WorkspaceExecutionContext.current() ?: throw LocalRuntimeAuthorizationRequired()
@@ -412,7 +671,8 @@ class ChatAttachmentUploadTest {
         val uri: Uri,
         val name: String,
         val mimeType: String,
-        val bytes: ByteArray
+        val bytes: ByteArray,
+        val originalFile: File
     ) {
         val opens = AtomicInteger()
         val closes = AtomicInteger()
@@ -420,6 +680,7 @@ class ChatAttachmentUploadTest {
         val bytesRead = AtomicInteger()
         var onRead: () -> Unit = {}
         var onClose: () -> Unit = {}
+        var declaredSize: Long? = bytes.size.toLong()
 
         init {
             // Metadata and MIME go through an actual ContentResolver/ContentProvider. Register only
@@ -441,7 +702,7 @@ class ChatAttachmentUploadTest {
                         addRow(columns.map { column ->
                             when (column) {
                                 OpenableColumns.DISPLAY_NAME -> name
-                                OpenableColumns.SIZE -> bytes.size.toLong()
+                                OpenableColumns.SIZE -> declaredSize
                                 else -> throw AssertionError("Unexpected metadata column: $column")
                             }
                         }.toTypedArray())
@@ -458,13 +719,14 @@ class ChatAttachmentUploadTest {
             ShadowContentResolver.registerProviderInternal(authority, provider)
             shadowOf(context.contentResolver).registerInputStreamSupplier(uri) {
                 opens.incrementAndGet()
-                object : ByteArrayInputStream(bytes) {
+                val input = originalFile.inputStream()
+                object : InputStream() {
                     private val closed = AtomicBoolean()
                     override fun read(): Int = throw AssertionError("Upload must use bulk reads")
                     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                         assertFalse("Cannot read a closed provider stream", closed.get())
                         reads.incrementAndGet()
-                        val count = super.read(buffer, offset, minOf(length, 4096))
+                        val count = input.read(buffer, offset, minOf(length, 4096))
                         if (count > 0) {
                             bytesRead.addAndGet(count)
                             onRead()
@@ -474,7 +736,7 @@ class ChatAttachmentUploadTest {
                     override fun close() {
                         if (closed.compareAndSet(false, true)) {
                             closes.incrementAndGet()
-                            super.close()
+                            input.close()
                             onClose()
                         }
                     }
@@ -511,5 +773,7 @@ class ChatAttachmentUploadTest {
     private companion object {
         const val ATTACHMENTS_DIR = "~/workspace/.aicode/attachments"
         const val SOURCE_CHANGED = "Attachment source changed"
+        const val SOURCE_LIMIT = 40L * 1024 * 1024
+        const val UPLOAD_LIMIT = 5L * 1024 * 1024
     }
 }

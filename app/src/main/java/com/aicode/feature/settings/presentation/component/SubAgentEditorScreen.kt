@@ -120,11 +120,8 @@ internal fun SubAgentEditorScreen(
     val effortOptions = remember(providerId, model, modelMetadata, providers) {
         val provider = providers.firstOrNull { it.id == providerId }
         val capability = provider?.let { reasoningCapabilityOf(it, model, modelMetadata) }
-        when {
-            capability == null || !capability.isKnown -> ReasoningEffort.entries
-            capability.canDisable -> listOf(ReasoningEffort.NONE) + capability.levels
-            else -> capability.levels.ifEmpty { ReasoningEffort.entries }
-        }
+        if (capability == null || !capability.isKnown) ReasoningEffort.entries
+        else capability.selectableLevels
     }
 
     Scaffold(

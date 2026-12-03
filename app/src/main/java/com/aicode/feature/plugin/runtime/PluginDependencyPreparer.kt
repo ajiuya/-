@@ -1,10 +1,17 @@
 package com.aicode.feature.plugin.runtime
 
-import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.domain.PluginOperationResult
+import com.aicode.feature.plugin.domain.PluginJson
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -32,8 +39,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CompletableDeferred
@@ -63,25 +68,23 @@ class PluginDependencyPreparer internal constructor(
     @Inject constructor(pluginManager: PluginManager, runtimeManager: PluginRuntimeManager) :
         this(pluginManager, runtimeManager, System::currentTimeMillis)
 
-    private class Pending(val request: PluginDependencyRequest, val profile: ContainerProfile, val checkCurrent: () -> Unit)
-    private class PreparationLane(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private class Pending(val request: PluginDependencyRequest, val target: PluginDependencyTarget, val checkCurrent: () -> Unit)
     private val lock = Any()
     private val requests = mutableMapOf<String, Pending>()
     private val confirmations = mutableMapOf<String, Pending>()
-    private val preparations = mutableMapOf<String, PreparationLane>()
 
     suspend fun describe(capture: PluginCapture): PluginDependencyRequest? = withContext(Dispatchers.IO) {
         capture.checkCurrent()
         if (capture.content.runtime?.dependencies == null) return@withContext null
         val inputs = PluginDependencyImage.inputs(capture)
-        val profile = runtimeManager.captureLocalProfile()
+        val target = runtimeManager.captureDependencyTarget()
         capture.checkCurrent()
         val request = PluginDependencyRequest(UUID.randomUUID().toString(), capture.id, capture.installRevision,
             capture.activationEpoch, inputs.digest, inputs.tool, clock() + 5 * 60_000)
         synchronized(lock) {
             prune()
             if (requests.size + confirmations.size >= 32) throw PluginProcessException("PLUGIN_DEPENDENCY_BUSY", "Dependency confirmation limit reached")
-            requests[request.requestId] = Pending(request, profile, capture::checkActive)
+            requests[request.requestId] = Pending(request, target, capture::checkActive)
         }
         request
     }
@@ -107,82 +110,85 @@ class PluginDependencyPreparer internal constructor(
             pending.request.activationEpoch != capture.activationEpoch || pending.request.inputDigest != expectedDigest) {
             return@withContext PluginDependencyResult.Failed("A current one-use native dependency confirmation is required", "PLUGIN_CONFIRMATION_REQUIRED")
         }
-        suspend fun checkTarget() {
-            capture.checkCurrent()
-            if (runtimeManager.captureLocalProfile() != pending.profile) {
-                throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "Local container changed; confirm dependency preparation again")
-            }
-            capture.checkCurrent()
-        }
-        val lane = synchronized(lock) { preparations.getOrPut(capture.id) { PreparationLane() }.also { it.users++ } }
         try {
-            lane.mutex.withLock {
+            runtimeManager.withDependencyPreparation(capture, pending.target) {
                 if (pending.request.expiresAt <= clock()) {
-                    return@withContext PluginDependencyResult.Failed("Dependency confirmation expired while waiting", "PLUGIN_CONFIRMATION_REQUIRED")
+                    return@withDependencyPreparation PluginDependencyResult.Failed("Dependency confirmation expired while waiting", "PLUGIN_CONFIRMATION_REQUIRED")
                 }
-                checkTarget()
+                checkCurrent()
                 val dependency = capture.content.runtime?.dependencies
-                    ?: return@withContext PluginDependencyResult.Failed("Dependency declaration changed", "PLUGIN_DEPENDENCY_CHANGED")
+                    ?: return@withDependencyPreparation PluginDependencyResult.Failed("Dependency declaration changed", "PLUGIN_DEPENDENCY_CHANGED")
                 val inputs = PluginDependencyImage.inputs(capture)
                 if (inputs.digest != expectedDigest) {
-                    return@withContext PluginDependencyResult.Failed("Dependency inputs changed; confirm the new request", "PLUGIN_DEPENDENCY_CHANGED")
+                    return@withDependencyPreparation PluginDependencyResult.Failed("Dependency inputs changed; confirm the new request", "PLUGIN_DEPENDENCY_CHANGED")
                 }
-                val directory = pluginManager.dependencyDirectory(capture)
+                val store = PluginDependencyStore(pluginManager.dependencyCacheDirectory(capture))
                 if (pluginManager.areDependenciesPrepared(capture)) {
-                    PluginDependencyImage.verify(capture, directory)
-                    checkTarget()
-                    return@withContext PluginDependencyResult.Ready(dependency.sha256)
-                }
-                val image = File(directory, "image")
-                val command = if (inputs.tool == "npm") {
-                    listOf("/bin/sh", "-c",
-                        "command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || exit 127; exec npm \"\$@\"",
-                        "plugin-dependencies") + if (inputs.hasLock) {
-                        listOf("ci", "--no-audit", "--no-fund")
-                    } else listOf("install", "--no-audit", "--no-fund", "--package-lock=false")
-                } else {
-                    listOf("/bin/sh", "-c",
-                        "command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 || exit 127; exec python3 -m pip \"\$@\"",
-                        "plugin-dependencies", "install", "--disable-pip-version-check", "--no-input", "--target", "../python", "-r", inputs.relativeFile)
-                }
-                val result = runtimeManager.runPreparation(capture, pending.profile, image, command) {
-                    PluginDependencyImage.copy(capture, directory)
-                }
-                checkTarget()
-                if (result == 127) return@withContext PluginDependencyResult.MissingRuntime(
-                    "Install node/npm or python3/pip in the local container environment before retrying")
-                if (result != 0) return@withContext PluginDependencyResult.Failed("Dependency preparation failed (exit $result)", "PLUGIN_DEPENDENCY_FAILED")
-                if (PluginDependencyImage.inputs(capture).digest != expectedDigest) {
-                    return@withContext PluginDependencyResult.Failed("Dependency inputs changed during preparation", "PLUGIN_DEPENDENCY_CHANGED")
-                }
-                PluginFiles.ensureDirectory(if (inputs.tool == "npm") File(image, "node_modules") else File(directory, "python"))
-                PluginDependencyImage.checkFiles(capture, image)
-                val marker = File(directory, "prepared-input.sha256")
-                if (Files.exists(marker.toPath(), NOFOLLOW_LINKS)) Files.delete(marker.toPath())
-                Files.newOutputStream(marker.toPath(), CREATE_NEW, WRITE).use { it.write(expectedDigest.toByteArray(Charsets.US_ASCII)) }
-                PluginDependencyImage.verify(capture, directory)
-                checkTarget()
-                when (pluginManager.markDependenciesPrepared(capture, dependency.sha256)) {
-                    is PluginOperationResult.Failure -> PluginDependencyResult.Failed("Plugin changed before dependency preparation completed", "PLUGIN_DEPENDENCY_CHANGED")
-                    PluginOperationResult.Success -> {
-                        checkTarget()
-                        PluginDependencyResult.Ready(dependency.sha256)
+                    val selected = store.verify(capture, pluginManager.dependencyDirectory(capture))
+                    checkCurrent()
+                    if (selected.target == pending.target.fingerprint) {
+                        return@withDependencyPreparation PluginDependencyResult.Ready(dependency.sha256)
                     }
+                }
+                val key = store.key(capture, inputs, pending.target)
+                val generation = store.find(key, inputs, pending.target) ?: store.create(key, inputs)
+                try {
+                    if (!generation.complete) {
+                        store.prepareInstallInputs(capture, generation, inputs)
+                        checkCurrent()
+                        val directory = if (generation.shared) generation.directory else generation.image(capture)
+                        val command = if (inputs.tool == "npm") {
+                            listOf("/bin/sh", "-c",
+                                "command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || exit 127; exec npm \"\$@\"",
+                                "plugin-dependencies") + if (inputs.hasLock) {
+                                listOf("ci", "--no-audit", "--no-fund")
+                            } else listOf("install", "--no-audit", "--no-fund", "--package-lock=false")
+                        } else {
+                            listOf("/bin/sh", "-c",
+                                "command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 || exit 127; exec python3 -m pip \"\$@\"",
+                                "plugin-dependencies", "install", "--disable-pip-version-check", "--no-input", "--target",
+                                containerPath(generation.output("pip")), "-r", inputs.relativeFile)
+                        }
+                        val result = run(directory, command)
+                        checkCurrent()
+                        if (result == 127) return@withDependencyPreparation PluginDependencyResult.MissingRuntime(
+                            "Install node/npm or python3/pip in the local container environment before retrying")
+                        if (result != 0) return@withDependencyPreparation PluginDependencyResult.Failed(
+                            "Dependency preparation failed (exit $result)", "PLUGIN_DEPENDENCY_FAILED")
+                        if (PluginDependencyImage.inputs(capture).digest != expectedDigest) {
+                            return@withDependencyPreparation PluginDependencyResult.Failed(
+                                "Dependency inputs changed during preparation", "PLUGIN_DEPENDENCY_CHANGED")
+                        }
+                        store.complete(capture, generation, inputs, pending.target)
+                    }
+                    checkCurrent()
+                    val selection = store.bind(capture, generation, inputs, pending.target)
+                    checkCurrent()
+                    val preparationContext = currentCoroutineContext()
+                    preparationContext.ensureActive()
+                    when (pluginManager.markDependenciesPrepared(capture, dependency.sha256, selection.bindingHash) {
+                        preparationContext.ensureActive()
+                        checkCurrent()
+                        store.verify(capture, selection.directory, pending.target.fingerprint)
+                    }) {
+                        is PluginOperationResult.Failure -> PluginDependencyResult.Failed(
+                            "Plugin changed before dependency preparation completed", "PLUGIN_DEPENDENCY_CHANGED")
+                        PluginOperationResult.Success -> PluginDependencyResult.Ready(dependency.sha256)
+                    }
+                } finally {
+                    if (cleanupVerified) runCatching { store.discardIncomplete(generation) }
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (error: ContainerNotInitializedException) {
+            PluginDependencyResult.Failed(error.message.orEmpty(), ContainerNotInitializedException.CODE)
         } catch (error: PluginProcessException) {
             if (error.code in setOf("PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE")) {
                 PluginDependencyResult.MissingRuntime("Initialize the local container and install the declared runtime before retrying")
             } else PluginDependencyResult.Failed(error.message.take(240), error.code)
         } catch (_: Exception) {
             PluginDependencyResult.Failed("Dependency preparation failed; review the local runtime and confirm again", "PLUGIN_DEPENDENCY_FAILED")
-        } finally {
-            synchronized(lock) {
-                lane.users--
-                if (lane.users == 0 && preparations[capture.id] === lane) preparations.remove(capture.id)
-            }
         }
     }
 
@@ -194,7 +200,7 @@ class PluginDependencyPreparer internal constructor(
 }
 
 internal object PluginDependencyImage {
-    data class Inputs(val digest: String, val tool: String, val relativeFile: String, val hasLock: Boolean)
+    data class Inputs(val digest: String, val tool: String, val relativeFile: String, val hasLock: Boolean, val shared: Boolean)
 
     fun inputs(capture: PluginCapture): Inputs {
         val dependency = capture.content.runtime?.dependencies
@@ -207,21 +213,72 @@ internal object PluginDependencyImage {
         }
         if (dependency.tool !in setOf("npm", "pip")) throw PluginProcessException("PLUGIN_DEPENDENCY_TOOL", "Unsupported dependency tool")
         val hasLock = dependency.tool == "npm" && capture.record.fileHashes.containsKey("package-lock.json")
+        val lockBytes = if (hasLock) PluginFiles.readRegular(capture.installDir, "package-lock.json", 4 * 1024 * 1024).also {
+            if (PluginFiles.sha256(it) != capture.record.fileHashes.getValue("package-lock.json")) {
+                throw PluginProcessException("PLUGIN_DEPENDENCY_CHANGED", "Dependency lock changed")
+            }
+        } else null
+        val shared = capture.manifest.runtime?.command == null && if (dependency.tool == "npm") {
+            ordinaryNpm(capture, bytes, lockBytes)
+        } else ordinaryPip(capture, PluginFiles.utf8(bytes))
         val digest = PluginFiles.sha256(buildString {
-            append(capture.contentHash).append('\n').append(dependency.tool).append('\n')
+            append("plugin-dependency-inputs-v2\n").append(dependency.tool).append('\n')
+            append(if (shared) "declaration" else capture.contentHash).append('\n')
             append(relative).append(':').append(dependency.sha256).append('\n')
             if (hasLock) append("package-lock.json:").append(capture.record.fileHashes.getValue("package-lock.json")).append('\n')
         }.toByteArray(Charsets.UTF_8))
-        return Inputs(digest, dependency.tool, relative, hasLock)
+        return Inputs(digest, dependency.tool, relative, hasLock, shared)
+    }
+
+    private fun ordinaryNpm(capture: PluginCapture, bytes: ByteArray, lock: ByteArray?): Boolean {
+        if (capture.record.fileHashes.keys.any { it.substringAfterLast('/') in setOf(".npmrc", "npm-shrinkwrap.json", "binding.gyp") ||
+                it.split('/').contains("node_modules") }) return false
+        fun ordinary(element: JsonElement, dependencyValues: Boolean = false): Boolean = when (element) {
+            is JsonObject -> element.all { (key, value) ->
+                key !in setOf("scripts", "workspaces", "bundleDependencies", "bundledDependencies", "config") &&
+                    !(key in setOf("link", "hasInstallScript") && (value as? JsonPrimitive)?.content != "false") &&
+                    (key !in setOf("resolved", "version") || value !is JsonPrimitive ||
+                        (!value.content.contains(Regex("(?i)(file:|link:|git[+:]|workspace:|https?://(?![^/]+/))")) &&
+                            !value.content.startsWith("/") && !value.content.startsWith("."))) &&
+                    ordinary(value, key in setOf("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions") || dependencyValues)
+            }
+            is JsonArray -> element.all { ordinary(it, dependencyValues) }
+            is JsonPrimitive -> !dependencyValues || element.content.matches(Regex("[A-Za-z0-9*^~<>=| .+!_-]+"))
+        }
+        return try {
+            val pkg = PluginJson.parse(PluginFiles.utf8(bytes)) as? JsonObject ?: return false
+            ordinary(pkg) && (lock == null || ordinary(PluginJson.parse(PluginFiles.utf8(lock))))
+        } catch (_: Exception) { false }
+    }
+
+    private fun ordinaryPip(capture: PluginCapture, text: String): Boolean = text.lineSequence().all { line ->
+        val requirement = line.substringBefore(" #").trim()
+        val token = requirement.takeWhile { it.isLetterOrDigit() || it in "._-" }
+        val packaged = capture.record.fileHashes.keys.any { it == token || it.startsWith("$token/") }
+        val archive = listOf(".whl", ".zip", ".tgz", ".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz2", ".txz")
+            .any { requirement.substringBefore(';').trim().endsWith(it, ignoreCase = true) }
+        requirement.isEmpty() || requirement.startsWith('#') || !packaged && !archive &&
+            requirement.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]*(\\[[A-Za-z0-9,._-]+])?\\s*([<>=!~].*)?(\\s*;.*)?")) &&
+                requirement.none { it in "@/\\\\" } && !requirement.contains(Regex("\\s-")) && !requirement.contains("${'$'}{")
     }
 
     fun copy(capture: PluginCapture, directory: File): File {
         capture.checkCurrent()
         val image = File(directory, "image")
-        if (Files.exists(image.toPath(), NOFOLLOW_LINKS)) PluginFiles.deleteOwned(image)
+        return copyTo(capture, image)
+    }
+
+    fun copyTo(capture: PluginCapture, image: File): File {
+        capture.checkCurrent()
+        if (Files.exists(image.toPath(), NOFOLLOW_LINKS)) {
+            throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Plugin image destination already exists")
+        }
         PluginFiles.ensureDirectory(image)
-        val python = File(directory, "python")
-        if (Files.exists(python.toPath(), NOFOLLOW_LINKS)) PluginFiles.deleteOwned(python)
+        return copyFiles(capture, image)
+    }
+
+    fun copyFiles(capture: PluginCapture, image: File): File {
+        PluginFiles.checkDirectoryChain(image.absoluteFile.toPath().normalize())
         var total = 0L
         if (capture.record.fileHashes.size > 512) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
         capture.record.fileHashes.forEach { (relative, expected) ->
@@ -241,19 +298,14 @@ internal object PluginDependencyImage {
     }
 
     fun verify(capture: PluginCapture, directory: File): File {
-        val marker = PluginFiles.readRegularText(directory, "prepared-input.sha256", 64)
-        if (marker != inputs(capture).digest) throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Dependency input descriptor changed; reinstall the plugin")
-        val image = File(directory, "image")
-        checkFiles(capture, image)
-        val dependency = requireNotNull(capture.content.runtime?.dependencies)
-        val output = if (dependency.tool == "npm") File(image, "node_modules") else File(directory, "python")
-        if (!Files.isDirectory(output.toPath(), NOFOLLOW_LINKS)) {
-            throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Prepared dependency output is missing; reinstall the plugin")
+        if (directory.parentFile?.name != "bindings") {
+            throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "A current dependency binding is required")
         }
-        return image
+        return PluginDependencyStore(directory.parentFile.parentFile).verify(capture, directory).image
     }
 
-    fun checkFiles(capture: PluginCapture, image: File) {
+    fun checkFiles(capture: PluginCapture, image: File, allowNpmOutput: Boolean = true) {
+        PluginFiles.checkDirectoryChain(image.absoluteFile.toPath().normalize())
         var total = 0L
         capture.record.fileHashes.forEach { (relative, expected) ->
             capture.checkActive()
@@ -264,7 +316,7 @@ internal object PluginDependencyImage {
             }
         }
         val expected = capture.record.fileHashes.keys
-        val npm = capture.content.runtime?.dependencies?.tool == "npm"
+        val npm = allowNpmOutput && capture.content.runtime?.dependencies?.tool == "npm"
         var entries = 0
         Files.walkFileTree(image.toPath(), object : SimpleFileVisitor<Path>() {
             private fun relative(path: Path) = image.toPath().relativize(path).joinToString("/")
@@ -296,14 +348,18 @@ internal class PluginPreparationProcess(
     private val start: suspend () -> Process,
     private val checkCurrent: () -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val onClosed: () -> Unit
+    private val onClosed: () -> Unit,
+    private val onCleanup: (LocalRuntimeCleanup) -> Unit = {}
 ) : PluginOwnedProcess {
     private val lock = Any()
     private val owner = SupervisorJob()
     private val scope = CoroutineScope(owner + dispatcher)
-    private val stopped = CompletableDeferred<Unit>()
+    private val stopped = CompletableDeferred<LocalRuntimeCleanup>()
     private var process: Process? = null
     private var closed = false
+    @Volatile private var disposalVerified = true
+    @Volatile var cleanupVerified = false
+        private set
 
     suspend fun run(): Int {
         try {
@@ -348,7 +404,15 @@ internal class PluginPreparationProcess(
                     }
                 }.await()
             } ?: throw PluginProcessException("PLUGIN_TIMEOUT", "Dependency preparation timed out")
-        } finally { close() }
+        } finally {
+            close()
+            val stopped = withContext(NonCancellable) {
+                withTimeoutOrNull(5_000) { awaitClosed(); true } ?: false
+            }
+            if (!stopped || !cleanupVerified) {
+                throw PluginProcessException("PLUGIN_BUSY", "Dependency process shutdown could not be verified")
+            }
+        }
     }
 
     private suspend fun drain(input: java.io.InputStream, maximum: Long) {
@@ -375,21 +439,34 @@ internal class PluginPreparationProcess(
             synchronized(lock) { process }?.let { dispose(it) }
             children.joinAll()
             synchronized(lock) { process = null }
-            try { onClosed() } finally { stopped.complete(Unit); owner.cancel() }
+            cleanupVerified = disposalVerified
+            val result = if (cleanupVerified) LocalRuntimeCleanup.VERIFIED else LocalRuntimeCleanup.UNKNOWN
+            try { onCleanup(result) } finally {
+                try { onClosed() } finally { stopped.complete(result); owner.cancel() }
+            }
         }
     }
 
-    override suspend fun awaitClosed() { stopped.await() }
+    override suspend fun awaitClosed(): LocalRuntimeCleanup = stopped.await()
 
     private suspend fun dispose(target: Process) {
+        if (target is LocalRuntimeProcess) {
+            runCatching { target.stop() }
+            runCatching { target.outputStream.close() }
+            runCatching { target.inputStream.close() }
+            runCatching { target.errorStream.close() }
+            val result = runCatching { withTimeoutOrNull(10_000L) { target.awaitCleanup() } }.getOrNull()
+            if (result != LocalRuntimeCleanup.VERIFIED) disposalVerified = false
+            return
+        }
         runCatching { target.destroy() }
         runCatching { if (target.isAlive) target.destroyForcibly() }
         runCatching { target.outputStream.close() }
         runCatching { target.inputStream.close() }
         runCatching { target.errorStream.close() }
-        while (runCatching { target.isAlive }.getOrDefault(false)) {
+        while (runCatching { target.isAlive }.getOrDefault(true)) {
             runCatching { target.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS) }
-            if (runCatching { target.isAlive }.getOrDefault(false)) delay(250)
+            if (runCatching { target.isAlive }.getOrDefault(true)) delay(250)
         }
     }
 }

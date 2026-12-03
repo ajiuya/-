@@ -6,15 +6,26 @@ import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.Gson
+import com.aicode.feature.agent.domain.model.ReasoningEffort
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import java.io.Reader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject as KxJsonObject
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Call
+import retrofit2.Callback
+import retrofit2.Response
 
 class GeminiAdapterTest {
 
@@ -515,5 +526,110 @@ class GeminiAdapterTest {
         }.complete("sys", listOf(user("hi")))
 
         assertEquals("https://gw.example.com/gemini/interactions", api.lastUrl)
+    }
+
+    @Test
+    fun cancellation_neverSwitchesKeyOrEndpointAcrossProtocolsAndStreamModes() = runTest {
+        for (interactions in listOf(false, true)) for (streaming in listOf(false, true)) {
+            val api = mockk<GeminiApi>()
+            val cancellation = CancellationException("caller cancelled")
+            coEvery { api.generateContent(any(), any(), any(), any()) } throws cancellation
+            coEvery { api.createInteraction(any(), any(), any(), any()) } throws cancellation
+            every { api.streamGenerateContent(any(), any(), any(), any()) } throws cancellation
+            every { api.streamInteraction(any(), any(), any(), any()) } throws cancellation
+            var switches = 0
+            val provider = GeminiAdapter(api).apply {
+                baseUrl = "https://original.example.test/"
+                useResponseApi = interactions
+                keySwitcher = { _, _, _ ->
+                    switches++
+                    KeySwitchOutcome("synthetic-b", 2, 2, "https://other.example.test/")
+                }
+            }
+            val failure = runCatching {
+                if (streaming) provider.completeStream("", emptyList()).toList()
+                else provider.complete("", emptyList())
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(0, switches)
+            assertEquals("https://original.example.test/", provider.baseUrl)
+        }
+    }
+
+    @Test
+    fun nativeStream_contentFailureUpdatesFutureEndpointWithoutReplayOrCrossEndpointLearning() = runTest {
+        val api = mockk<GeminiApi>()
+        val id = "gemini-content-${java.util.UUID.randomUUID()}"
+        val aUrl = "https://a.example.test/"
+        val bUrl = "https://b.example.test/"
+        val failure = StreamApiException("quota_exceeded", "valid levels: low")
+        val initial = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"
+        var readerClosed = false
+        val reader = object : Reader() {
+            private var offset = 0
+            override fun read(buffer: CharArray, start: Int, length: Int): Int {
+                if (offset >= initial.length) throw failure
+                val count = minOf(length, initial.length - offset)
+                initial.toCharArray(buffer, start, offset, offset + count)
+                offset += count
+                return count
+            }
+            override fun close() { readerClosed = true }
+        }
+        val failingBody = mockk<ResponseBody>()
+        every { failingBody.charStream() } returns reader
+        every { failingBody.close() } answers { reader.close() }
+        fun call(body: ResponseBody): Call<ResponseBody> {
+            val call = mockk<Call<ResponseBody>>()
+            every { call.enqueue(any()) } answers {
+                firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body))
+            }
+            every { call.cancel() } returns Unit
+            every { call.isCanceled } returns false
+            return call
+        }
+        val urls = mutableListOf<String>()
+        val bodies = mutableListOf<com.google.gson.JsonObject>()
+        every { api.streamGenerateContent(any(), any(), any(), any()) } answers {
+            urls += arg<String>(0)
+            bodies += Gson().toJsonTree(arg<Any>(3)).asJsonObject
+            val expected = if (urls.size == 1) "synthetic-a" else "synthetic-b"
+            assertTrue("credential belongs to the attempt", arg<String>(1) == expected)
+            assertTrue("placeholder belongs to the attempt", arg<Map<String, String>>(2)["X-Route"] == expected)
+            if (urls.size == 1) call(failingBody)
+            else call("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n".toResponseBody())
+        }
+        try {
+            val provider = GeminiAdapter(api).apply {
+                providerId = id
+                model = "gemini-3-flash-preview"
+                apiKey = "synthetic-a"
+                baseUrl = aUrl
+                firstByteTimeoutMs = 0
+                maxNetworkRetries = 0
+                customHeaders = mapOf("X-Route" to "{{API_KEY}}")
+                keySwitcher = { error, _, _ ->
+                    org.junit.Assert.assertSame(failure, error)
+                    KeySwitchOutcome("synthetic-b", 2, 2, bUrl)
+                }
+            }
+            ReasoningLearning.observe(id, provider.model, IllegalArgumentException("valid levels: medium"), null, bUrl)
+            val chunks = mutableListOf<AIStreamChunk>()
+            val error = runCatching { provider.completeStream("", emptyList(), reasoningEffort = "high").toList(chunks) }.exceptionOrNull()
+            org.junit.Assert.assertSame(failure, error)
+            assertEquals(1, urls.size)
+            assertTrue(readerClosed)
+            assertEquals("partial", chunks.filterIsInstance<AIStreamChunk.TextDelta>().single().text)
+            assertFalse(chunks.any { it is AIStreamChunk.KeySwitched || it is AIStreamChunk.Retrying || it is AIStreamChunk.Final })
+            assertEquals(bUrl, provider.baseUrl)
+            assertEquals(listOf(ReasoningEffort.LOW), ReasoningLearning.recall(id, provider.model, aUrl)?.levels)
+            assertEquals(listOf(ReasoningEffort.MEDIUM), ReasoningLearning.recall(id, provider.model, bUrl)?.levels)
+            val next = provider.completeStream("", emptyList(), reasoningEffort = "high").toList()
+            assertEquals("ok", next.filterIsInstance<AIStreamChunk.Final>().single().response.content)
+            assertEquals(listOf(aUrl + "v1beta/models/${provider.model}:streamGenerateContent?alt=sse", bUrl + "v1beta/models/${provider.model}:streamGenerateContent?alt=sse"), urls)
+            assertEquals(listOf("high", "medium"), bodies.map { it.getAsJsonObject("generationConfig").getAsJsonObject("thinkingConfig")["thinkingLevel"].asString })
+        } finally {
+            ReasoningLearning.clear(id)
+        }
     }
 }

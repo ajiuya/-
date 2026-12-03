@@ -29,6 +29,7 @@ import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.unmockkObject
 import io.mockk.verify
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -69,7 +70,7 @@ class MessageHistoryReplayTest {
             rows.filter { it.sessionId == firstArg<String>() }.sortedBy { it.timestamp }
         }
         mockkObject(ImageDownscaler)
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } returns ("image/png" to "encoded")
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } returns ("image/png" to "encoded")
     }
 
     @After
@@ -320,14 +321,14 @@ class MessageHistoryReplayTest {
         val rebuilt = persistence.buildHistory("session", "[pending]")
 
         assertEquals(first, rebuilt)
-        verify(exactly = 1) { ImageDownscaler.downscaleToBase64(any(), any()) }
+        verify(exactly = 1) { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) }
     }
 
     @Test
     fun generationChangedDuringImageDecodeDoesNotPublishTheObsoleteImage() = runTest {
         rows += imageRow("image")
         var decodes = 0
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } answers {
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } answers {
             if (++decodes == 1) {
                 observer.captured.onInvalidated(setOf("agent_messages"))
                 "image/png" to "obsolete"
@@ -340,7 +341,7 @@ class MessageHistoryReplayTest {
         assertEquals("current", user.images.single().base64Data)
         assertSame(history, persistence.buildHistory("session", "[pending]"))
         coVerify(exactly = 2) { dao.getMessagesBySessionOnce("session") }
-        verify(exactly = 2) { ImageDownscaler.downscaleToBase64(any(), any()) }
+        verify(exactly = 2) { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) }
     }
 
     @Test
@@ -348,7 +349,7 @@ class MessageHistoryReplayTest {
         rows += imageRow("first")
         rows += imageRow("second", 2)
         var decodes = 0
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } answers {
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } answers {
             if (++decodes == 2) throw CancellationException("decode cancelled")
             "image/png" to "obsolete"
         }
@@ -356,10 +357,13 @@ class MessageHistoryReplayTest {
         val failure = runCatching { persistence.buildHistory("session", "[pending]") }.exceptionOrNull()
 
         assertTrue(failure is CancellationException)
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } returns ("image/png" to "current")
+        assertEquals(0, persistence.cachedHistoryEntries)
+        assertEquals(0, persistence.cachedImageEntries)
+        assertEquals(0L, persistence.cachedImageBytes)
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } returns ("image/png" to "current")
         val history = persistence.buildHistory("session", "[pending]")
         assertEquals(listOf("current", "current"), history.map { (it as AgentMessage.UserMessage).images.single().base64Data })
-        verify(exactly = 4) { ImageDownscaler.downscaleToBase64(any(), any()) }
+        verify(exactly = 4) { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) }
         coVerify(exactly = 2) { dao.getMessagesBySessionOnce("session") }
     }
 
@@ -368,7 +372,7 @@ class MessageHistoryReplayTest {
         rows += imageRow("first")
         rows += imageRow("second", 2)
         var decodes = 0
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } answers {
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } answers {
             if (++decodes == 2) throw AssertionError("decoder failed")
             "image/png" to "obsolete"
         }
@@ -376,11 +380,38 @@ class MessageHistoryReplayTest {
         val failure = runCatching { persistence.buildHistory("session", "[pending]") }.exceptionOrNull()
 
         assertTrue(failure is AssertionError)
-        every { ImageDownscaler.downscaleToBase64(any(), any()) } returns ("image/png" to "current")
+        assertEquals(0, persistence.cachedHistoryEntries)
+        assertEquals(0, persistence.cachedImageEntries)
+        assertEquals(0L, persistence.cachedImageBytes)
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } returns ("image/png" to "current")
         val history = persistence.buildHistory("session", "[pending]")
         assertEquals(listOf("current", "current"), history.map { (it as AgentMessage.UserMessage).images.single().base64Data })
-        verify(exactly = 4) { ImageDownscaler.downscaleToBase64(any(), any()) }
+        verify(exactly = 4) { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) }
         coVerify(exactly = 2) { dao.getMessagesBySessionOnce("session") }
+    }
+
+    @Test
+    fun nullFileDecodePreservesAttachmentReferenceAndStagesOnlySuccessfulOutputMime() = runTest {
+        rows += imageRow("unavailable")
+        rows += imageRow("converted", 2)
+        every { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) } answers {
+            if (firstArg<File>().name == "unavailable.png") null else "image/jpeg" to "converted-image"
+        }
+
+        val history = persistence.buildHistory("session", "[pending]")
+        val unavailable = history[0] as AgentMessage.UserMessage
+        val converted = history[1] as AgentMessage.UserMessage
+
+        assertTrue(unavailable.images.isEmpty())
+        assertTrue(unavailable.content.contains("unavailable.png"))
+        assertTrue(unavailable.content.contains("/workspace/unavailable.png"))
+        assertEquals("image/jpeg", converted.images.single().mimeType)
+        assertEquals("converted-image", converted.images.single().base64Data)
+        assertEquals(1, persistence.cachedImageEntries)
+        assertEquals(1, persistence.cachedHistoryEntries)
+        assertSame(history, persistence.buildHistory("session", "[pending]"))
+        assertTrue(temporaryFolder.root.listFiles().orEmpty().all { it.isFile })
+        verify(exactly = 2) { ImageDownscaler.downscaleFileToBase64(any<File>(), any(), 40L * 1024 * 1024, 40L * 1024 * 1024, any()) }
     }
 
     @Test

@@ -4,6 +4,13 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.plugin.domain.PluginInstallOrigin
+import com.aicode.feature.plugin.domain.PluginPreviewResult
+import com.aicode.feature.plugin.domain.PluginInstallResult
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
+import com.aicode.feature.plugin.data.PluginFiles
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -14,13 +21,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 
 internal class PluginDependencyTestFixture(root: File) {
-    val manager = PluginManager(File(root, "plugins"), File(root, "registry.json"))
+    val registryFile = File(root, "registry.json")
+    val manager = PluginManager(File(root, "plugins"), registryFile)
     val launches = CopyOnWriteArrayList<PluginLocalLaunch>()
     var now = 1_000L
+    private val selectionRevision = java.util.concurrent.atomic.AtomicLong()
+    val rootfs = File(root, "local-rootfs").apply { mkdirs(); File(this, ".installed").writeText("fixture-install-1") }
     @Volatile var localProfile = ContainerProfile.BUILTIN_ALPINE
+        set(value) { field = value; selectionRevision.incrementAndGet() }
     var onStart: (PluginLocalLaunch) -> Process = { DependencyFakeProcess() }
+    var onTargetCheck: () -> Unit = {}
     private val factory = object : PluginRuntimeProcessFactory {
         override suspend fun captureProfile() = localProfile
+        override suspend fun captureDependencyTarget(profile: ContainerProfile?, capture: LocalRuntimeCapture?): PluginDependencyTarget {
+            val frozen = localProfile
+            val revision = selectionRevision.get()
+            if (profile != null && profile != frozen) throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "profile changed")
+            if (frozen.isChroot && capture == null) throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "missing captured source")
+            val identity = PluginDependencyTarget.rootfsIdentity(rootfs, ".installed")
+            return PluginDependencyTarget(frozen, identity) {
+                if (localProfile != frozen || selectionRevision.get() != revision ||
+                    PluginDependencyTarget.rootfsIdentity(rootfs, ".installed") != identity) {
+                    throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "container changed")
+                }
+                capture?.checkCurrent()
+                onTargetCheck()
+            }
+        }
         override fun containerPath(file: File) = file.path
         override suspend fun start(launch: PluginLocalLaunch): Process {
             launches += launch
@@ -36,13 +63,17 @@ internal class PluginDependencyTestFixture(root: File) {
         lock: Boolean = false,
         input: String = if (tool == "npm") "package.json" else "requirements.txt",
         entry: String = if (tool == "npm") "src/main.cjs" else "src/main.py",
-        extra: Map<String, String> = emptyMap()
+        extra: Map<String, String> = emptyMap(),
+        command: List<String>? = null,
+        source: PluginInstallOrigin = PluginInstallOrigin(),
+        repository: String = "https://example.com/sample/plugin"
     ): PluginCapture {
         val type = if (tool == "npm") "javascript" else "python"
-        val manifest = PluginCoreFixtures.manifest(
-            runtime = """{"type":"$type","entry":"$entry","dependencies":{"tool":"$tool","file":"$input"}}""",
+        val baseManifest = PluginCoreFixtures.manifest(
+            runtime = """{"type":"$type","entry":"$entry","dependencies":{"tool":"$tool","file":"$input"}${command?.let { ",\"command\":" + JsonArray(it.map(::JsonPrimitive)) }.orEmpty()}}""",
             version = version
         )
+        val manifest = PluginCoreFixtures.replaceField(baseManifest, "repository", JsonPrimitive(repository))
         val files = linkedMapOf(
             input to if (tool == "npm") """{"name":"fixture-dependencies","version":"1.0.0","dependencies":{"fixture-dep":"1.0.0"}}""" else "fixture-dep==1.0.0\n",
             "src/main.cjs" to "const value = require('fixture-dep'); module.exports = value;",
@@ -51,8 +82,9 @@ internal class PluginDependencyTestFixture(root: File) {
         )
         if (lock) files["package-lock.json"] = """{"name":"fixture-dependencies","version":"1.0.0","lockfileVersion":3,"packages":{}}"""
         files.putAll(extra)
-        PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest,
-            files.map { (name, content) -> name to content.toByteArray() }))
+        val archive = PluginCoreFixtures.archive(manifest, files.map { (name, content) -> name to content.toByteArray() })
+        val preview = (manager.preview(archive.inputStream(), source) as PluginPreviewResult.Success).preview
+        check(manager.install(preview.token) is PluginInstallResult.Success)
         return PluginCoreFixtures.activate(manager)
     }
 
@@ -60,6 +92,9 @@ internal class PluginDependencyTestFixture(root: File) {
         val request = requireNotNull(preparer.describe(capture))
         return preparer.prepareDependencies(capture, preparer.confirm(request), request.inputDigest)
     }
+
+    fun selection(capture: PluginCapture): PluginDependencyStore.Selection =
+        PluginDependencyStore(manager.dependencyCacheDirectory(capture)).verify(capture, manager.dependencyDirectory(capture))
 
     suspend fun close() {
         runtime.close()

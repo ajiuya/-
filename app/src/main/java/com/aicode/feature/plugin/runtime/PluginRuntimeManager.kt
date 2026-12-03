@@ -2,6 +2,10 @@ package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
+import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.plugin.domain.PluginCapture
@@ -13,13 +17,17 @@ import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
@@ -59,10 +67,13 @@ class PluginRuntimeManager internal constructor(
         var lastUsed: Long,
         var resource: PluginOwnedProcess? = null,
         var closing: Boolean = false,
-        var busy: Boolean = false
+        var busy: Int = 0,
+        var invocationContext: PluginRuntimeContext? = null
     ) {
-        val released = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<LocalRuntimeCleanup>()
     }
+
+    private class InvocationLease(val entry: Entry, val context: PluginRuntimeContext, val verify: () -> Unit)
 
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -70,9 +81,12 @@ class PluginRuntimeManager internal constructor(
     private val hostRequests = PluginRequestBudget(PLUGIN_MAX_HOST_REQUESTS)
     private val lanes = mutableMapOf<String, Lane>()
     private val entries = mutableSetOf<Entry>()
+    private val uncertain = mutableSetOf<Entry>()
     private val hasEntries = MutableStateFlow(false)
     private val current = mutableMapOf<String, Entry>()
     private var closed = false
+    private val quiescenceRegistration = pluginManager.registerRuntimeQuiescence { closePluginAndAwait(it) }
+    private val revocationRegistration = pluginManager.registerRevocationListener { closePlugin(it) }
 
     init {
         scope.launch {
@@ -89,7 +103,7 @@ class PluginRuntimeManager internal constructor(
                     val owned = synchronized(lock) { entries.filterNot { it.closing } }
                     owned.forEach { entry ->
                         val stale = runCatching { entry.checkCurrent() }.isFailure
-                        val idle = synchronized(lock) { !entry.busy && !entry.resident && clock() - entry.lastUsed >= 10 * 60_000 }
+                        val idle = synchronized(lock) { entry.busy == 0 && !entry.resident && clock() - entry.lastUsed >= 10 * 60_000 }
                         if (stale || idle) retire(entry)
                     }
                 }
@@ -107,11 +121,80 @@ class PluginRuntimeManager internal constructor(
         method: String = "tool.invoke",
         timeoutMs: Long = 120_000L
     ): JsonElement = withContext(dispatcher) {
-        if (method !in setOf("tool.invoke", "ui.invoke", "hook.invoke") || capture.cleanup && method != "hook.invoke" || handler.isBlank() || handler.length > 256 || timeoutMs !in 1..120_000L) {
+        withInvocationRuntime(capture, runtime, handler, context, method, timeoutMs) { transport, checked ->
+            transport.request(method, invocationParams(handler, args), checked, hostRequest, timeoutMs)
+        }
+    }
+
+    suspend fun invokeBinary(
+        capture: PluginCapture,
+        runtime: PluginRuntime,
+        handler: String,
+        args: JsonObject,
+        context: PluginRuntimeContext,
+        hostRequest: suspend (String, JsonObject) -> JsonElement,
+        method: String = "backend.invoke",
+        timeoutMs: Long = 120_000L,
+        payload: ByteArray = ByteArray(0)
+    ): BinaryResult = withContext(dispatcher) {
+        withInvocationRuntime(capture, runtime, handler, context, method, timeoutMs) { transport, checked ->
+            transport.requestBinary(method, invocationParams(handler, args), checked, hostRequest, timeoutMs, payload)
+        }
+    }
+
+    fun invokeStream(
+        capture: PluginCapture,
+        runtime: PluginRuntime,
+        handler: String,
+        args: JsonObject,
+        context: PluginRuntimeContext,
+        hostRequest: suspend (String, JsonObject) -> JsonElement,
+        method: String = "backend.invoke",
+        timeoutMs: Long = 120_000L,
+        payload: ByteArray = ByteArray(0)
+    ): Flow<BinaryStreamChunk> = flow {
+        withInvocationRuntime(capture, runtime, handler, context, method, timeoutMs) { transport, checked ->
+            transport.requestStream(method, invocationParams(handler, args), checked, hostRequest, timeoutMs, payload).collect { emit(it) }
+        }
+    }
+
+    suspend fun uploadBinary(
+        capture: PluginCapture,
+        runtime: PluginRuntime,
+        handler: String,
+        args: JsonObject,
+        context: PluginRuntimeContext,
+        hostRequest: suspend (String, JsonObject) -> JsonElement,
+        method: String = "backend.invoke",
+        timeoutMs: Long = 120_000L,
+        payload: Flow<ByteArray>
+    ): BinaryResult = withContext(dispatcher) {
+        withInvocationRuntime(capture, runtime, handler, context, method, timeoutMs) { transport, checked ->
+            transport.uploadBinary(method, invocationParams(handler, args), checked, hostRequest, timeoutMs, payload)
+        }
+    }
+
+    private fun invocationParams(handler: String, args: JsonObject) = buildJsonObject {
+        put("handler", handler); put("args", args)
+    }
+
+    private suspend fun <T> withInvocationRuntime(
+        capture: PluginCapture,
+        runtime: PluginRuntime,
+        handler: String,
+        context: PluginRuntimeContext,
+        method: String,
+        timeoutMs: Long,
+        block: suspend (PluginProcessTransport, PluginRuntimeContext) -> T
+    ): T {
+        if (method !in setOf("tool.invoke", "ui.invoke", "hook.invoke", "backend.invoke", "workflow.invoke", "sessions.invoke") || capture.cleanup && method != "hook.invoke" || handler.isBlank() || handler.length > 256 || timeoutMs !in 1..120_000L) {
             throw PluginProcessException("PLUGIN_ARGUMENT_INVALID", "Plugin invocation arguments are invalid")
         }
-        withLane(capture.id) {
+        return withLane(capture.id, prepare = {
             capture.checkCurrent()
+            if (!declaresHandler(capture, method, handler)) {
+                throw PluginProcessException("PLUGIN_HANDLER_UNDECLARED", "Plugin handler is not declared for this invocation method")
+            }
             context.checkCurrent()
             if (context.runtimeOwner?.kind != com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind.PLUGIN ||
                 context.sourceIdentity == null) {
@@ -123,21 +206,37 @@ class PluginRuntimeManager internal constructor(
             if (!pluginManager.areDependenciesPrepared(capture)) {
                 throw PluginProcessException("PLUGIN_DEPENDENCIES_REQUIRED", "Confirm dependency preparation in native plugin settings before invoking")
             }
-            val dependencyDir = pluginManager.dependencyDirectory(capture)
-            val executionDirectory = if (runtime.dependencies != null) {
-                PluginDependencyImage.verify(capture, dependencyDir)
-            } else runtime.installDir
+            val profile = context.runtimeProfile ?: processFactory.captureProfile()
+            val target = if (runtime.dependencies != null) processFactory.captureDependencyTarget(profile, context.localRuntimeCapture) else null
+            target?.checkCurrent?.invoke()
+            val dependencyDir = if (runtime.dependencies != null) pluginManager.dependencyDirectory(capture) else null
+            val bindingHash = if (runtime.dependencies != null) pluginManager.dependencyBindingHash(capture) else null
+            val store = if (runtime.dependencies != null) PluginDependencyStore(pluginManager.dependencyCacheDirectory(capture)) else null
+            fun verifyDependencies(): PluginDependencyStore.Selection? {
+                target?.checkCurrent?.invoke()
+                if (runtime.dependencies == null) return null
+                if (pluginManager.dependencyBindingHash(capture) != bindingHash) {
+                    throw PluginProcessException("PLUGIN_DEPENDENCY_CHANGED", "The selected dependency generation changed")
+                }
+                return requireNotNull(store).verify(capture, requireNotNull(dependencyDir), requireNotNull(target).fingerprint)
+            }
+            val selection = verifyDependencies()
+            val executionDirectory = selection?.image ?: runtime.installDir
             val identity = identity(capture)
             var entry = synchronized(lock) { current[capture.id] }
             val previous = entry
+            if (previous != null && synchronized(lock) { (previous.busy > 0 ||
+                    (previous.resource as? PluginProcessTransport)?.hasLiveCallbacks == true) &&
+                    (previous.identity != identity || previous.invocationContext?.sharesInvocation(context) != true) }) {
+                throw PluginProcessException("PLUGIN_BUSY", "Plugin process is serving another captured invocation")
+            }
             if (previous != null && (previous.identity != identity || previous.authority !== context.authorityIdentity || previous.resource !is PluginProcessTransport)) {
                 retire(previous)
                 withTimeoutOrNull(2_000) { previous.resource?.awaitClosed() }
                 entry = null
             }
             if (entry == null) {
-                val profile = context.runtimeProfile ?: processFactory.captureProfile()
-                if (profile.isChroot && (context.workspacePath.isBlank() || context.runtimeOwner?.kind != com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind.PLUGIN ||
+                if (profile.isChroot && ((context.nativeLaunchRoot ?: context.workspacePath).isBlank() || context.runtimeOwner?.kind != com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind.PLUGIN ||
                         context.sourceIdentity == null || context.localRuntimeCapture == null)) {
                     throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "A captured plugin workspace runtime authorization is required")
                 }
@@ -151,65 +250,112 @@ class PluginRuntimeManager internal constructor(
                     put("AICODE_DATA_DIR", processFactory.containerPath(data))
                     put("AICODE_WORKSPACE", context.workspacePath)
                     runtime.dependencies?.let {
-                        if (it.tool == "pip") put("PYTHONPATH", processFactory.containerPath(File(dependencyDir, "python")))
+                        if (it.tool == "pip") put("PYTHONPATH", processFactory.containerPath(requireNotNull(selection).python))
                     }
                 }
                 val launch = PluginLocalLaunch(profile, processFactory.containerPath(executionDirectory), runtime.command.toList(), environment,
-                    context.runtimeOwner, context.localRuntimeCapture, context.checkCurrent)
+                    context.runtimeOwner, context.localRuntimeCapture) {
+                    capture.checkCurrent()
+                    context.checkCurrent()
+                    verifyDependencies()
+                    context.checkCurrent()
+                }
                 val created = reserve(identity, context.authorityIdentity, runtime.resident) {
                     capture.checkActive()
                     context.checkCurrent()
+                    target?.checkCurrent?.invoke()
                 }
+                var ipc: PluginIpcConfig? = null
                 try {
+                    ipc = processFactory.createIpcConfig()
+                    val configuredLaunch = ipc?.let { config -> launch.copy(environment = launch.environment + mapOf(
+                        "AICODE_IPC_SOCKET" to config.containerSocketPath, "AICODE_IPC_TOKEN" to config.token)) } ?: launch
                     val transport = PluginProcessTransport(
-                        processFactory = { processFactory.start(launch) },
+                        processFactory = { processFactory.start(configuredLaunch) },
                         checkStart = {
                             context.checkCurrent()
                             capture.checkCurrent()
-                            if (runtime.dependencies != null) PluginDependencyImage.verify(capture, dependencyDir)
+                            verifyDependencies()
                             context.checkCurrent()
                         },
                         hostBudget = hostRequests,
                         dispatcher = dispatcher,
-                        onClosed = { release(created) }
+                        ipcConfig = ipc,
+                        onCleanup = { release(created, it) }
                     )
                     attach(created, transport)
                     entry = created
                 } catch (error: Exception) {
-                    releaseUnstarted(created)
+                    val cleanup = if (ipc?.let { runCatching { it.cleanup() }.getOrDefault(false) } != false)
+                        LocalRuntimeCleanup.VERIFIED else LocalRuntimeCleanup.UNKNOWN
+                    releaseUnstarted(created, cleanup)
                     throw error
                 }
             }
             val owned = requireNotNull(entry)
-            val transport = owned.resource as PluginProcessTransport
-            synchronized(lock) { owned.busy = true; owned.lastUsed = clock() }
+            synchronized(lock) {
+                (owned.resource as PluginProcessTransport).keepAlive()
+                owned.busy++
+                owned.invocationContext = context
+                owned.lastUsed = clock()
+            }
             val checked = context.guarded {
                 capture.checkActive()
                 context.checkCurrent()
             }
+            InvocationLease(owned, checked) {
+                capture.checkCurrent()
+                verifyDependencies()
+                context.checkCurrent()
+            }
+        }) { lease ->
+            val owned = lease.entry
+            val transport = owned.resource as PluginProcessTransport
             var verified = false
+            var notSent = false
             try {
-                transport.request(method, buildJsonObject {
-                    put("handler", handler)
-                    put("args", args)
-                }, checked, hostRequest, timeoutMs).also {
-                    capture.checkCurrent()
-                    if (runtime.dependencies != null) PluginDependencyImage.verify(capture, dependencyDir)
-                    context.checkCurrent()
+                block(transport, lease.context).also {
+                    lease.verify()
                     verified = true
                 }
+            } catch (proof: PluginRequestNotSentException) {
+                notSent = true
+                throw proof
+            } catch (cancelled: CancellationException) {
+                if (transport.isClosed || runCatching { lease.verify() }.isFailure) retire(owned)
+                throw cancelled
             } catch (error: Exception) {
                 retire(owned)
                 throw error
             } finally {
-                if (!verified) runCatching {
-                    capture.checkCurrent()
-                    if (runtime.dependencies != null) PluginDependencyImage.verify(capture, dependencyDir)
-                    context.checkCurrent()
+                if (!verified && runCatching { lease.verify() }.isFailure) retire(owned)
+                synchronized(lock) {
+                    check(--owned.busy >= 0)
+                    owned.lastUsed = clock()
+                    if (!owned.resident && !notSent && owned.busy == 0) transport.closeWhenQuiescent()
                 }
-                synchronized(lock) { owned.busy = false; owned.lastUsed = clock() }
-                if (!owned.resident) retire(owned)
             }
+        }
+    }
+
+    private fun declaresHandler(capture: PluginCapture, method: String, handler: String): Boolean {
+        if (capture.cleanup) return method == "hook.invoke" && capture.manifest.hooks.any {
+            it.handler == handler && it.mode == com.aicode.feature.plugin.domain.PluginHookModes.OBSERVE &&
+                it.event in setOf(com.aicode.feature.plugin.domain.PluginHookEvents.PLUGIN_DISABLED,
+                    com.aicode.feature.plugin.domain.PluginHookEvents.PLUGIN_UNINSTALLED)
+        }
+        return when (method) {
+            "backend.invoke" -> capture.manifest.executionBackends.any { ref -> ref.handlers.let {
+                handler in listOfNotNull(it.fs, it.exec, it.execStream, it.execHealth, it.terminal,
+                    it.workspaceList, it.workspaceCreate, it.workspaceDelete, it.workspaceSelect)
+            } }
+            "workflow.invoke" -> capture.manifest.workflows.any { ref -> ref.handlers.let {
+                handler in listOfNotNull(it.startTurn, it.cancelTurn, it.compact, it.generateTitle)
+            } }
+            "sessions.invoke" -> capture.manifest.sessions.any { ref -> ref.handlers.let {
+                handler in listOfNotNull(it.readMessages, it.refresh, it.createSession, it.deleteSession, it.renameSession, it.pinSession)
+            } }
+            else -> true
         }
     }
 
@@ -225,63 +371,102 @@ class PluginRuntimeManager internal constructor(
         )
     }
 
-    internal suspend fun runPreparation(
-        capture: PluginCapture,
-        profile: ContainerProfile,
-        directory: File,
-        command: List<String>,
-        prepareInputs: () -> Unit
-    ): Int = withContext(dispatcher) {
-        suspend fun checkTarget() {
-            capture.checkCurrent()
-            if (captureLocalProfile() != profile) {
-                throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "Local container changed; confirm dependency preparation again")
+    internal suspend fun captureDependencyTarget(): PluginDependencyTarget = withContext(dispatcher) {
+        processFactory.captureDependencyTarget().also { target ->
+            if (target.profile.mode != ExecutionMode.LOCAL_PROOT) {
+                throw PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "Dependency preparation requires a local container")
             }
-            capture.checkCurrent()
+            target.checkCurrent()
         }
-        withLane(capture.id) {
-            checkTarget()
-            synchronized(lock) { current[capture.id] }?.let { previous ->
-                retire(previous)
-                withTimeoutOrNull(2_000) { previous.resource?.awaitClosed() }
-            }
-            synchronized(lock) { entries.firstOrNull { it.identity.id == capture.id } }?.let {
-                throw PluginProcessException("PLUGIN_BUSY", "Previous plugin resources are still closing")
-            }
-            prepareInputs()
-            checkTarget()
-            val launch = PluginLocalLaunch(profile, processFactory.containerPath(directory), command.toList(), emptyMap())
-            val owned = reserve(identity(capture), Any(), false, capture::checkActive)
+    }
+
+    internal inner class DependencyPreparationScope internal constructor(
+        private val capture: PluginCapture,
+        private val target: PluginDependencyTarget
+    ) {
+        var cleanupVerified: Boolean = true
+            private set
+
+        fun checkCurrent() {
+            synchronized(lock) { if (closed) throw PluginProcessException("PLUGIN_CLOSED", "Plugin runtime is closed") }
+            capture.checkCurrent()
+            target.checkCurrent()
+            capture.checkActive()
+            synchronized(lock) { if (closed) throw PluginProcessException("PLUGIN_CLOSED", "Plugin runtime is closed") }
+        }
+
+        fun containerPath(file: File): String = processFactory.containerPath(file)
+
+        suspend fun run(directory: File, command: List<String>): Int {
+            checkCurrent()
+            val launch = PluginLocalLaunch(target.profile, containerPath(directory), command.toList(), emptyMap(), checkSource = ::checkCurrent)
+            val owned = reserve(identity(capture), Any(), false, ::checkCurrent)
+            var process: PluginPreparationProcess? = null
+            cleanupVerified = false
             try {
-                val process = PluginPreparationProcess(
-                    start = { checkTarget(); processFactory.start(launch) },
-                    checkCurrent = capture::checkActive,
+                val created = PluginPreparationProcess(
+                    start = { checkCurrent(); processFactory.start(launch) },
+                    checkCurrent = ::checkCurrent,
                     dispatcher = dispatcher,
-                    onClosed = { release(owned) }
+                    onClosed = {},
+                    onCleanup = { release(owned, it) }
                 )
-                attach(owned, process)
-                process.run().also { checkTarget() }
+                process = created
+                attach(owned, created)
+                return created.run().also { checkCurrent() }
             } finally {
                 retire(owned)
                 releaseUnstarted(owned)
+                val created = process
+                cleanupVerified = created == null || created.cleanupVerified
             }
         }
     }
 
-    private suspend fun <T> withLane(id: String, block: suspend () -> T): T {
+    internal suspend fun <T> withDependencyPreparation(
+        capture: PluginCapture,
+        target: PluginDependencyTarget,
+        block: suspend DependencyPreparationScope.() -> T
+    ): T = withContext(dispatcher) {
+        withLane(capture.id) {
+            val preparation = DependencyPreparationScope(capture, target)
+            preparation.checkCurrent()
+            val currentTarget = captureDependencyTarget()
+            if (currentTarget.profile != target.profile || currentTarget.fingerprint != target.fingerprint) {
+                throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "Local container changed; confirm dependency preparation again")
+            }
+            val previous = synchronized(lock) { entries.filter { it.identity.id == capture.id } }
+            previous.forEach { retire(it) }
+            withTimeoutOrNull(2_000) { previous.forEach { it.released.await() } }
+            if (synchronized(lock) { uncertain.any { it.identity.id == capture.id } }) {
+                throw PluginProcessException("PLUGIN_CLEANUP_UNKNOWN", "Previous plugin cleanup could not be verified")
+            }
+            if (synchronized(lock) { entries.any { it.identity.id == capture.id } }) {
+                throw PluginProcessException("PLUGIN_BUSY", "Previous plugin resources are still closing")
+            }
+            preparation.checkCurrent()
+            preparation.block()
+        }
+    }
+
+    private suspend fun <T> withLane(id: String, block: suspend () -> T): T = withLane(id, block) { it }
+
+    private suspend fun <T, R> withLane(id: String, prepare: suspend () -> T, execute: suspend (T) -> R): R {
         if (!invocations.acquire()) throw PluginProcessException("PLUGIN_BUSY", "Plugin invocation limit reached")
         val lane = synchronized(lock) { lanes.getOrPut(id) { Lane() }.also { it.users++ } }
         try {
-            return lane.mutex.withLock {
+            val prepared = lane.mutex.withLock {
                 synchronized(lock) { if (closed) throw PluginProcessException("PLUGIN_CLOSED", "Plugin runtime is closed") }
-                block()
+                prepare()
             }
+            return execute(prepared)
         } finally {
             synchronized(lock) {
                 lane.users--
                 if (lane.users == 0 && lanes[id] === lane) lanes.remove(id)
             }
             invocations.release()
+            if (synchronized(lock) { closed && entries.isEmpty() && uncertain.isEmpty() && lanes.isEmpty() }) unregister()
         }
     }
 
@@ -293,7 +478,7 @@ class PluginRuntimeManager internal constructor(
         if (entries.any { it.identity.id == identity.id }) {
             throw PluginProcessException("PLUGIN_BUSY", "Previous plugin resources are still closing")
         }
-        if (entries.size >= PLUGIN_MAX_PROCESSES) throw PluginProcessException("PLUGIN_BUSY", "Local plugin process limit reached")
+        if (entries.size + uncertain.size >= PLUGIN_MAX_PROCESSES) throw PluginProcessException("PLUGIN_BUSY", "Local plugin process limit reached")
         Entry(identity, authority, resident, checkCurrent, clock()).also {
             entries.add(it)
             current[identity.id] = it
@@ -318,16 +503,18 @@ class PluginRuntimeManager internal constructor(
         resource?.close()
     }
 
-    private fun release(entry: Entry) = synchronized(lock) {
+    private fun release(entry: Entry, cleanup: LocalRuntimeCleanup = LocalRuntimeCleanup.VERIFIED) = synchronized(lock) {
         entries.remove(entry)
+        if (cleanup == LocalRuntimeCleanup.UNKNOWN) uncertain.add(entry)
         hasEntries.value = entries.isNotEmpty()
         if (current[entry.identity.id] === entry) current.remove(entry.identity.id)
-        entry.released.complete(Unit)
+        entry.released.complete(cleanup)
+        if (closed && entries.isEmpty() && uncertain.isEmpty() && lanes.isEmpty()) unregister()
         Unit
     }
 
-    private fun releaseUnstarted(entry: Entry) {
-        synchronized(lock) { if (entry.resource == null) release(entry) }
+    private fun releaseUnstarted(entry: Entry, cleanup: LocalRuntimeCleanup = LocalRuntimeCleanup.VERIFIED) {
+        synchronized(lock) { if (entry.resource == null) release(entry, cleanup) }
     }
 
     fun closePlugin(pluginId: String) {
@@ -345,10 +532,10 @@ class PluginRuntimeManager internal constructor(
                         val remaining = synchronized(lock) { entries.filter { it.identity.id == pluginId } }
                         if (remaining.isEmpty()) break
                         remaining.forEach { retire(it) }
-                        remaining.forEach { it.released.await() }
+                        if (remaining.any { it.released.await() != LocalRuntimeCleanup.VERIFIED }) return@withLock false
                     }
+                    synchronized(lock) { uncertain.none { it.identity.id == pluginId } }
                 }
-                true
             } finally {
                 synchronized(lock) {
                     lane.users--
@@ -367,10 +554,17 @@ class PluginRuntimeManager internal constructor(
         val remaining = synchronized(lock) { closed = true; entries.toList() }
         remaining.forEach { retire(it) }
         scope.cancel()
+        if (synchronized(lock) { entries.isEmpty() && uncertain.isEmpty() && lanes.isEmpty() }) unregister()
+    }
+
+    private fun unregister() {
+        quiescenceRegistration.close()
+        revocationRegistration.close()
     }
 
     internal suspend fun awaitClosed() {
         synchronized(lock) { entries.toList() }.forEach { it.released.await() }
+        if (synchronized(lock) { closed && entries.isEmpty() && uncertain.isEmpty() && lanes.isEmpty() }) unregister()
     }
 }
 
@@ -387,10 +581,57 @@ internal class LocalPluginProcessFactory(
             settings.customProfilesFlow.first().firstOrNull { it.id == id && it.mode == ExecutionMode.LOCAL_PROOT }
                 ?: ContainerProfile.BUILTIN_ALPINE
         }
+        if (profile.mode == ExecutionMode.LOCAL_PROOT && !profile.isChroot && !installer.isInstalledFor(profile)) {
+            throw ContainerNotInitializedException()
+        }
         if (profile.mode != ExecutionMode.LOCAL_PROOT || engine.notReadyHintFor(profile) != null) {
             throw PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "Initialize a local container and install the declared runtime before retrying")
         }
         return profile.copy(extraBindings = profile.extraBindings.toList(), extraArgs = profile.extraArgs.toList(), env = profile.env.toMap())
+    }
+
+    override suspend fun captureDependencyTarget(profile: ContainerProfile?, capture: LocalRuntimeCapture?): PluginDependencyTarget {
+        val snapshot = settings.captureProfileSnapshot()
+        settings.checkProfileSnapshot(snapshot)
+        val selected = snapshot.activeProfile
+        val local = if (selected.mode == ExecutionMode.LOCAL_PROOT) selected else {
+            snapshot.profiles.firstOrNull { it.id == snapshot.defaultContainerId && it.mode == ExecutionMode.LOCAL_PROOT }
+                ?: ContainerProfile.BUILTIN_ALPINE
+        }
+        if (profile != null && profile != local) {
+            throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "The selected local dependency container changed")
+        }
+        val frozen = local.copy(extraBindings = local.extraBindings.toList(), extraArgs = local.extraArgs.toList(), env = local.env.toMap())
+        if (frozen.isChroot) {
+            if (capture == null) throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "A captured plugin workspace runtime authorization is required")
+            fun checkCapture() {
+                settings.checkProfileSnapshot(snapshot)
+                capture.checkCurrent()
+                if (capture.owner.kind != com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind.PLUGIN ||
+                    capture.profileId != frozen.id || capture.instance != frozen.chrootInstance ||
+                    capture.profile != null && capture.profile != frozen) {
+                    throw PluginProcessException("PLUGIN_CAPTURE_MISMATCH", "Dependency runtime capture belongs to another container")
+                }
+            }
+            checkCapture()
+            val instance = capture.instance
+            return PluginDependencyTarget(frozen, "chroot:${instance.id}:${instance.device}:${instance.inode}:${instance.installGeneration}", ::checkCapture)
+        }
+        if (!installer.isInstalledFor(frozen)) throw ContainerNotInitializedException()
+        val rawRoot = installer.rootfsDirFor(frozen)
+        val rootfs = File(rawRoot.parentFile.canonicalFile, rawRoot.name)
+        val marker = if (frozen.isBuiltin) ".installed" else ".installed_custom"
+        val identity = PluginDependencyTarget.rootfsIdentity(rootfs, marker)
+        fun checkTarget() {
+            settings.checkProfileSnapshot(snapshot)
+            if (!installer.isInstalledFor(frozen)) throw ContainerNotInitializedException()
+            if (PluginDependencyTarget.rootfsIdentity(rootfs, marker) != identity) {
+                throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "The local container installation changed")
+            }
+            settings.checkProfileSnapshot(snapshot)
+        }
+        checkTarget()
+        return PluginDependencyTarget(frozen, identity, ::checkTarget)
     }
 
     override fun containerPath(file: File): String {
@@ -400,6 +641,8 @@ internal class LocalPluginProcessFactory(
         val relative = root.relativize(path).toString().replace(File.separatorChar, '/')
         return "/root/.aicode" + if (relative.isEmpty()) "" else "/$relative"
     }
+
+    override fun createIpcConfig(): PluginIpcConfig = PluginIpcConfig.create(File(installer.aicodeDir, "plugins"), containerPath = ::containerPath)
 
     override suspend fun start(launch: PluginLocalLaunch): Process {
         launch.checkSource()
@@ -412,12 +655,37 @@ internal class LocalPluginProcessFactory(
             }
             return runtimeCommands.startStdio(capture, "/bin/sh", launch.launcherArguments(), extraEnv = launch.environment)
         }
-        return engine.startStdioProcess(
-            program = "/bin/sh",
-            programArgs = launch.launcherArguments(),
-            projectPath = null,
-            extraEnv = launch.environment,
-            profile = launch.profile
-        )
+        var acquired: Process? = null
+        try {
+            val installed = installer.withInstalledRootfs(launch.profile, launch.checkSource) {
+                launch.checkSource()
+                acquired = engine.startStdioProcess(
+                    program = "/bin/sh",
+                    programArgs = launch.launcherArguments(),
+                    projectPath = null,
+                    extraEnv = launch.environment,
+                    profile = launch.profile
+                )
+            }
+            if (!installed) {
+                launch.checkSource()
+                throw ContainerNotInitializedException()
+            }
+            return requireNotNull(acquired).also { acquired = null }
+        } finally {
+            acquired?.let { process ->
+                withContext(NonCancellable) {
+                    runCatching { process.destroy() }
+                    runCatching { if (process.isAlive) process.destroyForcibly() }
+                    runCatching { process.outputStream.close() }
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.errorStream.close() }
+                    while (runCatching { process.isAlive }.getOrDefault(true)) {
+                        runCatching { process.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        if (runCatching { process.isAlive }.getOrDefault(true)) delay(250)
+                    }
+                }
+            }
+        }
     }
 }

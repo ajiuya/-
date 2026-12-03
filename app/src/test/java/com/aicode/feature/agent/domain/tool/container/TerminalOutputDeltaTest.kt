@@ -1,21 +1,11 @@
 package com.aicode.feature.agent.domain.tool.container
 
-import com.aicode.feature.terminal.domain.TerminalSessionProvider
-import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TerminalOutputDeltaTest {
 
-    private val tool = TerminalSessionTool(mockk<TerminalSessionProvider>(), mockk(), mockk())
-    private val outputDelta = TerminalSessionTool::class.java.getDeclaredMethod(
-        "outputDelta",
-        String::class.java,
-        String::class.java
-    ).apply { isAccessible = true }
-
-    private fun delta(previous: String, current: String): String =
-        outputDelta.invoke(tool, previous, current) as String
+    private fun delta(previous: String, current: String): String = outputDelta(previous, current)
 
     @Test
     fun emptyCurrentAfterNonEmptyOutput_returnsEmptyDelta() {

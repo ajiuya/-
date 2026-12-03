@@ -1,23 +1,13 @@
-import { definePlugin, emit, type PluginArgs, type PluginHandler, type ObserveHookResult } from '@jieapi/plugin-sdk';
+import { definePlugin, type PluginArgs, type PluginHandler, type ObserveHookResult } from '@jieapi/plugin-sdk';
 
 const handlers = {
-  'hooks.observePermission': (args: PluginArgs): ObserveHookResult => {
-    emit('chat.permission.requested', {
-      requestId: typeof args.callId === 'string' ? args.callId : '',
-      sessionId: typeof args.sessionId === 'string' ? args.sessionId : null,
-      toolName: typeof args.toolName === 'string' ? args.toolName : '工具',
-      notice: '请回到宿主原生界面，由本人确认。此页面仅显示待确认状态。'
-    });
-    return { logs: ['授权仍由宿主原生界面处理。'] };
-  },
+  'hooks.observePermission': (): ObserveHookResult => ({
+    logs: ['授权仍由宿主原生界面处理。']
+  }),
 
-  'hooks.runFinished': (args: PluginArgs): ObserveHookResult => {
-    emit('chat.run.finished', {
-      sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
-      status: typeof args.status === 'string' ? args.status : 'finished'
-    });
-    return { logs: [] };
-  },
+  'hooks.runFinished': (): ObserveHookResult => ({
+    logs: ['已观察到会话运行结束。']
+  }),
 
   'actions.notifySession': (args: PluginArgs): { message: string } => ({
     message: args.sessionId

@@ -1,5 +1,6 @@
 package com.aicode.feature.plugin.presentation
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -31,7 +32,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -41,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -48,7 +52,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -67,8 +73,11 @@ import com.aicode.core.ui.AdaptiveModalBottomSheet
 import com.aicode.core.ui.AppSwitch
 import com.aicode.core.ui.AppTextField
 import com.aicode.core.ui.ExpandableChevronIcon
+import com.aicode.core.ui.THUMBNAIL_MAX_EDGE
+import com.aicode.core.ui.decodeSampledBitmap
 import com.aicode.core.ui.dialogTextFieldColors
 import com.aicode.feature.plugin.data.index.PluginIndexDefaults
+import com.aicode.feature.plugin.data.index.PluginLogoCacheEntry
 import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginIcon
@@ -93,6 +102,12 @@ import compose.icons.feathericons.Search
 import compose.icons.feathericons.Shield
 import compose.icons.feathericons.Shuffle
 import compose.icons.feathericons.Smartphone
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,7 +131,12 @@ internal fun PluginManagementTabs(
         nativeState.capability != null || nativeState.dependency != null || nativeState.action != null
     val busy = nativeBusy || state.downloading != null || state.preview != null
     val titles = listOf(R.string.plugin_center_mine, R.string.plugin_center_discover)
+    val readLogoCache = remember(store) { store::readPluginLogoCache }
+    val refreshLogo = remember(store) { store::refreshPluginLogo }
 
+    LaunchedEffect(tab, store) {
+        if (tab == 1) store.openStore()
+    }
     LaunchedEffect(nativeState.installedId) {
         if (nativeState.installedId != null) {
             tabStates.removeState("mine:$mineRevision")
@@ -192,7 +212,8 @@ internal fun PluginManagementTabs(
                 }
                 1 -> PluginStoreContent(
                     state, languageTag, store::refresh, download, store::cancelDownload,
-                    onManage = { id -> tab = 0; onSelect(id) }, nativeBusy = nativeBusy
+                    onManage = { id -> tab = 0; onSelect(id) }, nativeBusy = nativeBusy,
+                    readLogoCache = readLogoCache, refreshLogo = refreshLogo
                 )
             }
         }
@@ -307,7 +328,9 @@ internal fun PluginStoreContent(
     onDownload: (PluginStoreItem) -> Unit,
     onCancel: () -> Unit,
     onManage: (String) -> Unit = {},
-    nativeBusy: Boolean = false
+    nativeBusy: Boolean = false,
+    readLogoCache: suspend (String) -> PluginLogoCacheEntry? = { null },
+    refreshLogo: suspend (String) -> PluginLogoCacheEntry? = { null }
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var tag by rememberSaveable { mutableStateOf<String?>(null) }
@@ -379,13 +402,9 @@ internal fun PluginStoreContent(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        PluginVisualIcon(
-                            PluginIcon(name = when {
-                                "tool" in item.plugin.tags -> "tool"
-                                "ui" in item.plugin.tags -> "monitor"
-                                "integration" in item.plugin.tags -> "layers"
-                                else -> "box"
-                            }),
+                        PluginStoreLogo(
+                            item, state.logoRefreshVersion, state.preview?.preview?.token,
+                            readLogoCache, refreshLogo,
                             modifier = Modifier.size(48.dp).testTag("plugin-store-icon-${item.key}")
                         )
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
@@ -424,16 +443,32 @@ internal fun PluginStoreContent(
                     }
                     if (state.downloading == item.key) {
                         val installing = state.previewKey == item.key && state.preview == null
+                        val progress = state.downloadProgress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                        if (!installing && progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth().testTag("plugin-store-progress-${item.key}")
+                            )
+                        }
                         FlowRow(
                             Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                             verticalArrangement = Arrangement.spacedBy(Spacing.xs)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp)
-                                    .testTag("plugin-store-loading-${item.key}"), strokeWidth = 2.dp)
-                                Text(stringResource(if (installing) R.string.plugin_center_installing else R.string.plugin_center_downloading),
-                                    style = MaterialTheme.typography.bodySmall)
+                                if (installing || progress == null) CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp).testTag("plugin-store-loading-${item.key}"),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    when {
+                                        installing -> stringResource(R.string.plugin_center_installing)
+                                        progress == null -> stringResource(R.string.plugin_store_download_preparing)
+                                        else -> stringResource(R.string.plugin_store_download_progress, (progress * 100).roundToInt())
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.testTag("plugin-store-download-status-${item.key}")
+                                )
                             }
                             if (!installing) TextButton(onClick = onCancel, modifier = Modifier.testTag("plugin-store-cancel-${item.key}")) {
                                 Text(stringResource(R.string.plugin_store_cancel_download))
@@ -498,10 +533,82 @@ internal fun PluginStoreContent(
             item, state, languageTag, nativeBusy,
             onDownload = { introductionKey = null; onDownload(it) },
             onManage = { introductionKey = null; onManage(it) },
-            onDismiss = { introductionKey = null }
+            onDismiss = { introductionKey = null },
+            readLogoCache = readLogoCache, refreshLogo = refreshLogo
         )
     }
     if (showWarnings) PluginSourceWarningSheet { showWarnings = false }
+}
+
+@Composable
+private fun PluginStoreLogo(
+    item: PluginStoreItem,
+    refreshVersion: Long,
+    previewToken: String?,
+    readLogoCache: suspend (String) -> PluginLogoCacheEntry?,
+    refreshLogo: suspend (String) -> PluginLogoCacheEntry?,
+    modifier: Modifier = Modifier
+) {
+    val url = item.plugin.logo?.takeIf { it.isNotBlank() }
+    var image by remember(item.key, url) { mutableStateOf<ImageBitmap?>(null) }
+    val request = remember(item.key, url, refreshVersion, previewToken, readLogoCache, refreshLogo) { Any() }
+    val currentRequest by rememberUpdatedState(request)
+    LaunchedEffect(request) {
+        val address = url ?: return@LaunchedEffect
+        val cached = try {
+            readLogoCache(address)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val cachedImage = cached?.let {
+            withContext(Dispatchers.IO) {
+                decodeSampledBitmap(it.file.absolutePath, THUMBNAIL_MAX_EDGE, maxPixels = 1_000_000)
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (currentRequest !== request) return@LaunchedEffect
+        if (cachedImage != null) image = cachedImage
+        if (cached?.isFresh == true) return@LaunchedEffect
+        val refreshedImage = try {
+            refreshLogo(address)?.let {
+                withContext(Dispatchers.IO) {
+                    decodeSampledBitmap(it.file.absolutePath, THUMBNAIL_MAX_EDGE, maxPixels = 1_000_000)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        if (currentRequest === request && refreshedImage != null) image = refreshedImage
+    }
+    val bitmap = image
+    if (bitmap == null) {
+        PluginVisualIcon(
+            PluginIcon(name = when {
+                "tool" in item.plugin.tags -> "tool"
+                "ui" in item.plugin.tags -> "monitor"
+                "integration" in item.plugin.tags -> "layers"
+                else -> "box"
+            }),
+            modifier = modifier
+        )
+    } else {
+        Surface(
+            modifier = modifier.size(48.dp),
+            shape = RoundedCornerShape(Radius.mdLarge),
+            color = MaterialTheme.colorScheme.primaryContainer
+        ) {
+            Image(
+                bitmap, contentDescription = null,
+                modifier = Modifier.fillMaxSize().testTag("plugin-store-logo-image-${item.key}"),
+                contentScale = ContentScale.Fit
+            )
+        }
+    }
 }
 
 @Composable
@@ -557,7 +664,9 @@ private fun PluginStoreIntroductionSheet(
     nativeBusy: Boolean,
     onDownload: (PluginStoreItem) -> Unit,
     onManage: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    readLogoCache: suspend (String) -> PluginLogoCacheEntry?,
+    refreshLogo: suspend (String) -> PluginLogoCacheEntry?
 ) {
     AdaptiveModalBottomSheet(onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -565,7 +674,18 @@ private fun PluginStoreIntroductionSheet(
             .verticalScroll(rememberScrollState()).padding(horizontal = Spacing.lg).padding(bottom = Spacing.xl)
             .testTag("plugin-store-introduction"), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
             Text(stringResource(R.string.plugin_center_introduction), style = MaterialTheme.typography.titleLarge)
-            Text(item.plugin.name.resolve(languageTag), style = MaterialTheme.typography.titleMedium)
+            Row(
+                Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PluginStoreLogo(
+                    item, state.logoRefreshVersion, state.preview?.preview?.token,
+                    readLogoCache, refreshLogo,
+                    modifier = Modifier.size(56.dp).testTag("plugin-store-introduction-icon-${item.key}")
+                )
+                Text(item.plugin.name.resolve(languageTag), modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium)
+            }
             Text(item.plugin.description.resolve(languageTag), style = MaterialTheme.typography.bodyMedium)
             SettingsGroup {
                 SettingsRow(title = stringResource(R.string.plugin_id), subtitle = item.plugin.id)

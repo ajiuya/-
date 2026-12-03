@@ -1,6 +1,7 @@
 package com.aicode.feature.settings.presentation
 
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import com.aicode.feature.agent.domain.container.ConnectionState
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
@@ -15,6 +16,8 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -22,6 +25,8 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -35,6 +40,7 @@ import org.junit.Test
 class MemoryViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val current = MutableStateFlow<Workspace?>(Workspace("first", "/first"))
+    private val selections = MutableStateFlow(WorkspaceRepository.Selection(null))
     private val connection = MutableStateFlow(ConnectionState.CONNECTED)
     private val holder = ExecutionModeHolder()
     private val workspace = mockk<WorkspaceRepository>()
@@ -49,6 +55,7 @@ class MemoryViewModelTest {
     @Before fun setUp() {
         Dispatchers.setMain(dispatcher)
         every { workspace.current } returns current
+        every { workspace.selection } returns selections
         every { ssh.config } answers { config }
         every { ssh.connectionState } returns connection
         every { repository.captureStorageTarget(any()) } answers {
@@ -419,6 +426,169 @@ class MemoryViewModelTest {
         assertEquals(before, viewModel.state.value)
         assertTrue(viewModel.state.value.creating)
         verify(exactly = 0) { repository.createOnly(any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun samePathPluginSelectionRoundTripInvalidatesThePageWithoutACurrentEmission() {
+        val ref = WorkspaceRef.plugin("fixture.first", "backend", "workspace")
+        val selected = Workspace("first", "/first", WorkspaceType.PLUGIN, ref = ref)
+        current.value = selected
+        val firstSelection = WorkspaceRepository.Selection(selected)
+        selections.value = firstSelection
+        storageValidator {
+            if (selections.value !== firstSelection) throw CancellationException("Plugin selection changed")
+        }
+        viewModel.open(); settle()
+        selections.value = WorkspaceRepository.Selection(selected.copy(ref = ref.copy(workspaceId = "another")))
+        selections.value = WorkspaceRepository.Selection(selected)
+        settle()
+        assertSame(selected, current.value)
+        assertTargetChanged()
+        verify(exactly = 1) { repository.listEntries(any()) }
+    }
+
+    @Test fun stalePublicationStopsAQueuedWriteBeforeStorageRuns() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Publication replaced") }
+        viewModel.open(); settle()
+        viewModel.startCreate()
+        viewModel.create("entry", "", "body", MemoryScope.PROJECT)
+        assertTrue(viewModel.state.value.saving)
+        sourceCurrent = false
+        settle()
+        assertTargetChanged()
+        verify(exactly = 0) { repository.createOnly(any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun sourceCancellationDuringRefreshClearsLoadingAndRejectsTheResult() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Publication replaced") }
+        every { repository.listEntries(any()) } answers {
+            sourceCurrent = false
+            throw CancellationException("Publication replaced during read")
+        }
+        viewModel.open(); settle()
+        assertTargetChanged()
+        assertTrue(viewModel.viewModelScope.isActive)
+    }
+
+    @Test fun sourceCancellationDuringDetailClearsThePendingDocumentAndLoading() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Plugin source changed") }
+        viewModel.open(); settle()
+        every { repository.readEntry(any(), any()) } answers {
+            sourceCurrent = false
+            throw CancellationException("Plugin source changed during detail")
+        }
+        viewModel.openDetail(entry)
+        assertTrue(viewModel.state.value.detailLoading)
+        settle()
+        assertTargetChanged()
+    }
+
+    @Test fun sourceCancellationDuringCreateClearsSavingWithoutPublishingSuccess() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Plugin source changed") }
+        viewModel.open(); settle()
+        every { repository.createOnly(any(), any(), any(), any(), any()) } answers {
+            sourceCurrent = false
+            throw CancellationException("Plugin source changed during create")
+        }
+        viewModel.startCreate()
+        viewModel.create("entry", "", "body", MemoryScope.PROJECT)
+        assertTrue(viewModel.state.value.saving)
+        settle()
+        assertTargetChanged()
+        verify(exactly = 1) { repository.createOnly(any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun sourceCancellationDuringDeleteClearsDeletingWithoutDroppingIntoSuccess() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Plugin source changed") }
+        viewModel.open(); settle()
+        every { repository.deleteEntry(any(), any()) } answers {
+            sourceCurrent = false
+            throw CancellationException("Plugin source changed during delete")
+        }
+        viewModel.requestDelete(entry)
+        viewModel.confirmDelete()
+        assertTrue(viewModel.state.value.deleting)
+        settle()
+        assertTargetChanged()
+        verify(exactly = 1) { repository.deleteEntry(any(), entry) }
+    }
+
+    @Test fun lateSuccessfulIoIsRejectedWhenTheFrozenValidatorExpires() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Publication replaced") }
+        every { repository.listEntries(any()) } answers {
+            sourceCurrent = false
+            MemoryManagementResult.Success(listOf(entry))
+        }
+        viewModel.open(); settle()
+        assertTargetChanged()
+    }
+
+    @Test fun staleOlderOperationCannotClearAnExplicitlyReopenedPage() {
+        var firstSourceCurrent = true
+        storageValidator { if (!firstSourceCurrent) throw CancellationException("Old publication replaced") }
+        viewModel.open(); settle()
+        every { repository.readEntry(any(), any()) } answers {
+            firstSourceCurrent = false
+            storageValidator { }
+            viewModel.open()
+            throw CancellationException("Old publication replaced")
+        }
+        viewModel.openDetail(entry); settle()
+        assertFalse(viewModel.state.value.targetChanged)
+        assertFalse(viewModel.state.value.loading)
+        assertEquals(listOf(entry), viewModel.state.value.entries)
+        assertNull(viewModel.state.value.document)
+    }
+
+    @Test fun ordinaryIoCancellationIsRethrownAndDoesNotReportASourceChange() {
+        storageValidator { }
+        viewModel.open(); settle()
+        val parent = requireNotNull(viewModel.viewModelScope.coroutineContext[Job])
+        val previousChildren = parent.children.toSet()
+        val cancellation = CancellationException("Ordinary IO cancellation")
+        every { repository.readEntry(any(), any()) } throws cancellation
+        viewModel.openDetail(entry)
+        val operation = parent.children.single { it !in previousChildren }
+        var completionCause: Throwable? = null
+        operation.invokeOnCompletion { completionCause = it }
+        settle()
+        assertTrue(operation.isCancelled)
+        assertTrue(completionCause is CancellationException)
+        assertEquals(cancellation.message, completionCause?.message)
+        assertFalse(viewModel.state.value.targetChanged)
+        assertNull(viewModel.state.value.error)
+        assertTrue(viewModel.viewModelScope.isActive)
+    }
+
+    @Test fun parentScopeCancellationDoesNotTurnAnExpiredValidatorIntoTargetChanged() {
+        var sourceCurrent = true
+        storageValidator { if (!sourceCurrent) throw CancellationException("Plugin source changed") }
+        viewModel.open(); settle()
+        every { repository.readEntry(any(), any()) } answers {
+            sourceCurrent = false
+            store.clear()
+            throw CancellationException("Parent scope cancelled")
+        }
+        viewModel.openDetail(entry); settle()
+        assertFalse(viewModel.viewModelScope.isActive)
+        assertFalse(viewModel.state.value.targetChanged)
+        assertNull(viewModel.state.value.document)
+        assertNull(viewModel.state.value.error)
+    }
+
+    private fun storageValidator(checkCurrent: () -> Unit) {
+        every { repository.captureStorageTarget(any()) } answers {
+            MemoryStorageTarget(File("/global"), firstArg<String?>()?.let { File(it, ".aicode/memory") }, checkCurrent)
+        }
+    }
+
+    private fun assertTargetChanged() {
+        assertEquals(MemoryUiState(loading = false, targetChanged = true), viewModel.state.value)
     }
 
     private fun config(host: String, port: Int = 22, username: String = "user", root: String = "/root-path"): RemoteConnectionConfig = mockk {

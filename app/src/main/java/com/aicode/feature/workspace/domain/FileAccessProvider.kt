@@ -154,10 +154,11 @@ interface FileAccessProvider {
     fun writeStream(path: String, input: InputStream, overwrite: Boolean = true): Long
 
     /**
-     * 把文件复制到本地临时文件并返回其 [File]。
-     * 本地模式直接返回映射后的宿主 [File]（不复制）；
-     * 远程模式 SFTP 下载到缓存目录，返回本地临时文件。
-     * 供 [ViewImageTool]（需本地路径喂 BitmapFactory）等使用。
+     * 返回可在本地读取的 [File]，可能是原件，也可能是缓存副本。
+     * 本地模式直接返回映射后的宿主文件（不复制）；远程 SFTP 在独立随机缓存目录内保留安全原文件名，
+     * 其它 provider 不保证保留名称。调用方不得据此删除返回文件，原件或附件 local_path 可能仍在使用。
+     * 成功返回的文件按 provider 原有生命周期保留；下载失败或取消时由 provider 清理自有缓存。
+     * 供 [ViewImageTool]（需本地路径喂 BitmapFactory）及外部文件打开等场景使用。
      */
     fun copyToLocal(path: String): File
 

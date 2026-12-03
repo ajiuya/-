@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.presentation
 
 import android.content.Context
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import com.aicode.core.watch.FileChangeHub
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
@@ -43,6 +44,9 @@ import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.plan.PlanApprovalManager
 import com.aicode.feature.agent.domain.tool.question.AskUserQuestionManager
 import com.aicode.feature.agent.domain.workflow.AgentWorkflow
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftSource
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftSourceResolver
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftStore
 import com.aicode.feature.agent.presentation.runtime.AgentRunDependencies
 import com.aicode.feature.agent.presentation.runtime.AgentRunManager
 import com.aicode.feature.settings.data.repository.ApprovalNotificationSettingsRepository
@@ -79,6 +83,7 @@ internal class SubAgentViewModelQueueFixture(
     recovery: RecoveryRepository? = null,
     permissionManager: ToolPermissionManager? = null,
     runtimeContext: CoroutineContext? = null,
+    dependencyOverrides: ((AgentRunDependencies) -> AgentRunDependencies)? = null,
     configureBeforeStart: SubAgentViewModelQueueFixture.() -> Unit = {}
 ) : AutoCloseable {
     val sessionRows = mutableMapOf(
@@ -113,6 +118,10 @@ internal class SubAgentViewModelQueueFixture(
     val executionModeHolder = ExecutionModeHolder()
     val browseFileAccess = mockk<FileAccessProvider>(relaxed = true)
     val executionFactory = mockk<WorkspaceExecutionContextFactory>()
+    val attachmentDraftStore = AttachmentDraftStore(java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "test-attachment-drafts-").toFile())
+    val attachmentDraftSources = mockk<AttachmentDraftSourceResolver>()
+    val attachmentDraftSourceChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    var attachmentDraftSourceIdentity = "fixture-source"
     val fileChangeHub = mockk<FileChangeHub>(relaxed = true)
     val localFolderSnapshots = MutableStateFlow(LocalFolderSnapshot.EMPTY)
     private val localFolderRevisions = MutableStateFlow(0L)
@@ -133,6 +142,7 @@ internal class SubAgentViewModelQueueFixture(
     val dependencies: AgentRunDependencies
     val manager: AgentRunManager
     val viewModel: AIAgentViewModel get() = checkNotNull(ui).viewModel
+    val savedStateHandle: SavedStateHandle get() = checkNotNull(ui).savedStateHandle
 
     init {
         coEvery { journal.isCurrent(any()) } returns true
@@ -149,11 +159,11 @@ internal class SubAgentViewModelQueueFixture(
         every { messages.getMessagesBySessionPaged(any(), any()) } returns flowOf(emptyList())
         every { chatSessions.getByIdFlow(any()) } answers { flowOf(sessionRows[firstArg<String>()]) }
         coEvery { chatSessions.getById(any()) } coAnswers { sessionRows[firstArg<String>()] }
-        every { chatSessions.getRootSessionsByWorkspace(any()) } answers {
+        every { chatSessions.getRootSessionsByWorkspace(any<String>()) } answers {
             val workspace = firstArg<String>()
             flowOf(sessionRows.values.filter { it.workspacePath == workspace && it.parentId == null })
         }
-        every { chatSessions.getAllSessionsByWorkspace(any()) } answers {
+        every { chatSessions.getAllSessionsByWorkspace(any<String>()) } answers {
             val workspace = firstArg<String>()
             flowOf(sessionRows.values.filter { it.workspacePath == workspace })
         }
@@ -164,6 +174,18 @@ internal class SubAgentViewModelQueueFixture(
             savedSelections[secondArg<String>()] = firstArg<String>()
         }
         coEvery { selectionStore.clear(any()) } coAnswers { savedSelections.remove(firstArg<String>()); Unit }
+        every { attachmentDraftSources.changes } returns attachmentDraftSourceChanges
+        coEvery { attachmentDraftSources.capture(any()) } coAnswers {
+            val identity = attachmentDraftSourceIdentity
+            val mode = executionModeHolder.currentMode()
+            val revision = executionModeHolder.modeSelectionRevision
+            AttachmentDraftSource(identity) {
+                if (attachmentDraftSourceIdentity != identity || executionModeHolder.currentMode() != mode ||
+                    executionModeHolder.modeSelectionRevision != revision) {
+                    throw kotlinx.coroutines.CancellationException("Test attachment source changed")
+                }
+            }
+        }
         every { projectIdentityResolver.environmentChanges } returns emptyFlow()
         coEvery { projectIdentityResolver.capture(any(), any(), any()) } returns projectCapture
         every { projectJournal.sessionIdentity(any()) } returns null
@@ -177,6 +199,7 @@ internal class SubAgentViewModelQueueFixture(
             val runs = mutableMapOf<String, RecoveryRun>()
             every { recoveryRepository.observePending(any<String>()) } returns flowOf(emptyList())
             every { recoveryRepository.observePending(any<RecoveryScope>()) } returns flowOf(emptyList())
+            every { recoveryRepository.observeNotificationInputMessageIds(any()) } returns flowOf(emptyMap())
             coEvery { recoveryRepository.initialize() } returns Unit
             coEvery { recoveryRepository.enqueue(any(), any(), any(), any(), any()) } answers {
                 val sessionId = firstArg<String>()
@@ -215,6 +238,7 @@ internal class SubAgentViewModelQueueFixture(
             coEvery { recoveryRepository.holdSession(any(), any()) } returns true
             coEvery { recoveryRepository.updateQueued(any(), any()) } returns true
             coEvery { recoveryRepository.reorderQueued(any(), any()) } returns true
+            coEvery { recoveryRepository.abandon(any()) } returns true
         }
         every { container.initProgress } returns MutableStateFlow<ContainerInitState>(ContainerInitState.Idle)
         every { containerSettings.activeProfileFlow } returns emptyFlow()
@@ -255,7 +279,7 @@ internal class SubAgentViewModelQueueFixture(
         every { tools.getAvailableTools() } returns emptyList()
         every { workflow.executeEvents(any(), any(), any()) } returns emptyFlow()
         coEvery { sessions.getSessionById(any()) } answers { sessionRows[firstArg<String>()] }
-        coEvery { sessions.getMostRecentSessionOfWorkspace(any()) } answers {
+        coEvery { sessions.getMostRecentSessionOfWorkspace(any<String>()) } answers {
             val workspace = firstArg<String>()
             sessionRows.values.firstOrNull { it.workspacePath == workspace && it.parentId == null }
         }
@@ -281,7 +305,7 @@ internal class SubAgentViewModelQueueFixture(
             listOf(id)
         }
         coEvery { persistence.buildHistory(any(), any()) } returns emptyList()
-        coEvery { workflow.generateTitle(any(), any()) } returns null
+        coEvery { workflow.generateTitle(any<String>(), any()) } returns null
 
         dependencies = AgentRunDependencies(
             agentWorkflow = workflow,
@@ -326,7 +350,7 @@ internal class SubAgentViewModelQueueFixture(
             containerSettingsRepository = containerSettings,
             remoteSshConnection = mockk(relaxed = true),
             workspaceExecutionContextFactory = executionFactory
-        )
+        ).let { dependencyOverrides?.invoke(it) ?: it }
         every { dependencies.llmCallRecordDao.getSummary(any()) } returns flowOf(
             com.aicode.feature.agent.data.local.dao.CallSummary(0, 0, 0, 0, 0, 0, null, null)
         )
@@ -338,7 +362,7 @@ internal class SubAgentViewModelQueueFixture(
         reopenUi()
     }
 
-    private fun createViewModel() = AIAgentViewModel(
+    private fun createViewModel(savedStateHandle: SavedStateHandle) = AIAgentViewModel(
         agentMessageDao = messages,
         chatSessionDao = chatSessions,
         defaultModelSettingsRepository = dependencies.defaultModelSettingsRepository,
@@ -371,7 +395,10 @@ internal class SubAgentViewModelQueueFixture(
         recoveryRepository = recoveryRepository,
         projectMemoryIdentityResolver = projectIdentityResolver,
         context = context,
-        agentRunManager = manager
+        agentRunManager = manager,
+        savedStateHandle = savedStateHandle,
+        attachmentDraftStore = attachmentDraftStore,
+        attachmentDraftSources = attachmentDraftSources
     )
 
     fun setLocalFolderSnapshot(snapshot: LocalFolderSnapshot) {
@@ -379,14 +406,14 @@ internal class SubAgentViewModelQueueFixture(
         localFolderSnapshots.value = snapshot
     }
 
-    fun createUiOwner(): UiOwner {
+    fun createUiOwner(savedStateHandle: SavedStateHandle = SavedStateHandle()): UiOwner {
         check(processClose == null)
-        return UiOwner(createViewModel())
+        return UiOwner(createViewModel(savedStateHandle), savedStateHandle)
     }
 
-    fun reopenUi(): AIAgentViewModel {
+    fun reopenUi(savedStateHandle: SavedStateHandle = SavedStateHandle()): AIAgentViewModel {
         check(ui == null)
-        return createUiOwner().also { ui = it }.viewModel
+        return createUiOwner(savedStateHandle).also { ui = it }.viewModel
     }
 
     fun closeUi() {
@@ -402,7 +429,7 @@ internal class SubAgentViewModelQueueFixture(
         job.invokeOnCompletion { testOwner.cancel() }
     }
 
-    internal class UiOwner(viewModel: AIAgentViewModel) : AutoCloseable {
+    internal class UiOwner(viewModel: AIAgentViewModel, val savedStateHandle: SavedStateHandle) : AutoCloseable {
         private val store = ViewModelStore().apply { put("queue-test", viewModel) }
         private var current: AIAgentViewModel? = viewModel
         val viewModel: AIAgentViewModel get() = checkNotNull(current)

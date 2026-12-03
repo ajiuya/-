@@ -377,23 +377,18 @@ class BrowserManagerLifetimeTest {
     }
 
     @Test
-    fun navigationDuringSecondVisualWaitRecyclesItsBitmapAndRestoresLayerBeforeTheNextPreview() = runTest(dispatcher) {
-        every { tab.view.postVisualStateCallback(any(), any()) } answers {
-            val callback = secondArg<WebView.VisualStateCallback>()
-            tab.visualCallbacks += callback
-            if (tab.visualCallbacks.size == 1) callback.onComplete(firstArg())
-        }
+    fun navigationDuringTheSingleVisualWaitRestoresLayerBeforeTheNextPreviewWithoutAllocating() = runTest(dispatcher) {
         val capture = async { manager.screenshot(tab.id) }
         runCurrent()
         advanceTimeBy(251)
         runCurrent()
-        assertEquals(2, tab.visualCallbacks.size)
-        assertEquals(1, allocations.size)
+        assertEquals(1, tab.visualCallbacks.size)
+        assertTrue(allocations.isEmpty())
         startPage(tab, "about:blank#new")
         runCurrent()
         tab.visualCallbacks.last().onComplete(0)
         assertTrue(capture.isCancelled)
-        assertTrue(allocations.single().isRecycled)
+        assertTrue(allocations.isEmpty())
         verify { tab.view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
         verify(exactly = 0) { tab.view.draw(any()) }
         tab.field("loading", false)
@@ -416,7 +411,13 @@ class BrowserManagerLifetimeTest {
         preview.cancelAndJoin()
         assertTrue(capture.isActive)
         capture.cancelAndJoin()
-        verify(exactly = 0) { tab.view.setLayerType(any(), any()) }
+        verifyOrder {
+            tab.view.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            tab.view.invalidate()
+            tab.view.postVisualStateCallback(any(), any())
+            tab.view.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        }
+        assertTrue(allocations.isEmpty())
     }
 
     @Test
@@ -519,7 +520,7 @@ class BrowserManagerLifetimeTest {
         runCurrent()
         advanceTimeBy(2251)
         assertEquals("image/jpeg", capture.await()!!.mimeType)
-        assertEquals(2, tab.visualCallbacks.size)
+        assertEquals(1, tab.visualCallbacks.size)
         assertTrue(allocations.single().isRecycled)
         tab.visualCallbacks.forEach { it.onComplete(0) }
         runCurrent()
@@ -645,6 +646,275 @@ class BrowserManagerLifetimeTest {
         verify { tab.view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
     }
 
+    @Test
+    fun screenshotLoadTimeoutNeverAllocatesDrawsOrRequestsAVisualFrame() = runTest(dispatcher) {
+        for (pending in listOf("loading", "awaitingPageStart", "progress")) {
+            tab.field("loading", pending == "loading")
+            tab.field("awaitingPageStart", pending == "awaitingPageStart")
+            every { tab.view.progress } returns if (pending == "progress") 20 else 100
+            val capture = async { manager.screenshot(tab.id) }
+            runCurrent()
+            advanceTimeBy(10_251)
+            runCurrent()
+            assertNull(capture.await())
+            assertTrue(allocations.isEmpty())
+            verify(exactly = 0) { tab.view.draw(any()); tab.view.postVisualStateCallback(any(), any()) }
+        }
+    }
+
+    @Test
+    fun callerCancellationWhileLoadingNeverAllocatesOrDraws() = runTest(dispatcher) {
+        tab.field("loading", true)
+        val capture = launch { manager.screenshot(tab.id) }
+        runCurrent()
+        advanceTimeBy(500)
+        capture.cancelAndJoin()
+        assertTrue(capture.isCancelled)
+        assertTrue(allocations.isEmpty())
+        verify(exactly = 0) { tab.view.draw(any()); tab.view.postVisualStateCallback(any(), any()) }
+    }
+
+    @Test
+    fun visualRequestIdsIncreaseAcrossCapturesWithoutChangingTheDocumentGeneration() = runTest(dispatcher) {
+        val generation = tab.lifetime.generation
+        repeat(2) {
+            val capture = async { manager.screenshot(tab.id) }
+            runCurrent()
+            advanceTimeBy(251)
+            runCurrent()
+            val callback = tab.visualCallbacks.last()
+            val id = tab.visualRequestIds.last()
+            callback.onComplete(id + 1)
+            runCurrent()
+            assertFalse(capture.isCompleted)
+            callback.onComplete(id)
+            assertEquals("image/jpeg", capture.await()!!.mimeType)
+        }
+        assertEquals(generation, tab.lifetime.generation)
+        assertEquals(2, tab.visualRequestIds.distinct().size)
+        assertTrue(tab.visualRequestIds[1] > tab.visualRequestIds[0])
+        verify(exactly = 2) { tab.view.invalidate(); tab.view.draw(any()) }
+    }
+
+    @Test
+    fun nativeClickReadsSpaHrefAndWaitsForOneVisualFrameWithoutDispatchingJsClick() = runTest(dispatcher) {
+        var href = "about:blank"
+        prepareClick { href }
+        val touches = mutableListOf<Int>()
+        every { tab.view.dispatchTouchEvent(any()) } answers {
+            val action = firstArg<android.view.MotionEvent>().action
+            touches += action
+            if (action == android.view.MotionEvent.ACTION_UP) href = "about:blank#spa"
+            true
+        }
+        val click = async { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(301)
+        runCurrent()
+        assertFalse(click.isCompleted)
+        assertEquals(1, tab.visualCallbacks.size)
+        tab.visualCallbacks.single().onComplete(tab.visualRequestIds.single())
+        val result = manager.parseEvalResult(click.await()) as kotlinx.serialization.json.JsonObject
+        assertEquals(JsonPrimitive("about:blank#spa"), result["navigatedTo"])
+        assertEquals("about:blank#spa", manager.getUrl(tab.id))
+        assertEquals(listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP), touches)
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+        assertEquals(0L, tab.lifetime.generation)
+    }
+
+    @Test
+    fun nativeClickHandoffsToTheLoadedDocumentWithoutReplayingTheClick() = runTest(dispatcher) {
+        prepareClick { tab.view.url.orEmpty() }
+        every { tab.view.dispatchTouchEvent(any()) } answers {
+            if (firstArg<android.view.MotionEvent>().action == android.view.MotionEvent.ACTION_UP) {
+                startPage(tab, "about:blank#document")
+            }
+            true
+        }
+        val click = async { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(501)
+        runCurrent()
+        assertFalse(click.isCompleted)
+        assertTrue(tab.visualCallbacks.isEmpty())
+        tab.client.onPageFinished(tab.view, "about:blank#document")
+        advanceTimeBy(101)
+        runCurrent()
+        tab.visualCallbacks.single().onComplete(tab.visualRequestIds.single())
+        val result = manager.parseEvalResult(click.await()) as kotlinx.serialization.json.JsonObject
+        assertEquals(JsonPrimitive("about:blank#document"), result["navigatedTo"])
+        assertEquals("clicked page", manager.getTitle(tab.id))
+        verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+    }
+
+    @Test
+    fun jsClickCanLoseItsOldDocumentCallbackButIsNeverDispatchedAgain() = runTest(dispatcher) {
+        prepareClick(width = 0) { tab.view.url.orEmpty() }
+        every { tab.view.evaluateJavascript(match { it.contains("var events = ['mouseover'") }, any()) } answers {
+            tab.scripts += firstArg<String>()
+            startPage(tab, "about:blank#new-document")
+        }
+        val click = async { manager.clickElement("#hidden", tab.id) }
+        runCurrent()
+        advanceTimeBy(251)
+        runCurrent()
+        assertFalse(click.isCompleted)
+        tab.client.onPageFinished(tab.view, "about:blank#new-document")
+        advanceTimeBy(101)
+        runCurrent()
+        tab.visualCallbacks.single().onComplete(tab.visualRequestIds.single())
+        assertTrue(click.await().contains("about:blank#new-document"))
+        assertEquals(1, tab.scripts.count { it.contains("var events = ['mouseover'") })
+        verify(exactly = 0) { tab.view.dispatchTouchEvent(any()) }
+    }
+
+    @Test
+    fun unhandledNativeTouchDoesNotAttemptASecondJsClick() = runTest(dispatcher) {
+        prepareClick { "about:blank" }
+        every { tab.view.dispatchTouchEvent(any()) } returns false
+        val click = async { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(51)
+        runCurrent()
+        assertTrue(click.await().contains("touch-not-handled"))
+        verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+        assertTrue(tab.visualCallbacks.isEmpty())
+    }
+
+    @Test
+    fun clickNavigationLoadFailureReturnsFailureWithoutAnotherDispatch() = runTest(dispatcher) {
+        prepareClick { "about:blank" }
+        every { tab.view.dispatchTouchEvent(any()) } answers {
+            if (firstArg<android.view.MotionEvent>().action == android.view.MotionEvent.ACTION_UP) {
+                tab.field("error", "synthetic load failure")
+            }
+            true
+        }
+        val click = async {
+            try {
+                manager.clickElement("#link", tab.id)
+                org.junit.Assert.fail("Page load failure must propagate")
+            } catch (e: RuntimeException) {
+                assertEquals("synthetic load failure", e.message)
+            }
+        }
+        runCurrent()
+        advanceTimeBy(301)
+        click.await()
+        verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+        assertTrue(tab.visualCallbacks.isEmpty())
+    }
+
+    @Test
+    fun clickNavigationThatNeverFinishesFailsWithoutRepeatingTheDispatch() = runTest(dispatcher) {
+        prepareClick { tab.view.url.orEmpty() }
+        every { tab.view.dispatchTouchEvent(any()) } answers {
+            if (firstArg<android.view.MotionEvent>().action == android.view.MotionEvent.ACTION_UP) {
+                startPage(tab, "about:blank#unfinished")
+            }
+            true
+        }
+        val click = async { runCatching { manager.clickElement("#link", tab.id) } }
+        runCurrent()
+        advanceTimeBy(10_301)
+        runCurrent()
+        assertEquals("Browser click navigation timed out", click.await().exceptionOrNull()?.message)
+        verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+        assertTrue(tab.visualCallbacks.isEmpty())
+    }
+
+    @Test
+    fun closingTheTabWhileClickAwaitsVisualStateCancelsWithoutReplaying() = runTest(dispatcher) {
+        addTab("survivor")
+        prepareClick { "about:blank" }
+        every { tab.view.dispatchTouchEvent(any()) } returns true
+        val click = async { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(301)
+        runCurrent()
+        val callback = tab.visualCallbacks.single()
+        val request = tab.visualRequestIds.single()
+        manager.closeTab(tab.id)
+        runCurrent()
+        callback.onComplete(request)
+        assertTrue(click.isCancelled)
+        verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+    }
+
+    @Test
+    fun externalClickCancellationAndAnOverridingReloadNeverReplayTheClick() = runTest(dispatcher) {
+        prepareClick { "about:blank" }
+        every { tab.view.dispatchTouchEvent(any()) } returns true
+        val first = launch { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(301)
+        runCurrent()
+        first.cancelAndJoin()
+        val second = async { manager.clickElement("#link", tab.id) }
+        runCurrent()
+        advanceTimeBy(301)
+        runCurrent()
+        val reload = launch { manager.reload(tab.id) }
+        runCurrent()
+        assertTrue(second.isCancelled)
+        verify(exactly = 4) { tab.view.dispatchTouchEvent(any()) }
+        assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+        reload.cancelAndJoin()
+    }
+
+    @Test
+    fun navigationOrReloadSupersedesALoadingClickBeforeTheReplacementPageFinishes() = runTest(dispatcher) {
+        prepareClick { tab.view.url.orEmpty() }
+        every { tab.view.dispatchTouchEvent(any()) } answers {
+            if (firstArg<android.view.MotionEvent>().action == android.view.MotionEvent.ACTION_UP) {
+                startPage(tab, "about:blank#click-loading")
+            }
+            true
+        }
+        for (replacementAction in listOf("navigate", "reload")) {
+            tab.field("loading", false)
+            tab.field("awaitingPageStart", false)
+            clearMocks(tab.view, answers = false)
+            val click = async { manager.clickElement("#link", tab.id) }
+            runCurrent()
+            advanceTimeBy(351)
+            runCurrent()
+            assertTrue(click.isActive)
+            assertTrue(tab.visualCallbacks.isEmpty())
+            val replacement = launch {
+                if (replacementAction == "navigate") manager.navigate("https://synthetic.example.test/replacement", tab.id)
+                else manager.reload(tab.id)
+            }
+            runCurrent()
+            startPage(tab, "about:blank#replacement-loading")
+            advanceTimeBy(101)
+            runCurrent()
+            assertTrue(click.isCancelled)
+            assertTrue(replacement.isActive)
+            verify(exactly = 2) { tab.view.dispatchTouchEvent(any()) }
+            assertFalse(tab.scripts.any { it.contains("var events = ['mouseover'") })
+            replacement.cancelAndJoin()
+        }
+    }
+
+    private fun prepareClick(width: Int = 10, href: () -> String) {
+        every { tab.view.evaluateJavascript(any(), any()) } answers {
+            val script = firstArg<String>()
+            tab.scripts += script
+            val value = when {
+                script.contains("beforeUrl: before") -> """{"matched":true,"x":5,"y":5,"w":$width,"h":10,"beforeUrl":"about:blank","tag":"a","text":"link"}"""
+                script == "(function(){return location.href})()" -> JsonPrimitive(href()).toString()
+                script.contains("return document.title") -> JsonPrimitive("clicked page").toString()
+                else -> "null"
+            }
+            secondArg<ValueCallback<String>?>()?.onReceiveValue(value)
+        }
+    }
+
     private fun completeVisualsImmediately() {
         every { tab.view.postVisualStateCallback(any(), any()) } answers {
             secondArg<WebView.VisualStateCallback>().onComplete(firstArg())
@@ -678,6 +948,7 @@ class BrowserManagerLifetimeTest {
             secondArg<ValueCallback<String>?>()?.let { fake.callbacks += it }
         }
         every { view.postVisualStateCallback(any(), any()) } answers {
+            fake.visualRequestIds += firstArg<Long>()
             fake.visualCallbacks += secondArg<WebView.VisualStateCallback>()
         }
         BrowserManager::class.java.getDeclaredMethod("configureWebView", type).apply { isAccessible = true }.invoke(manager, holder)
@@ -698,6 +969,7 @@ class BrowserManagerLifetimeTest {
         val scripts = mutableListOf<String>()
         val callbacks = mutableListOf<ValueCallback<String>>()
         val visualCallbacks = mutableListOf<WebView.VisualStateCallback>()
+        val visualRequestIds = mutableListOf<Long>()
         val lifetime get() = field("lifetime") as BrowserDocumentLifetime
         @Suppress("UNCHECKED_CAST")
         val domWaits get() = field("domWaits") as Set<String>

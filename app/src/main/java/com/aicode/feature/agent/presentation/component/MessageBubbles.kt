@@ -102,7 +102,8 @@ private data class AgentTurn(
 internal data class TurnUsage(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
-    val cachedInputTokens: Int = 0
+    val cachedInputTokens: Int = 0,
+    val outputTokensPerSecond: Double? = null
 )
 
 /**
@@ -181,10 +182,18 @@ internal fun computeTurnUsage(
     messages: List<AgentUIMessage>,
     lastTurnFinished: Boolean
 ): Map<String, TurnUsage> = splitTurns(messages, lastTurnFinished).associate { turn ->
+    val outputCalls = turn.assistantMessages.filter { it.outputTokens > 0 }
+    val completeTiming = outputCalls.isNotEmpty() && outputCalls.all {
+        it.ttfbMillis != null && it.ttfbMillis >= 0 && it.generationWindowMillis != null && it.generationWindowMillis > 0
+    }
+    val generationWindow = if (completeTiming) outputCalls.sumOf { it.generationWindowMillis!!.toLong() } else 0L
     turn.endMessage.id to TurnUsage(
         inputTokens = turn.assistantMessages.sumOf { it.inputTokens },
         outputTokens = turn.assistantMessages.sumOf { it.outputTokens },
-        cachedInputTokens = turn.assistantMessages.sumOf { it.cachedInputTokens }
+        cachedInputTokens = turn.assistantMessages.sumOf { it.cachedInputTokens },
+        outputTokensPerSecond = if (generationWindow > 0) {
+            outputCalls.sumOf { it.outputTokens.toLong() } * 1_000.0 / generationWindow
+        } else null
     )
 }
 
@@ -442,6 +451,9 @@ internal fun AgentMessageItem(
                 val cacheHitRate = turnUsage?.let {
                     formatCacheHitRate(it.inputTokens, it.cachedInputTokens)
                 }
+                val outputRate = turnUsage?.outputTokensPerSecond?.let {
+                    stringResource(R.string.chat_turn_output_rate, it)
+                }
                 val durationText = taskDurationMs?.let { formatTaskDuration(it) }
                 val contextUsageVisible = message.role == MessageRole.ASSISTANT &&
                     (turnUsage != null || taskDurationMs != null || showActions)
@@ -517,6 +529,9 @@ internal fun AgentMessageItem(
                                 Spacer(Modifier.width(2.dp))
                                 ChatMetaText(text = cacheHitRate)
                             }
+                        }
+                        if (outputRate != null) {
+                            ChatMetaText(text = outputRate, modifier = Modifier.align(Alignment.CenterVertically))
                         }
                         if (durationText != null) {
                             Row(

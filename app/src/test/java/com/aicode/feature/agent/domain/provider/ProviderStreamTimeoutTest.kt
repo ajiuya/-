@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.filterNot
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -112,7 +113,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
             else ControlledBody(sse(protocol.textLine("ok"), protocol.terminalLine()))
         }
         harness.provider.maxNetworkRetries = 1
-        val chunks = harness.provider.completeStream("", emptyList()).buffer(0).toList()
+        val chunks = harness.provider.completeStream("", emptyList())
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList()
         assertEquals(2, harness.calls.size)
         assertEquals(
             listOf(AIStreamChunk.Retrying(1, 1, RetryErrorInfo(RetryErrorKind.STREAM_INTERRUPTED))),
@@ -129,7 +131,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
         }
         harness.provider.firstByteTimeoutMs = 5_000
         harness.provider.streamIdleTimeoutMs = 1_000
-        val chunks = harness.provider.completeStream("", emptyList()).buffer(0).toList()
+        val chunks = harness.provider.completeStream("", emptyList())
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList()
         assertEquals(listOf("ok"), chunks.filterIsInstance<AIStreamChunk.TextDelta>().map { it.text })
         assertEquals("ok", chunks.filterIsInstance<AIStreamChunk.Final>().single().response.content)
         assertTrue(chunks.none { it is AIStreamChunk.Retrying })
@@ -197,7 +200,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
         val failure = AtomicReference<Throwable?>(null)
         val job = launch {
             try {
-                harness.provider.completeStream("", emptyList()).buffer(0).toList(chunks)
+                harness.provider.completeStream("", emptyList())
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
             } catch (e: Throwable) {
                 failure.set(e)
                 throw e
@@ -243,7 +247,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
         harness.provider.firstByteTimeoutMs = 5_000
         harness.provider.streamIdleTimeoutMs = 100
         val chunks = mutableListOf<AIStreamChunk>()
-        harness.provider.completeStream("", emptyList()).buffer(0).collect { chunk ->
+        harness.provider.completeStream("", emptyList())
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).collect { chunk ->
             chunks += chunk
             if (chunk is AIStreamChunk.TextDelta) delay(250)
         }
@@ -260,7 +265,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
         chunks: MutableList<AIStreamChunk>,
         onChunk: (AIStreamChunk) -> Unit = {}
     ): Throwable = try {
-        provider.completeStream("", emptyList()).buffer(0).collect {
+        provider.completeStream("", emptyList())
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).collect {
             chunks += it
             onChunk(it)
         }

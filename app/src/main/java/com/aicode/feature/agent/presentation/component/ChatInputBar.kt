@@ -66,6 +66,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ClipEntry
@@ -210,10 +212,11 @@ internal fun ChatInputBar(
     modifier: Modifier = Modifier,
     generationSpeed: AgentEvent.GenerationSpeed? = null,
     recoveryBubble: @Composable () -> Unit = {},
+    sendEnabled: Boolean = true,
     onFullScreenInputChanged: (Boolean) -> Unit = {}
 ) {
     val hasContent = value.isNotBlank() || pendingAttachments.isNotEmpty()
-    val canSend = hasContent
+    val canSend = hasContent && sendEnabled
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showFullScreenInput by remember { mutableStateOf(false) }
     SideEffect { onFullScreenInputChanged(showFullScreenInput) }
@@ -933,162 +936,233 @@ internal fun ToolPermissionPanel(
             MaterialTheme.colorScheme.outlineVariant
         )
     ) {
-        Column(modifier = Modifier.padding(Spacing.md)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(Radius.sm))
-                    .clickable { expanded = !expanded },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
+        ToolPermissionPanelContent(
+            expanded = effectiveExpanded,
+            requestId = request.id,
+            header = {
+                Row(
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .testTag("tool_permission_header")
+                        .clip(RoundedCornerShape(Radius.sm))
+                        .clickable { expanded = !expanded },
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = FeatherIcons.Shield,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-                Spacer(Modifier.width(Spacing.sm))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = request.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                        Icon(
+                            imageVector = FeatherIcons.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
                         )
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    }
+                    Spacer(Modifier.width(Spacing.sm))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
                         ) {
                             Text(
-                                text = request.toolName,
+                                text = request.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                            ) {
+                                Text(
+                                    text = request.toolName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (sessionTitle.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = stringResource(R.string.chat_perm_session_label, sessionTitle),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    if (sessionTitle.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = stringResource(R.string.chat_perm_session_label, sessionTitle),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    IconButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        ExpandableChevronIcon(
+                            expanded = effectiveExpanded,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            size = 18.dp
                         )
                     }
                 }
-                IconButton(
-                    onClick = { expanded = !expanded },
-                    modifier = Modifier.size(28.dp)
+            },
+            body = {
+                Surface(
+                    shape = RoundedCornerShape(Radius.sm),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        0.5.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    ExpandableChevronIcon(
-                        expanded = effectiveExpanded,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        size = 18.dp
-                    )
-                }
-            }
-
-            AnimatedVisibility(
-                visible = effectiveExpanded,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
-            ) {
-                Column {
-                    Spacer(Modifier.height(Spacing.sm))
-                    Surface(
-                        shape = RoundedCornerShape(Radius.sm),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                        border = androidx.compose.foundation.BorderStroke(
-                            0.5.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        SelectionContainer {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = Spacing.sm, vertical = Spacing.xs)
-                                    .heightIn(max = 160.dp)
-                                    .verticalScroll(rememberScrollState())
-                            ) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+                        ) {
+                            Text(
+                                text = request.summary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (request.details.isNotBlank()) {
+                                Spacer(Modifier.height(Spacing.xs))
                                 Text(
-                                    text = request.summary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    text = request.details,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                if (request.details.isNotBlank()) {
-                                    Spacer(Modifier.height(Spacing.xs))
-                                    Text(
-                                        text = request.details,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
                             }
                         }
                     }
-
-                    if (!request.approvalNote.isNullOrBlank()) {
-                        Spacer(Modifier.height(Spacing.xs))
-                        Text(
-                            text = request.approvalNote,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Spacer(Modifier.height(Spacing.sm))
-                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                }
+                if (!request.approvalNote.isNullOrBlank()) {
+                    Spacer(Modifier.height(Spacing.xs))
+                    Text(
+                        text = request.approvalNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            footer = {
+                Column(Modifier.fillMaxWidth().testTag("tool_permission_actions")) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                    ) {
                         AgentActionButton(
                             text = stringResource(R.string.chat_perm_deny),
                             onClick = { onChoice(PermissionChoice.REJECT) },
-                            modifier = Modifier.weight(1f),
-                            tone = AgentActionTone.Danger
+                            modifier = Modifier.weight(1f).testTag("tool_permission_reject"),
+                            tone = AgentActionTone.Danger,
+                            adaptiveHeight = true
                         )
                         AgentActionButton(
                             text = stringResource(R.string.chat_perm_allow_once),
                             onClick = { onChoice(PermissionChoice.ONCE) },
-                            modifier = Modifier.weight(1f),
-                            tone = AgentActionTone.Success
+                            modifier = Modifier.weight(1f).testTag("tool_permission_once"),
+                            tone = AgentActionTone.Success,
+                            adaptiveHeight = true
                         )
                     }
                     Spacer(Modifier.height(Spacing.sm))
                     AgentActionButton(
                         text = stringResource(R.string.chat_perm_session_allow),
                         onClick = { onChoice(PermissionChoice.ALWAYS_SESSION) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("tool_permission_session"),
                         enabled = request.canAllowSession,
-                        tone = AgentActionTone.Neutral
+                        tone = AgentActionTone.Neutral,
+                        adaptiveHeight = true
                     )
                     if (!request.canAllowSession) {
                         Text(
                             text = stringResource(R.string.permission_session_unavailable),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("tool_permission_session_unavailable")
                         )
                     }
                 }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ToolPermissionPanelContent(
+    expanded: Boolean,
+    requestId: String,
+    header: @Composable () -> Unit,
+    body: @Composable () -> Unit,
+    footer: @Composable () -> Unit
+) {
+    val panelScroll = remember(requestId) { androidx.compose.foundation.ScrollState(0) }
+    val bodyScroll = remember(requestId) { androidx.compose.foundation.ScrollState(0) }
+    val bodyLineHeight = MaterialTheme.typography.bodyMedium.lineHeight
+    BoxWithConstraints(Modifier.padding(Spacing.md)) {
+        val availableHeight = constraints.maxHeight
+        SubcomposeLayout(
+            Modifier.fillMaxWidth()
+                .verticalScroll(panelScroll)
+                .testTag("tool_permission_panel_scroll")
+        ) { scrollConstraints ->
+            val naturalConstraints = scrollConstraints.copy(minHeight = 0)
+            val headerPlaceable = subcompose("header", header).single().measure(naturalConstraints)
+            val expandedPlaceable = subcompose("expanded") {
+                Box {
+                    AnimatedVisibility(
+                        visible = expanded,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+                    ) {
+                        Layout(
+                            content = {
+                                Column(
+                                    Modifier.fillMaxWidth()
+                                        .verticalScroll(bodyScroll)
+                                        .testTag("tool_permission_body")
+                                ) { body() }
+                                footer()
+                            }
+                        ) { measurables, contentConstraints ->
+                            val footerPlaceable = measurables[1].measure(contentConstraints)
+                            val gap = Spacing.sm.roundToPx()
+                            val bodyBudget = if (availableHeight == Constraints.Infinity) {
+                                Constraints.Infinity
+                            } else {
+                                (availableHeight - headerPlaceable.height - footerPlaceable.height - gap * 2).coerceAtLeast(0)
+                            }
+                            val minimumBodyHeight = maxOf((Spacing.xl * 2).roundToPx(), bodyLineHeight.roundToPx() + gap)
+                            val bodyHeight = if (bodyBudget >= minimumBodyHeight) {
+                                minOf(160.dp.roundToPx(), bodyBudget)
+                            } else {
+                                160.dp.roundToPx()
+                            }
+                            val bodyPlaceable = measurables[0].measure(contentConstraints.copy(maxHeight = bodyHeight))
+                            val footerTop = gap + bodyPlaceable.height + gap
+                            layout(contentConstraints.maxWidth, footerTop + footerPlaceable.height) {
+                                bodyPlaceable.placeRelative(0, gap)
+                                footerPlaceable.placeRelative(0, footerTop)
+                            }
+                        }
+                    }
+                }
+            }.single().measure(naturalConstraints)
+            layout(scrollConstraints.maxWidth, headerPlaceable.height + expandedPlaceable.height) {
+                headerPlaceable.placeRelative(0, 0)
+                expandedPlaceable.placeRelative(0, headerPlaceable.height)
             }
         }
     }

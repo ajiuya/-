@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
@@ -35,6 +36,7 @@ class RemoteSftpBoundedReadTest {
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
     private val channel = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val file = mockk<RemoteFile>(relaxed = true)
     private val attributes = mockk<FileAttributes>()
     private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
@@ -57,6 +59,9 @@ class RemoteSftpBoundedReadTest {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Connection changed")
         }
         every { workspace.currentPath() } answers { root }
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
+        coEvery { connection.acquireSftp(any()) } returns lease
         coEvery { connection.openReadChannel(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Connection changed")
             channel
@@ -99,8 +104,8 @@ class RemoteSftpBoundedReadTest {
         verify(exactly = 1) { file.close() }
         verify(exactly = 1) { channel.close() }
         coVerify(exactly = 1) { connection.openReadChannel(captured) }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -120,7 +125,7 @@ class RemoteSftpBoundedReadTest {
         verify(exactly = 0) { channel.open(any<String>()) }
         verify(exactly = 0) { file.read(any(), any(), any(), any()) }
         verify(exactly = 1) { channel.close() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -134,8 +139,8 @@ class RemoteSftpBoundedReadTest {
         assertTrue(requests.all { (offset, length) -> offset + length <= limit + 1 })
         verify(exactly = 1) { file.close() }
         verify(exactly = 1) { channel.close() }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -161,7 +166,7 @@ class RemoteSftpBoundedReadTest {
         verify(exactly = 1) { file.read(any(), any(), any(), any()) }
         verify(exactly = 1) { file.close() }
         verify(exactly = 1) { channel.close() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -171,7 +176,7 @@ class RemoteSftpBoundedReadTest {
         assertThrows(CancellationException::class.java) { access.readBytes("~/workspace/file", 10) }
         coVerify(exactly = 1) { connection.openReadChannel(captured) }
         coVerify(exactly = 0) { connection.openReadChannel(match { it !== captured }) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         verify(exactly = 1) { file.close() }
         verify(exactly = 1) { channel.close() }
     }
@@ -211,8 +216,8 @@ class RemoteSftpBoundedReadTest {
         job.cancelAndJoin()
         verify(exactly = 1) { channel.close() }
         verify(exactly = 0) { channel.open(any<String>()) }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -232,7 +237,7 @@ class RemoteSftpBoundedReadTest {
         assertEquals(0L, closed.count)
         verify(exactly = 1) { channel.close() }
         verify(exactly = 1) { file.close() }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { lease.invalidate() }
     }
 }

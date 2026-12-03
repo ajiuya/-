@@ -18,6 +18,7 @@ import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.root.RootCommandResult
@@ -193,7 +194,10 @@ class WorkflowRootSessionApprovalTest {
             aiProviderRepository = providers,
             providerFactory = ProviderInstanceFactory(
                 mockk(), mockk(), mockk(), metadata, mockk(relaxed = true),
-                mockk { every { activeKey(any(), any()) } returns "test-key" }
+                mockk { every { activeKey(any(), any()) } returns "test-key" },
+                ProviderRequestConcurrencyLimiter(),
+                webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+                httpHooks = javax.inject.Provider { mockk<PluginHookDispatcher>(relaxed = true) }
             ),
             promptProvider = prompts,
             permissionManager = permissions,

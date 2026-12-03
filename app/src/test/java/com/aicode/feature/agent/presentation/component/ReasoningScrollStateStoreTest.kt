@@ -292,6 +292,181 @@ class ReasoningScrollStateStoreTest {
     }
 
     @Test
+    fun shorteningTextAndSwitchingSessionsRestoresOnlyEachSessionsReadingPosition() = runTest {
+        val store = ReasoningScrollStateStore()
+        val session = mutableStateOf("one")
+        val text = mutableStateOf("long reasoning\n".repeat(100))
+        val rendered = mutableListOf<Pair<String, LazyListState>>()
+        val clock = BroadcastFrameClock()
+        val recomposer = Recomposer(coroutineContext + clock)
+        val runner = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler) + clock) {
+            recomposer.runRecomposeAndApplyChanges()
+        }
+        val composition = Composition(Applier(), recomposer)
+        var frame = 1_000_000L
+        fun flush() {
+            repeat(8) {
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                if (recomposer.hasPendingWork && clock.hasAwaiters) {
+                    clock.sendFrame(frame++)
+                    runCurrent()
+                }
+            }
+        }
+        try {
+            composition.setContent {
+                rendered += text.value to rememberReasoningScrollState(store, session.value, "message")
+            }
+            flush()
+            val first = rendered.last().second
+            first.requestScrollToItem(12, 27)
+            text.value = "shortened"
+            flush()
+            assertEquals("shortened", rendered.last().first)
+            assertSame(first, rendered.last().second)
+            first.requestScrollToItem(1, 3)
+            text.value = "updated short reasoning"
+            flush()
+            assertSame(first, rendered.last().second)
+            assertEquals(1, rendered.last().second.firstVisibleItemIndex)
+            assertEquals(3, rendered.last().second.firstVisibleItemScrollOffset)
+
+            session.value = "two"
+            text.value = "other session"
+            flush()
+            val other = rendered.last().second
+            assertNotSame(first, other)
+            assertEquals(0, other.firstVisibleItemIndex)
+            assertEquals(0, other.firstVisibleItemScrollOffset)
+            other.requestScrollToItem(4, 11)
+            session.value = "one"
+            text.value = "updated original session"
+            flush()
+            assertSame(first, rendered.last().second)
+            assertEquals(1, rendered.last().second.firstVisibleItemIndex)
+            assertEquals(3, rendered.last().second.firstVisibleItemScrollOffset)
+            assertSame(other, store.get("two", "message"))
+            assertEquals(4, other.firstVisibleItemIndex)
+            assertEquals(11, other.firstVisibleItemScrollOffset)
+            assertEquals(2, store.size)
+        } finally {
+            composition.dispose()
+            recomposer.cancel()
+            runner.cancel()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun playbackHandoffWithReusedKeysCannotCarryThePreviousSessionsPositionIntoAnotherSession() = runTest {
+        val store = ReasoningScrollStateStore()
+        val session = mutableStateOf("one")
+        val boundMessage = mutableStateOf<String?>(null)
+        val clock = BroadcastFrameClock()
+        val recomposer = Recomposer(coroutineContext + clock)
+        val runner = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler) + clock) {
+            recomposer.runRecomposeAndApplyChanges()
+        }
+        val composition = Composition(Applier(), recomposer)
+        var state: LazyListState? = null
+        var frame = 1_000_000L
+        fun flush() {
+            repeat(8) {
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                if (recomposer.hasPendingWork && clock.hasAwaiters) {
+                    clock.sendFrame(frame++)
+                    runCurrent()
+                }
+            }
+        }
+        try {
+            composition.setContent {
+                state = rememberPlaybackReasoningScrollState(store, session.value, "stream:0", boundMessage.value)
+            }
+            flush()
+            val first = state!!
+            first.requestScrollToItem(8, 21)
+            boundMessage.value = "history"
+            flush()
+            assertSame(first, state)
+            assertSame(first, store.get("one", "history"))
+
+            session.value = "two"
+            boundMessage.value = null
+            flush()
+            val other = state!!
+            assertNotSame(first, other)
+            assertEquals(0, other.firstVisibleItemIndex)
+            assertEquals(0, other.firstVisibleItemScrollOffset)
+            other.requestScrollToItem(2, 5)
+            boundMessage.value = "history"
+            flush()
+            assertSame(other, state)
+            assertSame(other, store.get("two", "history"))
+            assertSame(first, store.get("one", "history"))
+            assertEquals(8, first.firstVisibleItemIndex)
+            assertEquals(21, first.firstVisibleItemScrollOffset)
+
+            session.value = "one"
+            flush()
+            assertSame(first, state)
+            assertEquals(8, state!!.firstVisibleItemIndex)
+            assertEquals(21, state!!.firstVisibleItemScrollOffset)
+            assertEquals(2, other.firstVisibleItemIndex)
+            assertEquals(5, other.firstVisibleItemScrollOffset)
+            assertEquals(2, store.size)
+        } finally {
+            composition.dispose()
+            recomposer.cancel()
+            runner.cancel()
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun remountingAfterSessionRemovalCannotRestoreDeletedPositionsOrChangeOtherSessions() = runTest {
+        val store = ReasoningScrollStateStore()
+        val other = store.get("two", "message")
+        other.requestScrollToItem(7, 13)
+        val clock = BroadcastFrameClock()
+        val recomposer = Recomposer(coroutineContext + clock)
+        val runner = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler) + clock) {
+            recomposer.runRecomposeAndApplyChanges()
+        }
+        var state: LazyListState? = null
+        val content: @Composable () -> Unit = { state = rememberReasoningScrollState(store, "one", "message") }
+        val first = Composition(Applier(), recomposer)
+        val second = Composition(Applier(), recomposer)
+        try {
+            first.setContent(content)
+            runCurrent()
+            val deleted = state!!
+            deleted.requestScrollToItem(10, 29)
+            first.dispose()
+            store.removeSession("one")
+            second.setContent(content)
+            runCurrent()
+
+            assertNotSame(deleted, state)
+            assertEquals(0, state!!.firstVisibleItemIndex)
+            assertEquals(0, state!!.firstVisibleItemScrollOffset)
+            assertSame(state, store.get("one", "message"))
+            assertSame(other, store.get("two", "message"))
+            assertEquals(7, other.firstVisibleItemIndex)
+            assertEquals(13, other.firstVisibleItemScrollOffset)
+            assertEquals(2, store.size)
+        } finally {
+            first.dispose()
+            second.dispose()
+            recomposer.cancel()
+            runner.cancel()
+            runCurrent()
+        }
+    }
+
+    @Test
     fun disposeAndRecomposeRetrieveTheSameHostOwnedState() = runTest {
         val store = ReasoningScrollStateStore()
         val clock = BroadcastFrameClock()

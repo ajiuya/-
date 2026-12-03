@@ -254,32 +254,46 @@ class ContainerSettingsRepository internal constructor(
      * 存储顺序其实是插入序（旧在前）。改用显式拖拽顺序后不再实时排序，
      * 故首次升级把存储顺序按 createdAt 倒序重写一次，保证升级前后用户看到的一致。
      */
-    suspend fun ensureProfileDisplayOrder(): Unit = profileMutation.withLock {
+    suspend fun ensureProfileDisplayOrder(): Unit = mutateProfiles {
+        var sourceChanged = false
         dataStore.edit { prefs ->
             if (prefs[ORDER_MIGRATED_KEY] == true) return@edit
             prefs[ORDER_MIGRATED_KEY] = true
             val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
             } ?: emptyList()
-            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(
-                profileSerializer, current.sortedByDescending { it.createdAt }
-            )
+            val ordered = current.sortedByDescending { it.createdAt }
+            val selectedId = prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+            val previous = current.firstOrNull { it.id == selectedId } ?: current.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
+            val next = ordered.firstOrNull { it.id == selectedId } ?: ordered.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
+            sourceChanged = previous != next
+            if (sourceChanged) profileChangePending.set(true)
+            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, ordered)
         }
+        if (sourceChanged) publishProfileConfigurationChange()
     }
 
     /**
      * 按传入 id 顺序重排列表（只改顺序，不碰内容）。
      * 未出现在 [orderedIds] 里的项（并发新增）按原相对顺序追加到末尾，不会丢配置。
      */
-    suspend fun reorderCustomProfiles(orderedIds: List<String>): Unit = profileMutation.withLock {
+    suspend fun reorderCustomProfiles(orderedIds: List<String>): Unit = mutateProfiles {
+        var sourceChanged = false
         dataStore.edit { prefs ->
             val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
             } ?: emptyList()
             val byId = current.associateBy { it.id }
             val ordered = orderedIds.mapNotNull { byId[it] } + current.filterNot { it.id in orderedIds }
+            val selectedId = prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+            val previous = current.firstOrNull { it.id == selectedId } ?: current.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
+            val next = ordered.firstOrNull { it.id == selectedId } ?: ordered.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
+            // 选中项已删除时，首项回退也是实际执行来源。
+            sourceChanged = previous != next
+            if (sourceChanged) profileChangePending.set(true)
             prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, ordered)
         }
+        if (sourceChanged) publishProfileConfigurationChange()
     }
 
     /** 已展示公告内容的哈希；无值表示从未展示过。 */
@@ -324,12 +338,21 @@ class ContainerSettingsRepository internal constructor(
      * 位置规则：列表顺序由用户拖拽决定（存储顺序即显示顺序），故新增插到最前（沿用旧的「新建在前」观感），
      * 编辑原地替换、不动位置。
      */
-    suspend fun upsertCustomProfile(profile: ContainerProfile): Unit = mutateProfiles {
+    suspend fun upsertCustomProfile(
+        profile: ContainerProfile,
+        expectedSnapshot: ContainerProfileSnapshot? = null
+    ): Unit = mutateProfiles {
+        expectedSnapshot?.let(::checkProfileSnapshotRevision)
         var changed = false
         dataStore.edit { prefs ->
+            expectedSnapshot?.let(::checkProfileSnapshotRevision)
             val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
             } ?: emptyList()
+            if (expectedSnapshot != null &&
+                current.singleOrNull { it.id == profile.id } != expectedSnapshot.profiles.singleOrNull { it.id == profile.id }) {
+                throw CancellationException("Container profile publication source changed")
+            }
             val existing = current.firstOrNull { it.id == profile.id }
             if (existing == profile) return@edit
             val final = when {

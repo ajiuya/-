@@ -15,6 +15,7 @@ import com.aicode.feature.agent.domain.model.ReasoningWire
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.modelToolResultText
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.model.defaultProviderApiPath
 import com.google.gson.JsonParser
@@ -25,6 +26,8 @@ import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
@@ -44,6 +47,8 @@ class AnthropicAdapter @Inject constructor(
     override var useResponseApi = false
     override var model = "claude-3-5-sonnet-20241022"
     override var providerId = ""
+    override var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter? = null
+    override var maxConcurrentRequests: Int = DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
     override var logSessionId: String? = null
     override var firstByteTimeoutMs: Long = FIRST_BYTE_TIMEOUT_MS
     override var streamIdleTimeoutMs: Long = 0L
@@ -61,22 +66,34 @@ class AnthropicAdapter @Inject constructor(
     override var reasoningCapability: ReasoningCapability? = null
 
     /** 服务端 400 学到的档位优先于元数据：它反映的是该渠道真实接受的白名单。 */
-    private fun effectiveReasoningCapability(): ReasoningCapability? =
-        ReasoningLearning.recall(providerId, model) ?: reasoningCapability
+    private fun effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
+        ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
 
     // null 时请求体不带 temperature（Gson 跳过 null 字段），交由服务端默认；开启 thinking 时官方要求必须不带。
     override var temperature: Float? = null
 
-    private fun extraHeaders(): Map<String, String> =
-        resolveCustomHeaders(customHeaders, logSessionId, apiKey)
+    private fun extraHeaders(key: String): Map<String, String> =
+        resolveCustomHeaders(customHeaders, logSessionId, key)
+
+    private fun resolveApiUrl(endpoint: String): String =
+        if (useFullUrl) endpoint else joinUrl(endpoint, defaultProviderApiPath(ProviderType.ANTHROPIC))
 
     override suspend fun complete(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?
+    ): AIResponse = withRequestPermit {
+        completeRequest(systemPrompt, messages, tools, reasoningEffort)
+    }
+
+    private suspend fun completeRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?
     ): AIResponse {
-        val anthropicMessages = convertToAnthropicMessages(messages, cacheBreakpointsEnabled)
+        val converted = convertToAnthropicMessages(messages, cacheBreakpointsEnabled)
 
         val toolDefs = tools.takeIf { it.isNotEmpty() }?.mapIndexed { index, tool ->
             AnthropicToolDefinition(
@@ -88,28 +105,48 @@ class AnthropicAdapter @Inject constructor(
             )
         }
 
-        val url = if (useFullUrl) baseUrl else joinUrl(baseUrl, defaultProviderApiPath(ProviderType.ANTHROPIC))
-        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort)
-        val request = AnthropicMessageRequest(
-            model = model,
-            messages = anthropicMessages,
-            system = buildSystemPayload(systemPrompt),
-            max_tokens = resolveMaxTokens(thinking),
-            temperature = if (thinking != null) null else temperature,
-            thinking = thinking,
-            output_config = outputConfig,
-            tools = toolDefs,
-            stream = false
-        )
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        val url = resolveApiUrl(requestBaseUrl)
+        fun buildRequest(endpoint: String): AnthropicMessageRequest {
+            val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort, endpoint)
+            return AnthropicMessageRequest(
+                model = model,
+                messages = converted.messages,
+                system = buildSystemPayload(systemPrompt),
+                max_tokens = resolveMaxTokens(thinking),
+                temperature = if (thinking != null) null else temperature,
+                thinking = thinking,
+                output_config = outputConfig,
+                tools = toolDefs,
+                stream = false
+            )
+        }
+        var request = buildRequest(requestBaseUrl)
         val seq = AILogger.logRequest(logSessionId, "Anthropic", model, "POST", url, request)
 
         val triedKeys = mutableSetOf(apiKey)
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
-                onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
+                onKeyFailure = { e, _ ->
+                    val signatureError = e.thinkingSignatureError()
+                    if (signatureError != null) {
+                        signatureError.toException(converted.thinkingSources, e)?.let { throw it }
+                        false
+                    } else {
+                        switchKeyOnFailure(e, triedKeys) != null
+                    }
+                }
             ) {
-                api.createMessage(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
+                val endpoint = baseUrl
+                val key = apiKey
+                attemptBaseUrl = endpoint
+                if (endpoint != requestBaseUrl) {
+                    request = buildRequest(endpoint)
+                    requestBaseUrl = endpoint
+                }
+                api.createMessage(url = resolveApiUrl(endpoint), apiKey = key, extraHeaders = extraHeaders(key), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -117,7 +154,7 @@ class AnthropicAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Anthropic", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Anthropic", response, seq)
@@ -162,8 +199,22 @@ class AnthropicAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?
+    ): Flow<AIStreamChunk> = flow {
+        withRequestPermit(
+            onQueued = { emit(AIStreamChunk.RequestQueued(it)) },
+            onAdmitted = { emit(AIStreamChunk.RequestStarted) }
+        ) {
+            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort))
+        }
+    }
+
+    private fun completeStreamRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?
     ): Flow<AIStreamChunk> = channelFlow {
-        val anthropicMessages = convertToAnthropicMessages(messages, cacheBreakpointsEnabled)
+        val converted = convertToAnthropicMessages(messages, cacheBreakpointsEnabled)
         val toolDefs = tools.takeIf { it.isNotEmpty() }?.mapIndexed { index, tool ->
             AnthropicToolDefinition(
                 name = tool.name,
@@ -173,36 +224,61 @@ class AnthropicAdapter @Inject constructor(
             )
         }
 
-        val url = if (useFullUrl) baseUrl else joinUrl(baseUrl, defaultProviderApiPath(ProviderType.ANTHROPIC))
-        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort)
-        val request = AnthropicMessageRequest(
-            model = model,
-            messages = anthropicMessages,
-            system = buildSystemPayload(systemPrompt),
-            max_tokens = resolveMaxTokens(thinking),
-            temperature = if (thinking != null) null else temperature,
-            thinking = thinking,
-            output_config = outputConfig,
-            tools = toolDefs,
-            stream = true
-        )
+        var requestBaseUrl = baseUrl
+        var attemptBaseUrl = requestBaseUrl
+        val url = resolveApiUrl(requestBaseUrl)
+        fun buildRequest(endpoint: String): AnthropicMessageRequest {
+            val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort, endpoint)
+            return AnthropicMessageRequest(
+                model = model,
+                messages = converted.messages,
+                system = buildSystemPayload(systemPrompt),
+                max_tokens = resolveMaxTokens(thinking),
+                temperature = if (thinking != null) null else temperature,
+                thinking = thinking,
+                output_config = outputConfig,
+                tools = toolDefs,
+                stream = true
+            )
+        }
+        var request = buildRequest(requestBaseUrl)
         val seq = AILogger.logRequest(logSessionId, "Anthropic", model, "POST", url, request)
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "Anthropic", seq)
 
         // 流式请求整体可重试；重试前上层会收到 Retrying 事件并清空已展示文本。
         val triedKeys = mutableSetOf(apiKey)
+        var contentObserved = false
         try {
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
-                    val outcome = switchKeyOnFailure(e, triedKeys)
-                    if (outcome != null && canRetry) {
-                        send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
-                        true
-                    } else false
+                    val signatureError = e.thinkingSignatureError()
+                    if (signatureError != null) {
+                        if (canRetry && !contentObserved) {
+                            signatureError.toException(converted.thinkingSources, e)?.let { throw it }
+                        }
+                        false
+                    } else {
+                        val outcome = switchKeyOnFailure(e, triedKeys)
+                        if (outcome != null && canRetry) {
+                            send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
+                            true
+                        } else false
+                    }
                 },
                 attemptOnce = { onContent ->
+                    val endpoint = baseUrl
+                    val key = apiKey
+                    attemptBaseUrl = endpoint
+                    if (endpoint != requestBaseUrl) {
+                        request = buildRequest(endpoint)
+                        requestBaseUrl = endpoint
+                    }
+                    val observeContent = {
+                        contentObserved = true
+                        onContent()
+                    }
                     withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
             val textBuilder = StringBuilder()
             val budget = StreamBudget()
@@ -220,7 +296,7 @@ class AnthropicAdapter @Inject constructor(
             // content block index -> thinking / redacted_thinking 累积；按 index 分槽，避免一轮多个思考块被合并。
             val thinkingBlocks = LinkedHashMap<Int, ThinkingBlockAcc>()
 
-            val body = firstContent.awaitBody(api.streamMessage(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request))
+            val body = firstContent.awaitBody(api.streamMessage(url = resolveApiUrl(endpoint), apiKey = key, extraHeaders = extraHeaders(key), request = request))
 
             body.use { rb ->
                 firstContent.attach { rb.close() }
@@ -268,7 +344,7 @@ class AnthropicAdapter @Inject constructor(
                                     when (block?.get("type")?.asString) {
                                         "tool_use" -> {
                                             firstContent.receivedContent()
-                                            onContent()
+                                            observeContent()
                                             val name = block.get("name")?.asString ?: ""
                                             toolBlocks[index] = ToolBlockAcc(
                                                 id = block.get("id")?.asString ?: "",
@@ -288,7 +364,7 @@ class AnthropicAdapter @Inject constructor(
                                             acc.thinking.append(initial)
                                             if (initial.isNotEmpty()) {
                                                 firstContent.receivedContent()
-                                                onContent()
+                                                observeContent()
                                             }
                                             acc.signature = block.get("signature")?.takeIf { !it.isJsonNull }?.asString
                                         }
@@ -297,7 +373,7 @@ class AnthropicAdapter @Inject constructor(
                                             acc.data = block.get("data")?.takeIf { !it.isJsonNull }?.asString
                                             if (!acc.data.isNullOrEmpty()) {
                                                 firstContent.receivedContent()
-                                                onContent()
+                                                observeContent()
                                             }
                                         }
                                     }
@@ -311,7 +387,7 @@ class AnthropicAdapter @Inject constructor(
                                                 budget.add(t)
                                                 textBuilder.append(t)
                                                 firstContent.receivedContent()
-                                                onContent()
+                                                observeContent()
                                                 send(AIStreamChunk.TextDelta(t))
                                             }
                                         }
@@ -325,7 +401,7 @@ class AnthropicAdapter @Inject constructor(
                                                 }
                                                 // 思考内容不落库、可重试重流出，但收到即说明连接已活，取消首字节超时。
                                                 firstContent.receivedContent()
-                                                onContent()
+                                                observeContent()
                                                 send(AIStreamChunk.ReasoningDelta(t))
                                             }
                                         }
@@ -400,7 +476,7 @@ class AnthropicAdapter @Inject constructor(
             val toolCalls = toolBlocks.values.map { acc ->
                 ToolCall(id = acc.id, name = acc.name, arguments = parseArgs(acc.argumentText().toString()))
             }
-            send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = stopReason, stopDetail = stopDetail, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks.values.map { it.toBlock() }), inputTokens = totalInputTokens(streamInputTokens, streamCachedInputTokens, streamCacheCreationTokens), outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens), requestDurationMillis))
+            send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = stopReason, stopDetail = stopDetail, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks.values.map { it.toBlock() }), inputTokens = totalInputTokens(streamInputTokens, streamCachedInputTokens, streamCacheCreationTokens), outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens), requestDurationMillis, firstContent.firstContentLatencyMillis()))
                     }
                 },
                 onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
@@ -412,7 +488,7 @@ class AnthropicAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Anthropic", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
             throw enriched
         } finally {
             // 无论成功/失败/取消，把已收到的原始 SSE 落盘（重试时会从上次中断处续写）。
@@ -470,8 +546,8 @@ class AnthropicAdapter @Inject constructor(
      * - 关闭思考：`thinking.type=disabled`；模型思考恒开时不发关闭（而是已由 resolver 降为最低档），
      *   Sonnet 5.5 的关闭语义是 `between_tools`。
      */
-    private fun buildThinkingConfig(reasoningEffort: String?): Pair<AnthropicThinkingConfig?, AnthropicOutputConfig?> {
-        val plan = ReasoningResolver.plan(ReasoningProtocol.ANTHROPIC, model, reasoningEffort, effectiveReasoningCapability())
+    private fun buildThinkingConfig(reasoningEffort: String?, endpoint: String): Pair<AnthropicThinkingConfig?, AnthropicOutputConfig?> {
+        val plan = ReasoningResolver.plan(ReasoningProtocol.ANTHROPIC, model, reasoningEffort, effectiveReasoningCapability(endpoint))
         return when (val wire = plan.wire) {
             is ReasoningWire.Effort -> AnthropicThinkingConfig(
                 type = "adaptive",
@@ -501,18 +577,23 @@ class AnthropicAdapter @Inject constructor(
         return runCatching { Json.parseToJsonElement(trimmed).jsonObject }.getOrElse { JsonObject(emptyMap()) }
     }
 
-    private fun convertToAnthropicMessages(messages: List<AgentMessage>, addMessageBreakpoint: Boolean): MutableList<AnthropicMessage> {
+    private data class ConvertedMessages(
+        val messages: List<AnthropicMessage>,
+        val thinkingSources: Map<Int, ThinkingMessageSource>
+    )
+
+    private fun convertToAnthropicMessages(messages: List<AgentMessage>, addMessageBreakpoint: Boolean): ConvertedMessages {
         val result = mutableListOf<AnthropicMessage>()
+        val thinkingSources = linkedMapOf<Int, ThinkingMessageSource>()
         // 防御性跟踪：上一个 assistant 消息是否包含 tool_use
         var lastAssistantHadToolUse = false
-        // 最后一条普通 user 消息（非 tool_result）在 result 中的索引，供 messages 断点打点。
-        var lastPlainUserIndex: Int? = null
+        var lastUserIndex: Int? = null
 
         for (message in messages) {
             when (message) {
                 is AgentMessage.UserMessage -> {
                     result.add(AnthropicMessage(role = "user", content = message.toAnthropicUserContent()))
-                    lastPlainUserIndex = result.lastIndex
+                    lastUserIndex = result.lastIndex
                     lastAssistantHadToolUse = false
                 }
                 is AgentMessage.AssistantMessage -> {
@@ -553,6 +634,19 @@ class AnthropicAdapter @Inject constructor(
 
                     if (contentBlocks.isNotEmpty()) {
                         result.add(AnthropicMessage(role = "assistant", content = contentBlocks))
+                        val thinkingIndices = contentBlocks.indices.filter {
+                            contentBlocks[it].type == "thinking" || contentBlocks[it].type == "redacted_thinking"
+                        }.toSet()
+                        if (thinkingIndices.isNotEmpty()) {
+                            thinkingSources[result.lastIndex] = ThinkingMessageSource(
+                                messageId = message.id,
+                                thinkingBlockIndices = thinkingIndices,
+                                hasSignedThinking = contentBlocks.any {
+                                    (it.type == "thinking" && !it.signature.isNullOrEmpty()) ||
+                                        (it.type == "redacted_thinking" && !it.data.isNullOrEmpty())
+                                }
+                            )
+                        }
                     }
                 }
                 is AgentMessage.ToolResultMessage -> {
@@ -593,29 +687,32 @@ class AnthropicAdapter @Inject constructor(
                     } else {
                         result.add(AnthropicMessage(role = "user", content = listOf(resultBlock)))
                     }
+                    lastUserIndex = result.lastIndex
                 }
             }
         }
 
-        // messages 断点：打在最后一条普通 user 消息的 text 块上（Anthropic 不允许打在 tool_result/thinking/image 块）。
-        // 工具循环中最后一条 user 是 tool_result 时不打点，保持 system+tools 两个断点即可。
         if (addMessageBreakpoint) {
-            val idx = lastPlainUserIndex
+            val idx = lastUserIndex
             if (idx != null) {
                 val msg = result[idx]
                 val newContent = when (val c = msg.content) {
-                    is String -> listOf(
-                        AnthropicContentBlock(type = "text", text = c, cache_control = CACHE_BREAKPOINT)
-                    )
+                    is String -> if (c.isNotBlank()) {
+                        listOf(AnthropicContentBlock(type = "text", text = c, cache_control = CACHE_BREAKPOINT))
+                    } else c
                     is List<*> -> {
                         val blocks = c.map { it as AnthropicContentBlock }
-                        val lastText = blocks.indexOfLast { it.type == "text" }
-                        if (lastText >= 0) {
-                            blocks.mapIndexed { i, b ->
-                                if (i == lastText) b.copy(cache_control = CACHE_BREAKPOINT) else b
+                        val lastText = blocks.indexOfLast { it.type == "text" && !it.text.isNullOrBlank() }
+                        val breakpoint = if (lastText >= 0) lastText else blocks.indexOfLast {
+                            when (it.type) {
+                                "tool_result" -> !it.tool_use_id.isNullOrBlank() && it.content != null
+                                "image" -> !it.source.isNullOrEmpty()
+                                "tool_use" -> !it.id.isNullOrBlank() && !it.name.isNullOrBlank() && it.input != null
+                                else -> false
                             }
-                        } else {
-                            blocks
+                        }
+                        blocks.mapIndexed { i, b ->
+                            if (i == breakpoint) b.copy(cache_control = CACHE_BREAKPOINT) else b
                         }
                     }
                     else -> c
@@ -624,7 +721,7 @@ class AnthropicAdapter @Inject constructor(
             }
         }
 
-        return result
+        return ConvertedMessages(result, thinkingSources)
     }
 
     /** 显式缓存断点值：Anthropic ephemeral prompt caching。 */

@@ -1,8 +1,6 @@
 package com.aicode.feature.agent.presentation.component
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
@@ -10,14 +8,7 @@ import androidx.compose.ui.unit.dp
 
 internal val ReasoningWindowMaxHeight = 300.dp
 
-@OptIn(ExperimentalFoundationApi::class)
-private val ReasoningCacheWindow = LazyLayoutCacheWindow(
-    ahead = ReasoningWindowMaxHeight,
-    behind = ReasoningWindowMaxHeight / 2
-)
-
-@OptIn(ExperimentalFoundationApi::class)
-internal fun newReasoningScrollState(): LazyListState = LazyListState(ReasoningCacheWindow, 0, 0)
+internal fun newReasoningScrollState(): LazyListState = LazyListState()
 
 internal class ReasoningScrollStateStore(private val maxEntries: Int = 32) {
     private data class Key(val sessionId: String, val messageId: String)

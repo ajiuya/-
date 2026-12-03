@@ -12,6 +12,8 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,6 +35,10 @@ class CustomModelMetadataStore @Inject constructor(
     suspend fun get(providerId: String, model: String): ModelMetadata? =
         all()[key(providerId, model)]
 
+    suspend fun getForEditing(providerId: String, model: String): ModelMetadata? = mutex.withLock {
+        withContext(Dispatchers.IO) { readStrict()[key(providerId, model)] }
+    }
+
     suspend fun put(providerId: String, model: String, metadata: ModelMetadata) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val map = read().toMutableMap()
@@ -50,7 +56,63 @@ class CustomModelMetadataStore @Inject constructor(
         }
     }
 
+    suspend fun replace(
+        providerId: String,
+        oldModel: String?,
+        newModel: String,
+        metadata: ModelMetadata
+    ): ModelMetadata = replace(providerId, oldModel, newModel, metadata) {}
+
+    suspend fun replace(
+        providerId: String,
+        oldModel: String?,
+        newModel: String,
+        metadata: ModelMetadata,
+        commitProvider: suspend () -> Unit
+    ): ModelMetadata = mutex.withLock {
+        val previous = withContext(Dispatchers.IO) { readStrict() }
+        val saved = metadata.copy(id = newModel)
+        val updated = previous.toMutableMap()
+        if (oldModel != null && oldModel != newModel) updated.remove(key(providerId, oldModel))
+        updated[key(providerId, newModel)] = saved
+        withContext(Dispatchers.IO) { writeAtomic(updated) }
+        try {
+            commitProvider()
+        } catch (failure: Exception) {
+            try {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { writeAtomic(previous) }
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+            }
+            throw failure
+        }
+        saved
+    }
+
+    private fun writeAtomic(map: Map<String, ModelMetadata>) {
+        val target = file()
+        val bytes = json.encodeToString(map).toByteArray(Charsets.UTF_8)
+        val temporary = File.createTempFile("$FILE_NAME.", ".tmp", target.parentFile)
+        try {
+            temporary.outputStream().use {
+                it.write(bytes)
+                it.fd.sync()
+            }
+            Files.move(
+                temporary.toPath(), target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
+            )
+        } finally {
+            temporary.delete()
+        }
+    }
+
     private fun key(providerId: String, model: String): String = "$providerId:$model"
+
+    private fun readStrict(): Map<String, ModelMetadata> {
+        val target = file()
+        return if (target.exists()) json.decodeFromString(target.readText(Charsets.UTF_8)) else emptyMap()
+    }
 
     private fun read(): Map<String, ModelMetadata> {
         val f = file()

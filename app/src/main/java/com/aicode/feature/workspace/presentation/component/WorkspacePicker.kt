@@ -53,6 +53,8 @@ import com.aicode.core.theme.Spacing
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.workspace.presentation.WorkspaceViewModel
+import com.aicode.feature.workspace.presentation.presentationKey
+import com.aicode.feature.workspace.presentation.sameWorkspace
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Folder
 import compose.icons.feathericons.HardDrive
@@ -174,6 +176,7 @@ private fun WorkspaceSelectionHost(
     val current by viewModel.current.collectAsStateWithLifecycle()
     val isLocalMode by viewModel.isLocalMode.collectAsStateWithLifecycle()
     val addError by viewModel.addError.collectAsStateWithLifecycle()
+    val operationError by viewModel.operationError.collectAsStateWithLifecycle()
     val externalWarningDismissed by viewModel.externalWarningDismissed.collectAsStateWithLifecycle()
     val deleteExternalWorkspaceSessions by viewModel.deleteExternalWorkspaceSessions.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -182,12 +185,19 @@ private fun WorkspaceSelectionHost(
     var dontShowExternalWarningAgain by remember { mutableStateOf(false) }
 
     fun select(ws: Workspace) {
-        if (hasRunningSessions()) {
+        if (sameWorkspace(ws, current)) { onDismiss(); return }
+        if (hasRunningSessions() || ws.ref == null) {
             pendingWorkspaceSelect = ws
         } else {
             onSwitchConfirmed()
-            viewModel.selectWorkspace(ws.name)
-            onDismiss()
+            viewModel.selectWorkspace(ws) { if (it) onDismiss() }
+        }
+    }
+
+    LaunchedEffect(operationError) {
+        operationError?.let {
+            Toast.makeText(context, context.getString(it), Toast.LENGTH_LONG).show()
+            viewModel.consumeOperationError()
         }
     }
 
@@ -243,7 +253,7 @@ private fun WorkspaceSelectionHost(
                     if (created != null) select(created)
                 }
             },
-            onDelete = { viewModel.deleteWorkspace(it.name) },
+            onDelete = { viewModel.deleteWorkspace(it) },
             onStopCurrentSessions = onSwitchConfirmed,
             deleteExternalWorkspaceSessions = deleteExternalWorkspaceSessions,
             onDismiss = onDismiss
@@ -292,13 +302,12 @@ private fun WorkspaceSelectionHost(
         AlertDialog(
             onDismissRequest = { pendingWorkspaceSelect = null },
             title = { Text(stringResource(R.string.workspace_switch)) },
-            text = { Text(stringResource(R.string.workspace_switch_confirm)) },
+            text = { Text(stringResource(if (ws.ref == null) R.string.workspace_reference_confirm else R.string.workspace_switch_confirm)) },
             confirmButton = {
                 TextButton(onClick = {
                     onSwitchConfirmed()
-                    viewModel.selectWorkspace(ws.name)
+                    viewModel.selectWorkspace(ws) { if (it) onDismiss() }
                     pendingWorkspaceSelect = null
-                    onDismiss()
                 }) { Text(stringResource(R.string.workspace_confirm)) }
             },
             dismissButton = {
@@ -357,7 +366,7 @@ private fun WorkspaceSheet(
                         Text(stringResource(R.string.workspace_add_external))
                     }
                 }
-                TextButton(onClick = { showCreateDialog = true }) {
+                TextButton(onClick = { showCreateDialog = true }, enabled = current?.canCreateChild ?: workspaces.firstOrNull()?.canCreateChild ?: true) {
                     Icon(FeatherIcons.Plus, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(Spacing.xs))
                     Text(createWorkspaceLabel)
@@ -376,11 +385,11 @@ private fun WorkspaceSheet(
                     modifier = Modifier.heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(Spacing.xs)
                 ) {
-                    items(workspaces, key = { it.name }) { ws ->
+                    items(workspaces, key = { it.presentationKey }) { ws ->
                         WorkspaceRow(
                             workspace = ws,
-                            selected = ws.name == current?.name,
-                            canDelete = workspaces.size > 1,
+                            selected = sameWorkspace(ws, current),
+                            canDelete = ws.canDelete && (ws.type == WorkspaceType.PLUGIN || workspaces.size > 1),
                             onClick = { onSelect(ws) },
                             onDelete = { pendingDelete = ws }
                         )
@@ -421,7 +430,7 @@ private fun WorkspaceSheet(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    if (ws.name == current?.name) onStopCurrentSessions()
+                    if (sameWorkspace(ws, current)) onStopCurrentSessions()
                     onDelete(ws)
                     pendingDelete = null
                 }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
@@ -445,7 +454,7 @@ private fun WorkspaceRow(
     val disabled = !workspace.available
     val displayPath = when (workspace.type) {
         WorkspaceType.INTERNAL -> "projects/${workspace.name}"
-        WorkspaceType.EXTERNAL_LOCAL, WorkspaceType.REMOTE -> workspace.path
+        WorkspaceType.EXTERNAL_LOCAL, WorkspaceType.REMOTE, WorkspaceType.PLUGIN -> workspace.path
     }
     Row(
         modifier = Modifier
@@ -486,9 +495,15 @@ private fun WorkspaceRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (external && disabled) {
+            if (workspace.group.isNotBlank()) {
+                Text(workspace.group, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (workspace.ref == null) {
+                Text(stringResource(R.string.workspace_reference_missing), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            if (disabled) {
                 Text(
-                    text = stringResource(R.string.workspace_external_unavailable_hint),
+                    text = stringResource(if (external) R.string.workspace_external_unavailable_hint else R.string.workspace_backend_unavailable),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     maxLines = 1,

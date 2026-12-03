@@ -37,7 +37,8 @@ data class PluginRecord(
     val indexUrl: String? = null,
     val repository: String? = null,
     val officialUpstream: Boolean = false,
-    val installHookDelivered: Boolean = false
+    val installHookDelivered: Boolean = false,
+    val dependencyBindingHash: String? = null
 ) {
     val source: PluginInstallOrigin get() = PluginInstallOrigin(origin, sourceId, sourceName, indexUrl, repository, officialUpstream)
 }
@@ -104,6 +105,7 @@ internal class PluginRegistryStore(private val file: File) {
             require(r.fileHashes["plugin.json"] == r.manifestSha256)
             require(PluginFiles.contentHash(r.fileHashes) == r.contentHash)
             require(!r.dependenciesReady || r.dependenciesHash?.let(::isHash) == true)
+            require(r.dependencyBindingHash == null || r.dependenciesReady && isHash(r.dependencyBindingHash))
         }
     }
     private fun validateTransaction(t: PluginInstallTransaction) {

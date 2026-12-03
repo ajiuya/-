@@ -13,6 +13,7 @@ import com.aicode.feature.agent.domain.provider.enrichWithHttpErrorBody
 import com.aicode.feature.agent.domain.provider.isKeySwitchFailure
 import com.aicode.feature.agent.domain.provider.joinUrl
 import com.aicode.feature.agent.domain.provider.parseInteractionSteps
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.provider.resolveCustomHeaders
 import com.aicode.feature.agent.domain.tool.AbstractContextualTool
 import com.aicode.feature.agent.domain.tool.ParameterType
@@ -61,7 +62,8 @@ class GenerateImageTool @Inject constructor(
     private val openAIApi: OpenAIApi,
     private val geminiApi: GeminiApi,
     private val httpClient: OkHttpClient,
-    private val keyRotator: ProviderKeyRotator
+    private val keyRotator: ProviderKeyRotator,
+    private val requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter
 ) : AbstractContextualTool() {
 
     override val name = "generateImage"
@@ -199,7 +201,8 @@ class GenerateImageTool @Inject constructor(
             }
             FileLogger.i(TAG, "generateImage provider=${provider.id} model=$model prompt=$prompt n=$n size=$size")
 
-            val url = if (provider.useFullUrl) provider.baseUrl else joinUrl(provider.baseUrl, "v1/images/generations")
+            val baseUrl = provider.effectiveBaseUrl(activeApiKey)
+            val url = if (provider.useFullUrl) baseUrl else joinUrl(baseUrl, "v1/images/generations")
             // 兼容性规则：
             // 1. 只有真正的官方 GPT Image 系列模型（如 gpt-image-1 / gpt-image-1.5）才支持 output_format，且其默认就返回 base64、不支持 response_format；
             // 2. 其它模型（DALL-E、各类聚合网关如 agnes/OneAPI/NewAPI/Flux/SD 等）必须传 response_format=b64_json 才会返回 base64，
@@ -219,12 +222,14 @@ class GenerateImageTool @Inject constructor(
 
             seq = AILogger.logRequest(context.sessionId, provider.id, model, "POST", url, request)
 
-            val response = openAIApi.createImage(
-                url = url,
-                authorization = "Bearer $activeApiKey",
-                extraHeaders = resolveCustomHeaders(provider.customHeaders, context.sessionId, activeApiKey),
-                request = request
-            )
+            val response = requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                openAIApi.createImage(
+                    url = url,
+                    authorization = "Bearer $activeApiKey",
+                    extraHeaders = resolveCustomHeaders(provider.customHeaders, context.sessionId, activeApiKey),
+                    request = request
+                )
+            }
             AILogger.logResponse(context.sessionId, provider.id, response, seq)
             buildSuccess(response, n, outputPath, model)
         } catch (e: CancellationException) {
@@ -337,7 +342,8 @@ class GenerateImageTool @Inject constructor(
         outputPath: String?,
         sessionId: String?
     ): ToolResult {
-        val url = if (provider.useFullUrl) provider.baseUrl else joinUrl(provider.baseUrl, "v1beta/interactions")
+        val baseUrl = provider.effectiveBaseUrl(apiKey)
+        val url = if (provider.useFullUrl) baseUrl else joinUrl(baseUrl, "v1beta/interactions")
         val effectiveBasePath = outputPath ?: createDefaultBasePath()
         val overwrite = outputPath != null
 
@@ -351,12 +357,14 @@ class GenerateImageTool @Inject constructor(
             for (index in 0 until n) {
                 val request = mapOf("model" to model, "input" to prompt, "store" to false)
                 lastSeq = AILogger.logRequest(sessionId, provider.id, model, "POST", url, request)
-                val response = geminiApi.createInteraction(
-                    url = url,
-                    apiKey = apiKey,
-                    extraHeaders = resolveCustomHeaders(provider.customHeaders, sessionId, apiKey),
-                    request = request
-                )
+                val response = requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                    geminiApi.createInteraction(
+                        url = url,
+                        apiKey = apiKey,
+                        extraHeaders = resolveCustomHeaders(provider.customHeaders, sessionId, apiKey),
+                        request = request
+                    )
+                }
                 AILogger.logResponse(sessionId, provider.id, response, lastSeq)
                 val status = response.get("status")?.takeIf { it.isJsonPrimitive }?.asString
                 if (status == "failed" || status == "cancelled" || status == "budget_exceeded") {
@@ -416,7 +424,8 @@ class GenerateImageTool @Inject constructor(
         outputPath: String?,
         sessionId: String?
     ): ToolResult {
-        val url = if (provider.useFullUrl) provider.baseUrl else joinUrl(provider.baseUrl, "v1beta/models/$model:generateContent")
+        val baseUrl = provider.effectiveBaseUrl(apiKey)
+        val url = if (provider.useFullUrl) baseUrl else joinUrl(baseUrl, "v1beta/models/$model:generateContent")
         val effectiveBasePath = outputPath ?: createDefaultBasePath()
         val overwrite = outputPath != null
 
@@ -432,12 +441,14 @@ class GenerateImageTool @Inject constructor(
                     "contents" to listOf(mapOf("parts" to listOf(mapOf("text" to prompt))))
                 )
                 lastSeq = AILogger.logRequest(sessionId, provider.id, model, "POST", url, request)
-                val response = geminiApi.generateContent(
-                    url = url,
-                    apiKey = apiKey,
-                    extraHeaders = resolveCustomHeaders(provider.customHeaders, sessionId, apiKey),
-                    request = request
-                )
+                val response = requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                    geminiApi.generateContent(
+                        url = url,
+                        apiKey = apiKey,
+                        extraHeaders = resolveCustomHeaders(provider.customHeaders, sessionId, apiKey),
+                        request = request
+                    )
+                }
                 AILogger.logResponse(sessionId, provider.id, response, lastSeq)
                 val beforeCount = agentImages.size
                 extractGenerateContentImageData(response).forEach { base64 ->

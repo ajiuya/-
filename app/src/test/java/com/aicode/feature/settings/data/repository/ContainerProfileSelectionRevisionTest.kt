@@ -225,6 +225,7 @@ class ContainerProfileSelectionRevisionTest {
         val second = profile("b").copy(createdAt = 2L)
         val third = profile("c").copy(createdAt = 3L)
         listOf(first, second, third).forEach { settings.upsertCustomProfile(it) }
+        settings.setActiveProfile(first.id)
         val revision = settings.profileConfigurationRevision
         val contents = settings.customProfilesFlow.first().associateBy { it.id }
 
@@ -239,6 +240,51 @@ class ContainerProfileSelectionRevisionTest {
         assertEquals(listOf("b", "a", "c"), settings.customProfilesFlow.first().map { it.id })
         assertEquals(contents, settings.customProfilesFlow.first().associateBy { it.id })
         assertConfigurationRevision(settings, revision)
+    }
+
+    @Test fun reorderingWithAMissingSelectionRevokesSnapshotsWhenTheFallbackSourceChanges() = runBlocking {
+        val settings = newSettings()
+        val profiles = listOf("a", "b", "c").mapIndexed { index, id -> profile(id).copy(createdAt = index + 1L) }
+        profiles.forEach { settings.upsertCustomProfile(it) }
+        settings.setActiveProfile("missing")
+        val original = settings.captureProfileSnapshot()
+        assertEquals("c", original.activeProfile.id)
+        val revocations = mutableListOf<Pair<Long, Long>>()
+        val registration = settings.registerConfigurationRevocation {
+            revocations += settings.activeProfileSelectionRevision to settings.profileConfigurationRevision
+        }
+        try {
+            settings.reorderCustomProfiles(listOf("a", "c", "b"))
+            val reordered = settings.captureProfileSnapshot()
+            assertEquals("a", reordered.activeProfile.id)
+            assertEquals("missing", reordered.selectedProfileId)
+            assertEquals(original.selectionRevision, reordered.selectionRevision)
+            assertConfigurationRevision(settings, original.configurationRevision + 1)
+            assertEquals(listOf(original.selectionRevision to original.configurationRevision + 1), revocations)
+            assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(original) }
+
+            settings.ensureProfileDisplayOrder()
+            val migrated = settings.captureProfileSnapshot()
+            assertEquals("c", migrated.activeProfile.id)
+            assertEquals("missing", migrated.selectedProfileId)
+            assertEquals(original.selectionRevision, migrated.selectionRevision)
+            assertConfigurationRevision(settings, original.configurationRevision + 2)
+            assertEquals(listOf(
+                original.selectionRevision to original.configurationRevision + 1,
+                original.selectionRevision to original.configurationRevision + 2
+            ), revocations)
+            assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(reordered) }
+            assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(original) }
+            assertEquals(profiles.associateBy { it.id }, migrated.profiles.associateBy { it.id })
+
+            settings.reorderCustomProfiles(listOf("c", "a", "b"))
+            settings.ensureProfileDisplayOrder()
+            settings.checkProfileSnapshot(migrated)
+            assertConfigurationRevision(settings, migrated.configurationRevision)
+            assertEquals(2, revocations.size)
+        } finally {
+            registration.close()
+        }
     }
 
     @Test fun builtinInitializationOnlyChangesConfigurationWhenAProfileIsAdded() = runBlocking {
@@ -895,6 +941,98 @@ class ContainerProfileSelectionRevisionTest {
         settings.ensureProfileDisplayOrder()
         assertEquals(4, checks)
         settings.checkProfileSnapshot(snapshot)
+    }
+
+    @Test fun guardedProfileEditRejectsASelectionChangeQueuedAheadOfThePublication() = runBlocking {
+        val backing = newDataStore()
+        val pause = AtomicBoolean()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val store = object : DataStore<Preferences> {
+            override val data = backing.data
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences = backing.updateData { before ->
+                transform(before).also {
+                    if (pause.compareAndSet(true, false)) {
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                }
+            }
+        }
+        val settings = ContainerSettingsRepository(store)
+        val original = profile("a")
+        settings.upsertCustomProfile(original)
+        settings.setActiveProfile(original.id)
+        val snapshot = settings.captureProfileSnapshot()
+        val revocations = AtomicInteger()
+        settings.registerConfigurationRevocation { revocations.incrementAndGet() }
+        settings.checkProfileSnapshot(snapshot)
+        pause.set(true)
+        val selection = async { settings.setActiveProfile("b") }
+        withTimeout(5_000) { entered.await() }
+        val publication = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching {
+                settings.upsertCustomProfile(original.copy(rootfsSource = RootfsSource.LocalFile("content://images/new")), snapshot)
+            }.exceptionOrNull()
+        }
+        try {
+            assertFalse(publication.isCompleted)
+        } finally {
+            release.complete(Unit)
+        }
+        withTimeout(5_000) { selection.await() }
+        assertTrue(withTimeout(5_000) { publication.await() } is CancellationException)
+        val after = settings.captureProfileSnapshot()
+        assertEquals(listOf(original), after.profiles)
+        assertEquals("b", after.selectedProfileId)
+        assertEquals(snapshot.selectionRevision + 1, after.selectionRevision)
+        assertEquals(snapshot.configurationRevision, after.configurationRevision)
+        assertEquals(1, revocations.get())
+    }
+
+    @Test fun guardedProfileEditRejectsEqualProfileConfigurationRoundTrips() = runBlocking {
+        val settings = newSettings()
+        val original = profile("a")
+        settings.upsertCustomProfile(original)
+        settings.setActiveProfile(original.id)
+        val snapshot = settings.captureProfileSnapshot()
+        settings.upsertCustomProfile(original.copy(env = mapOf("REV" to "intermediate")))
+        settings.upsertCustomProfile(original)
+        val revision = settings.profileConfigurationRevision
+        val revocations = AtomicInteger()
+        settings.registerConfigurationRevocation { revocations.incrementAndGet() }
+
+        assertTrue(runCatching {
+            settings.upsertCustomProfile(original.copy(shellPath = "/bin/bash"), snapshot)
+        }.exceptionOrNull() is CancellationException)
+
+        assertEquals(listOf(original), settings.customProfilesFlow.first())
+        assertConfigurationRevision(settings, revision)
+        assertEquals(0, revocations.get())
+    }
+
+    @Test fun guardedProfileEditPreservesEffectiveNoOpAndSuccessfulRevocationSemantics() = runBlocking {
+        val settings = newSettings()
+        val original = profile("a")
+        settings.upsertCustomProfile(original)
+        settings.setActiveProfile(original.id)
+        val snapshot = settings.captureProfileSnapshot()
+        val revocations = AtomicInteger()
+        settings.registerConfigurationRevocation { revocations.incrementAndGet() }
+        settings.upsertCustomProfile(original.copy(createdAt = 0L), snapshot)
+        settings.checkProfileSnapshot(snapshot)
+        assertConfigurationRevision(settings, snapshot.configurationRevision)
+        assertEquals(0, revocations.get())
+        val edited = original.copy(rootfsSource = RootfsSource.LocalFile("content://images/new"))
+
+        settings.upsertCustomProfile(edited, snapshot)
+
+        assertEquals(listOf(edited), settings.customProfilesFlow.first())
+        assertConfigurationRevision(settings, snapshot.configurationRevision + 1)
+        assertEquals(snapshot.selectionRevision, settings.activeProfileSelectionRevision)
+        assertEquals(1, revocations.get())
+        assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(snapshot) }
+        Unit
     }
 
     private fun newSettings(): ContainerSettingsRepository = ContainerSettingsRepository(newDataStore())

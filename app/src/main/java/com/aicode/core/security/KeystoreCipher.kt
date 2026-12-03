@@ -5,6 +5,7 @@ import android.security.keystore.KeyProperties
 import com.aicode.core.util.FileLogger
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.KeyStoreException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -36,9 +37,15 @@ object KeystoreCipher {
 
     private val lock = Any()
 
-    private fun secretKey(): SecretKey = synchronized(lock) {
-        val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
-        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey ?: run {
+    private fun secretKey(createIfMissing: Boolean): SecretKey = synchronized(lock) {
+        try {
+            val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
+            // Some providers classify an AES alias as a certificate entry with a null certificate.
+            val key = keyStore.getKey(ALIAS, null)
+            if (key is SecretKey) return@synchronized key
+            if (key != null || keyStore.containsAlias(ALIAS) || !createIfMissing) {
+                throw KeyStoreException("Keystore secret key is unavailable")
+            }
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
             generator.init(
                 KeyGenParameterSpec.Builder(
@@ -51,12 +58,14 @@ object KeystoreCipher {
                     .build()
             )
             generator.generateKey()
+        } catch (e: RuntimeException) {
+            throw KeyStoreException("Keystore secret key access failed", e)
         }
     }
 
     fun encryptBytes(plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey(createIfMissing = true))
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plain)
         return BYTE_MAGIC + iv + ciphertext
@@ -70,12 +79,12 @@ object KeystoreCipher {
         val iv = encrypted.copyOfRange(BYTE_MAGIC.size, BYTE_MAGIC.size + IV_LEN)
         val ciphertext = encrypted.copyOfRange(BYTE_MAGIC.size + IV_LEN, encrypted.size)
         return try {
+            if (ciphertext.size < GCM_TAG_BITS / 8) throw GeneralSecurityException("Encrypted data has no complete authentication tag")
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.init(Cipher.DECRYPT_MODE, secretKey(createIfMissing = false), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.doFinal(ciphertext)
         } catch (e: GeneralSecurityException) {
-            // 密文与当前 Keystore 密钥不匹配（密钥丢失后按新密钥重建）或数据损坏。
-            // 返回空值而非抛出，避免单个坏字段把整条读取 Flow 带崩。
+            // 读取失败不能重建密钥；保留原密文，以便 Keystore 恢复后重试。
             FileLogger.w(TAG, "解密失败：密文与当前 Keystore 密钥不匹配或已损坏", e)
             ByteArray(0)
         }

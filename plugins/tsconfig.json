@@ -25,5 +25,6 @@
     "../plugin-official/*/src/**/*.ts",
     "template/types/**/*.d.ts",
     "template/src/**/*.ts"
-  ]
+  ],
+  "exclude": ["template/src/vue-shim.d.ts"]
 }

@@ -129,7 +129,7 @@ internal fun projectChatNotificationItems(
         notice.eventId in mixedBackgroundEventIds ||
             (notice.eventId.isBlank() && notificationSignature(notice) in mixedBackgroundSignatures)
     }
-    val sourceMessageIds = timeline.mapNotNullTo(hashSetOf()) { it.sourceMessageId }
+    val sourceMessageIds = effectiveTimeline.mapNotNullTo(hashSetOf()) { it.sourceMessageId }
     val replaceableBackgroundMessageIds = parsedNotices.groupBy { it.first.id }
         .filter { (_, entries) -> entries.first().first.isBackgroundNotification && entries.all { it.second.kind != null } }
         .keys
@@ -183,7 +183,10 @@ internal fun projectChatNotificationItems(
     val earliestTimestamp = messages.minOfOrNull { it.timestamp }
     val orderedItems = items.flatMap { item -> listOf(item) + item.turnProcess }
     val sortedRows = rows.values.sortedWith(compareBy<Pair<ChatRenderItem, String?>> { it.first.message.timestamp }.thenBy { it.first.key })
-    for ((row, sourceMessageId) in sortedRows) {
+    for ((originalRow, sourceMessageId) in sortedRows) {
+        val row = if (sourceMessageId != null && originalRow.notification?.tone == ChatNotificationTone.USER) {
+            originalRow.copy(navigationMessageIds = setOf(sourceMessageId))
+        } else originalRow
         val sourceTurnKey = sourceMessageId?.let(turnKeyByMessageId::get)
         val timestampItem = orderedItems.lastOrNull { it.chatTurnKey != null && it.message.timestamp <= row.message.timestamp }
         val targetTurnKey = sourceTurnKey ?: timestampItem?.chatTurnKey

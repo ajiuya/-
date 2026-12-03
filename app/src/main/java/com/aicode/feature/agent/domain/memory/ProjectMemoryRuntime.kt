@@ -3,8 +3,11 @@ package com.aicode.feature.agent.domain.memory
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ProjectMemoryIdentity(
     val mode: String,
@@ -12,7 +15,9 @@ data class ProjectMemoryIdentity(
     val port: Int = 0,
     val username: String = "",
     val projectRoot: String,
-    val profileId: String = ""
+    val profileId: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val backendInstanceId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val workspaceId: String? = null
 )
 
 @Serializable

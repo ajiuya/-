@@ -217,6 +217,65 @@ class PluginRuntimeManagerTest {
             assertFalse(process.isAlive)
         } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
     }
+    @Test(timeout = 20_000) fun anUnknownCleanupRemainsUnknownAfterANewProcessIsVerified() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins)
+        val started = kotlinx.coroutines.channels.Channel<PluginCleanupProcess>(4)
+        var launches = 0
+        val factory = object : PluginRuntimeProcessFactory {
+            override suspend fun captureProfile() = ContainerProfile.BUILTIN_ALPINE
+            override fun containerPath(file: File) = file.absolutePath
+            override suspend fun start(launch: PluginLocalLaunch): Process = PluginCleanupProcess(result =
+                if (launches++ == 0) com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN
+                else com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED).also { started.send(it) }
+        }
+        val runtime = PluginRuntimeManager(plugins, factory)
+        try {
+            val first = async { invoke(runtime, capture) }
+            val old = withTimeout(5_000) { started.receive() }
+            answer(old.delegate as PluginFakeProcess, old.delegate.message())
+            first.await()
+            assertFalse(runtime.closePluginAndAwait(capture.id))
+            val second = async { invoke(runtime, capture) }
+            val replacement = withTimeout(5_000) { started.receive() }
+            answer(replacement.delegate as PluginFakeProcess, replacement.delegate.message())
+            second.await()
+            assertNotSame(old, replacement)
+            assertFalse(runtime.closePluginAndAwait(capture.id))
+            assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED, replacement.cleanupState.value)
+            assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN, old.cleanupState.value)
+            assertEquals(2, launches)
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
+    @Test(timeout = 20_000) fun oneUnknownResourceDoesNotBlockAnotherHealthyPluginWithinTheProcessLimit() = runBlocking<Unit> {
+        val plugins = plugins()
+        val stale = active(plugins, "fixture.old")
+        val healthy = active(plugins, "fixture.healthy")
+        val started = kotlinx.coroutines.channels.Channel<PluginCleanupProcess>(4)
+        val factory = object : PluginRuntimeProcessFactory {
+            override suspend fun captureProfile() = ContainerProfile.BUILTIN_ALPINE
+            override fun containerPath(file: File) = file.absolutePath
+            override suspend fun start(launch: PluginLocalLaunch): Process = PluginCleanupProcess(result =
+                if (launch.environment["AICODE_PLUGIN_ID"] == stale.id) com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN
+                else com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED).also { started.send(it) }
+        }
+        val runtime = PluginRuntimeManager(plugins, factory)
+        try {
+            val first = async { invoke(runtime, stale) }
+            val old = withTimeout(5_000) { started.receive() }
+            answer(old.delegate as PluginFakeProcess, old.delegate.message())
+            first.await()
+            assertFalse(runtime.closePluginAndAwait(stale.id))
+            val second = async { invoke(runtime, healthy) }
+            val current = withTimeout(5_000) { started.receive() }
+            answer(current.delegate as PluginFakeProcess, current.delegate.message())
+            assertEquals(JsonPrimitive("done"), second.await())
+            assertTrue(runtime.closePluginAndAwait(healthy.id))
+            assertFalse(runtime.closePluginAndAwait(stale.id))
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
     @Test fun launcherQuotesOnlyFixedScriptAndForwardsUserValuesAsArgv() {
         val launch = PluginLocalLaunch(ContainerProfile.BUILTIN_ALPINE, "/tmp/with spaces;$(no)",
             listOf("node", "entry.js", "\"; rm injected"), emptyMap())

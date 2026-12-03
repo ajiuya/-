@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.plan.SubmitPlanTool
@@ -22,7 +23,9 @@ class PlanApprovalWorkflowTest {
         toolRegistry = mockk(),
         aiProviderRepository = mockk(),
         providerFactory = com.aicode.feature.agent.domain.provider.ProviderInstanceFactory(
-            mockk(), mockk(), mockk(), mockk(), mockk(), mockk()
+            mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), ProviderRequestConcurrencyLimiter(),
+            webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+            httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) }
         ),
         promptProvider = mockk(),
         permissionManager = mockk(),

@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionUseCase
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
@@ -102,7 +103,10 @@ class ManualCompactionBudgetTest {
         toolRegistry = registry,
         aiProviderRepository = providers,
         providerFactory = com.aicode.feature.agent.domain.provider.ProviderInstanceFactory(
-            mockk(), mockk(), mockk(), metadata, mockk(relaxed = true), keyRotator
+            mockk(), mockk(), mockk(), metadata, mockk(relaxed = true), keyRotator,
+            ProviderRequestConcurrencyLimiter(),
+            webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+            httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) }
         ),
         promptProvider = prompts,
         permissionManager = mockk(),

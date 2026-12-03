@@ -30,6 +30,7 @@ internal class RecoveryDaoFixture {
     val messages = linkedMapOf<String, AgentMessageEntity>()
     val todos = linkedMapOf<String, TodoItemEntity>()
     val writes = mutableListOf<String>()
+    val thinkingSnapshotBatches = mutableListOf<Pair<String, List<String>>>()
     val deliveredNotificationSeqs = linkedSetOf<Long>()
     val retiredNotificationSessions = linkedSetOf<String>()
     var initializations = 0
@@ -98,6 +99,8 @@ internal class RecoveryDaoFixture {
             super<AgentRecoveryDao>.beginRecoveryStep(runId, ownerFence, now)
         override suspend fun restartRecoveryStream(runId: String, ownerFence: String, marker: RecoveryStep, now: Long) =
             super<AgentRecoveryDao>.restartRecoveryStream(runId, ownerFence, marker, now)
+        override suspend fun clearRecoveryThinkingSnapshots(runId: String, ownerFence: String, sessionId: String, marker: RecoveryStep, messageIds: List<String>) =
+            super<AgentRecoveryDao>.clearRecoveryThinkingSnapshots(runId, ownerFence, sessionId, marker, messageIds)
         override suspend fun saveRecoveryDraft(runId: String, ownerFence: String, marker: RecoveryStep, text: String, now: Long, minimumIntervalMs: Long, maximumBytes: Int) =
             super<AgentRecoveryDao>.saveRecoveryDraft(runId, ownerFence, marker, text, now, minimumIntervalMs, maximumBytes)
         override suspend fun declareRecoveryTools(runId: String, ownerFence: String, marker: RecoveryStep, calls: List<RecoveryToolCall>, now: Long) =
@@ -169,6 +172,16 @@ internal class RecoveryDaoFixture {
         coEvery { queries.toolRow(any(), any()) } answers { tools[firstArg<String>() to secondArg<String>()] }
         coEvery { queries.draftRow(any()) } answers { drafts[firstArg<String>()] }
         coEvery { queries.messageRow(any()) } answers { messages[firstArg<String>()] }
+        coEvery { queries.clearRecoveryThinkingSnapshotRows(any(), any()) } answers {
+            val sessionId = firstArg<String>()
+            val messageIds = secondArg<List<String>>()
+            val selected = messageIds.toSet()
+            val rows = messages.values.filter { it.sessionId == sessionId && it.role == "ASSISTANT" && it.id in selected }
+            for (row in rows) messages[row.id] = row.copy(signature = null, thinkingBlocksJson = null)
+            thinkingSnapshotBatches.add(sessionId to messageIds.toList())
+            writes.add("clearThinkingSnapshots:$sessionId")
+            rows.size
+        }
         coEvery { queries.markRecoveryNotificationsDelivered(any(), any(), any()) } answers {
             val seqs = secondArg<List<Long>>()
             deliveredNotificationSeqs.addAll(seqs)

@@ -9,6 +9,8 @@ const SDK = 'plugins/sdk/types/host.d.ts';
 export const protectedMethods = new Set(['tools.resolve', 'chat.resolveToolApproval', 'chat.resolveQuestion', 'chat.resolvePlanApproval']);
 export const pageOnlyMethods = new Set(['context', 'fs.watch', 'fs.unwatch', 'toast', 'ui.close', 'ui.overlay',
   'overlay.self', 'overlay.setDragRegion', 'overlay.moveBy', 'overlay.resize', 'overlay.setVisibilityPolicy', 'log.write']);
+export const localOnlyMethods = new Set(['plugin.invoke', 'ui.close', 'ui.overlay', 'fs.watch', 'fs.unwatch',
+  'overlay.self', 'overlay.setDragRegion', 'overlay.moveBy', 'overlay.resize', 'overlay.setVisibilityPolicy']);
 
 // Kotlin 字符串和注释必须先词法隔离，避免把拒绝表、注释或嵌套 when 当作分发表。
 export function kotlinTokens(source) {
@@ -48,6 +50,28 @@ export function kotlinTokens(source) {
     tokens.push({ kind: 'punct', value }); i += value.length;
   }
   return tokens;
+}
+
+export function collectStringSet(source, name) {
+  const tokens = kotlinTokens(source);
+  const start = tokens.findIndex((token, i) => token.value === 'val' && tokens[i + 1]?.value === name);
+  if (start < 0) throw new Error(`No Kotlin set declaration: ${name}`);
+  let assignment = start + 2;
+  while (tokens[assignment] && !['=', '{', '}'].includes(tokens[assignment].value)) assignment++;
+  if (tokens.slice(assignment, assignment + 3).map(token => token.value).join(' ') !== '= setOf (') {
+    throw new Error(`Kotlin ${name} must be an explicit setOf(...)`);
+  }
+  const result = new Set();
+  for (let i = assignment + 3; tokens[i]?.value !== ')'; i++) {
+    const token = tokens[i];
+    if (!token || token.kind !== 'string' && token.value !== ',') throw new Error(`Invalid Kotlin set: ${name}`);
+    if (token.kind === 'string') {
+      if (result.has(token.value)) throw new Error(`Duplicate Kotlin ${name} entry: ${token.value}`);
+      result.add(token.value);
+    }
+  }
+  if (!result.size) throw new Error(`Empty Kotlin set: ${name}`);
+  return result;
 }
 
 export function collectWhenMethods(source, selector) {
@@ -121,6 +145,9 @@ export function collectHostSurface(project = root) {
         for (const method of methods) {
           if (!branches.has(method)) throw new Error(`Advertised method has no dispatch branch: ${method} (${file})`);
         }
+        for (const method of branches) {
+          if (!methods.has(method)) throw new Error(`Dispatch branch missing from method table: ${method} (${file})`);
+        }
       }
       add(methods, file); files.push(file);
     }
@@ -131,18 +158,30 @@ export function collectHostSurface(project = root) {
 
 export function checkHostMethods(project = root) {
   const surface = collectHostSurface(project);
-  const declared = new Set([...readFileSync(join(project, SDK), 'utf8')
-    .matchAll(/^\s*'(host\.[A-Za-z0-9_.]+)'\s*:/gm)].map(match => match[1]));
+  const declarations = [...readFileSync(join(project, SDK), 'utf8')
+    .matchAll(/^\s*'(host\.[A-Za-z0-9_.]+)'\s*:/gm)].map(match => match[1]);
+  const declared = new Set(declarations);
   if (!declared.size) throw new Error(`No SDK methods parsed: ${SDK}`);
+  if (declared.size !== declarations.length) throw new Error(`Duplicate SDK host method declarations: ${SDK}`);
+  const guards = collectStringSet(readFileSync(join(project, `${BASE}/runtime/PluginHostGateway.kt`), 'utf8'), 'PROTECTED_METHODS');
+  const missingGuards = [...protectedMethods].filter(method => !guards.has(method));
+  const unknownGuards = [...guards].filter(method => !protectedMethods.has(method));
+  if (missingGuards.length || unknownGuards.length) {
+    throw new Error(`Protected method guards differ from contract; missing: ${missingGuards.join(', ')}; unknown: ${unknownGuards.join(', ')}`);
+  }
   const host = new Set([...surface.methods].filter(method => !pageOnlyMethods.has(method)).map(method => `host.${method}`));
   const missingSdk = [...host].filter(method => !declared.has(method)).sort();
   const missingHost = [...declared].filter(method => !host.has(method)).sort();
   const forbidden = [...surface.methods].filter(method => protectedMethods.has(method));
-  if (missingSdk.length || missingHost.length || forbidden.length) {
+  const forbiddenSdk = [...declared].filter(method => protectedMethods.has(method.slice('host.'.length)));
+  const localHost = [...surface.methods].filter(method => localOnlyMethods.has(method));
+  if (missingSdk.length || missingHost.length || forbidden.length || forbiddenSdk.length || localHost.length) {
     throw new Error([
       missingSdk.length ? `Host methods missing from SDK:\n${missingSdk.join('\n')}` : '',
       missingHost.length ? `SDK methods missing from host:\n${missingHost.join('\n')}` : '',
-      forbidden.length ? `Protected user decisions exposed:\n${forbidden.join('\n')}` : ''
+      forbidden.length ? `Protected user decisions exposed:\n${forbidden.join('\n')}` : '',
+      forbiddenSdk.length ? `Protected user decisions declared by SDK:\n${forbiddenSdk.join('\n')}` : '',
+      localHost.length ? `Page-local methods exposed as process host APIs:\n${localHost.join('\n')}` : ''
     ].filter(Boolean).join('\n\n'));
   }
   return { count: declared.size, files: surface.files.map(file => relative(project, join(project, file))) };

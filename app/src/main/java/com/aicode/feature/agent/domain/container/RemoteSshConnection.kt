@@ -4,6 +4,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.explorer.shellQuote
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
 import com.aicode.feature.credentials.domain.model.GitCredential
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -11,12 +12,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -46,15 +50,15 @@ private const val TAG = "RemoteSshConnection"
  * SFTP 通道供 [RemoteSftpFileAccess] 读写文件。两者隔离，SFTP 的 Buffer 溢出不会拖垮命令通道。
  *
  * 连接配置（host/port/username/auth）由调用方在 [connect] 时传入。连接断开后下次 [connect]
- * 重新建立；SFTP 通道按需惰性建立（见 [sftp]）。exec 侧操作串行化（[mutex]），SFTP 侧由
- * [RemoteSftpFileAccess] 串行化（sshj 的 SFTPClient 非线程安全）。
+ * 重新建立；SFTP 通道按需建立，由 [acquireSftp] 独占租约，避免并发使用非线程安全的客户端。
  */
 @Singleton
 class RemoteSshConnection @Inject constructor(
     private val hostKeyStore: SshHostKeyStore,
     private val hostKeyVerifier: SshHostKeyVerifier,
     private val privateKeyStore: SshPrivateKeyStore,
-    private val containerInstaller: ContainerInstaller
+    private val containerInstaller: ContainerInstaller,
+    private val generalSettingsRepository: GeneralSettingsRepository
 ) {
 
     @Volatile
@@ -63,20 +67,33 @@ class RemoteSshConnection @Inject constructor(
     /**
      * 独立的 SFTP 通道：与 exec 各用一条 SSH transport。sshj 的 SFTP 有间歇性 Buffer 溢出
      * （hierynomus/sshj#461），共用 transport 时崩溃会一并拖垮 Bash/终端；分开后只影响文件通道，
-     * 崩溃由 [invalidateSftp] + 下次 [sftp] 重建兜底。
+     * 故障通道由租约淘汰，transport 失效后按当前连接身份重建。
      */
     @Volatile
     private var sftpSshClient: SSHClient? = null
 
     @Volatile
-    private var sftpClient: SFTPClient? = null
+    private var sftpIdentity: RemoteConnectionIdentity? = null
+
+    private val sftpScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var sftpSweeper: Job? = null
+    private val sftpPool = SftpChannelPool(
+        openChannel = ::openPooledSftpChannel,
+        checkIdentity = ::checkIdentity,
+        isOpen = { client -> runCatching { client.getSFTPEngine().getSubsystem().isOpen }.getOrDefault(false) }
+    )
+
+    init {
+        sftpScope.launch {
+            generalSettingsRepository.sftpChannelLimitFlow.collect(sftpPool::updateLimit)
+        }
+    }
 
     private val mutex = Mutex()
     private val sftpLock = Mutex()
     private val credentialSyncMutex = Mutex()
     private val builtinDefinitionMutex = Mutex()
     private val builtinDocsMutex = Mutex()
-    internal val sftpOperationMutex = Mutex()
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     /** 连接状态流，供 UI 显示指示器、工作区初始化等待连接就绪。 */
@@ -114,52 +131,68 @@ class RemoteSshConnection @Inject constructor(
     var config: RemoteConnectionConfig? = null
         private set
 
-    suspend fun connect(config: RemoteConnectionConfig) = mutex.withLock {
-        if (isConnected() && this.config == config) return@withLock
-        disconnectInternal()
-        this.config = config
-        _connectionState.value = ConnectionState.CONNECTING
-        try {
-            var home: String? = null
-            val client = acquireSshResource(close = { it: SSHClient -> it.close() }) {
-                withSshSetup(newSshClient(config)) { client ->
-                    // 查远程真实 home（root 是 /root，普通用户是 /home/xxx），供文件工具展开 ~
-                    runCatching {
-                        client.startSession().use { session ->
-                            val cmd = session.exec("echo \$HOME")
-                            home = java.io.BufferedReader(java.io.InputStreamReader(cmd.inputStream))
-                                .use { it.readText().trim().ifEmpty { null } }
-                        }
-                    }
-                    // 注册 transport 断开监听：连接断开时即时推状态，不等 supervisor 轮询
-                    client.transport.setDisconnectListener { reason, info ->
-                        FileLogger.w(TAG, "SSH 连接断开: $reason, $info")
-                        if (sshClient === client) {
-                            activeIdentity = null
-                            gitCredentialScope = null
-                            _connectionState.value = ConnectionState.DISCONNECTED
-                        }
-                    }
-                    client
-                }
-            }
+    suspend fun connect(config: RemoteConnectionConfig) {
+        val reconnected = mutex.withLock {
+            if (isConnected() && this.config == config) return@withLock null
+            val reconnecting = this.config != null
+            disconnectInternal()
+            this.config = config
+            _connectionState.value = ConnectionState.CONNECTING
             try {
-                currentCoroutineContext().ensureActive()
-                sshClient = client
-                remoteHome = home
-                home?.let { activeIdentity = RemoteConnectionIdentity(client, it) }
-                _connectionState.value = ConnectionState.CONNECTED
-                FileLogger.i(TAG, "SSH 已连接 ${config.host}:${config.port} as ${config.username}")
-            } catch (failure: Throwable) {
-                if (sshClient === client) sshClient = null
-                runCatching { client.close() }.exceptionOrNull()?.let(failure::addSuppressed)
-                throw failure
+                var home: String? = null
+                val client = acquireSshResource(close = { it: SSHClient -> it.close() }) {
+                    withSshSetup(newSshClient(config)) { client ->
+                        // 查远程真实 home（root 是 /root，普通用户是 /home/xxx），供文件工具展开 ~
+                        runCatching {
+                            client.startSession().use { session ->
+                                val cmd = session.exec("echo \$HOME")
+                                home = java.io.BufferedReader(java.io.InputStreamReader(cmd.inputStream))
+                                    .use { it.readText().trim().ifEmpty { null } }
+                            }
+                        }
+                        // 注册 transport 断开监听：连接断开时即时推状态，不等 supervisor 轮询
+                        client.transport.setDisconnectListener { reason, info ->
+                            FileLogger.w(TAG, "SSH 连接断开: $reason, $info")
+                            if (sshClient === client) {
+                                activeIdentity = null
+                                gitCredentialScope = null
+                                sftpPool.reset()
+                                _connectionState.value = ConnectionState.DISCONNECTED
+                            }
+                        }
+                        client
+                    }
+                }
+                try {
+                    currentCoroutineContext().ensureActive()
+                    sshClient = client
+                    remoteHome = home
+                    home?.let { activeIdentity = RemoteConnectionIdentity(client, it) }
+                    _connectionState.value = ConnectionState.CONNECTED
+                    FileLogger.i(TAG, "SSH 已连接 ${config.host}:${config.port} as ${config.username}")
+                    activeIdentity.takeIf { reconnecting }
+                } catch (failure: Throwable) {
+                    if (sshClient === client) sshClient = null
+                    runCatching { client.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+                    throw failure
+                }
+            } catch (e: Exception) {
+                activeIdentity = null
+                remoteHome = null
+                _connectionState.value = ConnectionState.FAILED
+                throw e
             }
-        } catch (e: Exception) {
-            activeIdentity = null
-            remoteHome = null
-            _connectionState.value = ConnectionState.FAILED
-            throw e
+        }
+        if (reconnected != null) {
+            checkIdentity(reconnected)
+            try {
+                onReconnected?.invoke()
+                checkIdentity(reconnected)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                FileLogger.w(TAG, "连接恢复后同步工作区状态失败", failure)
+            }
         }
     }
 
@@ -178,22 +211,25 @@ class RemoteSshConnection @Inject constructor(
         disconnectInternal()
     }
 
-    private fun disconnectInternal() {
+    private suspend fun disconnectInternal() {
         activeIdentity = null
         gitCredentialScope = null
         remoteHome = null
-        closeSftpInternal()
-        runCatching { sshClient?.disconnect() }
-        sshClient = null
+        withContext(NonCancellable + Dispatchers.IO) {
+            sftpLock.withLock { closeSftpInternal() }
+            runCatching { sshClient?.disconnect() }
+            sshClient = null
+        }
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
-    /** 关闭并清空独立 SFTP 通道；下次 [sftp] 会按当前 config 重建。 */
     private fun closeSftpInternal() {
-        runCatching { sftpClient?.close() }
+        sftpSweeper?.cancel()
+        sftpSweeper = null
+        sftpPool.reset()
         runCatching { sftpSshClient?.disconnect() }
-        sftpClient = null
         sftpSshClient = null
+        sftpIdentity = null
     }
 
     /** 建立一条 SSH transport 并完成认证与保活（exec 与 SFTP 各建一条）。 */
@@ -237,6 +273,23 @@ class RemoteSshConnection @Inject constructor(
         }
     }
 
+    internal fun startExecSession(
+        command: String, expectedIdentity: RemoteConnectionIdentity, checkCurrent: () -> Unit
+    ): Session.Command {
+        checkCurrent()
+        checkIdentity(expectedIdentity)
+        return withSshSetup(expectedIdentity.owner.startSession()) { session ->
+            checkCurrent()
+            checkIdentity(expectedIdentity)
+            withSshSetup(session.exec(command)) { cmd ->
+                checkCurrent()
+                checkIdentity(expectedIdentity)
+                runCatching { cmd.outputStream.close() }
+                cmd
+            }
+        }
+    }
+
     /**
      * 开 exec 会话但**保留 stdin 可写**，供大内容经 stdin 传输（避免命令行参数超过远端 ARG_MAX）。
      * 调用方负责写入并关闭 [Session.Command.outputStream]、读取输出、关闭 session。
@@ -252,21 +305,73 @@ class RemoteSshConnection @Inject constructor(
         return client.startSession()
     }
 
-    /**
-     * 获取独立的 SFTP client（惰性建立第二条 SSH 连接，与 exec 隔离）。调用方不应关闭它——
-     * 由 [disconnect] 统一管理。连接失效（未连接/未认证）时丢弃重建，覆盖 SFTP 通道崩溃后的自愈。
-     */
-    suspend fun sftp(): SFTPClient = sftpLock.withLock {
+    internal suspend fun acquireSftp(
+        identity: RemoteConnectionIdentity = captureIdentity()
+    ): SftpChannelPool.Lease {
+        ensureSftpTransport(identity)
+        return sftpPool.acquire(identity)
+    }
+
+    internal suspend fun <T> withSftpChannel(
+        identity: RemoteConnectionIdentity = captureIdentity(),
+        block: suspend (SFTPClient) -> T
+    ): T {
+        val lease = acquireSftp(identity)
+        val job = currentCoroutineContext()[Job]
+        @OptIn(InternalCoroutinesApi::class)
+        val cancellation = job?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if (cause != null) lease.invalidate()
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            checkIdentity(identity)
+            return block(lease.client).also { checkIdentity(identity) }
+        } catch (failure: Exception) {
+            if (failure is CancellationException || failure !is net.schmizz.sshj.sftp.SFTPException) {
+                lease.invalidate()
+            }
+            throw failure
+        } finally {
+            cancellation?.dispose()
+            withContext(NonCancellable + Dispatchers.IO) { lease.close() }
+        }
+    }
+
+    private suspend fun ensureSftpTransport(identity: RemoteConnectionIdentity) = sftpLock.withLock {
+        checkIdentity(identity)
+        if (sftpIdentity === identity && sftpSshClient?.isConnected == true &&
+            sftpSshClient?.isAuthenticated == true) return@withLock
         val cfg = config ?: throw IllegalStateException("SSH 未配置")
-        sftpClient
-            ?.takeIf { sftpSshClient?.isConnected == true && sftpSshClient?.isAuthenticated == true }
-            ?.let { return@withLock it }
         closeSftpInternal()
-        val client = withContext(Dispatchers.IO) { newSshClient(cfg) }
-        sftpSshClient = client
-        val sftp = withContext(Dispatchers.IO) { client.newSFTPClient() }
-        sftpClient = sftp
-        sftp
+        val client = acquireSshResource(close = { it: SSHClient -> it.close() }) { newSshClient(cfg) }
+        try {
+            checkIdentity(identity)
+            currentCoroutineContext().ensureActive()
+            sftpIdentity = identity
+            sftpSshClient = client
+            sftpSweeper = sftpScope.launch {
+                while (isActive) {
+                    delay(5_000)
+                    sftpPool.sweepIdle()
+                }
+            }
+        } catch (failure: Throwable) {
+            runCatching { client.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    }
+
+    private suspend fun openPooledSftpChannel(identity: RemoteConnectionIdentity): SFTPClient {
+        checkIdentity(identity)
+        val transport = sftpSshClient?.takeIf { sftpIdentity === identity }
+            ?: throw CancellationException("SFTP transport changed")
+        return acquireSshResource(close = { it: SFTPClient -> it.close() }) {
+            checkIdentity(identity)
+            withSshSetup(transport.newSFTPClient()) { channel ->
+                checkIdentity(identity)
+                channel
+            }
+        }
     }
 
     fun captureIdentity(): RemoteConnectionIdentity {
@@ -403,24 +508,20 @@ class RemoteSshConnection @Inject constructor(
         }
     }
 
-    /** 丢弃当前 SFTP 通道（通道异常后调用），下次 [sftp] 会重建。 */
-    suspend fun invalidateSftp() = sftpLock.withLock { closeSftpInternal() }
-
     /** 若已配置但未连接，立即尝试重连一次。返回是否最终连通。供 App 回到前台时主动触发。 */
     suspend fun tryReconnectIfDisconnected(): Boolean {
         val cfg = config ?: return false
         if (isConnected()) return true
-        _connectionState.value = ConnectionState.CONNECTING
-        return runCatching { connect(cfg) }
-            .onSuccess {
-                FileLogger.i(TAG, "SSH 重连成功（前台触发）")
-                runCatching { onReconnected?.invoke() }
-            }
-            .onFailure {
-                FileLogger.w(TAG, "SSH 重连失败（前台触发）", it)
-                _connectionState.value = ConnectionState.FAILED
-            }
-            .isSuccess
+        return try {
+            connect(cfg)
+            isConnected() && config == cfg
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            FileLogger.w(TAG, "SSH 重连失败（前台触发）", failure)
+            if (!isConnected() && config == cfg) _connectionState.value = ConnectionState.FAILED
+            false
+        }
     }
 
     /**
@@ -486,6 +587,42 @@ class RemoteSshConnection @Inject constructor(
         }
     }
 
+    @OptIn(InternalCoroutinesApi::class)
+    internal suspend fun updateWorkspaceSymlink(
+        workspacePath: String, expectedIdentity: RemoteConnectionIdentity, checkCurrent: () -> Unit
+    ) {
+        val ws = workspacePath.trimEnd('/')
+        if (ws.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            val operationContext = currentCoroutineContext()
+            val checkScope = {
+                operationContext.ensureActive()
+                checkCurrent()
+                checkIdentity(expectedIdentity)
+            }
+            checkScope()
+            val command = acquireSshResource(close = { it: Session.Command -> it.close() }) {
+                startExecSession(
+                    "if [ -d ~/workspace ] && [ ! -L ~/workspace ]; then echo skip; " +
+                        "else ln -sfn ${shellQuote(ws)} ~/workspace 2>/dev/null; echo done; fi",
+                    expectedIdentity, checkScope
+                )
+            }
+            val cancellation = currentCoroutineContext()[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+                if (cause != null) runCatching { command.close() }
+            }
+            try {
+                val output = java.io.BufferedReader(java.io.InputStreamReader(command.inputStream)).readText().trim()
+                command.join()
+                checkScope()
+                if (output == "skip") FileLogger.w(TAG, "~/workspace 已是真实目录，跳过符号链接（工作区根可能配成了 ~/workspace）")
+            } finally {
+                cancellation?.dispose()
+                runCatching { command.close() }
+            }
+        }
+    }
+
     /** Same assets leave remote edits and deletions untouched; changed assets are reconciled with verified backups. */
     suspend fun uploadDocs(docs: Map<String, String>, identity: RemoteConnectionIdentity? = null) {
         if (docs.isEmpty()) return
@@ -525,19 +662,30 @@ class RemoteSshConnection @Inject constructor(
         executable: Boolean = false
     ) {
         if (files.isEmpty()) return
-        val client = sshClient ?: return
-        val home = remoteHome ?: return
-        val destDir = home.trimEnd('/') + "/.aicode/" + destSubdir.trim('/')
+        if (!isConnected() || remoteHome == null) return
+        val identity = captureIdentity()
+        val destDir = identity.home.trimEnd('/') + "/.aicode/" + destSubdir.trim('/')
         withContext(Dispatchers.IO) {
-            runCatching {
-                sftpOperationMutex.withLock { sftp().mkdirs(destDir) }
-                for ((name, bytes) in files) {
-                    val dest = "$destDir/$name"
-                    val exists = sftpOperationMutex.withLock { sftp().statExistence(dest) != null }
-                    if (!exists) writeRemoteFile(dest, bytes, executable, overwrite = false)
+            try {
+                withSftpChannel(identity) { channel ->
+                    val syncContext = currentCoroutineContext()
+                    val checkCurrent = { syncContext.ensureActive(); checkIdentity(identity) }
+                    checkCurrent()
+                    channel.mkdirs(destDir)
+                    for ((name, bytes) in files) {
+                        checkCurrent()
+                        val dest = "$destDir/$name"
+                        if (channel.statExistence(dest) == null) {
+                            writeRemoteFile(channel, dest, bytes, executable, overwrite = false, checkCurrent = checkCurrent)
+                        }
+                    }
                 }
                 FileLogger.i(TAG, "已释放 ${files.size} 个内置文件到远程 $destDir")
-            }.onFailure { FileLogger.w(TAG, "释放内置文件到远程失败: $destSubdir", it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                FileLogger.w(TAG, "释放内置文件到远程失败: $destSubdir", failure)
+            }
         }
     }
 
@@ -571,46 +719,70 @@ class RemoteSshConnection @Inject constructor(
      * 凭据只经当前连接、当前工作区的条件 include 注入，不接管服务器的全局 Git 配置。
      * 旧版 `~/.aicode/gitconfig` 可能存有用户的署名或代理设置，因此既不重写也不删除。
      */
-    suspend fun uploadGitCredentialConfig(credentials: List<GitCredential>, workspaceRoot: String) {
-        if (!isConnected() || remoteHome == null) return
-        // 排队期间可能切换服务器，不能在取得锁后重新选择写入目标。
-        val identity = captureIdentity()
-        credentialSyncMutex.withLock {
+    suspend fun uploadGitCredentialConfig(credentials: List<GitCredential>, workspaceRoot: String): Boolean {
+        if (!isConnected() || remoteHome == null) return false
+        return uploadGitCredentialConfig(credentials, workspaceRoot, captureIdentity()) {}
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    internal suspend fun uploadGitCredentialConfig(
+        credentials: List<GitCredential>, workspaceRoot: String, expectedIdentity: RemoteConnectionIdentity,
+        checkCurrent: () -> Unit
+    ): Boolean {
+        val identity = expectedIdentity
+        checkCurrent()
+        checkIdentity(identity)
+        val applied = credentialSyncMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            checkCurrent()
             checkIdentity(identity)
             gitCredentialScope = null
             val aicodeDir = identity.home.trimEnd('/') + "/.aicode"
-            val wsRoot = workspaceRoot.trimEnd('/').ifEmpty { return@withLock }
+            val wsRoot = workspaceRoot.trimEnd('/').ifEmpty { return@withLock false }
             try {
                 withContext(Dispatchers.IO) {
-                    openReadChannel(identity).use { channel ->
+                    currentCoroutineContext().ensureActive()
+                    checkCurrent()
+                    checkIdentity(identity)
+                    withSftpChannel(identity) { channel ->
                         val installContext = currentCoroutineContext()
-                        val checkCurrent = {
+                        val checkScope = {
                             installContext.ensureActive()
+                            checkCurrent()
                             checkIdentity(identity)
                         }
-                        checkCurrent()
-                        channel.mkdirs(aicodeDir)
-                        val creds = credentials.joinToString("\n") { c ->
-                            "https://${enc(c.username)}:${enc(c.token)}@${c.host}"
-                        }.let { if (it.isNotEmpty()) "$it\n" else "" }
-                        containerInstaller.extractCredentialHelper()
-                        val helperScript = java.io.File(containerInstaller.aicodeDir, "git-credential-aicode").readText()
-                        check(helperScript.isNotBlank()) { "Git credential helper is empty" }
-                        val remoteHelperScript = helperScript.replaceFirst(
-                            "#!/bin/sh\n",
-                            "#!/bin/sh\nexport AICODE_CRED_NO_PROMPT=1\n"
-                        )
-                        checkCurrent()
-                        writeRemoteFile(channel, "$aicodeDir/git-credential-aicode", remoteHelperScript.toByteArray(Charsets.UTF_8), executable = true)
-                        checkCurrent()
-                        writeRemoteFile(channel, "$aicodeDir/git-credentials", encodeCreds(creds).toByteArray(Charsets.UTF_8))
-                        val helper = "!AICODE_CRED_NO_PROMPT=1 ${shellQuote("$aicodeDir/git-credential-aicode")}"
-                        val credentialConfig = "[credential]\n    helper = \"${gitConfigValue(helper)}\"\n"
-                        checkCurrent()
-                        writeRemoteFile(channel, "$aicodeDir/gitconfig.credential", credentialConfig.toByteArray(Charsets.UTF_8))
-                        checkCurrent()
-                        gitCredentialScope = GitCredentialScope(identity, wsRoot)
-                        FileLogger.i(TAG, "已注入 git 凭据到远程 $aicodeDir（限定 $wsRoot/）")
+                        val cancellation = installContext[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+                            if (cause != null) runCatching { channel.close() }
+                        }
+                        try {
+                            checkScope()
+                            channel.mkdirs(aicodeDir)
+                            checkScope()
+                            val creds = credentials.joinToString("\n") { c ->
+                                "https://${enc(c.username)}:${enc(c.token)}@${c.host}"
+                            }.let { if (it.isNotEmpty()) "$it\n" else "" }
+                            containerInstaller.extractCredentialHelper()
+                            val helperScript = java.io.File(containerInstaller.aicodeDir, "git-credential-aicode").readText()
+                            check(helperScript.isNotBlank()) { "Git credential helper is empty" }
+                            val remoteHelperScript = helperScript.replaceFirst(
+                                "#!/bin/sh\n",
+                                "#!/bin/sh\nexport AICODE_CRED_NO_PROMPT=1\n"
+                            )
+                            checkScope()
+                            writeRemoteFile(channel, "$aicodeDir/git-credential-aicode", remoteHelperScript.toByteArray(Charsets.UTF_8), executable = true, checkCurrent = checkScope)
+                            checkScope()
+                            writeRemoteFile(channel, "$aicodeDir/git-credentials", encodeCreds(creds).toByteArray(Charsets.UTF_8), checkCurrent = checkScope)
+                            val helper = "!AICODE_CRED_NO_PROMPT=1 ${shellQuote("$aicodeDir/git-credential-aicode")}"
+                            val credentialConfig = "[credential]\n    helper = \"${gitConfigValue(helper)}\"\n"
+                            checkScope()
+                            writeRemoteFile(channel, "$aicodeDir/gitconfig.credential", credentialConfig.toByteArray(Charsets.UTF_8), checkCurrent = checkScope)
+                            checkScope()
+                            gitCredentialScope = GitCredentialScope(identity, wsRoot)
+                            FileLogger.i(TAG, "已注入 git 凭据到远程 $aicodeDir（限定 $wsRoot/）")
+                            true
+                        } finally {
+                            cancellation?.dispose()
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -619,46 +791,74 @@ class RemoteSshConnection @Inject constructor(
             } catch (e: Exception) {
                 gitCredentialScope = null
                 currentCoroutineContext().ensureActive()
+                checkCurrent()
+                checkIdentity(identity)
                 FileLogger.w(TAG, "注入 git 凭据到远程失败", e)
+                false
             }
         }
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
+        checkIdentity(identity)
+        return applied
     }
 
-    suspend fun removeGitCredentialConfig() {
-        if (!isConnected() || remoteHome == null) return
-        val identity = captureIdentity()
-        credentialSyncMutex.withLock {
-            checkIdentity(identity)
+    suspend fun removeGitCredentialConfig(): Boolean {
+        gitCredentialScope = null
+        if (!isConnected() || remoteHome == null) return false
+        return removeGitCredentialConfig(captureIdentity()) {}
+    }
+
+    internal suspend fun removeGitCredentialConfig(
+        expectedIdentity: RemoteConnectionIdentity, checkCurrent: () -> Unit
+    ): Boolean {
+        checkCurrent()
+        checkIdentity(expectedIdentity)
+        gitCredentialScope = null
+        return credentialSyncMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            checkCurrent()
+            checkIdentity(expectedIdentity)
             gitCredentialScope = null
-            val aicodeDir = identity.home.trimEnd('/') + "/.aicode"
+            val aicodeDir = expectedIdentity.home.trimEnd('/') + "/.aicode"
             try {
                 withContext(Dispatchers.IO) {
-                    openReadChannel(identity).use { channel ->
+                    withSftpChannel(expectedIdentity) { channel ->
                         for (name in listOf("gitconfig.credential", "git-credentials", "git-credential-aicode")) {
                             currentCoroutineContext().ensureActive()
-                            checkIdentity(identity)
+                            checkCurrent()
+                            checkIdentity(expectedIdentity)
                             val path = "$aicodeDir/$name"
                             if (channel.statExistence(path) != null) channel.rm(path)
                         }
                     }
+                    checkCurrent()
+                    checkIdentity(expectedIdentity)
                     FileLogger.i(TAG, "已撤销远程 git 凭据注入")
+                    true
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                checkCurrent()
+                checkIdentity(expectedIdentity)
                 FileLogger.w(TAG, "撤销远程 git 凭据注入失败", e)
+                false
             }
         }
     }
 
-    private suspend fun writeRemoteFile(
-        dest: String,
-        bytes: ByteArray,
-        executable: Boolean = false,
-        overwrite: Boolean = true
-    ) = sftpOperationMutex.withLock {
-        writeRemoteFile(sftp(), dest, bytes, executable, overwrite)
+    internal fun gitCredentialEnvironmentPrefix(expectedIdentity: RemoteConnectionIdentity? = null): String {
+        val scope = gitCredentialScope?.takeIf {
+            it.identity === activeIdentity && isConnected() &&
+                (expectedIdentity == null || it.identity === expectedIdentity)
+        } ?: return ""
+        val pattern = scope.workspaceRoot.replace("\\", "\\\\").replace("*", "\\*")
+            .replace("?", "\\?").replace("[", "\\[").replace("]", "\\]")
+        return "export GIT_CONFIG_COUNT=1; " +
+            "export GIT_CONFIG_KEY_0=${shellQuote("includeIf.gitdir:$pattern/.path")}; " +
+            "export GIT_CONFIG_VALUE_0=${shellQuote(scope.identity.home.trimEnd('/') + "/.aicode/gitconfig.credential")}; "
     }
 
     private fun writeRemoteFile(
@@ -666,23 +866,30 @@ class RemoteSshConnection @Inject constructor(
         dest: String,
         bytes: ByteArray,
         executable: Boolean = false,
-        overwrite: Boolean = true
+        overwrite: Boolean = true,
+        checkCurrent: () -> Unit = {}
     ) {
         val temporary = "$dest.tmp.${UUID.randomUUID()}"
+        checkCurrent()
         try {
             client.open(temporary, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).use { file ->
+                checkCurrent()
                 client.chmod(temporary, if (executable) 448 else 384)
                 var offset = 0
                 while (offset < bytes.size) {
                     val count = minOf(32 * 1024, bytes.size - offset)
+                    checkCurrent()
                     file.write(offset.toLong(), bytes, offset, count)
                     offset += count
                 }
             }
+            checkCurrent()
             check(client.size(temporary) == bytes.size.toLong()) { "Remote file size mismatch" }
+            checkCurrent()
             if (overwrite) {
                 client.rename(temporary, dest, EnumSet.of(RenameFlags.ATOMIC, RenameFlags.OVERWRITE))
             } else if (client.statExistence(dest) == null) {
+                checkCurrent()
                 client.rename(temporary, dest)
             }
         } finally {

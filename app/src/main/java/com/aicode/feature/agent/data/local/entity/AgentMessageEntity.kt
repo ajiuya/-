@@ -67,7 +67,9 @@ data class AgentMessageEntity(
     val turnDurationMs: Long? = null,
     val modelInputSnapshotJson: String? = null,
     val continuationOfMessageId: String? = null,
-    val continuationDraft: String? = null
+    val continuationDraft: String? = null,
+    val ttfbMillis: Int? = null,
+    val generationWindowMillis: Int? = null
 ) {
     fun toUIMessage(): AgentUIMessage {
         val roleEnum = MessageRole.valueOf(role)
@@ -100,7 +102,9 @@ data class AgentMessageEntity(
             toolDurationMs = toolDurationMs,
             turnDurationMs = turnDurationMs,
             continuationOfMessageId = continuationOfMessageId,
-            continuationDraft = continuationDraft
+            continuationDraft = continuationDraft,
+            ttfbMillis = ttfbMillis,
+            generationWindowMillis = generationWindowMillis
         )
     }
 

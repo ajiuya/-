@@ -19,7 +19,8 @@ object PluginManifestParser {
     private val ICON = Regex("[a-z][a-z0-9-]{0,31}")
     private val LOCALE = Regex("[a-z]{2,3}(-[a-z0-9]{2,8})*")
     private val SUPPORTED = setOf("skills", "agents", "tools", "uiEntries", "workspaceTools", "configPage",
-        "hooks", "mcp", "providers", "sessionSources", "shizuku", "overlay", "backup", "modelAccess")
+        "hooks", "mcp", "providers", "sessionSources", "shizuku", "overlay", "backup", "modelAccess",
+        "executionBackends", "workflows", "sessions")
     private val UNSUPPORTED = SUPPORTED + setOf("review", "transform")
 
     fun isValidPluginId(id: String): Boolean = PLUGIN_ID.matches(id)
@@ -81,10 +82,10 @@ object PluginManifestParser {
         }
         fun icon(value: JsonElement?, path: String, default: String): String = if (value == null) default
             else text(value, path, 32).also { if (!ICON.matches(it)) fail(path) }
-        fun <T> list(value: JsonElement?, path: String, read: (JsonObject, String) -> T): List<T> {
+        fun <T> list(value: JsonElement?, path: String, maximum: Int = 64, read: (JsonObject, String) -> T): List<T> {
             if (value == null) return emptyList()
             val array = value as? JsonArray ?: fail(path)
-            if (array.size > 64) fail(path)
+            if (array.size > maximum) fail(path)
             val seen = HashSet<String>()
             return pluginImmutableList(array.mapIndexed { index, entry ->
                 val at = "$path[$index]"
@@ -198,6 +199,63 @@ object PluginManifestParser {
                         handler(h["readSession"], "$p.handlers.readSession"), optional("sendMessage"),
                         optional("interruptSession"), optional("createSession"), optional("refresh")))
             }
+            val executionBackends = list(contributes["executionBackends"], "contributes.executionBackends", 32) { o, p ->
+                keys(o, setOf("id", "title", "description", "capabilities", "handlers"), "$p.")
+                val c = o["capabilities"]?.let { obj(it, "$p.capabilities") } ?: JsonObject(emptyMap())
+                keys(c, setOf("filesystem", "command", "terminal", "fileWatch", "portForward", "isRemoteEnvironment",
+                    "workspaceDiscovery", "projectConfigLocation"), "$p.capabilities.")
+                fun flag(key: String, default: Boolean = false) = c[key]?.let { bool(it, "$p.capabilities.$key") } ?: default
+                val discovery = c["workspaceDiscovery"]?.let { text(it, "$p.capabilities.workspaceDiscovery", 16) } ?: "scan"
+                if (discovery !in setOf("scan", "register", "hybrid")) fail("$p.capabilities.workspaceDiscovery")
+                val location = c["projectConfigLocation"]?.let { text(it, "$p.capabilities.projectConfigLocation", 32) } ?: "appPrivateDir"
+                if (location !in setOf("workspaceDir", "appPrivateDir")) fail("$p.capabilities.projectConfigLocation")
+                val caps = PluginExecutionBackendCapabilitiesRef(flag("filesystem", true), flag("command", true),
+                    flag("terminal"), flag("fileWatch"), flag("portForward"), flag("isRemoteEnvironment", true), discovery, location)
+                if (caps.fileWatch) fail("$p.capabilities.fileWatch")
+                if (caps.portForward) fail("$p.capabilities.portForward")
+                if (caps.isRemoteEnvironment && location == "workspaceDir") fail("$p.capabilities.projectConfigLocation")
+                val h = obj(o["handlers"], "$p.handlers")
+                keys(h, setOf("fs", "exec", "execStream", "execHealth", "terminal", "workspaceList", "workspaceCreate",
+                    "workspaceDelete", "workspaceSelect"), "$p.handlers.")
+                fun optional(key: String) = h[key]?.let { handler(it, "$p.handlers.$key") }
+                val handlers = PluginExecutionBackendHandlersRef(optional("fs"), optional("exec"), optional("execStream"),
+                    optional("execHealth"), optional("terminal"), optional("workspaceList"), optional("workspaceCreate"),
+                    optional("workspaceDelete"), optional("workspaceSelect"))
+                if (caps.filesystem && handlers.fs == null) fail("$p.handlers.fs", PluginErrorCode.FIELD_MISSING)
+                if (caps.command && handlers.exec == null) fail("$p.handlers.exec", PluginErrorCode.FIELD_MISSING)
+                if (caps.terminal && handlers.terminal == null) fail("$p.handlers.terminal", PluginErrorCode.FIELD_MISSING)
+                PluginExecutionBackendRef(text(o["id"], "$p.id"), localized(o["title"], "$p.title"),
+                    o["description"]?.let { localized(it, "$p.description", 600) } ?: LocalizedText.single(""), caps, handlers)
+            }
+            val workflows = list(contributes["workflows"], "contributes.workflows", 32) { o, p ->
+                keys(o, setOf("id", "title", "description", "capabilities", "handlers"), "$p.")
+                val c = o["capabilities"]?.let { obj(it, "$p.capabilities") } ?: JsonObject(emptyMap())
+                keys(c, setOf("streaming", "tools", "compaction", "titleGeneration"), "$p.capabilities.")
+                fun flag(key: String, default: Boolean) = c[key]?.let { bool(it, "$p.capabilities.$key") } ?: default
+                val caps = PluginWorkflowCapabilitiesRef(flag("streaming", true), flag("tools", true),
+                    flag("compaction", false), flag("titleGeneration", false))
+                val h = obj(o["handlers"], "$p.handlers")
+                keys(h, setOf("startTurn", "cancelTurn", "compact", "generateTitle"), "$p.handlers.")
+                fun optional(key: String) = h[key]?.let { handler(it, "$p.handlers.$key") }
+                val handlers = PluginWorkflowHandlersRef(handler(h["startTurn"], "$p.handlers.startTurn"),
+                    handler(h["cancelTurn"], "$p.handlers.cancelTurn"), optional("compact"), optional("generateTitle"))
+                if (caps.compaction && handlers.compact == null) fail("$p.handlers.compact", PluginErrorCode.FIELD_MISSING)
+                if (caps.titleGeneration && handlers.generateTitle == null) fail("$p.handlers.generateTitle", PluginErrorCode.FIELD_MISSING)
+                PluginWorkflowRef(text(o["id"], "$p.id"), localized(o["title"], "$p.title"),
+                    o["description"]?.let { localized(it, "$p.description", 600) } ?: LocalizedText.single(""), caps, handlers)
+            }
+            val sessions = list(contributes["sessions"], "contributes.sessions", 32) { o, p ->
+                keys(o, setOf("id", "title", "description", "handlers"), "$p.")
+                val h = obj(o["handlers"], "$p.handlers")
+                keys(h, setOf("readMessages", "refresh", "createSession", "deleteSession", "renameSession", "pinSession"), "$p.handlers.")
+                fun optional(key: String) = h[key]?.let { handler(it, "$p.handlers.$key") }
+                PluginExternalSessionRef(text(o["id"], "$p.id"), localized(o["title"], "$p.title"),
+                    o["description"]?.let { localized(it, "$p.description", 600) } ?: LocalizedText.single(""),
+                    PluginExternalSessionHandlersRef(handler(h["readMessages"], "$p.handlers.readMessages"), optional("refresh"),
+                        optional("createSession"), optional("deleteSession"), optional("renameSession"), optional("pinSession")))
+            }
+            if ((sessionSources.map { it.id } + sessions.map { it.id }).map { it.lowercase(Locale.ROOT) }.distinct().size !=
+                sessionSources.size + sessions.size) fail("contributes.sessions", PluginErrorCode.DUPLICATE_ID)
             fun purpose(key: String): String? = contributes[key]?.let { raw ->
                 val declaration = obj(raw, "contributes.$key")
                 keys(declaration, setOf("purpose"), "contributes.$key.")
@@ -247,10 +305,12 @@ object PluginManifestParser {
                 }
                 java.util.Collections.unmodifiableMap(result)
             } ?: emptyMap()
-            if ((tools.isNotEmpty() || hooks.isNotEmpty() || sessionSources.isNotEmpty() || uiEntries.any { it.handler != null }) && runtime == null) fail("runtime", PluginErrorCode.FIELD_MISSING)
+            if ((tools.isNotEmpty() || hooks.isNotEmpty() || sessionSources.isNotEmpty() || executionBackends.isNotEmpty() ||
+                workflows.isNotEmpty() || sessions.isNotEmpty() || uiEntries.any { it.handler != null }) && runtime == null) fail("runtime", PluginErrorCode.FIELD_MISSING)
             val manifest = PluginManifest(mv, id, name, version, publisher, repository, description, license, api,
                 skills, agents, workspaceTools, uiEntries, runtime, tools, configPage, icon,
-                hooks, mcp, providers, sessionSources, shizuku, overlay, backup, modelAccess, permissions)
+                hooks, mcp, providers, sessionSources, shizuku, overlay, backup, modelAccess, permissions,
+                executionBackends, workflows, sessions)
             if (manifest.contributionCount == 0) fail("contributes")
             return manifest
         }

@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build:plugins": "node build.mjs",
-    "test": "node --test sdk/test/*.test.mjs samples/*/test/*.test.cjs",
+    "test": "npm run build:sdk && node --test sdk/test/*.test.mjs sdk/test/*.test.cjs samples/*/test/*.test.cjs",
     "build:sdk": "tsc -p sdk/tsconfig.json",
     "watch:plugins": "node build.mjs --watch",
     "typecheck:plugins": "tsc --noEmit -p tsconfig.json",

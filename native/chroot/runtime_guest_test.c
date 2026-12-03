@@ -67,6 +67,15 @@ static int guest_clock_gettime(clockid_t clock_id, struct timespec *value);
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "Root guest mock line %d: %s (errno=%d)\n", __LINE__, #c, errno); exit(1); } ++checks; } while (0)
 static unsigned int checks;
+struct thread_namespace_mock {
+    unsigned int fail_at, attempts, events, successful_reads, cgroup_reads;
+    unsigned int readable_stat_samples, stat_attempts, same_start_reads, gone_reads;
+    unsigned int gone_after_ms, fault_after;
+    int error, gone_errno, stat_errno;
+    int64_t missing_at_ms;
+    bool missing, gone, stay_readable, stat_malformed, start_changes;
+    bool bad_tgid, bad_group, bad_credentials, bad_namespace, nonroot;
+};
 static struct {
     uid_t uid[3]; gid_t gid[3], groups[32]; size_t groupc;
     uint64_t caps[5]; int securebits, nnp, keepcaps;
@@ -86,13 +95,25 @@ static struct {
     struct stat ns;
     const char *failed_call;
     unsigned int opens, closes, signals, ns_reads;
+    int pidfd_open_errno;
+    unsigned int pidfd_open_attempts;
     bool fake_clock_enabled, pidfd_exit_after_wait, pidfd_budget_exceeded;
     bool outer_pidfd_enabled, outer_after_wait, clock_failed, clock_fail_after_eintr;
+    bool outer_positive_poll_enabled, outer_exit_after_wait, outer_exited;
+    unsigned int outer_positive_pidfd_polls;
     int positive_poll_errno, thread_list_errno;
+    const char *process_fault_file;
+    int process_fault_errno;
+    unsigned int process_fault_after, process_fault_reads, process_fault_events;
+    bool process_files_gone;
     short positive_poll_revents, outer_pidfd_revents;
     int64_t fake_clock_ms;
     unsigned int zero_pidfd_polls, positive_pidfd_polls, pidfd_waited_ms, max_pidfd_timeout;
     unsigned int outer_pidfd_polls, clock_failures;
+    struct thread_namespace_mock thread_namespace[2];
+    unsigned int passive_wait_ms, passive_wait_calls, max_passive_timeout;
+    int passive_poll_errno;
+    bool pidfd_dead_after_namespace;
 } mock;
 static char proc_name[96], proc_value[16384];
 
@@ -191,14 +212,22 @@ static void proc_content(const char *name)
     bool first = !strncmp(name, "/proc/334/", 10), second = !strncmp(name, "/proc/335/", 10);
     bool thread = first || second;
     pid_t process = first ? 334 : second ? 335 : mock.process;
+    struct thread_namespace_mock *window = thread ? &mock.thread_namespace[second ? 1 : 0] : NULL;
+    bool observation_fault = window && window->missing && window->stat_attempts > window->fault_after;
     if (strstr(name, "/stat") && !strstr(name, "/status")) {
         if (thread) { ++mock.thread_stat_reads; ++mock.tid_stat_reads[second ? 1 : 0]; } else ++mock.process_stat_reads;
+        if (observation_fault && window->stat_malformed) {
+            (void)snprintf(proc_value, sizeof(proc_value), "%ld malformed stat\n", (long)process);
+            return;
+        }
+        if (window && window->missing && !(observation_fault && window->start_changes)) ++window->same_start_reads;
         size_t used = (size_t)snprintf(proc_value, sizeof(proc_value), "%ld (synthetic apt) S", (long)process);
         for (int field = 4; field <= 22; ++field) {
             unsigned long long value = field == 4 ? (unsigned long long)mock.parent :
                 field == 22 ? mock.start + (first ? 10U : second ? 20U : 0U) + (mock.wrong_start ? 1U : 0U) +
                     (thread && mock.thread_start_changes ? mock.thread_stat_reads : 0U) +
-                    (!thread && mock.tgid_start_changes && mock.process_stat_reads > 1 ? 1U : 0U) : 0;
+                    (!thread && mock.tgid_start_changes && mock.process_stat_reads > 1 ? 1U : 0U) +
+                    (observation_fault && window->start_changes ? 1U : 0U) : 0;
             used += (size_t)snprintf(proc_value + used, sizeof(proc_value) - used, " %llu", value);
         }
         (void)snprintf(proc_value + used, sizeof(proc_value) - used, "\n");
@@ -207,13 +236,32 @@ static void proc_content(const char *name)
         (void)snprintf(proc_value, sizeof(proc_value),
             "Tgid:\t%ld\nUid:\t%u %u %u %u\nGid:\t%u %u %u %u\nGroups:\t\n"
             "CapEff:\t%llx\nCapPrm:\t%llx\nCapInh:\t%llx\nCapBnd:\t%llx\nCapAmb:\t%llx\nNoNewPrivs:\t%d\n",
-            (long)(thread && mock.thread_bad_tgid ? 999 : mock.process),
-            mock.uid[0], mock.uid[1], mock.uid[2], mock.uid[1], mock.gid[0], mock.gid[1], mock.gid[2], mock.gid[1],
-            (unsigned long long)mock.caps[0], (unsigned long long)mock.caps[1], (unsigned long long)mock.caps[2],
+            (long)(thread && (mock.thread_bad_tgid || window->bad_tgid) ? 999 : mock.process),
+            window && window->nonroot ? 42U : mock.uid[0], window && window->nonroot ? 42U : mock.uid[1],
+            window && window->nonroot ? 42U : mock.uid[2], window && window->nonroot ? 42U : mock.uid[1],
+            window && window->nonroot ? 42U : mock.gid[0], window && window->nonroot ? 42U : mock.gid[1],
+            window && window->nonroot ? 42U : mock.gid[2], window && window->nonroot ? 42U : mock.gid[1],
+            (unsigned long long)((window && window->nonroot ? 0 : mock.caps[0]) |
+                (window && window->bad_credentials ? UINT64_C(1) << CAP_SYS_ADMIN : 0)),
+            (unsigned long long)(window && window->nonroot ? 0 : mock.caps[1]), (unsigned long long)mock.caps[2],
             (unsigned long long)mock.caps[3], (unsigned long long)mock.caps[4], mock.nnp);
-    } else if (strstr(name, "/cgroup")) (void)snprintf(proc_value, sizeof(proc_value), "0::/%s%s\n", mock.group,
-        mock.bad_group || (thread && mock.thread_bad_group) ? "-foreign" : "");
-    else CHECK(false);
+    } else if (strstr(name, "/cgroup")) {
+        if (window) ++window->cgroup_reads;
+        (void)snprintf(proc_value, sizeof(proc_value), "0::/%s%s\n", mock.group,
+            mock.bad_group || (thread && (mock.thread_bad_group || window->bad_group)) ? "-foreign" : "");
+    } else CHECK(false);
+}
+
+static int process_read_error(const char *name)
+{
+    if (strncmp(name, "/proc/333/", 10)) return 0;
+    if (mock.process_files_gone) return mock.process_fault_errno;
+    if (!mock.process_fault_file || strcmp(name + 10, mock.process_fault_file)) return 0;
+    if (mock.process_fault_reads++ < mock.process_fault_after) return 0;
+    ++mock.process_fault_events;
+    int error = mock.process_fault_errno;
+    mock.process_files_gone = error == ENOENT || error == ESRCH;
+    return error;
 }
 
 static long guest_syscall(long number, ...)
@@ -256,8 +304,26 @@ static long guest_syscall(long number, ...)
             CHECK(parent == AT_FDCWD && how->resolve == (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS));
             CHECK(strncmp(name, "/proc/333/", 10) == 0 || (mock.leader_ns_missing &&
                 (!strncmp(name, "/proc/334/", 10) || !strncmp(name, "/proc/335/", 10))));
+            int process_error = process_read_error(name);
+            if (process_error) { errno = process_error; va_end(args); return -1; }
             bool first = !strncmp(name, "/proc/334/", 10);
             bool stat_file = strstr(name, "/stat") && !strstr(name, "/status");
+            bool second = !strncmp(name, "/proc/335/", 10);
+            struct thread_namespace_mock *window = first || second ? &mock.thread_namespace[second ? 1 : 0] : NULL;
+            if (window && window->missing) {
+                if (stat_file && !window->gone) {
+                    ++window->stat_attempts;
+                    if (!window->stay_readable && window->stat_attempts > window->readable_stat_samples &&
+                        mock.fake_clock_ms - window->missing_at_ms >= window->gone_after_ms) window->gone = true;
+                }
+                if (window->gone) {
+                    if (stat_file) ++window->gone_reads;
+                    errno = window->gone_errno ? window->gone_errno : ENOENT; va_end(args); return -1;
+                }
+                if (stat_file && window->stat_attempts > window->fault_after && window->stat_errno) {
+                    errno = window->stat_errno; va_end(args); return -1;
+                }
+            }
             bool trigger = first && mock.transient_at &&
                 ((!strcmp(mock.transient_at, "cgroup") && strstr(name, "/cgroup")) ||
                  (!strcmp(mock.transient_at, "identity_end") && stat_file && mock.tid_stat_reads[0] == 1) ||
@@ -270,7 +336,9 @@ static long guest_syscall(long number, ...)
             } else { CHECK(strlen(name) < sizeof(proc_name)); strcpy(proc_name, name); proc_content(name); rc = 900; }
         }
     } else if (number == SYS_pidfd_open) {
-        CHECK(va_arg(args, int) == mock.process && va_arg(args, int) == 0); ++mock.opens; rc = 901;
+        CHECK(va_arg(args, int) == mock.process && va_arg(args, int) == 0);
+        if (++mock.pidfd_open_attempts == 1 && mock.pidfd_open_errno) { errno = mock.pidfd_open_errno; rc = -1; }
+        else { ++mock.opens; rc = 901; }
     } else if (number == SYS_pidfd_send_signal) {
         CHECK(va_arg(args, int) == 901); (void)va_arg(args, int); ++mock.signals;
     } else { CHECK(false); rc = -1; }
@@ -283,6 +351,7 @@ static int guest_stat(const char *path, struct stat *st)
     CHECK(leader || (mock.leader_ns_missing && (first || second))); ++mock.ns_reads;
     if (leader) {
         ++mock.leader_ns_reads;
+        if (mock.process_files_gone) { errno = mock.process_fault_errno; return -1; }
         if (mock.leader_ns_after_first && mock.leader_ns_reads >= 2) mock.leader_ns_missing = true;
         if (mock.leader_ns_missing) { errno = mock.leader_ns_error ? mock.leader_ns_error : ENOENT; return -1; }
     }
@@ -292,8 +361,19 @@ static int guest_stat(const char *path, struct stat *st)
         mock.transient_gone = !mock.namespace_missing_live && (error == ENOENT || error == ESRCH);
         errno = error; return -1;
     }
-    if (!leader) ++mock.thread_ns_reads;
-    *st = mock.ns; if (mock.bad_namespace) ++st->st_ino; return 0;
+    struct thread_namespace_mock *window = leader ? NULL : &mock.thread_namespace[second ? 1 : 0];
+    if (window) {
+        ++window->attempts;
+        if (window->fail_at && window->attempts >= window->fail_at) {
+            if (!window->missing) {
+                ++window->events; window->missing = true; window->missing_at_ms = mock.fake_clock_ms;
+            }
+            errno = window->error ? window->error : ENOENT; return -1;
+        }
+        ++window->successful_reads;
+        ++mock.thread_ns_reads;
+    }
+    *st = mock.ns; if (mock.bad_namespace || (window && window->bad_namespace)) ++st->st_ino; return 0;
 }
 static ssize_t guest_pread(int fd, void *bytes, size_t size, off_t offset)
 {
@@ -321,12 +401,40 @@ static int guest_clock_gettime(clockid_t clock_id, struct timespec *value)
 
 static int guest_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
+    if (!count) {
+        CHECK(!fds && timeout >= 0 && timeout <= 1);
+        ++mock.passive_wait_calls;
+        if ((unsigned int)timeout > mock.max_passive_timeout) mock.max_passive_timeout = (unsigned int)timeout;
+        if (!mock.fake_clock_enabled) {
+            int rc = poll(NULL, 0, timeout);
+            if (!rc) mock.passive_wait_ms += (unsigned int)timeout;
+            return rc;
+        }
+        CHECK(mock.passive_wait_calls <= 64);
+        unsigned int spent = mock.pidfd_waited_ms + mock.passive_wait_ms;
+        if (spent >= 20 || (unsigned int)timeout > 20 - spent) mock.pidfd_budget_exceeded = true;
+        mock.fake_clock_ms += timeout;
+        mock.passive_wait_ms += (unsigned int)timeout;
+        if (mock.passive_poll_errno) { errno = mock.passive_poll_errno; return -1; }
+        return 0;
+    }
     CHECK(count == 1 && fds[0].events == POLLIN && timeout >= 0);
     fds[0].revents = 0;
     if (fds[0].fd == 903) {
-        CHECK(mock.outer_pidfd_enabled && timeout == 0);
-        ++mock.outer_pidfd_polls;
-        fds[0].revents = !mock.outer_after_wait || mock.positive_pidfd_polls ? mock.outer_pidfd_revents : 0;
+        CHECK(mock.outer_pidfd_enabled);
+        if (!timeout) ++mock.outer_pidfd_polls;
+        else {
+            CHECK(mock.outer_positive_poll_enabled && mock.fake_clock_enabled && ++mock.outer_positive_pidfd_polls <= 64);
+            if ((unsigned int)timeout > mock.max_pidfd_timeout) mock.max_pidfd_timeout = (unsigned int)timeout;
+            unsigned int spent = mock.pidfd_waited_ms + mock.passive_wait_ms;
+            if (spent >= 20 || (unsigned int)timeout > 20 - spent) mock.pidfd_budget_exceeded = true;
+            unsigned int elapsed = mock.outer_exit_after_wait ? 1U : (unsigned int)timeout;
+            mock.fake_clock_ms += elapsed;
+            mock.pidfd_waited_ms += elapsed;
+            if (mock.outer_exit_after_wait) mock.outer_exited = true;
+        }
+        fds[0].revents = mock.outer_exited ? POLLIN :
+            !mock.outer_after_wait || mock.positive_pidfd_polls || mock.outer_positive_pidfd_polls ? mock.outer_pidfd_revents : 0;
         return fds[0].revents ? 1 : 0;
     }
     CHECK(fds[0].fd == 901);
@@ -334,8 +442,8 @@ static int guest_poll(struct pollfd *fds, nfds_t count, int timeout)
     else {
         CHECK(mock.fake_clock_enabled && ++mock.positive_pidfd_polls <= 64);
         if ((unsigned int)timeout > mock.max_pidfd_timeout) mock.max_pidfd_timeout = (unsigned int)timeout;
-        if (mock.pidfd_waited_ms >= 20 || (unsigned int)timeout > 20 - mock.pidfd_waited_ms)
-            mock.pidfd_budget_exceeded = true;
+        unsigned int spent = mock.pidfd_waited_ms + mock.passive_wait_ms;
+        if (spent >= 20 || (unsigned int)timeout > 20 - spent) mock.pidfd_budget_exceeded = true;
         /* Only a finite wait can observe natural death on this same pinned TGID pidfd.
          * EINTR consumes one virtual ms to expose a restarted relative timeout. No real sleep. */
         unsigned int elapsed = mock.pidfd_exit_after_wait || mock.positive_poll_errno == EINTR ? 1U : (unsigned int)timeout;
@@ -345,7 +453,9 @@ static int guest_poll(struct pollfd *fds, nfds_t count, int timeout)
         if (mock.positive_poll_revents) { fds[0].revents = mock.positive_poll_revents; return 1; }
         if (mock.pidfd_exit_after_wait && mock.positive_pidfd_polls == 1) mock.exited = true;
     }
-    fds[0].revents = mock.exited ? POLLIN : 0; return mock.exited ? 1 : 0;
+    bool ready = mock.exited || (mock.pidfd_dead_after_namespace &&
+        (mock.thread_namespace[0].missing || mock.thread_namespace[1].missing));
+    fds[0].revents = ready ? POLLIN : 0; return ready ? 1 : 0;
 }
 
 static struct identity mock_identity(void)
@@ -658,7 +768,7 @@ static void check_review_regression_exit_transition_controls(void)
         CHECK(result == -1 && mock.signals == 0 && load(&shared.unsafe));
         CHECK(!mock.exited && mock.pidfd_waited_ms <= 20 && mock.max_pidfd_timeout <= 20);
         CHECK(!mock.pidfd_budget_exceeded);
-        CHECK(now_ms() - begin == mock.pidfd_waited_ms && mock.opens == mock.closes);
+        CHECK(now_ms() - begin == mock.pidfd_waited_ms + mock.passive_wait_ms && mock.opens == mock.closes);
         if (!bad || bad == 3) CHECK(mock.thread_lists == 3);
         else CHECK(mock.positive_pidfd_polls == 0);
     }
@@ -839,9 +949,649 @@ static void check_review_regression_exit_transition_outer_proof_and_clock(void)
     }
 }
 
+static const struct {
+    const char *name, *file;
+    unsigned int after;
+} process_exit_windows[] = {
+    { "initial-stat", "stat", 0 },
+    { "initial-cgroup", "cgroup", 0 },
+    { "identity-stat", "stat", 1 },
+    { "identity-status", "status", 0 },
+    { "identity-end-stat", "stat", 2 },
+    { "identity-cgroup", "cgroup", 1 },
+    { "final-stat", "stat", 3 },
+    { "final-cgroup", "cgroup", 2 }
+};
+
+static void prepare_process_read_exit(struct ajiu_launch *launch, struct shared *shared,
+                                      struct runtime *runtime, size_t window, int error)
+{
+    prepare_exit_transition(launch, shared, runtime);
+    mock.leader_ns_missing = false;
+    mock.process_fault_file = process_exit_windows[window].file;
+    mock.process_fault_after = process_exit_windows[window].after;
+    mock.process_fault_errno = error;
+}
+
+static void check_review_regression_process_read_disappearance(size_t window)
+{
+    const int errors[] = { ENOENT, ESRCH };
+    for (size_t error = 0; error < sizeof(errors) / sizeof(*errors); ++error)
+        for (unsigned int caller = 0; caller < 2; ++caller) {
+            struct ajiu_launch launch;
+            struct shared shared;
+            struct runtime runtime;
+            prepare_process_read_exit(&launch, &shared, &runtime, window, errors[error]);
+            mock.pidfd_exit_after_wait = true;
+            struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+            int64_t begin = now_ms(), deadline = member_exit_deadline();
+            int rc = caller ? track(&runtime, task.pid, task.start, false, deadline) :
+                signal_task(&runtime, &task, SIGTERM, deadline);
+            fprintf(stderr, "Process read exit %s error=%d caller=%s: rc=%d errno=%d unsafe=%u signals=%u "
+                "faults=%u gone=%d positive_polls=%u waited_ms=%u max_timeout=%u exited=%d registry=%zu\n",
+                process_exit_windows[window].name, errors[error], caller ? "track" : "signal", rc, errno,
+                load(&shared.unsafe), mock.signals, mock.process_fault_events, mock.process_files_gone,
+                mock.positive_pidfd_polls, mock.pidfd_waited_ms, mock.max_pidfd_timeout, mock.exited,
+                runtime.registry.count);
+            CHECK(rc == 0);
+            CHECK(mock.process_fault_events == 1 && mock.process_files_gone);
+            CHECK(mock.exited && mock.positive_pidfd_polls == 1 && pidfd_dead(task.fd) == 1);
+            CHECK(!load(&shared.unsafe) && mock.signals == 0 && runtime.registry.count == 0);
+            CHECK(mock.pidfd_waited_ms > 0 && mock.pidfd_waited_ms <= 20 && mock.max_pidfd_timeout <= 20);
+            CHECK(!mock.pidfd_budget_exceeded && now_ms() - begin == mock.pidfd_waited_ms);
+            CHECK(mock.opens == mock.closes);
+            free(runtime.registry.tasks);
+        }
+}
+
+static void check_review_regression_process_read_controls(void)
+{
+    const int errors[] = { EACCES, EPERM, EIO, EAGAIN };
+    for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window)
+        for (size_t error = 0; error < sizeof(errors) / sizeof(*errors); ++error)
+            for (unsigned int caller = 0; caller < 2; ++caller) {
+                struct ajiu_launch launch;
+                struct shared shared;
+                struct runtime runtime;
+                prepare_process_read_exit(&launch, &shared, &runtime, window, errors[error]);
+                mock.pidfd_exit_after_wait = true;
+                struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+                int rc = caller ? track(&runtime, task.pid, task.start, false, member_exit_deadline()) :
+                    signal_task(&runtime, &task, SIGTERM, member_exit_deadline());
+                CHECK(rc == -1 && !mock.exited && !mock.process_files_gone && mock.process_fault_events > 0);
+                CHECK(mock.signals == 0 && runtime.registry.count == 0 && load(&shared.unsafe) == (caller ? 0U : 1U));
+                CHECK(mock.positive_pidfd_polls == 0 && mock.pidfd_waited_ms == 0 && !mock.pidfd_budget_exceeded);
+                CHECK(mock.opens == mock.closes);
+                free(runtime.registry.tasks);
+            }
+    puts("Process read controls: EACCES/EPERM/EIO/syscall EAGAIN never become exit or trigger a death wait at any pre-fallback or final read.");
+}
+
+static void check_review_regression_process_read_live_and_budget(void)
+{
+    for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window)
+        for (unsigned int caller = 0; caller < 2; ++caller) {
+            struct ajiu_launch launch;
+            struct shared shared;
+            struct runtime runtime;
+            prepare_process_read_exit(&launch, &shared, &runtime, window, ENOENT);
+            struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+            int64_t begin = now_ms(), deadline = member_exit_deadline();
+            int rc = caller ? track(&runtime, task.pid, task.start, false, deadline) :
+                signal_task(&runtime, &task, SIGTERM, deadline);
+            fprintf(stderr, "Process read live %s caller=%s: rc=%d unsafe=%u signals=%u positive_polls=%u waited_ms=%u\n",
+                process_exit_windows[window].name, caller ? "track" : "signal", rc, load(&shared.unsafe),
+                mock.signals, mock.positive_pidfd_polls, mock.pidfd_waited_ms);
+            CHECK(rc == -1 && !mock.exited && mock.process_files_gone && mock.process_fault_events == 1);
+            CHECK(mock.signals == 0 && runtime.registry.count == 0 && load(&shared.unsafe) == (caller ? 0U : 1U));
+            CHECK(mock.positive_pidfd_polls == 1 && mock.pidfd_waited_ms == 20 && now_ms() == deadline);
+            CHECK(!mock.pidfd_budget_exceeded && now_ms() - begin == 20 && mock.opens == mock.closes);
+            free(runtime.registry.tasks);
+        }
+    const unsigned int remaining[] = { 0, 1, 7, 20 };
+    for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); ++i) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_process_read_exit(&launch, &shared, &runtime, 1, ESRCH);
+        int64_t deadline = member_exit_deadline();
+        mock.fake_clock_ms += 20 - remaining[i];
+        struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+        CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+        CHECK(!mock.exited && mock.signals == 0 && runtime.registry.count == 0);
+        CHECK(mock.pidfd_waited_ms == remaining[i] && mock.max_pidfd_timeout == remaining[i]);
+        CHECK(mock.positive_pidfd_polls == (remaining[i] ? 1U : 0U) && now_ms() == deadline);
+        CHECK(!mock.pidfd_budget_exceeded && mock.opens == mock.closes);
+    }
+    {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_process_read_exit(&launch, &shared, &runtime, 0, ENOENT);
+        int64_t deadline = member_exit_deadline();
+        for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+            CHECK(track(&runtime, mock.process, mock.start, false, deadline) == -1);
+            CHECK(runtime.registry.count == 0 && !load(&shared.unsafe) && !mock.exited);
+            CHECK(mock.positive_pidfd_polls == 1 && mock.pidfd_waited_ms == 20 && now_ms() == deadline);
+        }
+        mock.pidfd_exit_after_wait = true;
+        struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+        CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+        CHECK(!mock.exited && mock.signals == 0 && mock.positive_pidfd_polls == 1 && mock.pidfd_waited_ms == 20);
+        CHECK(!mock.pidfd_budget_exceeded && mock.opens == mock.closes);
+    }
+}
+
+static void check_review_regression_process_read_outer_proof(void)
+{
+    const short events[] = { 0, POLLERR, POLLNVAL, POLLHUP };
+    for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window)
+        for (size_t i = 0; i < sizeof(events) / sizeof(*events); ++i) {
+            struct ajiu_launch launch;
+            struct shared shared;
+            struct runtime runtime;
+            prepare_process_read_exit(&launch, &shared, &runtime, window, ENOENT);
+            mock.outer_pidfd_enabled = true;
+            mock.outer_after_wait = true;
+            mock.outer_pidfd_revents = events[i];
+            mock.outer_positive_poll_enabled = true;
+            mock.pidfd_exit_after_wait = true;
+            struct task task = { .pid = mock.process, .fd = 903, .start = mock.start };
+            CHECK(signal_task(&runtime, &task, SIGTERM, member_exit_deadline()) == -1);
+            CHECK(load(&shared.unsafe) && mock.signals == 0 && runtime.registry.count == 0);
+            CHECK(mock.outer_pidfd_polls == 2 && mock.pidfd_waited_ms <= 20 && mock.max_pidfd_timeout <= 20);
+            CHECK(!mock.pidfd_budget_exceeded && mock.opens == mock.closes);
+        }
+    puts("Process read outer proof: no readiness, POLLERR, POLLNVAL and POLLHUP cannot prove the caller's pinned process dead.");
+}
+
+static void check_review_regression_process_read_pinned_caller(void)
+{
+    for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_process_read_exit(&launch, &shared, &runtime, window, ENOENT);
+        mock.outer_pidfd_enabled = true;
+        mock.outer_positive_poll_enabled = true;
+        mock.outer_exit_after_wait = true;
+        mock.outer_after_wait = true;
+        mock.outer_pidfd_revents = POLLIN;
+        mock.pidfd_exit_after_wait = true;
+        struct task task = { .pid = mock.process, .fd = 903, .start = mock.start };
+        int rc = signal_task(&runtime, &task, SIGTERM, member_exit_deadline());
+        fprintf(stderr, "Process read caller proof %s: rc=%d unsafe=%u signals=%u outer_positive_polls=%u "
+            "inner_positive_polls=%u outer_exited=%d inner_exited=%d waited_ms=%u\n", process_exit_windows[window].name,
+            rc, load(&shared.unsafe), mock.signals, mock.outer_positive_pidfd_polls, mock.positive_pidfd_polls,
+            mock.outer_exited, mock.exited, mock.pidfd_waited_ms);
+        CHECK(rc == 0);
+        CHECK(mock.outer_positive_pidfd_polls + mock.positive_pidfd_polls > 0);
+        CHECK(!load(&shared.unsafe) && mock.signals == 0 && pidfd_dead(task.fd) == 1);
+        CHECK(mock.pidfd_waited_ms > 0 && mock.pidfd_waited_ms <= 20 && mock.max_pidfd_timeout <= 20);
+        CHECK(!mock.pidfd_budget_exceeded && mock.opens == mock.closes);
+    }
+}
+
+static void check_review_regression_track_pidfd_open_first_error(void)
+{
+    const int errors[] = { EACCES, EMFILE, ENFILE, ESRCH };
+    for (size_t i = 0; i < sizeof(errors) / sizeof(*errors); ++i) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_exit_transition(&launch, &shared, &runtime);
+        mock.pidfd_open_errno = errors[i];
+        int rc = track(&runtime, mock.process, mock.start, false, member_exit_deadline());
+        int observed_errno = errno;
+        unsigned int first = load(&shared.first_error);
+        fprintf(stderr, "Track pidfd open errno=%d: rc=%d errno=%d first_stage=%u first_errno=%u attempts=%u "
+            "opens=%u closes=%u signals=%u registry=%zu\n", errors[i], rc, observed_errno,
+            first >> 12, first & 4095U, mock.pidfd_open_attempts, mock.opens, mock.closes, mock.signals,
+            runtime.registry.count);
+        CHECK(rc == (errors[i] == ESRCH ? 0 : -1));
+        CHECK(observed_errno == errors[i]);
+        CHECK(mock.pidfd_open_attempts == 1 && mock.opens == 0 && mock.closes == 0);
+        CHECK(mock.signals == 0 && runtime.registry.count == 0 && !load(&shared.unsafe));
+        CHECK(mock.positive_pidfd_polls == 0 && mock.zero_pidfd_polls == 0);
+        if (errors[i] == ESRCH) CHECK(first == 0);
+        else {
+            CHECK(first == (((unsigned int)SUPERVISION_MEMBER_STAT << 12) | (unsigned int)errors[i]));
+            remember_failure(&shared, SUPERVISION_MEMBER_CGROUP, errors[i]);
+            CHECK(load(&shared.first_error) == first);
+        }
+        free(runtime.registry.tasks);
+    }
+    puts("Track pidfd open first error: direct track plus simulated guard failure preserves member-stat errno; ESRCH stays gone without a diagnostic or registry entry.");
+}
+
+static void prepare_thread_namespace_observation(struct ajiu_launch *launch, struct shared *shared,
+                                                 struct runtime *runtime, unsigned int sample, int error,
+                                                 unsigned int readable_samples)
+{
+    prepare_exit_transition(launch, shared, runtime);
+    mock.thread_values = "334\n335\n";
+    mock.thread_namespace[0] = (struct thread_namespace_mock){
+        .fail_at = sample, .error = error, .gone_errno = error,
+        .readable_stat_samples = readable_samples, .gone_after_ms = readable_samples
+    };
+    mock.thread_namespace[1].nonroot = true;
+}
+
+static void trace_thread_namespace_observation(const char *name, unsigned int sample, int error, int rc)
+{
+    fprintf(stderr, "Thread namespace %s ns%u error=%d: rc=%d errno=%d signals=%u "
+        "passive_calls=%u passive_ms=%u pidfd_polls=%u pidfd_ms=%u scans=%u "
+        "ns334=%u same334=%u stat334=%u gone334=%d ns335=%u same335=%u gone335=%d exited=%d\n",
+        name, sample, error, rc, errno, mock.signals, mock.passive_wait_calls, mock.passive_wait_ms,
+        mock.positive_pidfd_polls, mock.pidfd_waited_ms, mock.thread_lists,
+        mock.thread_namespace[0].attempts, mock.thread_namespace[0].same_start_reads,
+        mock.thread_namespace[0].stat_attempts, mock.thread_namespace[0].gone,
+        mock.thread_namespace[1].attempts, mock.thread_namespace[1].same_start_reads,
+        mock.thread_namespace[1].gone, mock.exited);
+}
+
+static void check_thread_namespace_budget(int64_t begin, int64_t deadline)
+{
+    CHECK(now_ms() - begin == mock.pidfd_waited_ms + mock.passive_wait_ms);
+    CHECK(now_ms() <= deadline && !mock.pidfd_budget_exceeded);
+    CHECK(mock.passive_wait_calls == mock.passive_wait_ms && mock.max_passive_timeout <= 1);
+    CHECK(mock.pidfd_waited_ms + mock.passive_wait_ms <= 20 && mock.max_pidfd_timeout <= 20);
+    CHECK(mock.opens == mock.closes);
+}
+
+static void check_review_regression_thread_namespace_window(unsigned int sample, int error)
+{
+    const unsigned int readable_samples[] = { 1, 3, 7 };
+    for (size_t delay = 0; delay < sizeof(readable_samples) / sizeof(*readable_samples); ++delay)
+        for (unsigned int order = 0; order < 2; ++order)
+            for (unsigned int caller = 0; caller < 2; ++caller) {
+                struct ajiu_launch launch;
+                struct shared shared;
+                struct runtime runtime;
+                prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, error, readable_samples[delay]);
+                if (order) mock.thread_values = "335\n334\n";
+                struct identity id;
+                memset(&id, 0x5a, sizeof(id));
+                struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+                int64_t begin = now_ms(), deadline = member_exit_deadline();
+                int rc = caller ? signal_task(&runtime, &task, SIGTERM, deadline) :
+                    member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+                trace_thread_namespace_observation(caller ? "window-signal" : "window-snapshot", sample, error, rc);
+                CHECK(rc == 0);
+                CHECK(mock.thread_namespace[0].events == 1 && mock.thread_namespace[0].gone);
+                CHECK(mock.thread_namespace[0].attempts == sample && mock.thread_namespace[0].successful_reads == sample - 1);
+                CHECK(mock.thread_namespace[0].same_start_reads == readable_samples[delay]);
+                CHECK(mock.thread_namespace[0].stat_attempts == readable_samples[delay] + 1 && mock.thread_namespace[0].gone_reads > 0);
+                CHECK(mock.passive_wait_ms == readable_samples[delay] && mock.positive_pidfd_polls == 0 && !mock.exited);
+                CHECK(mock.tid_status_reads[1] >= 4 && mock.thread_namespace[1].successful_reads >= 4);
+                CHECK(mock.thread_namespace[1].cgroup_reads >= 4 && !mock.thread_namespace[1].gone);
+                CHECK(mock.signals == caller && !load(&shared.unsafe));
+                if (!caller) {
+                    CHECK(id.tgid == mock.process && id.start == mock.start && id.parent == mock.parent);
+                    CHECK(id.uid[0] == 42 && id.gid[0] == 42 && !id.caps[0] && !id.caps[1] && guest_identity(&id));
+                }
+                check_thread_namespace_budget(begin, deadline);
+            }
+}
+
+static void check_review_regression_thread_namespace_controls(void)
+{
+    const char *const names[] = { "live-until-deadline", "start-changed", "stat-eacces", "stat-eperm",
+        "stat-eagain", "stat-eio", "stat-malformed" };
+    const int errors[] = { ENOENT, ESRCH };
+    for (unsigned int sample = 1; sample <= 2; ++sample)
+        for (size_t error = 0; error < sizeof(errors) / sizeof(*errors); ++error)
+            for (unsigned int order = 0; order < 2; ++order)
+                for (size_t fault = 0; fault < sizeof(names) / sizeof(*names); ++fault) {
+                    struct ajiu_launch launch;
+                    struct shared shared;
+                    struct runtime runtime;
+                    prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, errors[error], 1);
+                    if (order) mock.thread_values = "335\n334\n";
+                    struct thread_namespace_mock *window = &mock.thread_namespace[0];
+                    window->stay_readable = true; window->fault_after = 2;
+                    if (fault == 1) window->start_changes = true;
+                    else if (fault == 2) window->stat_errno = EACCES;
+                    else if (fault == 3) window->stat_errno = EPERM;
+                    else if (fault == 4) window->stat_errno = EAGAIN;
+                    else if (fault == 5) window->stat_errno = EIO;
+                    else if (fault == 6) window->stat_malformed = true;
+                    mock.pidfd_exit_after_wait = true;
+                    struct identity id;
+                    memset(&id, 0x5a, sizeof(id));
+                    unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+                    int64_t begin = now_ms(), deadline = member_exit_deadline();
+                    int rc = member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+                    trace_thread_namespace_observation(names[fault], sample, errors[error], rc);
+                    CHECK(rc == -1 && !memcmp(original, &id, sizeof(id)));
+                    CHECK(window->missing && !window->gone && window->same_start_reads >= 1 && window->gone_reads == 0);
+                    CHECK(mock.passive_wait_ms == (fault ? 2U : 20U));
+                    CHECK(mock.positive_pidfd_polls == 0 && mock.pidfd_waited_ms == 0 && !mock.exited && mock.signals == 0);
+                    if (order) CHECK(mock.tid_status_reads[1] == 2 && mock.thread_namespace[1].successful_reads == 2);
+                    if (!fault) CHECK(now_ms() == deadline);
+                    check_thread_namespace_budget(begin, deadline);
+                    unsigned int waits = mock.passive_wait_calls;
+                    struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+                    CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+                    CHECK(mock.passive_wait_calls == (fault == 1 ? 20U : waits));
+                    CHECK(mock.positive_pidfd_polls == 0 && mock.signals == 0 && !mock.exited);
+                    check_thread_namespace_budget(begin, deadline);
+                }
+    const int namespace_errors[] = { EACCES, EPERM, EAGAIN, EIO };
+    for (unsigned int sample = 1; sample <= 2; ++sample)
+        for (size_t error = 0; error < sizeof(namespace_errors) / sizeof(*namespace_errors); ++error) {
+            struct ajiu_launch launch;
+            struct shared shared;
+            struct runtime runtime;
+            prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, namespace_errors[error], 1);
+            mock.pidfd_exit_after_wait = true;
+            struct identity id;
+            memset(&id, 0x5a, sizeof(id));
+            unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+            CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, member_exit_deadline()) == -1);
+            CHECK(!memcmp(original, &id, sizeof(id)) && mock.thread_namespace[0].events == 1);
+            CHECK(mock.thread_namespace[0].stat_attempts == 0 && !mock.thread_namespace[0].gone);
+            CHECK(mock.passive_wait_calls == 0 && mock.positive_pidfd_polls == 0 && !mock.exited && mock.opens == mock.closes);
+        }
+    for (unsigned int bad = 0; bad < 3; ++bad) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 1, ENOENT, 1);
+        if (!bad) mock.thread_namespace[0].bad_tgid = true;
+        else if (bad == 1) mock.thread_namespace[0].bad_credentials = true;
+        else mock.thread_namespace[0].bad_group = true;
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+        int rc = member_snapshot_until(&runtime, mock.process, mock.start, false, &id, member_exit_deadline());
+        CHECK(rc == (bad ? -1 : 0) && mock.thread_namespace[0].attempts == 0);
+        if (bad) CHECK(!memcmp(original, &id, sizeof(id)));
+        else CHECK(id.uid[0] == 42 && id.tgid == mock.process && id.start == mock.start);
+        CHECK(mock.passive_wait_calls == 0 && mock.positive_pidfd_polls == 0 && mock.opens == mock.closes);
+    }
+}
+
+static void check_review_regression_thread_namespace_no_witness(void)
+{
+    const int errors[] = { ENOENT, ESRCH };
+    for (unsigned int sample = 1; sample <= 2; ++sample)
+        for (size_t error = 0; error < sizeof(errors) / sizeof(*errors); ++error)
+            for (unsigned int caller = 0; caller < 3; ++caller) {
+                struct ajiu_launch launch;
+                struct shared shared;
+                struct runtime runtime;
+                prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, errors[error], 3);
+                mock.thread_values = "334\n"; mock.pidfd_exit_after_wait = true;
+                if (caller == 2) { mock.outer_pidfd_enabled = true; mock.outer_after_wait = true; }
+                struct identity id;
+                memset(&id, 0x5a, sizeof(id));
+                unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+                struct task task = { .pid = mock.process, .fd = caller == 2 ? 903 : 901, .start = mock.start };
+                int64_t begin = now_ms(), deadline = member_exit_deadline();
+                int rc = caller ? signal_task(&runtime, &task, SIGTERM, deadline) :
+                    member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+                int observed_errno = errno;
+                trace_thread_namespace_observation(caller == 2 ? "no-witness-outer-live" : "no-witness", sample, errors[error], rc);
+                CHECK(rc == (caller == 1 ? 0 : -1));
+                if (!caller) CHECK(observed_errno == EAGAIN && !memcmp(original, &id, sizeof(id)));
+                CHECK(mock.thread_namespace[0].gone && mock.thread_namespace[0].same_start_reads == 3);
+                CHECK(mock.thread_lists == 3 && mock.passive_wait_ms == 3 && mock.pidfd_waited_ms == 1);
+                CHECK(mock.positive_pidfd_polls == 1 && mock.exited && mock.signals == 0);
+                CHECK(load(&shared.unsafe) == (caller == 2 ? 1U : 0U));
+                if (caller == 2) CHECK(mock.outer_pidfd_polls == 2 && mock.outer_positive_pidfd_polls == 0 && !mock.outer_exited);
+                check_thread_namespace_budget(begin, deadline);
+                if (!caller) {
+                    CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == 0 && !load(&shared.unsafe));
+                    CHECK(mock.signals == 0 && mock.positive_pidfd_polls == 1 && pidfd_dead(task.fd) == 1);
+                }
+            }
+}
+
+static void check_review_regression_thread_namespace_deadlines(void)
+{
+    const unsigned int remaining[] = { 0, 1, 7, 20 };
+    for (unsigned int sample = 1; sample <= 2; ++sample)
+        for (size_t budget = 0; budget < sizeof(remaining) / sizeof(*remaining); ++budget) {
+            struct ajiu_launch launch;
+            struct shared shared;
+            struct runtime runtime;
+            prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, ENOENT, 1);
+            mock.thread_namespace[0].stay_readable = true;
+            mock.pidfd_exit_after_wait = true;
+            int64_t deadline = member_exit_deadline();
+            mock.fake_clock_ms += 20 - remaining[budget];
+            int64_t begin = now_ms();
+            for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+                struct identity id;
+                memset(&id, 0x5a, sizeof(id));
+                unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+                CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline) == -1);
+                CHECK(!memcmp(original, &id, sizeof(id)) && !mock.thread_namespace[0].gone);
+                CHECK(mock.passive_wait_ms == remaining[budget] && now_ms() == deadline);
+                CHECK(mock.positive_pidfd_polls == 0 && mock.pidfd_waited_ms == 0 && !mock.exited);
+            }
+            struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+            CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+            CHECK(mock.passive_wait_ms == remaining[budget] && mock.signals == 0 && mock.positive_pidfd_polls == 0);
+            check_thread_namespace_budget(begin, deadline);
+        }
+    for (unsigned int sample = 1; sample <= 2; ++sample)
+        for (unsigned int expired = 0; expired < 2; ++expired)
+            for (unsigned int immediately_gone = 0; immediately_gone < 2; ++immediately_gone) {
+                struct ajiu_launch launch;
+                struct shared shared;
+                struct runtime runtime;
+                prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, ESRCH, 0);
+                mock.thread_namespace[0].stay_readable = !immediately_gone;
+                int64_t begin = now_ms(), deadline = expired ? begin - 1 : 0;
+                struct identity id;
+                memset(&id, 0x5a, sizeof(id));
+                unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+                int rc = member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+                CHECK(rc == (immediately_gone ? 0 : -1));
+                if (immediately_gone) CHECK(id.uid[0] == 42 && mock.thread_namespace[0].gone);
+                else CHECK(!memcmp(original, &id, sizeof(id)) && !mock.thread_namespace[0].gone);
+                CHECK(mock.thread_namespace[0].stat_attempts == 1);
+                CHECK(mock.passive_wait_calls == 0 && mock.positive_pidfd_polls == 0 && now_ms() == begin);
+                CHECK(mock.opens == mock.closes && mock.signals == 0 && !mock.exited);
+            }
+}
+
+static void check_review_regression_thread_namespace_shared_scans(void)
+{
+    const unsigned int first_wait[] = { 1, 7, 19 };
+    for (size_t delay = 0; delay < sizeof(first_wait) / sizeof(*first_wait); ++delay) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 2, ENOENT, first_wait[delay]);
+        mock.thread_namespace[1] = (struct thread_namespace_mock){ .fail_at = 1, .error = ESRCH,
+            .readable_stat_samples = 20, .gone_after_ms = 20, .nonroot = true };
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        int rc = member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+        trace_thread_namespace_observation("two-candidates-shared-deadline", 2, ENOENT, rc);
+        CHECK(rc == -1 && !memcmp(original, &id, sizeof(id)));
+        CHECK(mock.thread_namespace[0].gone && !mock.thread_namespace[1].gone);
+        CHECK(mock.thread_namespace[0].same_start_reads == first_wait[delay] && mock.thread_namespace[1].same_start_reads > 0);
+        CHECK(mock.passive_wait_ms == 20 && now_ms() == deadline && mock.thread_lists == 1);
+        CHECK(mock.positive_pidfd_polls == 0 && !mock.exited && mock.signals == 0);
+        check_thread_namespace_budget(begin, deadline);
+    }
+    {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 1, ENOENT, 7);
+        mock.thread_namespace[1] = (struct thread_namespace_mock){ .fail_at = 2, .error = ESRCH,
+            .readable_stat_samples = 5, .gone_after_ms = 5, .nonroot = true };
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+            CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline) == -1 && errno == EAGAIN);
+            CHECK(!memcmp(original, &id, sizeof(id)) && mock.thread_namespace[0].gone && mock.thread_namespace[1].gone);
+            CHECK(mock.passive_wait_ms == 12 && mock.pidfd_waited_ms == 8 && now_ms() == deadline);
+            CHECK(mock.positive_pidfd_polls == 1 && mock.thread_lists == 3 * (attempt + 1));
+        }
+        mock.pidfd_exit_after_wait = true;
+        struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+        CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+        CHECK(mock.passive_wait_ms == 12 && mock.pidfd_waited_ms == 8 && mock.positive_pidfd_polls == 1);
+        CHECK(!mock.exited && mock.signals == 0);
+        check_thread_namespace_budget(begin, deadline);
+    }
+    for (unsigned int sample = 1; sample <= 2; ++sample) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, sample + 2, ENOENT, 3);
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        int rc = member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline);
+        trace_thread_namespace_observation("final-recheck-gone-rescan", sample, ENOENT, rc);
+        CHECK(rc == 0);
+        CHECK(id.uid[0] == 42 && id.tgid == mock.process && id.start == mock.start && guest_identity(&id));
+        CHECK(mock.thread_namespace[0].gone && mock.thread_namespace[0].successful_reads == sample + 1);
+        CHECK(mock.thread_lists == 2 && mock.thread_namespace[1].successful_reads >= 6 && mock.tid_status_reads[1] >= 6);
+        CHECK(mock.passive_wait_ms == 3 && mock.positive_pidfd_polls == 0 && mock.signals == 0 && !load(&shared.unsafe));
+        check_thread_namespace_budget(begin, deadline);
+    }
+    {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 3, ENOENT, 20);
+        mock.thread_namespace[1] = (struct thread_namespace_mock){ .fail_at = 2, .error = ESRCH,
+            .readable_stat_samples = 7, .gone_after_ms = 7, .nonroot = true };
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline) == -1);
+        CHECK(!memcmp(original, &id, sizeof(id)) && !mock.thread_namespace[0].gone && mock.thread_namespace[1].gone);
+        CHECK(mock.thread_namespace[0].successful_reads == 2 && mock.thread_namespace[0].same_start_reads > 0);
+        CHECK(mock.passive_wait_ms == 20 && now_ms() == deadline && mock.positive_pidfd_polls == 0);
+        CHECK(mock.thread_lists == 1 && mock.signals == 0 && !load(&shared.unsafe));
+        check_thread_namespace_budget(begin, deadline);
+    }
+}
+
+static void check_review_regression_thread_namespace_pidfd_and_poll(void)
+{
+    for (unsigned int sample = 1; sample <= 2; ++sample) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, sample, ENOENT, 1);
+        mock.thread_namespace[0].stay_readable = true;
+        mock.pidfd_dead_after_namespace = true;
+        struct identity id;
+        memset(&id, 0x5a, sizeof(id));
+        unsigned char original[sizeof(id)]; memcpy(original, &id, sizeof(id));
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline) == -1);
+        CHECK(!memcmp(original, &id, sizeof(id)) && mock.thread_namespace[0].missing && !mock.thread_namespace[0].gone);
+        CHECK(mock.passive_wait_ms == 20 && mock.thread_namespace[0].same_start_reads > 1 && now_ms() == deadline);
+        CHECK(mock.thread_namespace[1].attempts == 0 && mock.positive_pidfd_polls == 0 && !mock.exited);
+        CHECK(pidfd_dead(901) == 1 && mock.signals == 0);
+        check_thread_namespace_budget(begin, deadline);
+    }
+    const int errors[] = { EINTR, EIO, EACCES };
+    for (size_t error = 0; error < sizeof(errors) / sizeof(*errors); ++error) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 2, ESRCH, 1);
+        mock.thread_namespace[0].stay_readable = true;
+        mock.passive_poll_errno = errors[error]; mock.pidfd_exit_after_wait = true;
+        struct task task = { .pid = mock.process, .fd = 901, .start = mock.start };
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        CHECK(signal_task(&runtime, &task, SIGTERM, deadline) == -1 && load(&shared.unsafe));
+        CHECK(mock.passive_wait_ms == (errors[error] == EINTR ? 20U : 1U));
+        CHECK(mock.positive_pidfd_polls == 0 && !mock.exited && !mock.thread_namespace[0].gone && mock.signals == 0);
+        check_thread_namespace_budget(begin, deadline);
+    }
+    {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_thread_namespace_observation(&launch, &shared, &runtime, 2, ENOENT, 3);
+        mock.passive_poll_errno = EINTR;
+        struct identity id;
+        int64_t begin = now_ms(), deadline = member_exit_deadline();
+        CHECK(member_snapshot_until(&runtime, mock.process, mock.start, false, &id, deadline) == 0);
+        CHECK(mock.thread_namespace[0].gone && mock.passive_wait_ms == 3 && id.uid[0] == 42);
+        CHECK(mock.positive_pidfd_polls == 0 && mock.signals == 0 && !load(&shared.unsafe));
+        check_thread_namespace_budget(begin, deadline);
+    }
+}
+
+static void check_review_regression_thread_namespace_observation(void)
+{
+    for (unsigned int sample = 1; sample <= 2; ++sample) {
+        check_review_regression_thread_namespace_window(sample, ENOENT);
+        check_review_regression_thread_namespace_window(sample, ESRCH);
+    }
+    check_review_regression_thread_namespace_controls();
+    check_review_regression_thread_namespace_no_witness();
+    check_review_regression_thread_namespace_deadlines();
+    check_review_regression_thread_namespace_shared_scans();
+    check_review_regression_thread_namespace_pidfd_and_poll();
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "reviewRegressionThreadNamespaceWindow")) {
+        char *end; errno = 0;
+        unsigned long sample = strtoul(argv[2], &end, 10);
+        CHECK(!errno && end != argv[2] && !*end && sample >= 1 && sample <= 2);
+        errno = 0; unsigned long error = strtoul(argv[3], &end, 10);
+        CHECK(!errno && end != argv[3] && !*end && (error == ENOENT || error == ESRCH));
+        check_review_regression_thread_namespace_window((unsigned int)sample, (int)error);
+        printf("Thread namespace window checks: %u; controlled same-TID/stat/monotonic-clock model only.\n", checks);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "reviewRegressionProcessReadDisappearance")) {
+        char *end; errno = 0;
+        unsigned long window = strtoul(argv[2], &end, 10);
+        CHECK(!errno && end != argv[2] && !*end && window < sizeof(process_exit_windows) / sizeof(*process_exit_windows));
+        check_review_regression_process_read_disappearance((size_t)window);
+        printf("Process read disappearance checks: %u; controlled TGID/proc/pidfd model only.\n", checks);
+        return 0;
+    }
     if (argc == 2) {
+        if (!strcmp(argv[1], "reviewRegressionThreadNamespaceObservation")) {
+            check_review_regression_thread_namespace_observation();
+        } else if (!strcmp(argv[1], "reviewRegressionThreadNamespaceControls")) {
+            check_review_regression_thread_namespace_controls();
+        } else if (!strcmp(argv[1], "reviewRegressionThreadNamespaceNoWitness")) {
+            check_review_regression_thread_namespace_no_witness();
+        } else if (!strcmp(argv[1], "reviewRegressionThreadNamespaceDeadlines")) {
+            check_review_regression_thread_namespace_deadlines();
+        } else if (!strcmp(argv[1], "reviewRegressionThreadNamespaceSharedScans")) {
+            check_review_regression_thread_namespace_shared_scans();
+        } else if (!strcmp(argv[1], "reviewRegressionThreadNamespacePidfdAndPoll")) {
+            check_review_regression_thread_namespace_pidfd_and_poll();
+        } else if (!strcmp(argv[1], "reviewRegressionProcessReadDisappearance")) {
+            for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window)
+                check_review_regression_process_read_disappearance(window);
+        } else if (!strcmp(argv[1], "reviewRegressionProcessReadControls")) {
+            check_review_regression_process_read_controls();
+        } else if (!strcmp(argv[1], "reviewRegressionProcessReadLiveAndBudget")) {
+            check_review_regression_process_read_live_and_budget();
+        } else if (!strcmp(argv[1], "reviewRegressionProcessReadOuterProof")) {
+            check_review_regression_process_read_outer_proof();
+        } else if (!strcmp(argv[1], "reviewRegressionProcessReadPinnedCaller")) {
+            check_review_regression_process_read_pinned_caller();
+        } else if (!strcmp(argv[1], "reviewRegressionTrackPidfdOpenFirstError")) {
+            check_review_regression_track_pidfd_open_first_error();
+        } else
         if (!strcmp(argv[1], "reviewRegressionExitTransitionPidfdWait")) check_review_regression_exit_transition_pidfd_wait();
         else if (!strcmp(argv[1], "reviewRegressionExitTransitionControls")) check_review_regression_exit_transition_controls();
         else if (!strcmp(argv[1], "reviewRegressionExitTransitionWaitErrors")) check_review_regression_exit_transition_wait_errors();
@@ -862,6 +1612,14 @@ int main(int argc, char **argv)
     check_review_regression_exit_transition_wait_errors();
     check_review_regression_exit_transition_shared_deadline();
     check_review_regression_exit_transition_outer_proof_and_clock();
+    check_review_regression_process_read_controls();
+    check_review_regression_process_read_outer_proof();
+    check_review_regression_process_read_pinned_caller();
+    for (size_t window = 0; window < sizeof(process_exit_windows) / sizeof(*process_exit_windows); ++window)
+        check_review_regression_process_read_disappearance(window);
+    check_review_regression_process_read_live_and_budget();
+    check_review_regression_track_pidfd_open_first_error();
+    check_review_regression_thread_namespace_observation();
     printf("Root guest checks: %u; controlled capability/UID/proc/namespace mocks and explicit exec/setuid semantics model only. No production main, Root, exec, chroot, mount, device or kernel capability proof.\n", checks);
     return 0;
 }

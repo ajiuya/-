@@ -1,6 +1,7 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.plugin.domain.PluginSessionSourceDefinition
+import com.aicode.feature.plugin.domain.PluginExternalSessionDefinition
 import com.aicode.feature.plugin.domain.session.PluginSessionGroup
 import com.aicode.feature.plugin.domain.session.PluginSessionSummary
 import java.util.Locale
@@ -19,9 +20,13 @@ import kotlinx.coroutines.flow.asStateFlow
 @Singleton
 class PluginSessionRegistry @Inject constructor() {
     internal data class Source(val context: PluginInvocationContext, val definition: PluginSessionSourceDefinition)
-    private class State(val owner: PluginRuntimeOwner, val definition: PluginSessionSourceDefinition, val name: String) {
+    internal data class ExternalSource(val context: PluginInvocationContext, val definition: PluginExternalSessionDefinition)
+    internal class Ticket internal constructor(internal val identity: Any, internal val revision: Long)
+    private class State(val owner: PluginRuntimeOwner, val definition: Any, val name: String, val external: Boolean) {
+        var revision = 0L
+        var publisherRevision = -1L
         var sessions: List<PluginSessionSummary> = emptyList()
-        var loading = true
+        var loading = !external
         var error: String? = null
         var watcher: Job? = null
     }
@@ -35,23 +40,39 @@ class PluginSessionRegistry @Inject constructor() {
 
     internal fun syncSources(current: List<Source>) = synchronized(lock) {
         val keys = current.mapTo(hashSetOf()) { it.definition.key }
-        sources.keys.filterNot { it in keys }.toList().forEach(::removeSource)
+        sources.filter { !it.value.external && it.key !in keys }.keys.toList().forEach(::removeSource)
         current.forEach { ensureSource(it.context, it.definition) }
         publish()
     }
 
-    internal fun ensureSource(context: PluginInvocationContext, definition: PluginSessionSourceDefinition) = synchronized(lock) {
+    internal fun ensureSource(context: PluginInvocationContext, definition: PluginSessionSourceDefinition) =
+        ensure(context, definition.key, definition, false)
+
+    internal fun syncExternalSources(current: List<ExternalSource>) = synchronized(lock) {
+        val keys = current.mapTo(hashSetOf()) { it.definition.key }
+        sources.filter { it.value.external && it.key !in keys }.keys.toList().forEach(::removeSource)
+        current.forEach { ensureExternalSource(it.context, it.definition) }
+        publish()
+    }
+
+    internal fun ensureExternalSource(context: PluginInvocationContext, definition: PluginExternalSessionDefinition) =
+        ensure(context, definition.key, definition, true)
+
+    private fun ensure(context: PluginInvocationContext, key: String, definition: Any, external: Boolean) = synchronized(lock) {
         context.checkCurrent()
-        val existing = sources[definition.key]
-        if (existing != null && runCatching { existing.owner.requireCaller(context) }.isSuccess) return@synchronized
-        removeSource(definition.key)
+        val existing = sources[key]
+        if (existing != null && existing.external != external) {
+            throw PluginHostException("SESSION_SOURCE_CONFLICT", "Session source IDs must be unique across contributions")
+        }
+        if (existing != null && existing.definition == definition && runCatching { existing.owner.requireCaller(context) }.isSuccess) return@synchronized
+        removeSource(key)
         val name = context.capture.manifest.name.resolve(Locale.getDefault().toLanguageTag())
-        val state = State(PluginRuntimeOwner(context), definition, name)
-        sources[definition.key] = state
+        val state = State(PluginRuntimeOwner(context), definition, name, external)
+        sources[key] = state
         state.watcher = scope.launch {
             context.changes.collect {
                 if (runCatching { state.owner.checkCurrent() }.isFailure) synchronized(lock) {
-                    if (sources[definition.key] === state) { removeSource(definition.key); publish() }
+                    if (sources[key] === state) { removeSource(key); publish() }
                 }
             }
         }
@@ -62,6 +83,7 @@ class PluginSessionRegistry @Inject constructor() {
         val state = requireState(context, sourceKey)
         require(sessions.all { it.sourceKey == sourceKey && it.pluginId == context.capture.id })
         state.sessions = sessions.toList(); state.loading = false; state.error = null
+        state.revision++
         val ids = sessions.mapTo(hashSetOf()) { it.id }
         _thinking.value = _thinking.value.filterKeys { !it.startsWith("$sourceKey|") || it in ids }
         publish()
@@ -91,6 +113,52 @@ class PluginSessionRegistry @Inject constructor() {
 
     internal fun checkSource(context: PluginInvocationContext, sourceKey: String) = synchronized(lock) { requireState(context, sourceKey); Unit }
 
+    internal fun ticket(context: PluginInvocationContext, sourceKey: String): Ticket = synchronized(lock) {
+        val state = requireState(context, sourceKey)
+        Ticket(state, state.revision)
+    }
+
+    internal fun checkTicket(context: PluginInvocationContext, sourceKey: String, ticket: Ticket) = synchronized(lock) {
+        val state = requireState(context, sourceKey)
+        if (state !== ticket.identity || state.revision != ticket.revision) {
+            throw PluginHostException("SESSION_SOURCE_CHANGED", "Session source changed while the operation was pending")
+        }
+    }
+
+    internal fun updateSessions(context: PluginInvocationContext, sourceKey: String, ticket: Ticket,
+        transform: (List<PluginSessionSummary>) -> List<PluginSessionSummary>) = synchronized(lock) {
+        checkTicket(context, sourceKey, ticket)
+        setSessions(context, sourceKey, transform(requireState(context, sourceKey).sessions))
+        val state = requireState(context, sourceKey)
+        Ticket(state, state.revision)
+    }
+
+    internal fun publishExternal(context: PluginInvocationContext, sourceKey: String, revision: Long,
+        transform: (List<PluginSessionSummary>) -> List<PluginSessionSummary>) = synchronized(lock) {
+        val state = requireState(context, sourceKey)
+        if (!state.external || revision < 0 || revision <= state.publisherRevision) {
+            throw PluginHostException("SESSION_EVENT_STALE", "Session source update is stale or duplicated")
+        }
+        val next = transform(state.sessions)
+        if (next.size > 1000 || next.map { it.sessionId }.distinct().size != next.size) {
+            throw PluginHostException("PARAM_INVALID", "Invalid external session list")
+        }
+        setSessions(context, sourceKey, next)
+        state.publisherRevision = revision
+    }
+
+    internal fun publishExternalSignal(context: PluginInvocationContext, sourceKey: String, revision: Long, action: () -> Unit) = synchronized(lock) {
+        val state = requireState(context, sourceKey)
+        if (!state.external || revision < 0 || revision <= state.publisherRevision) {
+            throw PluginHostException("SESSION_EVENT_STALE", "Session source signal is stale or duplicated")
+        }
+        action()
+        state.publisherRevision = revision
+    }
+
+    internal fun currentSessions(context: PluginInvocationContext, sourceKey: String): List<PluginSessionSummary> =
+        synchronized(lock) { requireState(context, sourceKey).sessions.toList() }
+
     fun pruneRevoked() = synchronized(lock) {
         sources.filterValues { runCatching { it.owner.checkCurrent() }.isFailure }.keys.toList().forEach(::removeSource)
         publish()
@@ -110,7 +178,8 @@ class PluginSessionRegistry @Inject constructor() {
     private fun publish() {
         _groups.value = sources.values.groupBy { it.owner.capture.id }.map { (id, values) ->
             PluginSessionGroup(id, values.first().name,
-                values.flatMap { it.sessions }.sortedWith(compareByDescending<PluginSessionSummary> { it.updatedAt ?: 0L }.thenBy { it.title }),
+                values.flatMap { it.sessions }.sortedWith(compareByDescending<PluginSessionSummary> { it.isPinned }
+                    .thenByDescending { it.updatedAt ?: 0L }.thenBy { it.title }),
                 values.any { it.loading }, values.firstNotNullOfOrNull { it.error })
         }
     }

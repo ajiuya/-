@@ -2,6 +2,7 @@ package com.aicode.feature.plugin.runtime
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCapability
@@ -11,6 +12,10 @@ import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.plugin.domain.PluginCaptureException
 import com.aicode.feature.plugin.domain.PluginContribution
 import com.aicode.feature.plugin.domain.PluginTool
+import com.google.gson.TypeAdapter
+import com.google.gson.annotations.JsonAdapter
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonWriter
 import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -64,12 +69,34 @@ internal class PluginAgentTool(
         } catch (failure: CancellationException) {
             currentCoroutineContext().ensureActive()
             ToolResult.Error(app.getString(R.string.plugin_error_context), "CONTEXT_CHANGED")
+        } catch (failure: ContainerNotInitializedException) {
+            ToolResult.Error(app.getString(R.string.common_container_not_initialized), ContainerNotInitializedException.CODE)
         } catch (failure: PluginHostException) {
-            ToolResult.Error(failure.message.orEmpty(), failure.code)
+            ToolResult.Error(if (failure.code == ContainerNotInitializedException.CODE) {
+                app.getString(R.string.common_container_not_initialized)
+            } else failure.message.orEmpty(), failure.code)
         } catch (failure: PluginCaptureException) {
             ToolResult.Error(app.getString(R.string.plugin_error_stale), failure.error.code.name)
         } catch (failure: PluginProcessException) {
-            ToolResult.Error(app.getString(R.string.plugin_error_runtime), failure.code)
+            ToolResult.Error(app.getString(if (failure.code == ContainerNotInitializedException.CODE) {
+                R.string.common_container_not_initialized
+            } else R.string.plugin_error_runtime), failure.code)
+        }
+    }
+
+    @JsonAdapter(SchemaNullAdapter::class)
+    private object SchemaNull
+
+    private class SchemaNullAdapter : TypeAdapter<SchemaNull>() {
+        override fun write(writer: JsonWriter, value: SchemaNull?) {
+            val previous = writer.serializeNulls
+            writer.serializeNulls = true
+            try { writer.nullValue() } finally { writer.serializeNulls = previous }
+        }
+
+        override fun read(reader: JsonReader): SchemaNull {
+            reader.nextNull()
+            return SchemaNull
         }
     }
 
@@ -85,7 +112,7 @@ internal class PluginAgentTool(
         private fun schemaValue(element: JsonElement): Any? = when (element) {
             is JsonObject -> element.mapValues { schemaValue(it.value) }
             is JsonArray -> element.map(::schemaValue)
-            JsonNull -> null
+            JsonNull -> SchemaNull
             is JsonPrimitive -> if (element.isString) element.content else element.booleanOrNull ?: element.longOrNull ?: element.doubleOrNull
         }
 

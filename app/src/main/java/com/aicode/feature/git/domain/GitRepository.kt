@@ -151,7 +151,11 @@ class GitRepository @Inject constructor(
             ownerWorkspaceSelection = selection
             ownerWorkspaceEpoch++
         }
-        val root = currentRepoPath?.takeIf { repoWorkspaceSelection === selection } ?: workspace
+        val workspaceRoot = java.nio.file.Paths.get(workspace).normalize().toString().trimEnd('/').ifEmpty { "/" }
+        val root = currentRepoPath?.takeIf { repoWorkspaceSelection === selection }
+            ?.let { java.nio.file.Paths.get(it).normalize().toString().trimEnd('/').ifEmpty { "/" } }
+            ?.takeIf { it == workspaceRoot || it.startsWith(workspaceRoot.trimEnd('/') + "/") }
+            ?: workspace
         val revision = repoSelectionRevision
         val mode = executionModeHolder.currentMode()
         val modeRevision = executionModeHolder.modeSelectionRevision
@@ -531,7 +535,7 @@ class GitRepository @Inject constructor(
         operation: FrozenGitOperation = captureOperation()
     ): GitGraph = withContext(Dispatchers.Default) {
         val skip = existingCommits.size
-        val logRaw = gitAttempt { git(operation, "log", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
+        val logRaw = gitAttempt { git(operation, "log", "--topo-order", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
             .getOrDefault("")
         if (logRaw.isBlank() || logRaw.startsWith("fatal:")) {
             return@withContext if (existingCommits.isEmpty()) GitGraph.EMPTY
@@ -920,8 +924,11 @@ class GitRepository @Inject constructor(
      * 空值跳过对应项不动现有配置。由 UI 在用户保存身份时显式调用。
      */
     suspend fun setUserIdentity(name: String, email: String, operation: FrozenGitOperation = captureOperation()) {
-        if (name.isNotBlank()) gitChecked(operation, "config", if (hasLocalConfig("user.name", operation)) "--local" else "--global", "user.name", name)
-        if (email.isNotBlank()) gitChecked(operation, "config", if (hasLocalConfig("user.email", operation)) "--local" else "--global", "user.email", email)
+        operation.checkCurrent()
+        if (name.isBlank() && email.isBlank()) return
+        val scope = if (hasLocalConfig("user.name", operation) || hasLocalConfig("user.email", operation)) "--local" else "--global"
+        if (name.isNotBlank()) gitChecked(operation, "config", scope, "user.name", name)
+        if (email.isNotBlank()) gitChecked(operation, "config", scope, "user.email", email)
     }
 
     /** 当前工作区是否有项目级（`--local`）配置值。非 git 仓库或无值时返回 false。 */

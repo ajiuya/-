@@ -1,4 +1,4 @@
-import { definePlugin, emit, hostCall, type PluginArgs, type PluginHandler } from '@jieapi/plugin-sdk';
+import { definePlugin, hostCall, type PluginArgs, type PluginHandler } from '@jieapi/plugin-sdk';
 
 const ENV_BASENAME = /^\.env(?:\..+)?$/i;
 const ENV_TOKEN = /(^|[\s"'`=<>|;&()/*?\\])\.env(?:\.[A-Za-z0-9._-]+)?($|[\s"'`<>|;&()/*?\\])/i;
@@ -94,7 +94,6 @@ const handlers = {
       path: 'data://echo.log',
       content: text + '\n'
     }).catch(() => {});
-    emit('echo.done', { length: text.length });
     return { text, length: text.length, plugin: 'community.demo-kit', runtime: 'process' };
   },
 

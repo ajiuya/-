@@ -45,6 +45,15 @@ internal class WeightedLruCache<K : Any, V>(
         return best
     }
 
+    @Synchronized
+    fun trimToWeight(targetWeight: Long) {
+        val iterator = entries.entries.iterator()
+        while (weight > targetWeight && iterator.hasNext()) {
+            weight -= iterator.next().value.weight
+            iterator.remove()
+        }
+    }
+
     data class Stats(val entries: Int, val weight: Long)
 
     @Synchronized

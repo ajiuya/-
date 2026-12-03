@@ -66,8 +66,11 @@ data class TabFinishedEvent(
     val channelGeneration: String? = null,
     val historyId: String? = null,
     val historyError: String? = null,
-    val exitKnown: Boolean = true
-)
+    val exitKnown: Boolean = true,
+    val executionGeneration: Long? = null
+) {
+    internal val deliveryId: String = java.util.UUID.randomUUID().toString()
+}
 
 /**
  * 一个终端标签：会话 + 渲染视图 + 元数据。
@@ -98,7 +101,8 @@ class TerminalTab(
     val runtimeOwner: RuntimeOwner = terminalRuntimeOwner(id, sourceSessionId),
     val runtimeTask: LocalRuntimeProcess? = null,
     /** Actual source used to create this session, never reconstructed from the selected profile. */
-    val capturedExecution: WorkspaceExecutionContext? = null
+    val capturedExecution: WorkspaceExecutionContext? = null,
+    val executionGeneration: Long? = null
 ) {
     var historyError: String? = historyError
         internal set

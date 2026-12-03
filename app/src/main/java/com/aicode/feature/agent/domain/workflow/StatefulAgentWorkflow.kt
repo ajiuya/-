@@ -4,7 +4,9 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
 import com.aicode.R
+import com.aicode.core.network.HttpRequestBodyTransformed
 import com.aicode.core.util.FileLogger
+import com.aicode.core.util.toUserMessage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
@@ -14,6 +16,7 @@ import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.model.ContextUsageBreakdown
 import com.aicode.feature.agent.domain.recovery.RecoveryDraftWindow
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
@@ -52,10 +55,13 @@ import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.data.repository.TitleModelSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.agent.domain.provider.AnthropicAdapter
+import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
 import com.aicode.feature.settings.domain.model.ModelContextPolicy
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.agent.domain.provider.StreamApiException
+import com.aicode.feature.agent.domain.provider.ThinkingSignatureInvalidException
+import com.aicode.feature.agent.domain.provider.parseThinkingSignatureError
 import com.aicode.feature.agent.domain.provider.clampedFrom
 import com.aicode.feature.agent.domain.provider.reasoningPlanFor
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
@@ -70,10 +76,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -530,6 +539,8 @@ class StatefulAgentWorkflow @Inject constructor(
         val callStartWall = System.currentTimeMillis()
         var callError: String? = null
         var callCompleted = false
+        var callFinishedElapsed: Long? = null
+        var contentObserved = false
         val stream = StreamAccumulator(callStartElapsed, emit = emit)
         val draftWindow = RecoveryDraftWindow()
         lateinit var hookRequestId: String
@@ -559,10 +570,12 @@ class StatefulAgentWorkflow @Inject constructor(
         private lateinit var metadata: ModelMetadata
         // 同一模型压缩失败后不反复重试；切换模型后需按新窗口重新评估。
         private var compactionAttemptFailed = false
+        private var compactionReplayBlocked = false
         private var baselineEstimate = 0
         private var baselineUsage = 0
         private var overflowRecoveryAttempted = false
-        private var overflowRecoveryStep: RecoveryStep? = null
+        private var pendingStreamRestartStep: RecoveryStep? = null
+        private var thinkingSignatureRecoveryAttempted = false
         private var continuationCount = 0
         private var continuationOutputTokens = 0L
         private val rootApprovals = mutableMapOf<String, String>()
@@ -588,7 +601,13 @@ class StatefulAgentWorkflow @Inject constructor(
                 hookRunStatus = "error"
                 throw failure
             } finally {
-                recordRunFinished()
+                try {
+                    if (::aiProvider.isInitialized) {
+                        withContext(NonCancellable) { runCatching { aiProvider.close() } }
+                    }
+                } finally {
+                    recordRunFinished()
+                }
             }
         }
 
@@ -691,11 +710,14 @@ class StatefulAgentWorkflow @Inject constructor(
             })
             try {
                 streamRequest(request)
+                request.callFinishedElapsed = SystemClock.elapsedRealtime()
                 completeResponse(request)
             } catch (e: CancellationException) {
+                if (request.callFinishedElapsed == null) request.callFinishedElapsed = SystemClock.elapsedRealtime()
                 saveCancelledDraft(request)
                 throw e
             } catch (e: Exception) {
+                if (request.callFinishedElapsed == null) request.callFinishedElapsed = SystemClock.elapsedRealtime()
                 handleStreamFailure(request, e)
             } finally {
                 // A real call boundary keeps this body out of every suspension/exit in the stream phases.
@@ -730,7 +752,9 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun refreshProvider() {
             currentContext.projectMemoryCapture?.assertCurrent()
             val selectedConfig = getEffectiveProviderConfig(currentContext.sessionId)
-            if (selectedConfig.id != providerConfig.id || selectedConfig.effectiveModel != providerConfig.effectiveModel) {
+            aiProvider.maxConcurrentRequests = selectedConfig.maxConcurrentRequests
+            val modelChanged = selectedConfig.id != providerConfig.id || selectedConfig.effectiveModel != providerConfig.effectiveModel
+            if (selectedConfig != providerConfig.copy(maxConcurrentRequests = selectedConfig.maxConcurrentRequests)) {
                 currentContext.sessionId?.let(contextCompactor::discardCheckpoint)
                 val nextProvider = createStandaloneProvider(selectedConfig, currentContext.sessionId)
                 val nextMetadata = modelMetadataService.resolve(selectedConfig.id, selectedConfig.type, selectedConfig.effectiveModel)
@@ -738,6 +762,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 if (nextProvider is AnthropicAdapter) {
                     nextProvider.maxOutputTokens = ModelContextPolicy.outputReserveTokens(nextMetadata)
                 }
+                withContext(NonCancellable) { runCatching { aiProvider.close() } }
                 providerConfig = selectedConfig
                 aiProvider = nextProvider
                 metadata = nextMetadata
@@ -745,17 +770,19 @@ class StatefulAgentWorkflow @Inject constructor(
                 baselineEstimate = 0
                 compactionAttemptFailed = false
                 // 原生思考签名只属于生成它的模型；只改本次运行的回放副本，不改已保存历史。
-                state = state.copy(messages = state.messages.map { message ->
-                    if (message is AgentMessage.AssistantMessage) {
-                        message.copy(signature = "", thinkingBlocksJson = "")
-                    } else message
-                })
+                if (modelChanged) {
+                    state = state.copy(messages = state.messages.map { message ->
+                        if (message is AgentMessage.AssistantMessage) {
+                            message.copy(signature = "", thinkingBlocksJson = "")
+                        } else message
+                    })
+                }
             }
         }
 
         private suspend fun beginRecoveryStep(): RecoveryStep? = currentContext.recoveryRunId?.let { runId ->
-            val previous = overflowRecoveryStep
-            overflowRecoveryStep = null
+            val previous = pendingStreamRestartStep
+            pendingStreamRestartStep = null
             (if (previous == null) recoveryRepository.beginStep(runId) else recoveryRepository.restartStream(runId, previous))
                 ?: throw CancellationException("Recovery request is no longer current")
         }
@@ -773,7 +800,7 @@ class StatefulAgentWorkflow @Inject constructor(
 
         private suspend fun compactMessages(providerInUse: AIProvider, compactionProvider: AIProvider): List<AgentMessage> {
             var compactedMessages = state.messages
-            if (!compactionAttemptFailed) {
+            if (!compactionAttemptFailed && !compactionReplayBlocked) {
                 val estimate = withContext(Dispatchers.Default) {
                     ContextTokenEstimator.estimate(systemPrompt, state.messages, currentTools)
                 }
@@ -781,7 +808,14 @@ class StatefulAgentWorkflow @Inject constructor(
                 val compaction = contextCompactor.compactIfNeeded(state.messages, compactionProvider, currentContext.sessionId,
                     windowProvider = providerInUse, systemPrompt = systemPrompt, tools = currentTools,
                     currentInputTokens = predictedInput) { event ->
-                    if (event is AgentEvent.CompactionFailed) compactionAttemptFailed = true
+                    if (event is AgentEvent.CompactionFailed) {
+                        compactionAttemptFailed = true
+                        if (event.reason == "compaction_ws_outcome_unknown" ||
+                            ((compactionProvider as? OpenAIAdapter)?.useResponseWebSocket == true && event.reason in
+                                setOf("compaction_first_chunk_timeout", "compaction_idle_timeout", "compaction_total_timeout"))) {
+                            compactionReplayBlocked = true
+                        }
+                    }
                     send(event)
                 }
                 compactedMessages = compaction.messages
@@ -818,6 +852,12 @@ class StatefulAgentWorkflow @Inject constructor(
 
         private suspend fun onStreamChunk(request: LlmRequest, chunk: AIStreamChunk) {
             currentContext.projectMemoryCapture?.assertCurrent()
+            if (when (chunk) {
+                is AIStreamChunk.TextDelta -> chunk.text.isNotEmpty()
+                is AIStreamChunk.ReasoningDelta -> chunk.text.isNotEmpty()
+                is AIStreamChunk.ToolCallDeclared, is AIStreamChunk.ToolCallArgumentsDelta, is AIStreamChunk.Final -> true
+                else -> false
+            }) request.contentObserved = true
             if (chunk is AIStreamChunk.Retrying || chunk is AIStreamChunk.KeySwitched) {
                 currentContext.recoveryRunId?.let { runId ->
                     request.recoveryStep = recoveryRepository.restartStream(runId, requireNotNull(request.recoveryStep))
@@ -899,7 +939,9 @@ class StatefulAgentWorkflow @Inject constructor(
                         persisted = persisted,
                         contextUsage = responseContextUsage,
                         contextBreakdown = request.requestBreakdown,
-                        recoveryStep = request.recoveryStep
+                        recoveryStep = request.recoveryStep,
+                        ttfbMillis = request.stream.firstContentLatencyMillis,
+                        generationWindowMillis = request.stream.generationWindowMillis
                     )
                 )
                 persisted.await()
@@ -909,6 +951,7 @@ class StatefulAgentWorkflow @Inject constructor(
 
         /** Both overflow paths return through callLlm's finally before the queued retry can run. */
         private suspend fun recoverOverflow(request: LlmRequest): Boolean {
+            if (compactionReplayBlocked) return false
             val recovery = contextCompactor.compactIfNeeded(state.messages, request.compactionProvider,
                 currentContext.sessionId, force = true, windowProvider = request.providerInUse,
                 systemPrompt = systemPrompt, tools = currentTools, currentInputTokens = request.predictedInput) { send(it) }
@@ -919,7 +962,7 @@ class StatefulAgentWorkflow @Inject constructor(
             state = state.copy(messages = recovery.messages)
             baselineUsage = 0
             baselineEstimate = 0
-            overflowRecoveryStep = request.recoveryStep
+            pendingStreamRestartStep = request.recoveryStep
             actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
             return true
         }
@@ -948,7 +991,56 @@ class StatefulAgentWorkflow @Inject constructor(
             }
         }
 
+        private suspend fun recoverThinkingSignature(request: LlmRequest, error: ThinkingSignatureInvalidException): Boolean {
+            if (thinkingSignatureRecoveryAttempted || request.contentObserved || request.stream.finalResponse != null) return false
+            val httpError = error.cause as? retrofit2.HttpException ?: return false
+            if (httpError.response()?.raw()?.request?.tag(HttpRequestBodyTransformed::class.java) != null) return false
+            if (parseThinkingSignatureError(httpError.code(), error.upstreamErrorBody) == null) return false
+            currentCoroutineContext().ensureActive()
+            currentContext.projectMemoryCapture?.assertCurrent()
+            val sentIds = request.compactedMessages.filterIsInstance<AgentMessage.AssistantMessage>()
+                .filter { it.signature.isNotEmpty() || it.thinkingBlocksJson.isNotEmpty() }
+                .mapTo(HashSet()) { it.id }
+            val start = error.fromMessageId?.let { id ->
+                if (id !in sentIds) return false
+                state.messages.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: return false
+            } ?: 0
+            val allowedIds = error.sourceMessageIds.toSet().intersect(sentIds)
+            val changed = state.messages.drop(start).filterIsInstance<AgentMessage.AssistantMessage>().filter {
+                it.id in allowedIds && (it.signature.isNotEmpty() || it.thinkingBlocksJson.isNotEmpty())
+            }
+            if (changed.isEmpty()) return false
+            val sessionId = currentContext.sessionId
+            if (sessionId != null) {
+                val runId = currentContext.recoveryRunId ?: return false
+                val step = request.recoveryStep ?: return false
+                if (!messagePersistenceUseCase.clearThinkingSnapshots(sessionId, runId, step, changed.map { it.id })) {
+                    throw CancellationException("Thinking recovery owner is no longer current")
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            currentContext.projectMemoryCapture?.assertCurrent()
+            thinkingSignatureRecoveryAttempted = true
+            val changedIds = changed.mapTo(HashSet()) { it.id }
+            val stripped = state.messages.map { message ->
+                if (message is AgentMessage.AssistantMessage && message.id in changedIds) {
+                    message.copy(signature = "", thinkingBlocksJson = "")
+                } else message
+            }
+            state = state.copy(messages = stripped)
+            baselineEstimate = 0
+            baselineUsage = 0
+            currentContext.sessionId?.let(contextCompactor::discardCheckpoint)
+            // The rejected request never committed its step; retry by revising it, not by opening a new step.
+            pendingStreamRestartStep = request.recoveryStep
+            request.callError = error.message ?: error.javaClass.simpleName
+            actionQueue.addLast(AgentAction.InitRequest(stripped))
+            return true
+        }
+
         private suspend fun handleStreamFailure(request: LlmRequest, e: Exception) {
+            request.callError = e.message ?: e.javaClass.simpleName
+            if (e is ThinkingSignatureInvalidException && recoverThinkingSignature(request, e)) return
             val stream = request.stream
             if (!overflowRecoveryAttempted && stream.text.isEmpty() && stream.reasoning.isEmpty() && isContextOverflow(e)) {
                 overflowRecoveryAttempted = true
@@ -976,15 +1068,18 @@ class StatefulAgentWorkflow @Inject constructor(
                 send(partialEvent)
                 lastPersistedAssistantId = partialEvent.messageId
             }
-            // 多 Key 的自动切换与重发已在 adapter 内完成；这里直接上报原始错误。
-            val errorText = "LLM 调用失败: ${e.message}"
+            val errorText = if (generateSequence<Throwable>(e) { it.cause }.take(8).any {
+                    it is com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
+                }) e.toUserMessage(appContext) else "LLM 调用失败: ${e.message}"
             actionQueue.addLast(AgentAction.LlmError(errorText))
             request.callError = e.message ?: e.javaClass.simpleName
         }
 
         private suspend fun recordLlmFinally(request: LlmRequest) {
-            val durationMillis = (SystemClock.elapsedRealtime() - request.callStartElapsed).toInt()
             val stream = request.stream
+            val durationMillis = stream.completedRequestDurationMillis ?: stream.admittedAtElapsed?.let { started ->
+                ((request.callFinishedElapsed ?: SystemClock.elapsedRealtime()) - started).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+            }
             val usage = stream.finalResponse
             pluginHooks.observe(PluginHookEvents.AGENT_REQUEST_FINISHED, currentContext, buildJsonObject {
                 put("requestId", request.hookRequestId)
@@ -992,36 +1087,38 @@ class StatefulAgentWorkflow @Inject constructor(
                 put("durationMs", durationMillis); put("inputTokens", usage?.inputTokens ?: 0); put("outputTokens", usage?.outputTokens ?: 0)
                 put("toolCalls", usage?.toolCalls?.size ?: 0); usage?.stopReason?.let { put("stopReason", it) }
             })
-            runCatching {
-                // 与适配器同源算一次「实际会发什么」，保留生效/降级的统计信息。
-                val providerInUse = request.providerInUse
-                val reasoningPlan = reasoningPlanFor(providerInUse, currentContext.reasoningEffort)
-                llmCallRecordDao.insert(
-                    LlmCallRecordEntity(
-                        sessionId = currentContext.sessionId,
-                        providerId = providerInUse.providerId.ifBlank { null },
-                        model = providerInUse.model,
-                        reasoningEffort = currentContext.reasoningEffort,
-                        reasoningWire = reasoningPlan.wireSummary(),
-                        reasoningClampedFrom = reasoningPlan.clampedFrom(currentContext.reasoningEffort),
-                        kind = "chat",
-                        inputTokens = usage?.inputTokens ?: 0,
-                        outputTokens = usage?.outputTokens ?: 0,
-                        cachedInputTokens = usage?.cachedInputTokens ?: 0,
-                        cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
-                        ttfbMillis = stream.ttfbElapsed?.toInt(),
-                        durationMillis = durationMillis,
-                        status = when {
-                            request.callCompleted -> "success"
-                            request.callError != null -> "error"
-                            else -> "cancelled"
-                        },
-                        errorMessage = request.callError,
-                        stopReason = usage?.stopReason,
-                        retryCount = stream.retryAttempts,
-                        createdAt = request.callStartWall
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                runCatching {
+                    // 与适配器同源算一次「实际会发什么」，保留生效/降级的统计信息。
+                    val providerInUse = request.providerInUse
+                    val reasoningPlan = reasoningPlanFor(providerInUse, currentContext.reasoningEffort)
+                    llmCallRecordDao.insert(
+                        LlmCallRecordEntity(
+                            sessionId = currentContext.sessionId,
+                            providerId = providerInUse.providerId.ifBlank { null },
+                            model = providerInUse.model,
+                            reasoningEffort = currentContext.reasoningEffort,
+                            reasoningWire = reasoningPlan.wireSummary(),
+                            reasoningClampedFrom = reasoningPlan.clampedFrom(currentContext.reasoningEffort),
+                            kind = "chat",
+                            inputTokens = usage?.inputTokens ?: 0,
+                            outputTokens = usage?.outputTokens ?: 0,
+                            cachedInputTokens = usage?.cachedInputTokens ?: 0,
+                            cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
+                            ttfbMillis = stream.firstContentLatencyMillis,
+                            durationMillis = durationMillis,
+                            status = when {
+                                request.callCompleted -> "success"
+                                request.callError != null -> "error"
+                                else -> "cancelled"
+                            },
+                            errorMessage = request.callError,
+                            stopReason = usage?.stopReason,
+                            retryCount = stream.retryAttempts,
+                            createdAt = request.callStartWall
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -1305,6 +1402,18 @@ class StatefulAgentWorkflow @Inject constructor(
 
         var finalResponse: AIResponse? = null
         var ttfbElapsed: Long? = null
+        var admittedAtElapsed: Long? = callStartElapsed
+            private set
+        var completedRequestDurationMillis: Int? = null
+            private set
+        var firstContentLatencyMillis: Int? = null
+            private set
+        val generationWindowMillis: Int?
+            get() {
+                val duration = completedRequestDurationMillis ?: return null
+                val firstContent = firstContentLatencyMillis ?: return null
+                return (duration - firstContent).takeIf { it > 0 }
+            }
         var retryAttempts = 0
 
         private var textDirty = false
@@ -1325,6 +1434,14 @@ class StatefulAgentWorkflow @Inject constructor(
 
         suspend fun onChunk(chunk: AIStreamChunk) {
             when (chunk) {
+                is AIStreamChunk.RequestQueued -> {
+                    admittedAtElapsed = null
+                    emit(AgentEvent.RequestQueued(chunk.requestsAhead))
+                }
+                AIStreamChunk.RequestStarted -> {
+                    admittedAtElapsed = SystemClock.elapsedRealtime()
+                    emit(AgentEvent.RequestStarted)
+                }
                 is AIStreamChunk.TextDelta -> {
                     markTtfb()
                     text.append(chunk.text)
@@ -1362,6 +1479,11 @@ class StatefulAgentWorkflow @Inject constructor(
                     markTtfb()
                     finalResponse = chunk.response
                     requestDurationMillis = chunk.requestDurationMillis
+                    completedRequestDurationMillis = chunk.requestDurationMillis
+                        ?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
+                    firstContentLatencyMillis = chunk.firstContentLatencyMillis
+                        ?.takeIf { it >= 0 && completedRequestDurationMillis != null && it < completedRequestDurationMillis!! }
+                        ?.toInt()
                 }
                 is AIStreamChunk.ToolCallArgumentsDelta -> {
                     speed.appendToolArguments(chunk.id, chunk.totalAsciiChars, chunk.totalOtherChars, SystemClock.elapsedRealtime())
@@ -1387,13 +1509,16 @@ class StatefulAgentWorkflow @Inject constructor(
         }
 
         private fun markTtfb() {
-            if (ttfbElapsed == null) ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed
+            if (ttfbElapsed == null) ttfbElapsed = admittedAtElapsed?.let { SystemClock.elapsedRealtime() - it }
         }
 
         /** 重试/换 Key 后重放：丢弃已推送内容，避免新旧文本拼接。 */
         private fun reset() {
             speed.reset()
             requestDurationMillis = null
+            completedRequestDurationMillis = null
+            firstContentLatencyMillis = null
+            ttfbElapsed = null
             argumentPreviews.clear()
             text.setLength(0)
             reasoning.setLength(0)

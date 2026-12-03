@@ -4,7 +4,8 @@ package com.aicode.feature.workspace.domain.model
 enum class WorkspaceType {
     INTERNAL,
     EXTERNAL_LOCAL,
-    REMOTE
+    REMOTE,
+    PLUGIN
 }
 
 /**
@@ -18,12 +19,20 @@ enum class WorkspaceType {
  * AI 的文件工具与命令执行都以 [path] 为根，切换工作区即切换 AI 的操作范围。
  */
 data class Workspace(
-    /** 文件夹名，作为唯一标识。 */
+    /** 工作区显示名称。 */
     val name: String,
-    /** 绝对路径，可直接用于 java.io.File 与容器挂载。 */
+    /** 所属后端的路径；插件路径只交给对应后端。 */
     val path: String,
     /** 工作区类型，默认内部工作区，保持旧构造兼容。 */
     val type: WorkspaceType = WorkspaceType.INTERNAL,
     /** 工作区当前是否可用（外部本地目录被移动/删除时为 false），默认可用。 */
-    val available: Boolean = true
+    val available: Boolean = true,
+    val id: String = path,
+    val backendId: String? = null,
+    val instanceId: String? = null,
+    val group: String = "",
+    val canCreateChild: Boolean = true,
+    val canDelete: Boolean = true,
+    val canGit: Boolean = true,
+    val ref: WorkspaceRef? = null
 )

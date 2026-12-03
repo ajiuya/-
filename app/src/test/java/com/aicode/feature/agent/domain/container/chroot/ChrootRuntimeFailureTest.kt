@@ -27,6 +27,23 @@ class ChrootRuntimeFailureTest {
     }
 
     @Test
+    fun supervisionStagesPreserveTheInternalFailureWithoutAcceptingAdditionalData() {
+        for (stage in listOf("supervision_member_stat", "supervision_member_cgroup", "supervision_member_namespace",
+            "supervision_member_identity", "supervision_worker_proof", "supervision_anchors",
+            "supervision_controller_identity", "supervision_finish_predicates")) {
+            val body = "code=runtime_failed;stage=$stage;errno=116"
+            val failure = ChrootRuntimeFailure.nativeError(body.toByteArray())
+            assertEquals(ChrootRuntimeFailureKind.NATIVE_ERROR, failure.kind)
+            assertEquals(stage, failure.nativeStage)
+            assertEquals(116, failure.errno)
+            assertEquals(failure, ChrootRuntimeFailure.nativeStderr("ajiu_runtime: $body\n".toByteArray()))
+            val injected = ChrootRuntimeFailure.nativeError("$body;pid=private_credential_marker".toByteArray())
+            assertEquals(ChrootRuntimeFailureKind.INVALID_NATIVE_ERROR, injected.kind)
+            assertFalse(injected.toString().contains("private_credential_marker"))
+        }
+    }
+
+    @Test
     fun writableRootGuestStagesAndLegacyReadonlyStagesRemainBoundedPublicDiagnostics() {
         for (stage in listOf("clone_writable_root", "writable_os_flags", "writable_executable_os",
             "clone_readonly_root", "readonly_os_flags", "readonly_executable_os")) {

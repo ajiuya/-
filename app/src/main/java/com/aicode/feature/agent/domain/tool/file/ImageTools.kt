@@ -21,6 +21,7 @@ import com.aicode.feature.agent.domain.provider.AnthropicAdapter
 import com.aicode.feature.agent.domain.provider.fixedTemperature
 import com.aicode.feature.agent.domain.provider.GeminiAdapter
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
 import com.aicode.feature.agent.domain.session.SessionUseCase
 import com.aicode.feature.agent.domain.tool.AbstractContextualTool
@@ -31,11 +32,13 @@ import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
+import com.aicode.feature.settings.data.repository.ProviderKeyRotator
 import com.aicode.feature.settings.data.repository.VisionModelSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.workspace.domain.FileAccessProvider
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -45,7 +48,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.URLConnection
 import java.util.UUID
 import javax.inject.Inject
 
@@ -68,6 +70,8 @@ class ViewImageTool @Inject constructor(
     private val openAIApi: OpenAIApi,
     private val anthropicApi: AnthropicApi,
     private val geminiApi: GeminiApi,
+    private val keyRotator: ProviderKeyRotator,
+    private val requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter,
     @param:ApplicationContext private val appContext: Context
 ) : AbstractContextualTool() {
     override val name = "viewImage"
@@ -294,13 +298,13 @@ class ViewImageTool @Inject constructor(
         val visionModel = visionModelSettingsRepository.getVisionModel().trim()
         if (visionProviderId.isNotEmpty() && visionModel.isNotEmpty()) {
             val config = aiProviderRepository.getProviderById(visionProviderId)
-            if (config != null && config.isEnabled && config.apiKey.isNotBlank()) {
+            if (config != null && config.isEnabled && config.hasUsableApiKey) {
                 return createStandaloneProvider(config.copy(selectedModel = visionModel), sessionId)
             }
         }
         val config = resolveCurrentChatConfig(sessionId)
             ?: throw IllegalStateException("尚未配置 AI 供应商，请到设置中添加并选择一个")
-        if (config.apiKey.isBlank()) throw IllegalStateException("「${config.name}」未填写 API Key")
+        if (!config.hasUsableApiKey) throw IllegalStateException("「${config.name}」未填写 API Key")
         if (config.effectiveModel.isBlank()) throw IllegalStateException("「${config.name}」未选择模型")
         return createStandaloneProvider(config, sessionId)
     }
@@ -312,7 +316,7 @@ class ViewImageTool @Inject constructor(
             val boundModel = session?.model
             if (!boundProviderId.isNullOrBlank()) {
                 val config = aiProviderRepository.getProviderById(boundProviderId)
-                if (config != null && config.isEnabled && config.apiKey.isNotBlank()) {
+                if (config != null && config.isEnabled && config.hasUsableApiKey) {
                     return if (!boundModel.isNullOrBlank()) config.copy(selectedModel = boundModel) else config
                 }
             }
@@ -321,7 +325,7 @@ class ViewImageTool @Inject constructor(
         val defaultModel = defaultModelSettingsRepository.getDefaultModel()
         if (defaultProviderId.isNotBlank() && defaultModel.isNotBlank()) {
             val config = aiProviderRepository.getProviderById(defaultProviderId)
-            if (config != null && config.isEnabled && config.apiKey.isNotBlank()) {
+            if (config != null && config.isEnabled && config.hasUsableApiKey) {
                 return config.copy(selectedModel = defaultModel)
             }
         }
@@ -339,12 +343,16 @@ class ViewImageTool @Inject constructor(
                 it.speedTierSource = generalSettingsRepository::speedTier
             }
         }
-        provider.apiKey = config.apiKey
-        provider.baseUrl = config.baseUrl
+        val apiKey = keyRotator.activeKey(config, sessionId)
+            ?: throw IllegalStateException(appContext.getString(R.string.provider_multi_key_unavailable))
+        provider.apiKey = apiKey
+        provider.baseUrl = config.effectiveBaseUrl(apiKey)
         provider.model = config.effectiveModel
         provider.useFullUrl = config.useFullUrl
         provider.useResponseApi = config.useResponseApi
         provider.providerId = config.id
+        provider.requestConcurrencyLimiter = requestConcurrencyLimiter
+        provider.maxConcurrentRequests = config.maxConcurrentRequests
         provider.logSessionId = sessionId
         provider.customHeaders = config.customHeaders
         val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
@@ -358,18 +366,21 @@ class ViewImageTool @Inject constructor(
     }
 
     private fun encodeImage(path: String, detail: String): EncodeOutcome {
+        val execution = WorkspaceExecutionContext.current()
         return try {
+            execution?.checkCurrent()
             val file = fileAccess.copyToLocal(path)
+            execution?.checkCurrent()
             FileLogger.d(TAG, "viewImage path=$path -> ${file.absolutePath}, detail=$detail")
-            if (!fileAccess.exists(path)) return EncodeOutcome.Fail("文件不存在：$path", "FILE_NOT_FOUND")
-            if (!fileAccess.isFile(path)) return EncodeOutcome.Fail("路径不是文件：$path", "NOT_A_FILE")
-            val fileSize = fileAccess.fileSize(path)
+            if (!file.exists()) return EncodeOutcome.Fail("文件不存在：$path", "FILE_NOT_FOUND")
+            if (!file.isFile) return EncodeOutcome.Fail("路径不是文件：$path", "NOT_A_FILE")
+            val fileSize = file.length()
             if (fileSize <= 0L) return EncodeOutcome.Fail("图片文件为空：$path", "EMPTY_FILE")
 
             val bounds = decodeBounds(file)
                 ?: return EncodeOutcome.Fail("无法识别图片格式：$path", "UNSUPPORTED_IMAGE")
-            val sourceMime = guessMimeType(file)
-            if (!sourceMime.startsWith("image/")) {
+            val sourceMime = bounds.mimeType
+            if (sourceMime == null || !sourceMime.startsWith("image/")) {
                 return EncodeOutcome.Fail("不是支持的图片文件：$path", "UNSUPPORTED_IMAGE")
             }
 
@@ -377,28 +388,32 @@ class ViewImageTool @Inject constructor(
             val encoded = when (detail) {
                 "low" -> encodePreview(file, bounds, LOW_MAX_EDGE, LOW_TARGET_BYTES, detail)
                 else -> if (originalOk && fileSize <= MAX_ORIGINAL_BYTES) {
-                    originalImage(path, bounds, sourceMime, fileSize)
+                    originalImage(file, bounds, sourceMime, fileSize)
                 } else {
                     encodePreview(file, bounds, HIGH_MAX_EDGE, HIGH_TARGET_BYTES, detail)
                 }
             }
+            val displayPath = fileAccess.toDisplayPath(path)
+            execution?.checkCurrent()
             EncodeOutcome.Ok(
                 AgentImage(
                     mimeType = encoded.mimeType,
                     base64Data = encoded.base64Data,
-                    path = fileAccess.toDisplayPath(path)
+                    path = displayPath
                 )
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             FileLogger.e(TAG, "viewImage 编码异常: $path", e)
             EncodeOutcome.Fail(e.message ?: "读取图片失败", "READ_IMAGE_ERROR")
         }
     }
 
-    private fun originalImage(path: String, bounds: ImageBounds, mime: String, size: Long): EncodedImage =
+    private fun originalImage(file: File, bounds: ImageBounds, mime: String, size: Long): EncodedImage =
         EncodedImage(
             mimeType = mime,
-            base64Data = Base64.encodeToString(fileAccess.readBytes(path), Base64.NO_WRAP),
+            base64Data = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP),
             width = bounds.width,
             height = bounds.height,
             detail = "original",
@@ -410,7 +425,7 @@ class ViewImageTool @Inject constructor(
         BitmapFactory.decodeFile(file.absolutePath, options)
         val width = options.outWidth
         val height = options.outHeight
-        return if (width > 0 && height > 0) ImageBounds(width, height) else null
+        return if (width > 0 && height > 0) ImageBounds(width, height, options.outMimeType) else null
     }
 
     private fun encodePreview(file: File, bounds: ImageBounds, maxEdge: Int, targetBytes: Int, detail: String): EncodedImage {
@@ -471,24 +486,12 @@ class ViewImageTool @Inject constructor(
         return best
     }
 
-    private fun guessMimeType(file: File): String {
-        val extMime = when (file.extension.lowercase()) {
-            "jpg", "jpeg" -> "image/jpeg"
-            "png" -> "image/png"
-            "webp" -> "image/webp"
-            "gif" -> "image/gif"
-            "bmp" -> "image/bmp"
-            else -> null
-        }
-        return extMime ?: URLConnection.guessContentTypeFromName(file.name) ?: "application/octet-stream"
-    }
-
     private sealed interface EncodeOutcome {
         data class Ok(val image: AgentImage) : EncodeOutcome
         data class Fail(val message: String, val code: String) : EncodeOutcome
     }
 
-    private data class ImageBounds(val width: Int, val height: Int)
+    private data class ImageBounds(val width: Int, val height: Int, val mimeType: String?)
 
     private data class EncodedImage(
         val mimeType: String,

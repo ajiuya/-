@@ -132,6 +132,7 @@ class TypewriterSpeedSettingsTest {
                             firstByteTimeoutSec = 300, onSetFirstByteTimeoutSec = {},
                             streamIdleTimeoutSec = 300, onSetStreamIdleTimeoutSec = {},
                             maxNetworkRetries = 6, onSetMaxNetworkRetries = {},
+                            sftpChannelLimit = 3, onSetSftpChannelLimit = {},
                             enterToSend = false, onToggleEnterToSend = {},
                             autoExpandReasoning = false, onToggleAutoExpandReasoning = {},
                             compactionThresholdPercent = 85, onSetCompactionThresholdPercent = {},

@@ -88,7 +88,12 @@ class AgentRunDependencies @Inject constructor(
     val executionModeHolder: ExecutionModeHolder,
     val containerSettingsRepository: ContainerSettingsRepository,
     val remoteSshConnection: RemoteSshConnection,
-    val workspaceExecutionContextFactory: WorkspaceExecutionContextFactory
+    val workspaceExecutionContextFactory: WorkspaceExecutionContextFactory,
+    val workspaceRepository: com.aicode.feature.workspace.data.repository.WorkspaceRepository? = null,
+    val workflowRegistry: com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry? = null,
+    val backendRegistry: com.aicode.feature.agent.domain.container.ExecutionBackendRegistry? = null,
+    val pluginManager: javax.inject.Provider<com.aicode.feature.plugin.domain.PluginManager>? = null,
+    val pluginGateway: javax.inject.Provider<com.aicode.feature.plugin.runtime.PluginHostGateway>? = null
 )
 
 data class RewindResult(

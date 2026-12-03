@@ -25,9 +25,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absolutePadding
+import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,14 +43,20 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -81,8 +90,10 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -102,13 +113,17 @@ import com.aicode.core.ui.readableContentMaxWidth
 import com.aicode.core.ui.rememberImageViewerState
 import com.aicode.core.ui.rememberViewerDecodeSpec
 import com.aicode.feature.agent.domain.tool.question.UserQuestionAnswer
+import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
+import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.AgentUIState
 import com.aicode.feature.agent.presentation.AIAgentViewModel
+import com.aicode.feature.agent.presentation.ChatNavigationMarker
 import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.agent.presentation.QueuedRequest
 import com.aicode.feature.agent.presentation.WorkflowStatus
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftError
 import com.aicode.feature.agent.presentation.hasVisibleContent
 import com.aicode.feature.onboarding.domain.OnboardingStep
 import com.aicode.feature.onboarding.presentation.onboardingTarget
@@ -145,7 +160,52 @@ import kotlinx.coroutines.launch
  * 缓存 content 子组合——流式期间 targetState 一直不变，文本增长时不会重新调用 content，
  * 导致 [StreamingBubble] 收不到后续文本、停在首句。故改用枚举 + 直接 [when] 分发。
  */
-private enum class TailKind { THINKING, STREAMING, COMPACTING, RETRYING, KEY_SWITCHED, NONE }
+private enum class TailKind { THINKING, STREAMING, COMPACTING, REQUEST_QUEUED, RETRYING, KEY_SWITCHED, NONE }
+
+internal fun selectedWorkflowDescriptor(workflowId: String?, choices: List<WorkflowDescriptor>): WorkflowDescriptor? =
+    choices.firstOrNull { it.id == (workflowId ?: AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID) }
+
+@Composable
+internal fun SessionWorkflowSelector(
+    workflowId: String?,
+    workflows: List<WorkflowDescriptor>,
+    associated: Boolean,
+    busy: Boolean,
+    problem: Int?,
+    onSelect: (String) -> Unit,
+    onAssociate: () -> Unit,
+    invalidIdentity: Boolean = false
+) {
+    var expanded by remember(workflowId) { mutableStateOf(false) }
+    val selected = selectedWorkflowDescriptor(workflowId, workflows)
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth()) {
+            Box(Modifier.weight(1f)) {
+                TextButton(onClick = { expanded = true }, enabled = !busy && associated && !invalidIdentity, modifier = Modifier.testTag("session-workflow-selector")) {
+                    Text(stringResource(R.string.chat_workflow_label, when {
+                        selected == null -> stringResource(R.string.chat_workflow_missing, workflowId.orEmpty())
+                        selected.pluginId == null -> stringResource(R.string.chat_workflow_builtin)
+                        else -> selected.displayName
+                    }))
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    workflows.forEach { workflow ->
+                        DropdownMenuItem(
+                            text = { Text(if (workflow.pluginId == null) stringResource(R.string.chat_workflow_builtin) else workflow.displayName) },
+                            modifier = Modifier.testTag("session-workflow-${workflow.id}"),
+                            onClick = { expanded = false; onSelect(workflow.id) }
+                        )
+                    }
+                }
+            }
+            if (!associated && !invalidIdentity) TextButton(enabled = !busy, onClick = onAssociate) { Text(stringResource(R.string.chat_legacy_associate)) }
+        }
+        if (selected == null) Text(stringResource(R.string.chat_workflow_unavailable), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        if (invalidIdentity) Text(stringResource(R.string.chat_workspace_identity_invalid), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        else if (!associated) Text(stringResource(R.string.chat_legacy_unassociated), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        problem?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    }
+}
 
 internal fun shouldShowToolPreparation(
     preparingTool: String?,
@@ -236,11 +296,13 @@ internal data class ChatRenderItem(
     val chatTurnKey: String? = null,
     val subAgentCapsule: SubAgentTimelineCapsule? = null,
     val subAgentCarrierMessageIds: Set<String> = emptySet(),
+    val navigationMessageIds: Set<String> = emptySet(),
 )
 
 private data class ChatMetadataProjection(
     val items: List<ChatRenderItem>,
     val turnKeys: Map<String, String>,
+    val userNotificationMessageIds: Set<String>,
     val collapsedGroups: SubAgentGroupProjection,
     val messageIds: Set<String>,
     val taskDurations: Map<String, Long>,
@@ -379,8 +441,50 @@ private fun messageRenderItems(message: AgentUIMessage): List<ChatRenderItem> {
 }
 
 internal fun findChatMessageIndex(items: List<ChatRenderItem>, messageId: String): Int =
-    items.indexOfFirst { it.key == messageId }.takeIf { it >= 0 }
-        ?: items.indexOfFirst { it.message.id == messageId && it.contentType != REASONING_CONTENT_TYPE }
+    items.indexOfFirst { it.key == messageId && it.turnHeader == null }.takeIf { it >= 0 }
+        ?: items.indexOfFirst {
+            (it.message.id == messageId || messageId in it.navigationMessageIds) &&
+                it.contentType != REASONING_CONTENT_TYPE && it.turnHeader == null
+        }
+
+internal fun chatNavigationMarkerIndices(
+    markers: List<ChatNavigationMarker>,
+    projection: SubAgentGroupProjection
+): IntArray {
+    val byId = markers.withIndex().associate { it.value.messageId to it.index }
+    val byTurn = markers.withIndex().associate { turnKeyOf(it.value.messageId) to it.index }
+    val firstVisibleMarker = projection.items.firstNotNullOfOrNull { item ->
+        byId[item.message.id] ?: item.navigationMessageIds.firstNotNullOfOrNull(byId::get)
+    }
+    var current = firstVisibleMarker?.let { (it - 1).coerceAtLeast(0) } ?: markers.indexOfLast {
+        it.timestamp <= (projection.items.firstOrNull()?.message?.timestamp ?: 0L)
+    }.coerceAtLeast(0)
+    fun advance(item: ChatRenderItem): Int {
+        current = maxOf(current,
+            byId[item.message.id] ?: item.navigationMessageIds.firstNotNullOfOrNull(byId::get) ?: byTurn[item.chatTurnKey] ?: current)
+        return current
+    }
+    return IntArray(projection.expectedLazyItemCount).also { result ->
+        projection.bodyItems.forEachIndexed { index, item -> result[index] = advance(item) }
+        result[projection.bodyItems.size] = current
+        projection.footerItems.forEachIndexed { index, item -> result[projection.bodyItems.size + 1 + index] = advance(item) }
+    }
+}
+
+@Composable
+private fun ChatHistoryNavigator(
+    markers: List<ChatNavigationMarker>,
+    listState: LazyListState,
+    projection: SubAgentGroupProjection,
+    onSeek: (ChatNavigationMarker) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val indices = remember(markers, projection) { chatNavigationMarkerIndices(markers, projection) }
+    val currentIndex by remember(indices, listState) {
+        derivedStateOf { indices.getOrElse(listState.firstVisibleItemIndex) { indices.lastOrNull() ?: 0 } }
+    }
+    ChatMessageNavigator(markers, currentIndex, onSeek, modifier)
+}
 
 internal fun insertSubAgentTurnItems(
     items: List<ChatRenderItem>,
@@ -943,6 +1047,7 @@ fun AIChatPanel(
     onDismissModelSheetInOnboarding: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     visible: Boolean = true,
+    onInteractionInProgressChanged: (Any, Boolean) -> Unit = { _, _ -> },
 ) {
     ToolPreviewWorkVisibility(visible) {
     val uiWorkActive = chatUiWorkActive()
@@ -950,6 +1055,17 @@ fun AIChatPanel(
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
     val messages = messagesState.messages
     val pendingScroll by viewModel.pendingScrollMessage.collectAsStateWithLifecycle()
+    val navigatorDensity = LocalDensity.current
+    val navigatorDirection = LocalLayoutDirection.current
+    val navigatorEdgeInset = with(navigatorDensity) {
+        maxOf(
+            WindowInsets.mandatorySystemGestures.getLeft(this, navigatorDirection),
+            WindowInsets.mandatorySystemGestures.getRight(this, navigatorDirection)
+        ).toDp()
+    }
+    val navigationScope by viewModel.navigationScope.collectAsStateWithLifecycle()
+    val navigationState by viewModel.navigationState.collectAsStateWithLifecycle()
+    val locationFailure by viewModel.messageLocationFailure.collectAsStateWithLifecycle()
     // 子代理卡片：状态与动作经 CompositionLocal 下发给 task 工具行，避免逐层透传。
     val subAgentCards by viewModel.subAgentCards.collectAsStateWithLifecycle()
 
@@ -966,6 +1082,10 @@ fun AIChatPanel(
     val assistantBubbleStyle = settingsViewModel?.assistantChatBubbleStyle?.collectAsStateWithLifecycle()?.value ?: ChatBubbleStyle.DOCUMENT
     val currentSessionState by viewModel.currentSessionState.collectAsStateWithLifecycle()
     val currentSession = currentSessionState
+    val workflows by viewModel.availableWorkflows.collectAsStateWithLifecycle()
+    val workflowBusy by viewModel.workflowBusy.collectAsStateWithLifecycle()
+    val workflowProblem by viewModel.workflowProblem.collectAsStateWithLifecycle()
+    val legacyAssociation by viewModel.legacyAssociationPending.collectAsStateWithLifecycle()
     val sessionTitle = currentSession?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_new_session_btn)
     val sessionInputTokens = currentSession?.totalInputTokens ?: 0
     val sessionOutputTokens = currentSession?.totalOutputTokens ?: 0
@@ -983,12 +1103,17 @@ fun AIChatPanel(
     val chatBackgroundAlpha = settingsViewModel?.chatBackgroundAlpha?.collectAsStateWithLifecycle()?.value
         ?: BackgroundSettingsRepository.DEFAULT_CHAT_ALPHA
     val messagesReady = messagesState.loaded && messagesState.sessionId == currentSessionId
+    val navigationMarkers = navigationState.takeIf {
+        it.scope == navigationScope && navigationScope?.sessionId == currentSessionId &&
+            it.generation == currentSession?.executionGeneration
+    }?.markers.orEmpty()
     val runningToolActivity by viewModel.runningToolActivity.collectAsStateWithLifecycle()
     val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
     val compactionProgressSnapshot by viewModel.compactionPercent.collectAsStateWithLifecycle()
     val compactionPercent = compactionProgressSnapshot.takeIf { it.first == currentSessionId }?.second ?: 0
     val retryState by viewModel.retryState.collectAsStateWithLifecycle()
     val keySwitchState by viewModel.keySwitchState.collectAsStateWithLifecycle()
+    val requestQueueState by viewModel.requestQueueState.collectAsStateWithLifecycle()
     val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
     val streamingReasoning by viewModel.streamingReasoning.collectAsStateWithLifecycle()
     val reasoningTiming by viewModel.reasoningTiming.collectAsStateWithLifecycle()
@@ -1046,8 +1171,11 @@ fun AIChatPanel(
     LaunchedEffect(inputText) {
         if (inputText == "/") viewModel.refreshSlashCommands()
     }
-    var pendingAttachments by remember(currentSessionId, projectRoot) { mutableStateOf<List<PendingUploadAttachment>>(emptyList()) }
-    var uploadingCount by remember(currentSessionId, projectRoot) { mutableStateOf(0) }
+    val attachmentDraft by viewModel.attachmentDraft.collectAsStateWithLifecycle()
+    val pendingAttachments = attachmentDraft.takeIf {
+        it.key?.sessionId == currentSessionId && it.key?.workspacePath == projectRoot
+    }?.attachments.orEmpty()
+    var uploadingCount by remember(currentSessionId, projectRoot, attachmentDraft.generation) { mutableStateOf(0) }
     var messageForMenu by remember { mutableStateOf<AgentUIMessage?>(null) }
     var editingMessage by remember { mutableStateOf<AgentUIMessage?>(null) }
     var fullScreenInputVisible by remember { mutableStateOf(false) }
@@ -1060,7 +1188,7 @@ fun AIChatPanel(
     var pointerDown by remember { mutableStateOf(false) }
     var nestedFling by remember { mutableStateOf(false) }
     val keepHistoryPosition = {
-        positionedSession == currentSessionId && !followBottom && pendingScroll?.first != currentSessionId
+        positionedSession == currentSessionId && !followBottom && pendingScroll?.scope?.sessionId != currentSessionId
     }
     // 消息未就绪时的加载提示：本地读库通常几十毫秒，立刻显示反而闪一下，等一小会儿还没就绪才提示。
     var showMessagesLoading by remember(currentSessionId) { mutableStateOf(false) }
@@ -1153,6 +1281,11 @@ fun AIChatPanel(
         ChatMetadataProjection(
             items = inserted,
             turnKeys = resolvedKeys,
+            userNotificationMessageIds = withNotifications.asSequence()
+                .flatMap { sequenceOf(it) + it.turnProcess.asSequence() }
+                .filter { it.notification?.tone == ChatNotificationTone.USER }
+                .flatMap { it.navigationMessageIds.asSequence() }
+                .toSet(),
             collapsedGroups = projectSubAgentGroup(inserted, currentSessionId, activeTurnKey = activeTurnKey, statusRanks = ranks),
             messageIds = messages.mapTo(hashSetOf()) { it.id },
             taskDurations = computeTaskDurations(messages, lastTurnFinished = !isBusy),
@@ -1164,8 +1297,9 @@ fun AIChatPanel(
     val reasoningDurations = viewModel.reasoningDurations
     val activeModel = activeProvider?.effectiveModel.orEmpty()
     val activeModelMetadata = activeProvider?.let { modelMetadata[modelMetadataKey(it.id, activeModel)] }
-    val canUploadFiles = projectRoot.isNotBlank() && uploadingCount == 0 && activeModelMetadata?.supportsTools == true
-    val canUploadImages = projectRoot.isNotBlank() && uploadingCount == 0
+    val canUploadFiles = projectRoot.isNotBlank() && uploadingCount == 0 && attachmentDraft.ready &&
+        !attachmentDraft.submitting && activeModelMetadata?.supportsTools == true
+    val canUploadImages = projectRoot.isNotBlank() && uploadingCount == 0 && attachmentDraft.ready && !attachmentDraft.submitting
     val reasoningEffort by viewModel.currentSessionReasoningEffort.collectAsStateWithLifecycle()
 
     val providerDashboards by (settingsViewModel?.providerDashboards?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(emptyMap()) })
@@ -1303,7 +1437,7 @@ fun AIChatPanel(
     }
 
     fun removePendingAttachment(index: Int) {
-        pendingAttachments = pendingAttachments.filterIndexed { i, _ -> i != index }
+        viewModel.removeAttachmentDraft(index)
     }
 
     fun handlePickedAttachments(uris: List<Uri>, images: Boolean, checkSelection: () -> Unit) {
@@ -1317,12 +1451,14 @@ fun AIChatPanel(
             return
         }
         val selected = selectedAttachments(uris, pendingAttachments.size)
+        val draftUpload = viewModel.captureAttachmentUpload() ?: return
         uploadingCount = selected.size
         scope.launch {
             var successCount = 0
             val failures = mutableListOf<String>()
             try {
                 checkSelection()
+                viewModel.verifyAttachmentUpload(draftUpload)
                 selected.forEach { uri ->
                     currentCoroutineContext().ensureActive()
                     checkSelection()
@@ -1332,7 +1468,8 @@ fun AIChatPanel(
                             includeImageData = images)
                     }.onSuccess { uploaded ->
                         checkSelection()
-                        pendingAttachments = pendingAttachments + uploaded.toPendingAttachment()
+                        viewModel.verifyAttachmentUpload(draftUpload)
+                        viewModel.addAttachmentDraft(draftUpload, uploaded.toPendingAttachment())
                         successCount += 1
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
@@ -1667,7 +1804,19 @@ fun AIChatPanel(
         }
     }
 
-    val sendMessage: () -> Unit = {
+    val sendMessage: () -> Unit = send@{
+        if (currentSession?.hasInvalidWorkspaceIdentity == true) {
+            Toast.makeText(context, context.getString(R.string.chat_workspace_identity_invalid), Toast.LENGTH_LONG).show()
+            return@send
+        }
+        if (currentSession?.id == currentSessionId && currentSession?.workspaceRef == null) {
+            viewModel.requestLegacySessionAssociation()
+            return@send
+        }
+        if (selectedWorkflowDescriptor(currentSession?.workflowId, workflows) == null) {
+            Toast.makeText(context, context.getString(R.string.chat_workflow_unavailable), Toast.LENGTH_LONG).show()
+            return@send
+        }
         val text = inputText.trim()
         if (text.isNotEmpty() || pendingAttachments.isNotEmpty()) {
             val attachments = pendingAttachments
@@ -1677,49 +1826,61 @@ fun AIChatPanel(
             val images = if (modelSupportsVision) attachments.toAgentImages() else emptyList()
             // 统一走队列：AI 忙时入队（等本轮结束后自动发送下一条），空闲时直接发送。
             // 斜杠命令在 ViewModel 内（agent workflow 之前）分流执行，无需在此区分。
-            viewModel.enqueueAgentRequest(
-                request = text,
-                modelRequest = modelRequest,
-                currentFile = currentFile,
-                selectedCode = selectedCode,
-                projectRoot = projectRoot,
-                inputImages = images,
-                inputAttachments = attachments.toAgentAttachments()
-            )
-            viewModel.clearInputDraft()
-            pendingAttachments = emptyList()
-            followBottom = true
-            scope.launch {
-                kotlinx.coroutines.delay(0)
-                snapToBottom()
+            if (viewModel.submitInputDraft(
+                    expected = attachmentDraft, text = inputText, modelRequest = modelRequest,
+                    currentFile = currentFile, selectedCode = selectedCode, inputImages = images,
+                    inputAttachments = attachments.toAgentAttachments()
+                )) {
+                followBottom = true
+                scope.launch {
+                    kotlinx.coroutines.delay(0)
+                    snapToBottom()
+                }
             }
         }
     }
 
-    // 切换会话 / 打开搜索命中：优先定位到目标消息，否则贴底并恢复跟随。
-    UiWorkEffect(currentSessionId, messagesReady, pendingScroll, chatItems) {
+    UiWorkEffect(locationFailure) {
+        val failure = locationFailure ?: return@UiWorkEffect
+        if (viewModel.isNavigationScopeCurrent(failure.scope)) {
+            Toast.makeText(context, context.getString(R.string.chat_navigator_target_unavailable), Toast.LENGTH_LONG).show()
+        }
+        viewModel.consumeMessageLocationFailure(failure)
+    }
+
+    UiWorkEffect(currentSessionId, messagesReady, messagesState.limit, pendingScroll,
+        metadataResult?.request, chatRequest, currentSession?.executionGeneration, chatItems) {
         if (!messagesReady || metadataResult?.request?.canPublishTo(chatRequest) != true) return@UiWorkEffect
         val pending = pendingScroll
-        if (pending != null && pending.first == currentSessionId) {
-            val index = findSubAgentGroupMessageIndex(subAgentProjection, pending.second)
+        if (pending != null && pending.scope.sessionId == currentSessionId) {
+            if (!viewModel.isMessageLocationCurrent(pending)) {
+                viewModel.failMessageLocation(pending)
+                return@UiWorkEffect
+            }
+            if (!pending.prepared || messagesState.limit < pending.messageLimit) return@UiWorkEffect
+            val hiddenUserNotification = displayedMetadata?.userNotificationMessageIds?.contains(pending.messageId) == true &&
+                findChatMessageIndex(subAgentProjection.items.filterNot { it.contentType == SUB_AGENT_GROUP_CONTENT_TYPE },
+                    pending.messageId) < 0
+            val index = if (hiddenUserNotification) -1
+                else findSubAgentGroupMessageIndex(subAgentProjection, pending.messageId)
             if (index >= 0) {
-                // 等一帧让 LazyColumn 按新会话完成重组，再瞬移到目标消息。
                 withFrameNanos { }
+                if (!viewModel.confirmMessageLocation(pending)) return@UiWorkEffect
                 followBottom = false
                 listState.scrollToItem(index)
+                if (!viewModel.isMessageLocationCurrent(pending)) return@UiWorkEffect
                 positionedSession = currentSessionId
-                viewModel.consumePendingScroll()
-            } else if (messages.any { it.id == pending.second }) {
-                val targetTurnKey = displayedMetadata?.turnKeys?.get(pending.second)
-                val targetIsProjected = displayedMetadata?.items?.any { it.message.id == pending.second } == true
+                viewModel.consumePendingScroll(pending)
+            } else {
+                val projectedItem = displayedMetadata?.items?.firstOrNull {
+                    it.message.id == pending.messageId || pending.messageId in it.navigationMessageIds
+                }
+                val targetTurnKey = projectedItem?.chatTurnKey ?: displayedMetadata?.turnKeys?.get(pending.messageId)
                 if (targetTurnKey != null && turnOverrideSnapshot[targetTurnKey] != true) {
                     viewModel.setTurnExpanded(targetTurnKey, true)
-                } else if (!messagesState.hasMore && (targetTurnKey == null || !targetIsProjected)) {
-                    viewModel.consumePendingScroll()
+                } else if (projectedItem == null || !messagesState.hasMore) {
+                    viewModel.failMessageLocation(pending)
                 }
-            } else if (!messagesState.hasMore) {
-                // 全部消息已加载仍找不到（消息可能已被删除）：放弃，避免卡在待定位态。
-                viewModel.consumePendingScroll()
             }
             return@UiWorkEffect
         }
@@ -1770,7 +1931,7 @@ fun AIChatPanel(
 
     val executionMode = settingsViewModel?.executionMode?.collectAsStateWithLifecycle()?.value
     val connectionState = settingsViewModel?.connectionState?.collectAsStateWithLifecycle()?.value
-    val isRemote = executionMode == com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH
+    val isRemote = settingsViewModel?.usingNativeSsh?.collectAsStateWithLifecycle()?.value == true
 
     val localFolderRevision by viewModel.localFolderRevision.collectAsStateWithLifecycle()
     val fileSelectionRevision by viewModel.fileProfileSelectionRevisions.collectAsStateWithLifecycle()
@@ -1780,6 +1941,17 @@ fun AIChatPanel(
     }
     val imageViewerState = rememberImageViewerState()
     val filePreviewState = rememberFilePreviewState(currentSessionId)
+    val interactionOwner = remember { Any() }
+    val reportInteraction by rememberUpdatedState(onInteractionInProgressChanged)
+    LaunchedEffect(interactionOwner, visible, imageViewerState, filePreviewState) {
+        snapshotFlow {
+            visible && (imageViewerState.request != null || filePreviewState.request != null ||
+                fullScreenInputVisible || messageForMenu != null || editingMessage != null || queuedEditing != null)
+        }.distinctUntilChanged().collect { reportInteraction(interactionOwner, it) }
+    }
+    DisposableEffect(interactionOwner) {
+        onDispose { reportInteraction(interactionOwner, false) }
+    }
     LaunchedEffect(filePreviewState, projectRoot, executionMode, connectionState, localFolderRevision, fileSelectionRevision) {
         filePreviewState.close()
         imageViewerState.dismiss()
@@ -2088,8 +2260,10 @@ fun AIChatPanel(
                                 }
                             },
                         contentPadding = PaddingValues(
-                            start = Spacing.lg,
-                            end = Spacing.lg,
+                            start = if (navigatorDirection == androidx.compose.ui.unit.LayoutDirection.Rtl && navigationMarkers.size >= CHAT_NAVIGATOR_MIN_MARKERS)
+                                CHAT_NAVIGATOR_WIDTH + Spacing.lg + navigatorEdgeInset else Spacing.lg,
+                            end = if (navigatorDirection == androidx.compose.ui.unit.LayoutDirection.Ltr && navigationMarkers.size >= CHAT_NAVIGATOR_MIN_MARKERS)
+                                CHAT_NAVIGATOR_WIDTH + Spacing.lg + navigatorEdgeInset else Spacing.lg,
                             top = Spacing.md,
                             bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
                         )
@@ -2109,9 +2283,12 @@ fun AIChatPanel(
                         val showThinking = !showReasoning && !showStreaming && !isCompacting && isBusy && !awaitingUserInput
                         val showRetrying = retryState != null && isBusy && !isCompacting && !showStreaming && !showReasoning
                         val showKeySwitched = keySwitchState != null && isBusy && !isCompacting && !showStreaming && !showReasoning
+                        val showRequestQueued = requestQueueState != null && isBusy && !isCompacting &&
+                            !showStreaming && !showReasoning && !awaitingUserInput
                         val tailKind = when {
                             showStreaming -> TailKind.STREAMING
                             isCompacting -> TailKind.COMPACTING
+                            showRequestQueued -> TailKind.REQUEST_QUEUED
                             showKeySwitched -> TailKind.KEY_SWITCHED
                             showRetrying -> TailKind.RETRYING
                             showThinking -> TailKind.THINKING
@@ -2161,6 +2338,9 @@ fun AIChatPanel(
                                     TailKind.THINKING -> ThinkingBubble(label = thinkingLabel)
                                     TailKind.STREAMING -> Unit
                                     TailKind.COMPACTING -> CompactionProgressBubble(compactionPercent)
+                                    TailKind.REQUEST_QUEUED -> ThinkingBubble(label = stringResource(
+                                        R.string.chat_status_request_queued, requestQueueState?.requestsAhead ?: 0
+                                    ))
                                     TailKind.RETRYING -> {
                                         val rs = retryState
                                         if (rs != null) RetryingBubble(rs.attempt, rs.maxRetries, rs.error) else Box(Modifier)
@@ -2180,6 +2360,47 @@ fun AIChatPanel(
                         itemsIndexed(subAgentProjection.footerItems, key = { _, item -> item.key }, contentType = { _, item -> item.contentType }) { _, item ->
                             RenderProjectedChatItem(item)
                         }
+                    }
+                }
+                if (displayReady && uiWorkActive && navigationState.scope == navigationScope &&
+                    navigationScope != null && (navigationState.loading || navigationState.failed)) {
+                    Box(Modifier.fillMaxSize().padding(
+                        end = Spacing.lg,
+                        bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
+                    )) {
+                        if (navigationState.failed) {
+                            androidx.compose.material3.TextButton(
+                                onClick = viewModel::retryNavigation,
+                                modifier = Modifier.align(Alignment.CenterEnd)
+                            ) {
+                                Text(stringResource(R.string.chat_navigator_retry))
+                            }
+                        } else {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                modifier = Modifier.align(Alignment.CenterEnd).size(Spacing.lg),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    }
+                }
+                if (displayReady && uiWorkActive && !fullScreenInputVisible && !awaitingUserInput &&
+                    navigationMarkers.size >= CHAT_NAVIGATOR_MIN_MARKERS) {
+                    key(navigationScope, navigationState.generation) {
+                        ChatHistoryNavigator(
+                            markers = navigationMarkers,
+                            listState = listState,
+                            projection = subAgentProjection,
+                            onSeek = { marker ->
+                                navigationScope?.let { scope ->
+                                    followBottom = false
+                                    viewModel.openNavigationAnchor(scope, marker.messageId)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize().absolutePadding(
+                                right = Spacing.sm + navigatorEdgeInset,
+                                bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
+                            )
+                        )
                     }
                 }
             }
@@ -2268,6 +2489,50 @@ fun AIChatPanel(
             ChatInputBar(
                 onFullScreenInputChanged = { fullScreenInputVisible = it },
                 recoveryBubble = {
+                    if (currentSession?.id == currentSessionId) {
+                        SessionWorkflowSelector(
+                            workflowId = currentSession?.workflowId,
+                            workflows = workflows,
+                            associated = currentSession?.workspaceRef != null,
+                            busy = workflowBusy || isBusy,
+                            problem = workflowProblem,
+                            onSelect = viewModel::selectSessionWorkflow,
+                            onAssociate = viewModel::requestLegacySessionAssociation,
+                            invalidIdentity = currentSession?.hasInvalidWorkspaceIdentity == true
+                        )
+                    }
+                    legacyAssociation?.let {
+                        AlertDialog(
+                            onDismissRequest = viewModel::cancelLegacySessionAssociation,
+                            title = { Text(stringResource(R.string.chat_legacy_associate)) },
+                            text = { Text(stringResource(R.string.chat_legacy_association_confirm, currentWorkspace?.name.orEmpty())) },
+                            confirmButton = { TextButton(enabled = !workflowBusy, onClick = viewModel::confirmLegacySessionAssociation) { Text(stringResource(R.string.workspace_confirm)) } },
+                            dismissButton = { TextButton(onClick = viewModel::cancelLegacySessionAssociation) { Text(stringResource(R.string.common_cancel)) } }
+                        )
+                    }
+                    if (attachmentDraft.loading || attachmentDraft.submitting || attachmentDraft.error != null) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.md)) {
+                            Text(
+                                text = stringResource(when {
+                                    attachmentDraft.error == AttachmentDraftError.LOAD -> R.string.chat_attachment_draft_load_failed
+                                    attachmentDraft.error == AttachmentDraftError.SAVE -> R.string.chat_attachment_draft_save_failed
+                                    attachmentDraft.error == AttachmentDraftError.SUBMIT -> R.string.chat_attachment_draft_submit_failed
+                                    attachmentDraft.error == AttachmentDraftError.DELETE -> R.string.chat_attachment_draft_delete_failed
+                                    attachmentDraft.submitting -> R.string.chat_attachment_draft_submitting
+                                    else -> R.string.chat_attachment_draft_loading
+                                }),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (attachmentDraft.error != null) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (attachmentDraft.error == AttachmentDraftError.LOAD || attachmentDraft.error == AttachmentDraftError.SAVE ||
+                                attachmentDraft.error == AttachmentDraftError.DELETE) {
+                                TextButton(onClick = viewModel::retryAttachmentDraft) {
+                                    Text(stringResource(R.string.common_retry))
+                                }
+                            }
+                        }
+                    }
                     val snapshot = recoverySnapshot.takeIf { it.scope?.sessionId == currentSessionId }
                     if (snapshot != null && snapshot.items.isNotEmpty()) {
                         val targets = snapshot.continueTargets
@@ -2302,6 +2567,7 @@ fun AIChatPanel(
                 value = inputText,
                 onValueChange = viewModel::updateInputDraft,
                 onSend = sendMessage,
+                sendEnabled = attachmentDraft.ready && !attachmentDraft.submitting,
                 enterToSend = settingsViewModel?.enterToSend?.collectAsStateWithLifecycle()?.value ?: false,
                 onStop = {
                     revealedTypewriterKeys = playbacks.mapTo(mutableSetOf()) { it.entry.key }
@@ -2446,8 +2712,7 @@ fun AIChatPanel(
                     promptSnippet = targetMsg?.content ?: "",
                     onOptionSelected = { option ->
                         viewModel.executeRewindOption(targetId, option) { text, attachments ->
-                            viewModel.updateInputDraft(text)
-                            pendingAttachments = attachments.map { it.toPendingAttachment() }
+                            viewModel.restoreInputDraft(text, attachments)
                         }
                     },
                     onDismissRequest = { viewModel.dismissRewindMenu() }

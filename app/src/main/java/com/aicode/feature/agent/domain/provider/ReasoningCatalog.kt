@@ -37,9 +37,9 @@ fun reasoningCapabilityOf(
 
 /** 打开思考时应回到哪一档：优先服务端默认档，其次「中」，最后取最高可用档。 */
 fun ReasoningCapability.preferredOnLevel(): ReasoningEffort? =
-    defaultLevel?.takeIf { it in levels }
+    defaultLevel?.takeIf { it != ReasoningEffort.NONE && it in levels }
         ?: levels.firstOrNull { it == ReasoningEffort.MEDIUM }
-        ?: levels.lastOrNull()
+        ?: levels.filter { it != ReasoningEffort.NONE }.maxByOrNull { it.ordinal }
 
 /**
  * 弹层里要展示的档位（不含「关闭」，关闭由开关表达）：
@@ -47,7 +47,8 @@ fun ReasoningCapability.preferredOnLevel(): ReasoningEffort? =
  * - 能力未知（中转站改名 / 自定义模型）：退回全部档位由用户判断，UI 会同时给出「可能不生效」提示。
  */
 fun ReasoningCapability.selectableLevelsForUi(): List<ReasoningEffort> =
-    if (isKnown) levels else ReasoningEffort.entries.filter { it != ReasoningEffort.NONE }
+    if (isKnown) levels.filter { it != ReasoningEffort.NONE }.distinct().sortedBy { it.ordinal }
+    else ReasoningEffort.entries.filter { it != ReasoningEffort.NONE }
 
 /** 是否给「思考」总开关：能关闭，或能力未知（交给用户试）。 */
 fun ReasoningCapability.showsThinkingToggle(): Boolean = canDisable || !isKnown
@@ -61,7 +62,7 @@ fun reasoningProtocolOf(provider: AIProvider): ReasoningProtocol = when (provide
 
 /** 用与适配器完全相同的输入算一次 plan，供调用记录 / 排障展示「实际会发什么」。 */
 fun reasoningPlanFor(provider: AIProvider, effort: String?): ReasoningPlan {
-    val capability = ReasoningLearning.recall(provider.providerId, provider.model) ?: provider.reasoningCapability
+    val capability = ReasoningLearning.recall(provider.providerId, provider.model, provider.baseUrl) ?: provider.reasoningCapability
     return ReasoningResolver.plan(reasoningProtocolOf(provider), provider.model, effort, capability)
 }
 

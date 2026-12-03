@@ -122,6 +122,40 @@ data class ChatSearchState(
     val hits: List<ChatSearchHit> = emptyList()
 )
 
+@Immutable
+data class ChatNavigationMarker(
+    val messageId: String,
+    val timestamp: Long,
+    val preview: String
+)
+
+@Immutable
+data class ChatNavigationScope(
+    val workspace: String,
+    val selectionId: String,
+    val sessionId: String,
+    val revision: Long
+)
+
+@Immutable
+data class ChatNavigationState(
+    val scope: ChatNavigationScope? = null,
+    val generation: Long? = null,
+    val markers: List<ChatNavigationMarker> = emptyList(),
+    val loading: Boolean = false,
+    val failed: Boolean = false
+)
+
+@Immutable
+data class ChatMessageLocationRequest(
+    val scope: ChatNavigationScope,
+    val messageId: String,
+    val requestId: Long,
+    val generation: Long? = null,
+    val prepared: Boolean = false,
+    val messageLimit: Int = 0
+)
+
 /**
  * 单次 LLM 请求完成事件（含当次消耗的 Token）。
  */
@@ -148,6 +182,9 @@ data class RetryState(val attempt: Int, val maxRetries: Int, val error: RetryErr
  */
 @Immutable
 data class KeySwitchState(val newIndex: Int, val total: Int)
+
+@Immutable
+data class RequestQueueState(val requestsAhead: Int)
 
 @Immutable
 data class AgentUIMessage(
@@ -184,7 +221,9 @@ data class AgentUIMessage(
     val toolDurationMs: Long? = null,
     val turnDurationMs: Long? = null,
     val continuationOfMessageId: String? = null,
-    val continuationDraft: String? = null
+    val continuationDraft: String? = null,
+    val ttfbMillis: Int? = null,
+    val generationWindowMillis: Int? = null
 )
 
 @Immutable

@@ -71,6 +71,12 @@ interface TerminalSessionProvider {
 
     fun listOwnedTabs(owner: RuntimeOwner): List<TabInfo> = listTabs().filter { it.runtimeOwner == owner }
 
+    fun listAllOwnedTabs(owner: RuntimeOwner): List<TabInfo> = listOwnedTabs(owner)
+
+    fun pendingFinishedEvents(): List<TabFinishedEvent> = emptyList()
+
+    fun acknowledgeFinishedEvent(event: TabFinishedEvent) {}
+
     fun getOwnedTabOutput(id: String, owner: RuntimeOwner): String? =
         if (listOwnedTabs(owner).any { it.id == id }) getTabOutput(id) else null
 

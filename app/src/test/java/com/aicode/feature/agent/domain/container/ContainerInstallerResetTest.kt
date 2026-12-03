@@ -1,6 +1,18 @@
 package com.aicode.feature.agent.domain.container
 
 import android.content.ContextWrapper
+import android.content.res.AssetManager
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -9,7 +21,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import java.nio.file.Files
 
 /**
@@ -29,6 +50,7 @@ class ContainerInstallerResetTest {
 
     @After
     fun tearDown() {
+        unmockkObject(installer)
         root.deleteRecursively()
     }
 
@@ -150,6 +172,174 @@ class ContainerInstallerResetTest {
         assertTrue(progress.isEmpty())
     }
 
+    @Test
+    fun installationCleanupAndPublicationHoldOneDirectoryUntilTheNewSourceIsPublished() = runBlocking {
+        val old = localProfile("replace").copy(rootfsSource = RootfsSource.Asset("old.bin"))
+        val replacement = old.copy(rootfsSource = RootfsSource.Asset("new.bin"))
+        val other = localProfile("unrelated")
+        fakeRootfs(installer.rootfsDirFor(other), ".installed_custom")
+        val current = AtomicReference(old)
+        val events = CopyOnWriteArrayList<String>()
+        val writerEntered = CompletableDeferred<Unit>()
+        val releaseWriter = CompletableDeferred<Unit>()
+        val publicationEntered = CompletableDeferred<Unit>()
+        val releasePublication = CompletableDeferred<Unit>()
+        mockkObject(installer)
+        every { installer.ASSET_DIR } returns "fixture"
+        every { context.assets.open("fixture/old.bin") } answers { ByteArrayInputStream(fakeArchive()) }
+        val installing = async(Dispatchers.Default) {
+            installer.installRootfsIfNeed(old) { progress ->
+                if (progress is ContainerInitState.ExtractingRootfs) {
+                    events += "old-write"
+                    writerEntered.complete(Unit)
+                    runBlocking { withTimeout(5_000) { releaseWriter.await() } }
+                }
+            }
+        }
+        var staleChecks = 0
+        try {
+            withTimeout(5_000) { writerEntered.await() }
+            osDetector.cacheOs(old.id, "old-fixture-os")
+            val cleanupChecks = AtomicInteger()
+            val replacing = async(start = CoroutineStart.UNDISPATCHED) {
+                installer.replaceCustomRootfs(old, checkSource = {
+                    assertEquals(old, current.get())
+                    if (cleanupChecks.incrementAndGet() == 1) {
+                        assertTrue(installer.isInstalledFor(old))
+                        assertEquals("old-fixture-os", osDetector.cachedOs(old.id))
+                    }
+                }, onProgress = {
+                    events += "cleanup"
+                }) {
+                    assertFalse(installer.rootfsDirFor(old).exists())
+                    assertFalse(installer.isInstalledFor(old))
+                    assertNull(osDetector.cachedOs(old.id))
+                    events += "publication-enter"
+                    publicationEntered.complete(Unit)
+                    releasePublication.await()
+                    current.set(replacement)
+                    events += "publication-exit"
+                }
+            }
+            assertFalse(publicationEntered.isCompleted)
+            assertTrue(File(installer.rootfsDirFor(old), "fixture.txt").isFile)
+            releaseWriter.complete(Unit)
+            withTimeout(5_000) { installing.await(); publicationEntered.await() }
+            val stale = async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching {
+                    installer.installRootfsIfNeed(old, checkSource = {
+                        staleChecks++
+                        events += "stale-check"
+                        if (current.get() != old) throw CancellationException("Fixture source was replaced")
+                    })
+                }.exceptionOrNull()
+            }
+            assertTrue(withTimeout(5_000) { installer.withInstalledRootfs(other, {}, {}) })
+            assertEquals(0, staleChecks)
+            assertFalse(stale.isCompleted)
+            releasePublication.complete(Unit)
+            withTimeout(5_000) { replacing.await() }
+            assertTrue(withTimeout(5_000) { stale.await() } is CancellationException)
+            assertEquals(1, staleChecks)
+            assertEquals(listOf("old-write", "cleanup", "publication-enter", "publication-exit", "stale-check"), events)
+            assertFalse(installer.rootfsDirFor(old).exists())
+        } finally {
+            releaseWriter.complete(Unit)
+            releasePublication.complete(Unit)
+            withTimeout(5_000) { installing.await() }
+        }
+    }
+
+    @Test
+    fun installedRepairAndFinalizationExcludeEverySameDirectoryMutation() = runBlocking {
+        val custom = localProfile("locked")
+        val cases: List<Pair<ContainerProfile, suspend () -> Unit>> = listOf(
+            ContainerProfile.BUILTIN_ALPINE to { installer.installRootfsIfNeed() },
+            ContainerProfile.BUILTIN_ALPINE to { installer.installRootfsIfNeed(ContainerProfile.BUILTIN_ALPINE) },
+            ContainerProfile.BUILTIN_ALPINE to { installer.resetBuiltinRootfs() },
+            ContainerProfile.BUILTIN_ALPINE to { installer.resetRootfs(ContainerProfile.BUILTIN_ALPINE) },
+            custom to { installer.installRootfsIfNeed(custom) },
+            custom to { installer.deleteCustomRootfs(custom) },
+            custom to { installer.resetRootfs(custom) }
+        )
+        for ((profile, mutate) in cases) {
+            val marker = if (profile.isBuiltin) ".installed" else ".installed_custom"
+            val rootfs = fakeRootfs(installer.rootfsDirFor(profile), marker)
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val owner = async {
+                installer.withInstalledRootfs(profile, {}, {
+                    entered.complete(Unit)
+                    release.await()
+                    assertTrue(rootfs.isDirectory)
+                    assertTrue(File(rootfs, marker).exists())
+                })
+            }
+            withTimeout(5_000) { entered.await() }
+            val blocked = async(start = CoroutineStart.UNDISPATCHED) { mutate() }
+            try {
+                val other = localProfile("other-${profile.id}")
+                fakeRootfs(installer.rootfsDirFor(other), ".installed_custom")
+                assertTrue(withTimeout(5_000) { installer.withInstalledRootfs(other, {}, {}) })
+                assertFalse(blocked.isCompleted)
+                assertTrue(rootfs.isDirectory)
+            } finally {
+                release.complete(Unit)
+            }
+            withTimeout(5_000) { assertTrue(owner.await()); blocked.await() }
+        }
+    }
+
+    @Test
+    fun installedFastPathRechecksTheSourceAfterWaitingAndDoesNotRepairAReplacedRootfs() = runBlocking {
+        val profile = localProfile("fast-path")
+        val rootfs = fakeRootfs(installer.rootfsDirFor(profile), ".installed_custom")
+        val packageJson = File(rootfs, "usr/share/nodejs/glob/package.json").apply {
+            parentFile.mkdirs()
+            writeText("dist/cjs/src/index.js")
+        }
+        val publicationEntered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val current = AtomicReference(profile)
+        val replacing = async {
+            installer.replaceCustomRootfs(profile, {}, {}) {
+                fakeRootfs(rootfs, ".installed_custom")
+                packageJson.parentFile.mkdirs()
+                packageJson.writeText("dist/cjs/src/index.js")
+                publicationEntered.complete(Unit)
+                release.await()
+                current.set(profile.copy(env = mapOf("REV" to "new")))
+            }
+        }
+        withTimeout(5_000) { publicationEntered.await() }
+        val finalizations = AtomicInteger()
+        val fastPath = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching {
+                installer.withInstalledRootfs(profile, {
+                    if (current.get() != profile) throw CancellationException("Fixture source changed")
+                }) { finalizations.incrementAndGet() }
+            }.exceptionOrNull()
+        }
+        release.complete(Unit)
+        withTimeout(5_000) { replacing.await() }
+        assertTrue(withTimeout(5_000) { fastPath.await() } is CancellationException)
+        assertEquals(0, finalizations.get())
+        assertEquals("dist/cjs/src/index.js", packageJson.readText())
+    }
+
+    private fun fakeArchive(): ByteArray = ByteArrayOutputStream().use { bytes ->
+        GZIPOutputStream(bytes).use { gzip ->
+            TarArchiveOutputStream(gzip).use { tar ->
+                val payload = "fake container content".toByteArray()
+                val entry = TarArchiveEntry("fixture.txt").apply { size = payload.size.toLong() }
+                tar.putArchiveEntry(entry)
+                tar.write(payload)
+                tar.closeArchiveEntry()
+            }
+        }
+        bytes.toByteArray()
+    }
+
     private fun localProfile(id: String) = ContainerProfile(
         id = id,
         name = id,
@@ -183,6 +373,11 @@ class ContainerInstallerResetTest {
     }
 
     private class FakeContext(private val files: File, private val cache: File) : ContextWrapper(null) {
+        private val fakeAssets = mockk<AssetManager> {
+            every { list(any()) } returns emptyArray()
+            every { open(any()) } throws IOException("No asset outside the fixture")
+        }
+        override fun getAssets(): AssetManager = fakeAssets
         override fun getFilesDir(): File = files
         override fun getCacheDir(): File = cache
     }

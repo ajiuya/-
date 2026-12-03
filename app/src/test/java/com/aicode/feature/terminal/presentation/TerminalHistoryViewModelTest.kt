@@ -2,9 +2,13 @@ package com.aicode.feature.terminal.presentation
 
 import android.content.Context
 import androidx.lifecycle.ViewModelStore
+import com.aicode.R
+import com.aicode.feature.agent.domain.container.ConnectionState
 import com.aicode.feature.agent.domain.container.ContainerInitState
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -42,8 +46,10 @@ import org.junit.Test
 class TerminalHistoryViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val store = ViewModelStore()
+    private val context = mockk<Context>()
     private val localManager = mockk<TerminalSessionManager>()
     private val remoteManager = mockk<RemoteTerminalSessionManager>()
+    private val remoteConnection = mockk<RemoteSshConnection>()
     private val engine = mockk<LinuxContainerEngine>()
     private val terminalSettings = mockk<TerminalSettingsRepository>()
     private val repository = mockk<TerminalTaskHistoryRepository>()
@@ -62,6 +68,7 @@ class TerminalHistoryViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
+        every { context.getString(R.string.chat_remote_connect_failed) } returns "Remote connection failed"
         every { engine.initProgress } returns MutableStateFlow(ContainerInitState.Idle)
         every { terminalSettings.settingsFlow } returns MutableStateFlow(TerminalSettings())
         every { repository.state } returns saved
@@ -71,10 +78,14 @@ class TerminalHistoryViewModelTest {
         every { containerSettings.activeProfileFlow } returns profile
         every { containerSettings.activeProfileSelectionRevisions } returns profileRevision
         every { containerSettings.activeProfileSelectionRevision } answers { profileRevision.value }
+        every { containerSettings.profileConfigurationRevisions } returns MutableStateFlow(0L)
+        every { containerSettings.profileConfigurationRevision } returns 0L
+        every { remoteConnection.connectionState } returns MutableStateFlow(ConnectionState.DISCONNECTED)
+        every { remoteConnection.identityState } returns MutableStateFlow<RemoteConnectionIdentity?>(null)
         coEvery { localManager.ensureInitialTab() } coAnswers { preparation.await() }
         viewModel = TerminalViewModel(
-            mockk<Context>(), localManager, remoteManager, mode, engine, terminalSettings,
-            repository, resolver, workspace, containerSettings
+            context, localManager, remoteManager, mode, engine, terminalSettings,
+            repository, resolver, workspace, containerSettings, remoteConnection
         )
         store.put("terminal", viewModel)
         settle()

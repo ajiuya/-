@@ -1,7 +1,10 @@
 package com.aicode.feature.workspace.domain
 
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
 import io.mockk.coEvery
@@ -9,7 +12,14 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
-import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import net.schmizz.sshj.sftp.FileAttributes
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.OpenMode
@@ -18,30 +28,45 @@ import net.schmizz.sshj.sftp.RemoteResourceInfo
 import net.schmizz.sshj.sftp.Response.StatusCode
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.sftp.SFTPException
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import kotlin.io.FileAlreadyExistsException
 import java.nio.file.FileSystemLoopException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class RemoteSftpFileAccessSafetyTest {
+    private class SyntheticIOException(val identity: Any) : IOException("Download failed")
+    private class SyntheticCancellation(val identity: Any) : CancellationException("Download cancelled")
     private data class Entry(val type: FileMode.Type, val link: String = "", var bytes: ByteArray = byteArrayOf())
 
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
     private val cache = mockk<RemoteAgentConfigCache>()
     private val sftp = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val entries = linkedMapOf<String, Entry>()
     private val removed = mutableListOf<String>()
     private val renamed = mutableListOf<Pair<String, String>>()
     private val invalidated = mutableListOf<String>()
     private var beforeRemove: (String) -> Unit = {}
     private var readFailure: IOException? = null
+    private var downloadFailure: Exception? = null
+    private var afterDownload: (File) -> Unit = {}
+    private val downloads = mutableListOf<File>()
+    private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
+    private var selectedRoot = "/projects/one"
     private lateinit var access: RemoteSftpFileAccess
 
     private val root = "/projects/one"
@@ -64,11 +89,20 @@ class RemoteSftpFileAccessSafetyTest {
         every { connection.config } returns RemoteConnectionConfig(
             "test.invalid", username = "alice", auth = RemoteAuth.Password("fixture"), remoteWorkspacePath = root
         )
-        every { connection.remoteHome } returns "/home/alice"
-        every { connection.sftpOperationMutex } returns Mutex()
-        every { workspace.currentPath() } returns root
-        coEvery { connection.sftp() } returns sftp
-        coEvery { connection.invalidateSftp() } returns Unit
+        every { connection.remoteHome } answers { identity.home }
+        every { connection.captureIdentity() } answers { identity }
+        every { connection.checkIdentity(any()) } answers {
+            if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Connection changed")
+        }
+        every { lease.client } returns sftp
+        every { lease.identity } answers { identity }
+        every { workspace.currentPath() } answers { selectedRoot }
+        coEvery { connection.openReadChannel(any()) } answers {
+            if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Connection changed")
+            sftp
+        }
+        every { cache.captureProfile() } returns RemoteAgentConfigProfile("fixture", 0)
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { cache.invalidation(any()) } answers {
             val captured = firstArg<String>()
             val invalidation: () -> Unit = { invalidated += captured }
@@ -83,6 +117,17 @@ class RemoteSftpFileAccessSafetyTest {
                 ?: throw SFTPException(StatusCode.FAILURE, "Not a link")
         }
         every { sftp.statExistence(any()) } answers { entries[firstArg<String>()]?.let(::attrs) }
+        every { sftp.get(any<String>(), any<String>()) } answers {
+            val entry = entries[firstArg<String>()] ?: error("Missing download source")
+            val destination = File(secondArg<String>())
+            downloads += destination
+            check(destination.isFile && destination.parentFile.isDirectory)
+            check(destination.canonicalFile.parentFile == destination.parentFile.canonicalFile)
+            destination.writeBytes(entry.bytes)
+            afterDownload(destination)
+            downloadFailure?.let { throw it }
+            Unit
+        }
         every { sftp.ls(any()) } answers {
             val directory = firstArg<String>()
             check(entries[directory]?.type == FileMode.Type.DIRECTORY) { "Listed a non-directory: $directory" }
@@ -144,6 +189,9 @@ class RemoteSftpFileAccessSafetyTest {
             }
         }
         every { sftp.open(any<String>(), any<Set<OpenMode>>()) } answers {
+            if (OpenMode.EXCL in secondArg<Set<OpenMode>>() && entries.containsKey(firstArg<String>())) {
+                throw SFTPException(StatusCode.FAILURE, "Exclusive fixture file already exists")
+            }
             val entry = Entry(FileMode.Type.REGULAR)
             entries[firstArg()] = entry
             mockk<RemoteFile>(relaxed = true) {
@@ -158,6 +206,17 @@ class RemoteSftpFileAccessSafetyTest {
         }
         access = RemoteSftpFileAccess(connection, workspace, cache)
     }
+
+    private fun capturedExecution(): WorkspaceExecutionContext {
+        val source = access.captureExecutionSource()
+        return WorkspaceExecutionContext(
+            ExecutionMode.REMOTE_SSH, access.cacheIdentity(), access, null, source,
+            checkSource = { access.checkExecutionSource(source) }
+        )
+    }
+
+    private fun cacheDirectories(): Set<String> = File(System.getProperty("java.io.tmpdir")).listFiles()
+        .orEmpty().filter { it.name.startsWith("aicode_remote_") }.map { it.absolutePath }.toSet()
 
     private fun tree() {
         dir("tree")
@@ -177,7 +236,7 @@ class RemoteSftpFileAccessSafetyTest {
         assertTrue(invalidated.isEmpty())
         verify(exactly = 0) { sftp.open(any<String>(), any<Set<OpenMode>>()) }
         verify(exactly = 0) { sftp.mkdirs(any()) }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -209,7 +268,7 @@ class RemoteSftpFileAccessSafetyTest {
         assertEquals(path("absent/child"), access.resolvePath("absent/child"))
         assertEquals(path("new"), access.resolvePath("absent/../new"))
         assertEquals(path("leaf"), access.resolvePath("leaf", false))
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -219,7 +278,7 @@ class RemoteSftpFileAccessSafetyTest {
             every { sftp.lstat(path("denied")) } throws failure
             assertEquals(failure, assertThrows(SFTPException::class.java) { access.resolvePath("denied/child") })
         }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -228,7 +287,7 @@ class RemoteSftpFileAccessSafetyTest {
         val failure = SFTPException(StatusCode.PERMISSION_DENIED, "Refused")
         every { sftp.readlink(path("denied")) } throws failure
         assertEquals(failure, assertThrows(SFTPException::class.java) { access.resolvePath("denied") })
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -236,7 +295,7 @@ class RemoteSftpFileAccessSafetyTest {
         for (index in 0..40) link("link$index", if (index == 40) "target" else "link${index + 1}")
         assertEquals(path("target"), access.resolvePath("link1"))
         assertThrows(FileSystemLoopException::class.java) { access.resolvePath("link0") }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -249,7 +308,7 @@ class RemoteSftpFileAccessSafetyTest {
         access.delete("renamed/")
         assertTrue(entries.containsKey(path("b")))
         assertFalse(entries.containsKey(path("renamed")))
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -257,7 +316,7 @@ class RemoteSftpFileAccessSafetyTest {
         val failure = FileReadTooLargeException(0)
         every { sftp.lstat(path("limited")) } throws failure
         assertEquals(failure, assertThrows(FileReadTooLargeException::class.java) { access.resolvePath("limited") })
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -478,10 +537,221 @@ class RemoteSftpFileAccessSafetyTest {
     }
 
     @Test
+    fun copyToLocalPreservesSafeOriginalNamesInPrivateDirectDirectories() {
+        for (name in listOf("photo.png", "photo.JPG", ".hidden", "无后缀", "中文 document.txt")) {
+            file("images/$name", "payload:$name")
+            val local = access.copyToLocal("~/workspace/images/$name")
+            try {
+                assertEquals(name, local.name)
+                assertEquals("payload:$name", local.readText())
+                assertTrue(local.parentFile.name.startsWith("aicode_remote_"))
+                assertEquals(local.parentFile.canonicalFile, local.canonicalFile.parentFile)
+                assertEquals(listOf(name), local.parentFile.list()!!.toList())
+                assertArrayEquals(entries[path("images/$name")]!!.bytes, local.readBytes())
+            } finally {
+                local.delete()
+                local.parentFile.delete()
+            }
+        }
+        verify(exactly = 5) { sftp.get(any<String>(), any<String>()) }
+        assertTrue(removed.isEmpty())
+    }
+
+    @Test
+    fun copiesWithTheSameNameCannotOverwriteEachOther() {
+        file("first/photo.png", "first")
+        file("second/photo.png", "second")
+        val first = access.copyToLocal("first/photo.png")
+        try {
+            val second = access.copyToLocal("second/photo.png")
+            try {
+                assertEquals("photo.png", first.name)
+                assertEquals(first.name, second.name)
+                assertNotEquals(first.parentFile.canonicalFile, second.parentFile.canonicalFile)
+                assertEquals("first", first.readText())
+                assertEquals("second", second.readText())
+            } finally {
+                second.delete()
+                second.parentFile.delete()
+            }
+        } finally {
+            first.delete()
+            first.parentFile.delete()
+        }
+    }
+
+    @Test
+    fun invalidNamesAreRejectedBeforeOpeningSftpOrCreatingCacheDirectories() {
+        val before = cacheDirectories()
+        for (invalid in listOf("", " ", ".", "..", "images/", "images/.", "images/..", "images/a\\b", "images/a\u0000b", "/")) {
+            assertThrows(IOException::class.java) { access.copyToLocal(invalid) }
+        }
+        assertEquals(before, cacheDirectories())
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        coVerify(exactly = 0) { connection.openReadChannel(any()) }
+        verify(exactly = 0) { sftp.get(any<String>(), any<String>()) }
+    }
+
+    @Test
+    fun missingRemoteFileRemovesItsAllocatedDirectory() {
+        val before = cacheDirectories()
+        assertThrows(NoSuchFileException::class.java) { access.copyToLocal("missing.png") }
+        assertEquals(before, cacheDirectories())
+        verify(exactly = 0) { sftp.get(any<String>(), any<String>()) }
+    }
+
+    @Test
+    fun nonRegularRemoteEntriesAreRejectedBeforeDownloadAndLeaveNoCache() {
+        dir("directory.png")
+        val before = cacheDirectories()
+        assertThrows(NoSuchFileException::class.java) { access.copyToLocal("directory.png") }
+        assertEquals(before, cacheDirectories())
+        verify(exactly = 0) { sftp.get(any<String>(), any<String>()) }
+    }
+
+    @Test
+    fun failedDownloadCleansOnlyItsOwnDirectoryAndKeepsSuccessfulCopies() {
+        file("keep.png", "keep")
+        file("broken.png", "partial")
+        val kept = access.copyToLocal("keep.png")
+        try {
+            downloadFailure = SyntheticIOException(Any())
+            val failure = assertThrows(NoSuchFileException::class.java) { access.copyToLocal("broken.png") }
+            assertSame(downloadFailure, failure.cause)
+            val failed = downloads.last()
+            assertFalse(failed.exists())
+            assertFalse(failed.parentFile.exists())
+            assertEquals("keep", kept.readText())
+            assertEquals("partial", entries[path("broken.png")]!!.bytes.toString(Charsets.UTF_8))
+            assertTrue(removed.isEmpty())
+        } finally {
+            kept.delete()
+            kept.parentFile.delete()
+        }
+    }
+
+    @Test
+    fun cancelledDownloadCleansItsDirectoryAndRethrowsTheSameCancellation() {
+        file("cancelled.png")
+        val cancelled = SyntheticCancellation(Any())
+        downloadFailure = cancelled
+        assertSame(cancelled, assertThrows(CancellationException::class.java) { access.copyToLocal("cancelled.png") })
+        val failed = downloads.single()
+        assertFalse(failed.exists())
+        assertFalse(failed.parentFile.exists())
+        verify(exactly = 1) { lease.invalidate() }
+        verify(exactly = 1) { lease.close() }
+    }
+
+    @Test
+    fun cancellingBlockedCapturedDownloadClosesChannelAndRemovesPartialCopy() = runBlocking {
+        file("cancelled.png")
+        val execution = capturedExecution()
+        val started = CompletableDeferred<File>()
+        val closed = CountDownLatch(1)
+        every { sftp.close() } answers { closed.countDown(); Unit }
+        every { lease.invalidate() } answers { sftp.close() }
+        every { sftp.get(path("cancelled.png"), any<String>()) } answers {
+            val partial = File(secondArg<String>()).apply { writeText("partial") }
+            started.complete(partial)
+            check(closed.await(5, TimeUnit.SECONDS)) { "Download channel was not closed on cancellation" }
+            throw IOException("Channel closed")
+        }
+        val download = launch(execution + Dispatchers.IO) { access.copyToLocal("cancelled.png") }
+        val partial = try { withTimeout(5_000) { started.await() } } finally { download.cancelAndJoin() }
+        assertTrue(download.isCancelled)
+        assertFalse(partial.exists())
+        assertFalse(partial.parentFile.exists())
+        verify(atLeast = 1) { sftp.close() }
+        coVerify(exactly = 1) { connection.acquireSftp(identity) }
+        coVerify(exactly = 0) { connection.openReadChannel(any()) }
+        verify(atLeast = 1) { lease.invalidate() }
+        verify(exactly = 1) { lease.close() }
+    }
+
+    @Test
+    fun cacheEntryCannotEscapeThroughASymlinkAndCleanupKeepsItsTarget() {
+        file("photo.png")
+        val outside = Files.createTempFile("sftp_copy_target_", ".png").toFile().apply { writeText("keep") }
+        try {
+            afterDownload = { destination ->
+                Files.delete(destination.toPath())
+                Files.createSymbolicLink(destination.toPath(), outside.toPath())
+            }
+            assertThrows(NoSuchFileException::class.java) { access.copyToLocal("photo.png") }
+            assertFalse(downloads.single().parentFile.exists())
+            assertEquals("keep", outside.readText())
+        } finally {
+            outside.delete()
+        }
+    }
+
+    @Test
+    fun connectionChangeDuringDownloadRejectsAndCleansTheStaleCopy() {
+        file("photo.png")
+        afterDownload = { identity = RemoteConnectionIdentity(mockk(), "/home/bob") }
+        assertThrows(CancellationException::class.java) { access.copyToLocal("photo.png") }
+        assertFalse(downloads.single().parentFile.exists())
+        verify(exactly = 0) { lease.invalidate() }
+    }
+
+    @Test
+    fun sourceChangeDuringFailedDownloadStillReportsCancellation() {
+        file("photo.png")
+        afterDownload = { selectedRoot = "/projects/two" }
+        downloadFailure = SyntheticIOException(Any())
+        val failure = assertThrows(CancellationException::class.java) { access.copyToLocal("photo.png") }
+        assertTrue(failure.suppressed.contains(downloadFailure))
+        assertFalse(downloads.single().parentFile.exists())
+    }
+
+    @Test
+    fun capturedSourceChangeCleansCopyAndClosesOnlyItsPrivateChannel() = runBlocking {
+        file("photo.png")
+        val execution = capturedExecution()
+        val captured = identity
+        afterDownload = { selectedRoot = "/projects/two" }
+        val failure = runCatching { withContext(execution) { access.copyToLocal("photo.png") } }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertFalse(downloads.single().parentFile.exists())
+        coVerify(exactly = 1) { connection.acquireSftp(captured) }
+        coVerify(exactly = 0) { connection.acquireSftp(match { it !== captured }) }
+        coVerify(exactly = 0) { connection.openReadChannel(any()) }
+        verify(exactly = 1) { lease.close() }
+        verify(exactly = 0) { lease.invalidate() }
+        verify(exactly = 0) { sftp.close() }
+    }
+
+    @Test
+    fun invalidCapturedSourceCannotAllocateOrDownload() = runBlocking {
+        val execution = capturedExecution()
+        val before = cacheDirectories()
+        selectedRoot = "/projects/two"
+        val failure = runCatching { withContext(execution) { access.copyToLocal("photo.png") } }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals(before, cacheDirectories())
+        coVerify(exactly = 0) { connection.openReadChannel(any()) }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { sftp.get(any<String>(), any<String>()) }
+    }
+
+    @Test
     fun writeBytesAndWriteStreamStillInvalidateOnlyAfterSuccessfulReplacement() {
         access.writeBytes("first", byteArrayOf(1))
         access.writeStream("second", ByteArrayInputStream(byteArrayOf(2)))
         assertEquals(listOf(path("first"), path("second")), invalidated)
-        assertEquals(listOf(path("first.aicode-part") to path("first"), path("second.aicode-part") to path("second")), renamed)
+        assertEquals(listOf(path("first"), path("second")), renamed.map { it.second })
+        assertEquals(2, renamed.map { it.first }.toSet().size)
+        renamed.forEach { (tmp, target) ->
+            assertTrue(tmp.startsWith("$target.aicode-part-"))
+            val token = tmp.removePrefix("$target.aicode-part-")
+            assertEquals(token, java.util.UUID.fromString(token).toString())
+            verify(exactly = 1) {
+                sftp.open(tmp, match { OpenMode.WRITE in it && OpenMode.CREAT in it && OpenMode.EXCL in it && OpenMode.TRUNC !in it })
+            }
+        }
+        assertArrayEquals(byteArrayOf(1), entries[path("first")]!!.bytes)
+        assertArrayEquals(byteArrayOf(2), entries[path("second")]!!.bytes)
+        assertTrue(entries.keys.none { it.contains(".aicode-part-") })
     }
 }

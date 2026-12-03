@@ -17,17 +17,18 @@ class MemoryRepository @Inject constructor(
     private fun projectSource(projectRoot: String) =
         ProjectMemorySource(projectRoot, executionModeHolder, containerInstaller, projectAicodeRoot)
 
-    fun captureStorageTarget(projectRoot: String?): MemoryStorageTarget = MemoryStorageTarget(
-        globalRoot = globalMemorySource.rootDirectory.absoluteFile,
-        projectRoot = projectRoot?.takeIf { it.isNotBlank() }?.let { projectSource(it).rootDirectory.absoluteFile }
-    )
+    fun captureStorageTarget(projectRoot: String?): MemoryStorageTarget {
+        val source = projectRoot?.takeIf { it.isNotBlank() }?.let { projectSource(it) }
+        val target = MemoryStorageTarget(globalMemorySource.rootDirectory.absoluteFile, source?.rootDirectory?.absoluteFile)
+        return source?.checkSource?.let { target.copy(checkCurrent = it) } ?: target
+    }
 
-    fun listEntries(target: MemoryStorageTarget): MemoryManagementResult<List<MemoryEntry>> = managementOperation {
+    fun listEntries(target: MemoryStorageTarget): MemoryManagementResult<List<MemoryEntry>> = managementOperation(target) {
         MemoryFileStore(target.globalRoot, MemoryScope.GLOBAL).entries() +
             (target.projectRoot?.let { MemoryFileStore(it, MemoryScope.PROJECT).entries() } ?: emptyList())
     }
 
-    fun readEntry(target: MemoryStorageTarget, entry: MemoryEntry): MemoryManagementResult<MemoryDocument> = managementOperation {
+    fun readEntry(target: MemoryStorageTarget, entry: MemoryEntry): MemoryManagementResult<MemoryDocument> = managementOperation(target) {
         managementSource(target, entry.scope).read(entry.fileName)
             ?: throw MemoryStorageException(MemoryManagementError.NOT_FOUND)
     }
@@ -38,11 +39,11 @@ class MemoryRepository @Inject constructor(
         name: String,
         description: String,
         content: String
-    ): MemoryManagementResult<Unit> = managementOperation {
+    ): MemoryManagementResult<Unit> = managementOperation(target) {
         managementSource(target, scope).createOnly(name, description, content)
     }
 
-    fun deleteEntry(target: MemoryStorageTarget, entry: MemoryEntry): MemoryManagementResult<Unit> = managementOperation {
+    fun deleteEntry(target: MemoryStorageTarget, entry: MemoryEntry): MemoryManagementResult<Unit> = managementOperation(target) {
         managementSource(target, entry.scope).deleteEntry(entry)
     }
 
@@ -54,9 +55,10 @@ class MemoryRepository @Inject constructor(
         scope
     )
 
-    private fun <T> managementOperation(action: () -> T): MemoryManagementResult<T> = synchronized(MemorySource.storageLock) {
+    private fun <T> managementOperation(target: MemoryStorageTarget, action: () -> T): MemoryManagementResult<T> = synchronized(MemorySource.storageLock) {
         try {
-            MemoryManagementResult.Success(action())
+            target.checkCurrent()
+            MemoryManagementResult.Success(action().also { target.checkCurrent() })
         } catch (e: MemoryStorageException) {
             MemoryManagementResult.Failure(e.error)
         } catch (_: java.nio.file.NoSuchFileException) {

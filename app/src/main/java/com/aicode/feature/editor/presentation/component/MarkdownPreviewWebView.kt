@@ -2,6 +2,8 @@ package com.aicode.feature.editor.presentation.component
 
 import android.net.Uri
 import android.view.ContextThemeWrapper
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -12,8 +14,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -43,10 +49,14 @@ internal fun MarkdownPreviewWebView(
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val bgColor = if (dark) BG_DARK else BG_LIGHT
     val exitPreview by rememberUpdatedState(onExitPreview)
+    var webViewEpoch by remember { mutableIntStateOf(0) }
+    var exitRequested by remember { mutableStateOf(false) }
 
-    val webView = remember {
+    val instance = remember(webViewEpoch) {
+        val epoch = webViewEpoch
         val themedContext = ContextThemeWrapper(context, webViewThemeRes(dark))
-        WebView(themedContext).apply {
+        val instance = MarkdownPreviewWebViewInstance(WebView(themedContext))
+        instance.webView.apply {
             settings.javaScriptEnabled = true
             // 页面只经 assetLoader 取资源，不暴露本地文件系统
             settings.allowFileAccess = false
@@ -71,6 +81,7 @@ internal fun MarkdownPreviewWebView(
                     view: WebView,
                     request: WebResourceRequest
                 ): Boolean {
+                    if (view !== instance.webView || instance.disposed) return true
                     val url = request.url
                     // 页内锚点（#xxx）：仅 fragment 变化、path 与当前页面一致，放行交给 WebView 滚动
                     if (url.fragment != null && url.path == view.url?.let { Uri.parse(it).path }) return false
@@ -79,30 +90,75 @@ internal fun MarkdownPreviewWebView(
                     // 其余（外链等）一律拦下
                     return true
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    if (view !== instance.webView || instance.disposed || webViewEpoch != epoch) return true
+                    FileLogger.e(TAG, "Markdown 预览渲染进程退出: didCrash=${detail?.didCrash()}")
+                    instance.dispose()
+                    if (!exitRequested) {
+                        if (epoch == 0) {
+                            webViewEpoch = 1
+                        } else {
+                            exitRequested = true
+                            exitPreview()
+                        }
+                    }
+                    return true
+                }
             }
         }
+        instance
     }
+    val webView = instance.webView
 
     // WebView 的 isLightTheme 由上下文主题决定，深色切换时同步更新，避免滚动条等控件配色不匹配。
-    LaunchedEffect(dark) {
+    LaunchedEffect(webView, dark) {
+        if (instance.disposed || exitRequested) return@LaunchedEffect
         (webView.context as? ContextThemeWrapper)?.setTheme(webViewThemeRes(dark))
         webView.setBackgroundColor(bgColor)
     }
 
     DisposableEffect(webView) {
-        onDispose { webView.destroy() }
+        onDispose { instance.dispose() }
     }
 
-    LaunchedEffect(text, path, dark) {
+    LaunchedEffect(webView, text, path, dark) {
+        if (instance.disposed || exitRequested) return@LaunchedEffect
         val html = viewModel.buildHtml(text, dark)
-        webView.loadDataWithBaseURL(viewModel.baseUrl(path), html, "text/html", "utf-8", null)
+        if (!instance.disposed && !exitRequested) {
+            webView.loadDataWithBaseURL(viewModel.baseUrl(path), html, "text/html", "utf-8", null)
+        }
     }
 
     BackHandler {
-        if (webView.canGoBack()) webView.goBack() else exitPreview()
+        if (!instance.disposed && !exitRequested) {
+            if (webView.canGoBack()) {
+                webView.goBack()
+            } else {
+                exitRequested = true
+                exitPreview()
+            }
+        }
     }
 
-    AndroidView(factory = { webView }, modifier = modifier)
+    key(webViewEpoch) {
+        AndroidView(factory = { webView }, modifier = modifier)
+    }
+}
+
+private class MarkdownPreviewWebViewInstance(val webView: WebView) {
+    var disposed = false
+        private set
+
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+        runCatching { webView.destroy() }
+    }
 }
 
 private fun webViewThemeRes(dark: Boolean): Int =

@@ -1,13 +1,24 @@
 package com.aicode.feature.plugin.runtime
 
+import android.system.Os
+import android.system.OsConstants
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.plugin.data.PluginFiles
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.attribute.BasicFileAttributes
+import kotlinx.serialization.json.Json
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
-class PluginProcessException(val code: String, override val message: String) : Exception(message)
+open class PluginProcessException(val code: String, override val message: String) : Exception(message)
+
+class PluginRequestNotSentException internal constructor() :
+    PluginProcessException("PLUGIN_IPC_UNAVAILABLE", "Binary IPC was not negotiated; request was not sent")
 
 class PluginRuntimeContext private constructor(
     val workspacePath: String,
@@ -19,28 +30,41 @@ class PluginRuntimeContext private constructor(
     internal val runtimeOwner: RuntimeOwner?,
     internal val localRuntimeCapture: LocalRuntimeCapture?,
     internal val runtimeProfile: ContainerProfile?,
+    internal val nativeLaunchRoot: String?,
     val checkCurrent: () -> Unit
 ) {
     constructor(workspacePath: String, sessionId: String?, invocationId: String, checkCurrent: () -> Unit) :
-        this(workspacePath, sessionId, invocationId, Any(), false, null, null, null, null, checkCurrent)
+        this(workspacePath, sessionId, invocationId, Any(), false, null, null, null, null, null, checkCurrent)
 
     internal fun withExecutionSource(source: Any, owner: RuntimeOwner, capture: LocalRuntimeCapture?, profile: ContainerProfile?): PluginRuntimeContext {
         require(capture == null || capture.owner == owner)
         return PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
-            source, owner, capture, profile, checkCurrent)
+            source, owner, capture, profile, nativeLaunchRoot, checkCurrent)
     }
 
     internal fun withBackgroundAuthority(identity: Any): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, identity, allowIdleCallbacks,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
 
     internal fun withIdleCallbacks(): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, true,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
+
+    internal fun withNativeLaunchRoot(root: String): PluginRuntimeContext {
+        require(root.isNotBlank())
+        return PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, root, checkCurrent)
+    }
+
+    internal fun sharesInvocation(other: PluginRuntimeContext): Boolean = authorityIdentity === other.authorityIdentity &&
+        sourceIdentity === other.sourceIdentity && runtimeOwner == other.runtimeOwner &&
+        localRuntimeCapture === other.localRuntimeCapture && runtimeProfile == other.runtimeProfile &&
+        nativeLaunchRoot == other.nativeLaunchRoot && workspacePath == other.workspacePath &&
+        sessionId == other.sessionId && invocationId == other.invocationId && allowIdleCallbacks == other.allowIdleCallbacks
 
     internal fun guarded(checkCurrent: () -> Unit): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
 }
 
 internal const val PLUGIN_MAX_PROCESSES = 4
@@ -48,7 +72,23 @@ internal const val PLUGIN_MAX_INVOCATIONS = 32
 internal const val PLUGIN_MAX_HOST_REQUESTS = 32
 internal const val PLUGIN_MAX_LINE_BYTES = 1024 * 1024
 internal const val PLUGIN_MAX_OUTPUT_BYTES = 8L * 1024 * 1024
+internal const val PLUGIN_MAX_INPUT_BYTES = 16L * 1024 * 1024
 internal const val PLUGIN_MAX_STDERR_BYTES = 1024L * 1024
+
+internal class PluginOutputBudget(
+    private val maximum: Long = PLUGIN_MAX_OUTPUT_BYTES,
+    private val code: String = "PLUGIN_OUTPUT_LIMIT"
+) {
+    private var total = 0L
+
+    @Synchronized fun checkAvailable(bytes: Int) {
+        if (bytes < 0 || total + bytes > maximum) {
+            throw PluginProcessException(code, "Plugin I/O exceeded the byte limit")
+        }
+    }
+
+    @Synchronized fun consume(bytes: Int) { checkAvailable(bytes); total += bytes }
+}
 
 internal class PluginRequestBudget(private val maximum: Int) {
     private val count = AtomicInteger()
@@ -90,11 +130,55 @@ internal data class PluginLocalLaunch(
 
 internal interface PluginOwnedProcess {
     fun close()
-    suspend fun awaitClosed()
+    suspend fun awaitClosed(): LocalRuntimeCleanup
+}
+
+internal class PluginDependencyTarget(
+    val profile: ContainerProfile,
+    val rootIdentity: String,
+    val checkCurrent: () -> Unit
+) {
+    val fingerprint: String = PluginFiles.sha256((Json.encodeToString(ContainerProfile.serializer(),
+        profile.copy(env = profile.env.toSortedMap())) + "\n" + rootIdentity).toByteArray(Charsets.UTF_8))
+
+    companion object {
+        fun directoryIdentity(directory: File): String {
+            PluginFiles.checkDirectoryChain(directory.absoluteFile.toPath().normalize())
+            val attributes = Files.readAttributes(directory.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (!attributes.isDirectory || attributes.isSymbolicLink) {
+                throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Dependency directory identity is unavailable")
+            }
+            return fileIdentity(directory, attributes, directory = true)
+        }
+
+        fun rootfsIdentity(rootfs: File, markerName: String): String {
+            val directory = directoryIdentity(rootfs)
+            val bytes = PluginFiles.readRegular(rootfs, markerName, 4096)
+            val attributes = Files.readAttributes(File(rootfs, markerName).toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (!attributes.isRegularFile || attributes.isSymbolicLink || directoryIdentity(rootfs) != directory) {
+                throw PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "Container installation identity changed")
+            }
+            val markerIdentity = fileIdentity(File(rootfs, markerName), attributes, directory = false)
+            return PluginFiles.sha256((rootfs.absolutePath + "\n" + directory + "\n" + markerIdentity + "\n" +
+                attributes.creationTime() + "\n" + attributes.lastModifiedTime() + "\n" + PluginFiles.sha256(bytes)).toByteArray(Charsets.UTF_8))
+        }
+
+        private fun fileIdentity(file: File, attributes: BasicFileAttributes, directory: Boolean): String =
+            attributes.fileKey()?.toString() ?: Os.lstat(file.absolutePath).let { stat ->
+                if (if (directory) !OsConstants.S_ISDIR(stat.st_mode) else !OsConstants.S_ISREG(stat.st_mode)) {
+                    throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Dependency file identity changed")
+                }
+                "${stat.st_dev}:${stat.st_ino}"
+            }
+    }
 }
 
 internal interface PluginRuntimeProcessFactory {
     suspend fun captureProfile(): ContainerProfile
+    suspend fun captureDependencyTarget(profile: ContainerProfile? = null, capture: LocalRuntimeCapture? = null): PluginDependencyTarget {
+        throw PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "A verified local dependency target is required")
+    }
     fun containerPath(file: File): String
+    fun createIpcConfig(): PluginIpcConfig? = null
     suspend fun start(launch: PluginLocalLaunch): Process
 }

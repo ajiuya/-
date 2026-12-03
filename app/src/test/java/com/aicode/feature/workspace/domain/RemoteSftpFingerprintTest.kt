@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
@@ -37,6 +38,7 @@ class RemoteSftpFingerprintTest {
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
     private val channel = mockk<SFTPClient>(relaxed = true)
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val file = mockk<RemoteFile>(relaxed = true)
     private val attributes = mockk<FileAttributes>()
     private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
@@ -57,6 +59,9 @@ class RemoteSftpFingerprintTest {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed connection")
         }
         every { workspace.currentPath() } answers { root }
+        every { lease.client } returns channel
+        every { lease.identity } answers { identity }
+        coEvery { connection.acquireSftp(any()) } returns lease
         coEvery { connection.openReadChannel(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw CancellationException("Changed connection")
             channel
@@ -88,7 +93,7 @@ class RemoteSftpFingerprintTest {
         assertTrue(buffers.single().size <= 32 * 1024)
         assertTrue(requests.all { it in 1..32 * 1024 })
         coVerify(exactly = 1) { connection.openReadChannel(captured) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         verify(exactly = 1) { channel.statExistence("/projects/one/link.bin") }
         verify(exactly = 1) { channel.open("/projects/one/link.bin") }
         verify(exactly = 1) { channel.close() }
@@ -133,7 +138,7 @@ class RemoteSftpFingerprintTest {
         assertThrows(CancellationException::class.java) { access.fingerprint("~/workspace/link.bin") }
         verify(exactly = 2) { channel.open("/projects/one/link.bin") }
         verify(exactly = 0) { channel.open("/projects/two/link.bin") }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
     }
 
     @Test fun frozenExecutionRejectsStaleIdentityBeforeOpeningAChannel() {
@@ -185,6 +190,6 @@ class RemoteSftpFingerprintTest {
         assertEquals(failure, assertThrows(IOException::class.java) { access.fingerprint("/valid") })
         verify(exactly = 2) { channel.close() }
         verify(exactly = 1) { file.close() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
     }
 }

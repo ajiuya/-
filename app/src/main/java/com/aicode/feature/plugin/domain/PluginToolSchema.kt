@@ -11,14 +11,28 @@ import kotlinx.serialization.json.intOrNull
 
 object PluginToolSchema {
     private val KEYS = setOf("type", "title", "description", "properties", "required", "additionalProperties", "items", "enum",
-        "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems")
+        "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "\$schema", "default")
     private val TYPES = setOf("object", "array", "string", "integer", "number", "boolean", "null")
 
     fun validate(schema: JsonObject): Boolean = try {
         var nodes = 0
         fun text(element: JsonElement?): String? = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+        fun annotation(value: JsonElement, depth: Int) {
+            require(depth <= 8 && ++nodes <= 256)
+            when (value) {
+                is JsonObject -> value.values.forEach { annotation(it, depth + 1) }
+                is JsonArray -> value.forEach { annotation(it, depth + 1) }
+                else -> Unit
+            }
+        }
         fun visit(value: JsonObject, depth: Int) {
             require(depth <= 8 && ++nodes <= 256 && value.keys.all { it in KEYS })
+            value["\$schema"]?.let {
+                val declaration = text(it)
+                require(depth == 0 && declaration != null && declaration.isNotBlank() && declaration.length <= 2048 &&
+                    declaration.none { character -> character.isISOControl() })
+            }
+            value["default"]?.let { annotation(it, depth + 1) }
             val type = text(value["type"])
             require(type in TYPES)
             for (key in listOf("title", "description")) value[key]?.let { require(text(it)?.length?.let { length -> length <= 4096 } == true) }

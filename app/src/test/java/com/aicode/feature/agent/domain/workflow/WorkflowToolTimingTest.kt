@@ -30,6 +30,7 @@ import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
@@ -174,7 +175,10 @@ class WorkflowToolTimingTest {
         aiProviderRepository = providers,
         providerFactory = com.aicode.feature.agent.domain.provider.ProviderInstanceFactory(
             openAIApi, mockk(), mockk(), metadata, mockk(relaxed = true),
-            mockk { every { activeKey(any(), any()) } returns "test-key" }
+            mockk { every { activeKey(any(), any()) } returns "test-key" },
+            ProviderRequestConcurrencyLimiter(),
+            webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+            httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) }
         ),
         promptProvider = prompts,
         permissionManager = permissions,

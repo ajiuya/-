@@ -152,7 +152,10 @@ internal sealed class ResponsesDelta {
  * 终止事件（completed / incomplete）携带完整 response 对象，用于兜底补齐、取 usage 与 status；
  * failed 直接抛 [StreamApiException] 交给重试判定。
  */
-internal class ResponsesStreamAccumulator {
+internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean = false) {
+    var responseId: String? = null
+        private set
+
     var receivedContent: Boolean = false
         private set
 
@@ -164,7 +167,7 @@ internal class ResponsesStreamAccumulator {
 
     private val text = StringBuilder()
     private val reasoning = StringBuilder()
-    private val budget = StreamBudget()
+    private var budget = StreamBudget()
     private var thinkingBlocksSnapshotJson: String? = null
     private val calls = LinkedHashMap<String, CallAcc>()
     private val callAliases = mutableMapOf<String, String>()
@@ -185,6 +188,7 @@ internal class ResponsesStreamAccumulator {
 
     /** 处理一个 SSE data 行解析出的事件对象，返回本次事件带来的增量文本（无则 null）。 */
     fun accept(event: JsonObject): ResponsesDelta? {
+        if (strictWebSocket) validateWebSocketEvent(event)
         when (event.str("type")) {
             ResponsesEvent.OUTPUT_TEXT_DELTA, ResponsesEvent.REFUSAL_DELTA -> {
                 val delta = event.str("delta").orEmpty()
@@ -321,6 +325,22 @@ internal class ResponsesStreamAccumulator {
         usage = parseResponsesUsage(response.obj("usage"))
 
         val parsed = parseResponsesOutput(response.arr("output"))
+        if (strictWebSocket) {
+            budget = StreamBudget()
+            response.arr("output")?.forEach { element ->
+                val item = element.asJsonObject
+                when (item.str("type")) {
+                    ResponsesItem.FUNCTION_CALL -> budget.add(item.str("arguments").orEmpty())
+                    ResponsesItem.IMAGE_GENERATION_CALL -> budget.add(item.str("result").orEmpty())
+                }
+            }
+            text.clear()
+            reasoning.clear()
+            calls.clear()
+            callAliases.clear()
+            images.clear()
+            thinkingBlocksSnapshotJson = parsed.thinkingBlocksJson
+        }
         if (text.isEmpty()) { budget.add(parsed.text); text.append(parsed.text) }
         if (reasoning.isEmpty()) { budget.add(parsed.reasoning); reasoning.append(parsed.reasoning) }
         if (thinkingBlocksSnapshotJson == null) thinkingBlocksSnapshotJson = parsed.thinkingBlocksJson
@@ -328,6 +348,55 @@ internal class ResponsesStreamAccumulator {
         finalCalls.addAll(parsed.toolCalls)
         finalImages.clear()
         finalImages.addAll(parsed.images)
+    }
+
+    private fun validateWebSocketEvent(event: JsonObject) {
+        if (terminated) throw ResponsesWebSocketProtocolException()
+        val type = event.wireString("type") ?: throw ResponsesWebSocketProtocolException()
+        val response = event.obj("response")
+        val id = response?.wireString("id") ?: event.wireString("response_id")
+        if (id != null) {
+            if (id.isBlank() || (responseId != null && responseId != id)) throw ResponsesWebSocketProtocolException()
+            responseId = id
+        }
+        if (type == "response.created" && (response == null || id == null)) throw ResponsesWebSocketProtocolException()
+        if (type.endsWith(".delta")) {
+            val delta = event.get("delta")
+            if (delta == null || !delta.isJsonPrimitive || !delta.asJsonPrimitive.isString) throw ResponsesWebSocketProtocolException()
+        }
+        if (type == ResponsesEvent.COMPLETED || type == ResponsesEvent.INCOMPLETE) {
+            if (response == null || id == null || response.arr("output") == null ||
+                response.wireString("status") != (if (type == ResponsesEvent.COMPLETED) "completed" else "incomplete")
+            ) throw ResponsesWebSocketProtocolException()
+            response.arr("output")!!.forEach { element ->
+                if (!element.isJsonObject) throw ResponsesWebSocketProtocolException()
+                val item = element.asJsonObject
+                if (item.wireString("type").isNullOrBlank()) throw ResponsesWebSocketProtocolException()
+                if (item.str("type") == ResponsesItem.FUNCTION_CALL) {
+                    if (item.wireString("call_id").isNullOrBlank() || item.wireString("name").isNullOrBlank()) throw ResponsesWebSocketProtocolException()
+                    val args = item.wireString("arguments") ?: throw ResponsesWebSocketProtocolException()
+                    if (kotlinx.serialization.json.Json.parseToJsonElement(args) !is kotlinx.serialization.json.JsonObject) {
+                        throw ResponsesWebSocketProtocolException()
+                    }
+                }
+                if (item.str("type") == ResponsesItem.MESSAGE) {
+                    val content = item.arr("content") ?: throw ResponsesWebSocketProtocolException()
+                    content.forEach { part ->
+                        if (!part.isJsonObject) throw ResponsesWebSocketProtocolException()
+                        val obj = part.asJsonObject
+                        val partType = obj.wireString("type") ?: throw ResponsesWebSocketProtocolException()
+                        val field = if (partType == ResponsesPart.REFUSAL) "refusal" else "text"
+                        if (obj.wireString(field) == null) throw ResponsesWebSocketProtocolException()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun JsonObject.wireString(name: String): String? {
+        val value = get(name) ?: return null
+        if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) throw ResponsesWebSocketProtocolException()
+        return value.asString
     }
 
     private fun JsonObject.callKey(): String {

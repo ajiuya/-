@@ -17,6 +17,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PluginPreparationProcessTest {
+    @get:org.junit.Rule val temporary = org.junit.rules.TemporaryFolder()
+
+    @Test(timeout = 15_000) fun localRuntimeCleanupUnknownRejectsEvenAZeroExitAndReportsItsActualResult() = runBlocking<Unit> {
+        val process = PluginCleanupProcess(completedDependencyDelegate(), com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN)
+        val observed = kotlinx.coroutines.CompletableDeferred<com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup>()
+        val preparation = PluginPreparationProcess({ process }, {}, onClosed = {}, onCleanup = { observed.complete(it) })
+        val result = runCatching { preparation.run() }
+        assertEquals("PLUGIN_BUSY", (result.exceptionOrNull() as PluginProcessException).code)
+        assertFalse(preparation.cleanupVerified)
+        assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN, preparation.awaitClosed())
+        assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN, observed.await())
+    }
+
+    @Test(timeout = 15_000) fun verifiedLocalRuntimeCleanupReturnsProofAfterTheProcessStops() = runBlocking<Unit> {
+        val process = PluginCleanupProcess(completedDependencyDelegate(), com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED)
+        val preparation = PluginPreparationProcess({ process }, {}, onClosed = {})
+        assertEquals(0, preparation.run())
+        assertTrue(preparation.cleanupVerified)
+        assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED, preparation.awaitClosed())
+        assertTrue(process.stopped.isCompleted)
+    }
+
+    @Test(timeout = 20_000) fun unknownPreparationNeverCompletesOrBindsADependencyGeneration() = runBlocking<Unit> {
+        val fixture = PluginDependencyTestFixture(temporary.root)
+        try {
+            val capture = fixture.install()
+            fixture.onStart = { PluginCleanupProcess(completedDependencyDelegate(),
+                com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.UNKNOWN) }
+            val result = fixture.prepare(capture)
+            assertTrue(result is PluginDependencyResult.Failed)
+            assertEquals("PLUGIN_BUSY", (result as PluginDependencyResult.Failed).code)
+            assertFalse(fixture.manager.areDependenciesPrepared(capture))
+            assertNull(fixture.manager.plugins.value.single().record.dependencyBindingHash)
+            val cache = fixture.manager.dependencyCacheDirectory(capture)
+            assertFalse(cache.walkTopDown().any { it.name == "generation-complete.json" })
+            assertFalse(java.io.File(cache, "bindings").exists())
+            assertFalse(fixture.runtime.closePluginAndAwait(capture.id))
+        } finally { fixture.close() }
+    }
+
     @Test fun aSuccessfulProcessClosesStdinAndReleasesItsResourceOnce() = runBlocking<Unit> {
         val process = DependencyFakeProcess()
         val releases = AtomicInteger()

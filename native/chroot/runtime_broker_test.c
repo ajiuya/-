@@ -873,8 +873,8 @@ int main(int argc, char **argv)
     if (argc > 1 && (!strcmp(argv[0], AJIU_BROKER_RUNTIME_NAME) || !strcmp(argv[0], AJIU_BROKER_INSTALLER_NAME))) return fixture_main(argc, argv);
     if (getuid() == 0) {
         CHECK(setgroups(0, NULL) == 0);
-        CHECK(setgid(1000) == 0);
-        CHECK(setuid(1000) == 0);
+        CHECK(setgid(65000) == 0);
+        CHECK(setuid(65000) == 0);
     }
     CHECK(getuid() != 0 && geteuid() != 0 && getuid() == getgid());
     CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);

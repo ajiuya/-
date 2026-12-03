@@ -5,9 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.container.ConnectionState
 import com.aicode.feature.agent.domain.container.ContainerInitState
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -23,6 +26,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.terminal.data.repository.TerminalSettings
 import com.aicode.feature.terminal.data.repository.TerminalSettingsRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
@@ -56,7 +61,8 @@ class TerminalViewModel @Inject constructor(
     private val historyRepository: TerminalTaskHistoryRepository,
     private val historyScopeResolver: TerminalTaskScopeResolver,
     private val workspaceRepository: WorkspaceRepository,
-    private val containerSettingsRepository: ContainerSettingsRepository
+    private val containerSettingsRepository: ContainerSettingsRepository,
+    private val remoteConnection: RemoteSshConnection
 ) : ViewModel() {
 
     private companion object { const val TAG = "TerminalViewModel" }
@@ -211,36 +217,153 @@ class TerminalViewModel @Inject constructor(
         viewModelScope.launch { terminalSettingsRepository.setFontPath(path) }
     }
 
+    private data class PrepareEnvironment(
+        val mode: ExecutionMode,
+        val modeRevision: Long,
+        val workspace: WorkspaceRepository.Selection,
+        val profileRevision: Long?,
+        val profileConfigurationRevision: Long?,
+        val connectionState: ConnectionState?,
+        val identity: RemoteConnectionIdentity?
+    )
+
+    private var prepareEnvironment: PrepareEnvironment? = null
+    private var requestGeneration = 0L
+    private var prepareJob: Job? = null
+    private var createJob: Job? = null
+
+    private fun capturePrepareEnvironment(): PrepareEnvironment {
+        val mode = modeHolder.currentMode()
+        val remote = mode == ExecutionMode.REMOTE_SSH
+        return PrepareEnvironment(
+            mode,
+            modeHolder.modeSelectionRevision,
+            workspaceRepository.selection.value,
+            if (remote) null else containerSettingsRepository.activeProfileSelectionRevision,
+            if (remote) null else containerSettingsRepository.profileConfigurationRevision,
+            if (remote) remoteConnection.connectionState.value else null,
+            if (remote) remoteConnection.identityState.value else null
+        )
+    }
+
+    private fun isCurrent(environment: PrepareEnvironment, generation: Long): Boolean =
+        generation == requestGeneration && environment == prepareEnvironment &&
+            environment == capturePrepareEnvironment()
+
     init {
-        prepare()
+        viewModelScope.launch {
+            val profileChanges = combine(
+                containerSettingsRepository.activeProfileSelectionRevisions,
+                containerSettingsRepository.profileConfigurationRevisions
+            ) { selection, configuration -> selection to configuration }
+            val connectionChanges = combine(
+                remoteConnection.connectionState,
+                remoteConnection.identityState
+            ) { state, identity -> state to identity }
+            combine(
+                modeHolder.mode,
+                modeHolder.modeSelectionRevisions,
+                workspaceRepository.selection,
+                profileChanges,
+                connectionChanges
+            ) { mode, modeRevision, workspace, profile, connection ->
+                val remote = mode == ExecutionMode.REMOTE_SSH
+                PrepareEnvironment(
+                    mode, modeRevision, workspace,
+                    if (remote) null else profile.first,
+                    if (remote) null else profile.second,
+                    if (remote) connection.first else null,
+                    if (remote) connection.second else null
+                )
+            }.distinctUntilChanged().collect { environment ->
+                if (environment != prepareEnvironment) startPreparation(environment)
+            }
+        }
     }
 
     /** 进入终端页：确保至少有一个标签（首次会解压容器或连 SSH）。 */
     fun prepare() {
-        viewModelScope.launch {
-            _prepareState.value = PrepareState.Loading
+        val environment = capturePrepareEnvironment()
+        if (environment == prepareEnvironment &&
+            (prepareJob?.isActive == true || createJob?.isActive == true || _prepareState.value == PrepareState.Ready)) {
+            return
+        }
+        startPreparation(environment)
+    }
+
+    private fun startPreparation(environment: PrepareEnvironment) {
+        if (environment != capturePrepareEnvironment()) return
+        val generation = ++requestGeneration
+        prepareEnvironment = environment
+        prepareJob?.cancel()
+        createJob?.cancel()
+        prepareJob = null
+        createJob = null
+        _creatingTab.value = false
+        if (!isCurrent(environment, generation)) return
+        if (environment.mode == ExecutionMode.REMOTE_SSH &&
+            (environment.connectionState == ConnectionState.FAILED || environment.connectionState == ConnectionState.DISCONNECTED)) {
+            val message = context.getString(R.string.chat_remote_connect_failed)
+            if (isCurrent(environment, generation)) _prepareState.value = PrepareState.Error(message)
+            return
+        }
+        _prepareState.value = PrepareState.Loading
+        if (environment.mode == ExecutionMode.REMOTE_SSH &&
+            (environment.connectionState != ConnectionState.CONNECTED || environment.identity == null)) {
+            return
+        }
+        prepareJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (isRemote()) remoteManager.ensureInitialTab() else localManager.ensureInitialTab()
-                _prepareState.value = PrepareState.Ready
+                if (!isCurrent(environment, generation)) return@launch
+                if (environment.mode == ExecutionMode.REMOTE_SSH) {
+                    remoteManager.ensureInitialTab()
+                } else {
+                    localManager.ensureInitialTab()
+                }
+                currentCoroutineContext().ensureActive()
+                if (isCurrent(environment, generation)) _prepareState.value = PrepareState.Ready
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                FileLogger.e(TAG, "终端准备失败", e)
-                _prepareState.value = PrepareState.Error(e.message ?: context.getString(R.string.terminal_prepare_error_unknown))
+                currentCoroutineContext().ensureActive()
+                if (isCurrent(environment, generation)) {
+                    FileLogger.e(TAG, "终端准备失败", e)
+                    _prepareState.value = PrepareState.Error(e.message ?: context.getString(R.string.terminal_prepare_error_unknown))
+                }
             }
         }
+        prepareJob?.start()
     }
 
     fun newTab() {
-        if (_creatingTab.value) return
+        val environment = capturePrepareEnvironment()
+        if (environment != prepareEnvironment || _prepareState.value != PrepareState.Ready) {
+            prepare()
+            return
+        }
+        if (_creatingTab.value || prepareJob?.isActive == true || createJob?.isActive == true) return
+        val generation = requestGeneration
+        if (!isCurrent(environment, generation)) return
         _creatingTab.value = true
-        viewModelScope.launch {
+        createJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                if (isRemote()) remoteManager.createInteractiveTab() else localManager.createInteractiveTab()
+                if (!isCurrent(environment, generation)) return@launch
+                if (environment.mode == ExecutionMode.REMOTE_SSH) {
+                    remoteManager.createInteractiveTab()
+                } else {
+                    localManager.createInteractiveTab()
+                }
+                currentCoroutineContext().ensureActive()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                FileLogger.e(TAG, "新建标签失败", e)
+                currentCoroutineContext().ensureActive()
+                if (isCurrent(environment, generation)) FileLogger.e(TAG, "新建标签失败", e)
             } finally {
-                _creatingTab.value = false
+                if (isCurrent(environment, generation)) _creatingTab.value = false
             }
         }
+        createJob?.start()
     }
 
     fun activate(id: String) = if (isRemote()) remoteManager.activate(id) else localManager.activate(id)

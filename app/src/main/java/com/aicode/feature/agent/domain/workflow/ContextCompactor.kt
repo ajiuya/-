@@ -370,6 +370,7 @@ class ContextCompactor @Inject constructor(
                         var pending = prepareBlock(pendingLimit)
                         rollingSummary = streamSession.summarize(
                             stream = { aiProvider.completeStream(SUMMARY_SYSTEM, pending.request, emptyList(), reasoningEffort = "none") },
+                            retryLocalTimeouts = (aiProvider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                             onUpdate = { update ->
                                 reportProgress(progress.copy(
                                     streamState = update.state,
@@ -500,6 +501,7 @@ class ContextCompactor @Inject constructor(
             return unchanged
         } finally {
             try {
+                withContext(NonCancellable) { runCatching { aiProvider.close() } }
                 providerSettings.restore()
             } finally {
                 notifyBestEffort { onEvent(AgentEvent.CompactionFinished(attemptId)) }

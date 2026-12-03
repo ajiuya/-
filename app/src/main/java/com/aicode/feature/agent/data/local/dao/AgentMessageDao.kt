@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.presentation.BACKGROUND_NOTIFICATION_PREFIX
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 
@@ -102,12 +103,35 @@ interface AgentMessageDao {
     @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     fun getMessagesBySession(sessionId: String): Flow<List<AgentMessageEntity>>
 
+    @Query("""
+        SELECT id, timestamp,
+               substr(content, 1, $USER_MESSAGE_ANCHOR_PREVIEW_CODE_POINTS) AS preview,
+               length(content) > $USER_MESSAGE_ANCHOR_PREVIEW_CODE_POINTS AS hasMorePreview,
+               substr(content, 1, length(:notificationPrefix)) = :notificationPrefix AS isBackgroundNotification
+        FROM agent_messages
+        WHERE sessionId = :sessionId AND role = 'USER'
+          AND isContextSummary = 0 AND isCompactionMarker = 0
+          AND continuationOfMessageId IS NULL
+        ORDER BY timestamp ASC, rowid ASC
+    """)
+    fun getUserMessageAnchors(
+        sessionId: String,
+        notificationPrefix: String = BACKGROUND_NOTIFICATION_PREFIX
+    ): Flow<List<UserMessageAnchor>>
+
     @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId AND role = 'TOOL' AND isCompacted = 0 ORDER BY timestamp ASC, rowid ASC")
     fun getToolMessagesBySession(sessionId: String): Flow<List<AgentMessageEntity>>
 
     // CursorWindow 换窗可能重跑查询，事务保证并发删除时整页仍读取同一快照。
     @Transaction
-    @Query("SELECT * FROM (SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC LIMIT :limit) ORDER BY timestamp ASC")
+    @Query("""
+        SELECT * FROM agent_messages
+        WHERE sessionId = :sessionId AND rowid IN (
+            SELECT rowid FROM agent_messages WHERE sessionId = :sessionId
+            ORDER BY timestamp DESC, rowid DESC LIMIT :limit
+        )
+        ORDER BY timestamp ASC, rowid ASC
+    """)
     fun getMessagesBySessionPaged(sessionId: String, limit: Int): Flow<List<AgentMessageEntity>>
 
     @Query("""
@@ -250,10 +274,23 @@ interface AgentMessageDao {
     """)
     suspend fun restoreCompactedMessagesBefore(sessionId: String, cutoff: Long)
 
+    @Query("""
+        UPDATE agent_messages SET isCompacted = 0
+        WHERE sessionId = :sessionId AND timestamp < :cutoff AND isCompacted = 1
+          AND isContextExcluded = 0 AND compactedBySummaryId IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_messages summary
+              WHERE summary.sessionId = :sessionId AND summary.isContextSummary = 1
+                AND summary.isCompacted = 0 AND summary.isContextExcluded = 0
+          )
+    """)
+    suspend fun restoreLegacyCompactedMessagesWithoutSummary(sessionId: String, cutoff: Long)
+
     @Transaction
     suspend fun rewindConversation(sessionId: String, cutoff: Long) {
         restoreCompactedMessagesBefore(sessionId, cutoff)
         deleteMessagesFromTimestamp(sessionId, cutoff)
+        restoreLegacyCompactedMessagesWithoutSummary(sessionId, cutoff)
         resetLastInputTokens(sessionId)
     }
 
@@ -262,6 +299,14 @@ interface AgentMessageDao {
 
     @Query("SELECT * FROM agent_messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: String): AgentMessageEntity?
+
+    @Query("""
+        SELECT m.id, m.timestamp, s.executionGeneration
+        FROM agent_messages m JOIN chat_sessions s ON s.id = m.sessionId
+        WHERE m.sessionId = :sessionId AND m.id = :messageId
+        LIMIT 1
+    """)
+    suspend fun getMessageLocation(sessionId: String, messageId: String): MessageLocation?
 
     /** 会话是否已有任何消息（LIMIT 1 快速判断，避免全量读取）。 */
     @Query("SELECT EXISTS(SELECT 1 FROM agent_messages WHERE sessionId = :sessionId LIMIT 1)")
@@ -318,20 +363,54 @@ interface AgentMessageDao {
                s.title AS sessionTitle,
                m.role AS role,
                m.content AS content,
-               m.timestamp AS timestamp
+               m.timestamp AS timestamp,
+               s.workspacePath AS workspacePath
         FROM agent_messages m
         JOIN chat_sessions s ON s.id = m.sessionId
         WHERE s.workspacePath = :workspacePath
+          AND s.backendInstanceId IS NULL AND s.workspaceId IS NULL
           AND m.isCompacted = 0
           AND m.isContextSummary = 0
           AND m.isCompactionMarker = 0
           AND m.role IN ('USER', 'ASSISTANT')
           AND m.content LIKE '%' || :escapedQuery || '%' ESCAPE '!'
-        ORDER BY m.timestamp DESC
-        LIMIT :limit
+        ORDER BY m.timestamp DESC, m.id DESC
+        LIMIT MAX(0, MIN(:limit, 500))
         """
     )
     suspend fun searchInWorkspace(workspacePath: String, escapedQuery: String, limit: Int): List<ChatSearchMatch>
+
+    @Query("""
+        SELECT m.id AS messageId, m.sessionId AS sessionId, s.title AS sessionTitle,
+               m.role AS role, m.content AS content, m.timestamp AS timestamp, s.workspacePath AS workspacePath
+        FROM agent_messages m JOIN chat_sessions s ON s.id = m.sessionId
+        WHERE s.backendInstanceId = :backendInstanceId AND s.workspaceId = :workspaceId
+          AND m.isCompacted = 0 AND m.isContextSummary = 0 AND m.isCompactionMarker = 0
+          AND m.role IN ('USER', 'ASSISTANT')
+          AND m.content LIKE '%' || :escapedQuery || '%' ESCAPE '!'
+        ORDER BY m.timestamp DESC, m.id DESC
+        LIMIT MAX(0, MIN(:limit, 500))
+    """)
+    suspend fun searchInWorkspaceRef(backendInstanceId: String, workspaceId: String, escapedQuery: String, limit: Int): List<ChatSearchMatch>
+
+    @Query("""
+        SELECT m.id AS messageId, m.sessionId AS sessionId, s.title AS sessionTitle,
+               m.role AS role, m.content AS content, m.timestamp AS timestamp, s.workspacePath AS workspacePath
+        FROM agent_messages m JOIN chat_sessions s ON s.id = m.sessionId
+        WHERE m.isCompacted = 0 AND m.isContextSummary = 0 AND m.isCompactionMarker = 0
+          AND m.role IN ('USER', 'ASSISTANT')
+          AND m.content LIKE '%' || :escapedQuery || '%' ESCAPE '!'
+        ORDER BY m.timestamp DESC, m.id DESC
+        LIMIT MAX(0, MIN(:limit, 500))
+    """)
+    suspend fun searchAllWorkspaces(escapedQuery: String, limit: Int): List<ChatSearchMatch>
+
+    @Query("""
+        SELECT m.sessionId AS sessionId, COUNT(*) AS messageCount
+        FROM agent_messages m JOIN chat_sessions s ON s.id = m.sessionId
+        GROUP BY m.sessionId ORDER BY m.sessionId
+    """)
+    fun getSessionMessageCountsFlow(): Flow<List<SessionMessageCount>>
 
     /** 指定会话中时间戳不早于 [timestamp] 的消息条数（含并列时间戳），供定位时确定所需分页上限。 */
     @Query("SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND timestamp >= :timestamp")
@@ -408,8 +487,11 @@ data class ChatSearchMatch(
     val sessionTitle: String,
     val role: String,
     val content: String,
-    val timestamp: Long
+    val timestamp: Long,
+    val workspacePath: String = ""
 )
+
+data class SessionMessageCount(val sessionId: String, val messageCount: Int)
 
 /** 单个会话的消息占用估算（[AgentMessageDao.sessionStorageUsage] 的投影）。 */
 data class SessionStorageUsage(
@@ -417,4 +499,20 @@ data class SessionStorageUsage(
     val title: String?,
     val messageCount: Int,
     val bytes: Long
+)
+
+const val USER_MESSAGE_ANCHOR_PREVIEW_CODE_POINTS = 128
+
+data class MessageLocation(
+    val id: String,
+    val timestamp: Long,
+    val executionGeneration: Long
+)
+
+data class UserMessageAnchor(
+    val id: String,
+    val timestamp: Long,
+    val preview: String,
+    val hasMorePreview: Boolean,
+    val isBackgroundNotification: Boolean
 )

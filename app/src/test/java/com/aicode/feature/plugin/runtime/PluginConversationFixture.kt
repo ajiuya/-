@@ -1,6 +1,7 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginCapture
@@ -28,7 +29,9 @@ internal class PluginConversationFixture(root: File) {
     val metadata = mockk<ModelMetadataService>()
     val general = mockk<GeneralSettingsRepository>()
     val rotator = ProviderKeyRotator()
-    val factory = ProviderInstanceFactory(mockk(), mockk(), mockk(), metadata, general, rotator)
+    val factory = ProviderInstanceFactory(mockk(), mockk(), mockk(), metadata, general, rotator, ProviderRequestConcurrencyLimiter(),
+        webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
+        httpHooks = javax.inject.Provider { mockk<PluginHookDispatcher>(relaxed = true) })
 
     suspend fun install(): PluginCapture {
         val manifest = PluginCoreFixtures.manifest(contributions = """

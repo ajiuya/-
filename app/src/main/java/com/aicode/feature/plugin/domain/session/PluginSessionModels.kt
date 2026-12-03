@@ -20,7 +20,13 @@ data class PluginSessionSummary(
     val capabilities: List<String> = emptyList(),
     val providerId: String? = null,
     val model: String? = null,
-    val executionMode: String? = null
+    val executionMode: String? = null,
+    val isPinned: Boolean = false,
+    val workflowId: String? = null,
+    val workflowState: String? = null,
+    val backendInstanceId: String? = null,
+    val workspaceId: String? = null,
+    val managementCapabilities: Set<String> = emptySet()
 )
 
 sealed interface PluginMessageBlock {
@@ -37,3 +43,10 @@ data class PluginSessionPage(val sessionId: String, val title: String, val statu
 data class PluginSessionListResult(val sessions: List<PluginSessionSummary>, val errors: List<String> = emptyList())
 data class PluginSessionGroup(val pluginId: String, val pluginName: String, val sessions: List<PluginSessionSummary>,
     val loading: Boolean = false, val error: String? = null)
+
+sealed interface PluginSessionMutationResult {
+    data class Success(val summary: PluginSessionSummary? = null) : PluginSessionMutationResult
+    data class Rejected(val code: String) : PluginSessionMutationResult
+}
+
+fun pluginSessionToolMessageId(callId: String): String = "tool_$callId"

@@ -5,6 +5,8 @@ import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
+import com.aicode.feature.agent.domain.provider.RetryErrorInfo
+import com.aicode.feature.agent.domain.provider.RetryErrorKind
 import com.aicode.feature.agent.domain.provider.StreamApiException
 import com.aicode.feature.agent.domain.tool.ToolCall
 import kotlinx.coroutines.CompletableDeferred
@@ -14,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.flow.Flow
@@ -380,6 +383,273 @@ class CompactionStreamSessionTest {
         assertTrue(job.isCancelled)
         assertEquals(1, records.size)
         assertEquals("compaction_cancelled", records.single().errorCode)
+    }
+
+    @Test fun queuedRequestKeepsWaitingWithoutConsumingFirstContentOrCheckpointBudget() = runTest {
+        val policy = CompactionStreamPolicy(firstChunkTimeoutMs = 1_000, idleTimeoutMs = 500)
+        val s = session(policy)
+        val work = CompactionCheckpoints(now = { testScheduler.currentTime }).open("queued", "fingerprint")
+        var checkpoints = 0
+        s.restore(work) { checkpoints++ }
+        val admitted = CompletableDeferred<Unit>()
+        val updates = mutableListOf<CompactionStreamUpdate>()
+        val records = mutableListOf<CompactionStreamAttempt>()
+        var requests = 0
+        var retries = 0
+        val result = async {
+            s.withDeadline {
+                s.summarize({ flow {
+                    emit(AIStreamChunk.RequestQueued(2))
+                    admitted.await()
+                    emit(AIStreamChunk.RequestStarted)
+                    requests++
+                    delay(750)
+                    emit(AIStreamChunk.TextDelta("summary"))
+                    emit(complete())
+                } }, { updates.add(it) }, { records.add(it) }, { retries++ }, { "request" }, { 512 })
+            }
+        }
+        runCurrent()
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertTrue(result.isActive)
+        assertEquals(0, requests)
+        assertEquals(0, retries)
+        assertEquals(1, s.attempts)
+        assertEquals(1, work.attempts)
+        assertEquals(1, checkpoints)
+        assertEquals(0, work.completedCount)
+        assertNull(work.failure)
+        assertTrue(records.isEmpty())
+        assertEquals(10_000L, updates.last().elapsedMs)
+        assertTrue(updates.all { it.state == CompactionStreamState.WAITING && it.receivedCharacters == 0L && it.attempts == 1 })
+        admitted.complete(Unit)
+        assertEquals("summary", result.await())
+        assertEquals(1, requests)
+        assertEquals(0, retries)
+        assertEquals(750L, records.single().ttfbMs)
+        assertEquals(0, records.single().retryCount)
+        s.commitBlock()
+        assertEquals(2, checkpoints)
+        assertEquals(CompactionCheckpoints.Block("request", 512, "summary"), work.block(0))
+    }
+
+    @Test fun admittedRequestGetsANewFirstContentDeadlineAfterLongQueue() = runTest {
+        val s = session(CompactionStreamPolicy(attemptsPerBlock = 1, firstChunkTimeoutMs = 1_000))
+        val records = mutableListOf<CompactionStreamAttempt>()
+        var requests = 0
+        failure("compaction_first_chunk_timeout") {
+            s.call({ flow {
+                emit(AIStreamChunk.RequestQueued(1))
+                delay(10_000)
+                emit(AIStreamChunk.RequestStarted)
+                requests++
+                awaitCancellation()
+            } }, records = records)
+        }
+        assertEquals(11_000L, testScheduler.currentTime)
+        assertEquals(1, requests)
+        assertEquals(1, s.attempts)
+        assertEquals("compaction_first_chunk_timeout", records.single().errorCode)
+        assertNull(records.single().ttfbMs)
+    }
+
+    @Test fun queuePausesIdleDeadlineAndKeepsWaitingUntilAdmission() = runTest {
+        val s = session(CompactionStreamPolicy(attemptsPerBlock = 1, idleTimeoutMs = 1_000))
+        val updates = mutableListOf<CompactionStreamUpdate>()
+        val records = mutableListOf<CompactionStreamAttempt>()
+        failure("compaction_idle_timeout") {
+            s.call({ flow {
+                emit(AIStreamChunk.RequestStarted)
+                delay(100)
+                emit(AIStreamChunk.TextDelta("partial"))
+                delay(500)
+                emit(AIStreamChunk.RequestQueued(1))
+                delay(10_000)
+                emit(AIStreamChunk.RequestStarted)
+                awaitCancellation()
+            } }, updates, records)
+        }
+        assertEquals(11_600L, testScheduler.currentTime)
+        val queued = updates.filter { it.elapsedMs in 600L..10_000L }
+        assertTrue(queued.isNotEmpty())
+        assertTrue(queued.all { it.state == CompactionStreamState.WAITING && it.receivedCharacters == 7L })
+        assertEquals(1, s.attempts)
+        assertEquals("compaction_idle_timeout", records.single().errorCode)
+        assertEquals(100L, records.single().ttfbMs)
+    }
+
+    @Test fun queueCannotPauseTotalDeadlineEvenWithoutWithDeadlineWrapper() = runTest {
+        for (wrapped in listOf(false, true)) {
+            val before = testScheduler.currentTime
+            val s = session(CompactionStreamPolicy(firstChunkTimeoutMs = 100, totalTimeoutMs = 5_000))
+            val records = mutableListOf<CompactionStreamAttempt>()
+            var requests = 0
+            var closed = false
+            var retries = 0
+            val summarize: suspend () -> String = {
+                s.summarize({ flow {
+                    try {
+                        emit(AIStreamChunk.RequestQueued(1))
+                        delay(10_000)
+                        emit(AIStreamChunk.RequestStarted)
+                        requests++
+                        emit(complete())
+                    } finally {
+                        closed = true
+                    }
+                } }, {}, { records.add(it) }, { retries++ })
+            }
+            failure("compaction_total_timeout") {
+                if (wrapped) s.withDeadline { summarize() } else summarize()
+            }
+            assertEquals(5_000L, testScheduler.currentTime - before)
+            assertEquals(5_000L, s.elapsedMs)
+            assertEquals(1, s.attempts)
+            assertEquals(0, requests)
+            assertEquals(0, retries)
+            assertTrue(closed)
+            assertEquals("compaction_total_timeout", records.single().errorCode)
+        }
+    }
+
+    @Test fun admissionDoesNotRestartTotalDeadlineOrGrantAnotherAttempt() = runTest {
+        val s = session(CompactionStreamPolicy(firstChunkTimeoutMs = 2_000, totalTimeoutMs = 5_000))
+        val records = mutableListOf<CompactionStreamAttempt>()
+        var requests = 0
+        failure("compaction_total_timeout") {
+            s.summarize({ flow {
+                emit(AIStreamChunk.RequestQueued(1))
+                delay(4_500)
+                emit(AIStreamChunk.RequestStarted)
+                requests++
+                awaitCancellation()
+            } }, {}, { records.add(it) })
+        }
+        assertEquals(5_000L, testScheduler.currentTime)
+        assertEquals(1, requests)
+        assertEquals(1, s.attempts)
+        assertEquals("compaction_total_timeout", records.single().errorCode)
+    }
+
+    @Test fun cancellingQueuedRequestStopsProducerWithoutRequestOrRetry() = runTest {
+        val s = session(CompactionStreamPolicy(firstChunkTimeoutMs = 100))
+        val work = CompactionCheckpoints(now = { testScheduler.currentTime }).open("cancelled-queue", "fingerprint")
+        s.restore(work) {}
+        val admitted = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+        val records = mutableListOf<CompactionStreamAttempt>()
+        var requests = 0
+        var retries = 0
+        val job = async {
+            s.summarize({ flow {
+                try {
+                    emit(AIStreamChunk.RequestQueued(1))
+                    admitted.await()
+                    emit(AIStreamChunk.RequestStarted)
+                    requests++
+                    emit(complete())
+                } finally {
+                    closed.complete(Unit)
+                }
+            } }, {}, { records.add(it) }, { retries++ })
+        }
+        runCurrent()
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertTrue(job.isActive)
+        job.cancel()
+        job.join()
+        closed.await()
+        admitted.complete(Unit)
+        runCurrent()
+        assertTrue(job.isCancelled)
+        assertEquals(0, requests)
+        assertEquals(0, retries)
+        assertEquals(1, s.attempts)
+        assertEquals(1, work.attempts)
+        assertEquals(0, work.completedCount)
+        assertNull(work.failure)
+        assertEquals("compaction_cancelled", records.single().errorCode)
+        assertNull(records.single().response)
+        assertNull(records.single().ttfbMs)
+    }
+
+    @Test fun repeatedStartedEventsCannotKeepFirstContentDeadlineAlive() = runTest {
+        val s = session(CompactionStreamPolicy(attemptsPerBlock = 1, firstChunkTimeoutMs = 1_000))
+        failure("compaction_first_chunk_timeout") {
+            s.call({ flow {
+                emit(AIStreamChunk.RequestStarted)
+                while (true) { delay(250); emit(AIStreamChunk.RequestStarted) }
+            } })
+        }
+        assertEquals(1_000L, testScheduler.currentTime)
+        assertEquals(1, s.attempts)
+    }
+
+    @Test fun lifecycleEventsDoNotHideInvalidChunksOrMissingFinal() = runTest {
+        val invalid = listOf(
+            complete() to "compaction_invalid_response",
+            AIStreamChunk.TextDelta("extra") to "compaction_invalid_response",
+            AIStreamChunk.ReasoningDelta("extra") to "compaction_invalid_response",
+            AIStreamChunk.ToolCallDeclared("read") to "compaction_tools",
+            AIStreamChunk.ToolCallArgumentsDelta("id", "read", "{}") to "compaction_tools",
+            AIStreamChunk.KeySwitched(2, 3) to "compaction_invalid_response",
+            AIStreamChunk.Retrying(1, 2, RetryErrorInfo(RetryErrorKind.TIMEOUT)) to "compaction_invalid_response",
+        )
+        for ((chunk, code) in invalid) {
+            failure(code) {
+                session().call({ flow {
+                    emit(AIStreamChunk.RequestQueued(1))
+                    emit(AIStreamChunk.RequestStarted)
+                    emit(complete())
+                    emit(chunk)
+                } })
+            }
+        }
+        failure("compaction_no_final") {
+            session().call({ flow {
+                emit(AIStreamChunk.RequestQueued(1))
+                emit(AIStreamChunk.RequestStarted)
+                emit(AIStreamChunk.TextDelta("partial"))
+            } })
+        }
+    }
+
+    @Test fun finalTimingMetadataExcludesQueueAndIoCleanupFromAttemptRecord() = runTest {
+        val records = mutableListOf<CompactionStreamAttempt>()
+        val s = session()
+        assertEquals("summary", s.call({ flow {
+            emit(AIStreamChunk.RequestQueued(1))
+            delay(10_000)
+            emit(AIStreamChunk.RequestStarted)
+            delay(250)
+            emit(AIStreamChunk.TextDelta("summary"))
+            delay(750)
+            emit(AIStreamChunk.Final(AIResponse("summary", stopReason = "stop"),
+                requestDurationMillis = 900, firstContentLatencyMillis = 200))
+            delay(500)
+        } }, records = records))
+        assertEquals(11_500L, s.elapsedMs)
+        assertEquals(900L, records.single().durationMs)
+        assertEquals(200L, records.single().ttfbMs)
+    }
+
+    @Test fun legacyStreamWithoutLifecycleOrMetadataRetainsTimingFallback() = runTest {
+        val records = mutableListOf<CompactionStreamAttempt>()
+        val s = session()
+        assertEquals("summary", s.call({ flow {
+            delay(250)
+            emit(AIStreamChunk.TextDelta("summary"))
+            delay(750)
+            emit(complete())
+            delay(500)
+        } }, records = records))
+        assertEquals(1_500L, records.single().durationMs)
+        assertEquals(250L, records.single().ttfbMs)
+        assertEquals("summary", s.call({ flow { delay(100); emit(complete()) } }, records = records))
+        assertEquals(100L, records.last().durationMs)
+        assertNull(records.last().ttfbMs)
     }
 
     @Test fun ownersOnlyCancelTargetSession() = runTest {

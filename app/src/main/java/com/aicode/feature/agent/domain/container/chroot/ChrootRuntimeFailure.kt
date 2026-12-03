@@ -102,7 +102,10 @@ internal data class ChrootRuntimeFailure private constructor(
             "redrop_dumpable", "remove_empty_cgroup", "remove_empty_view", "required_capabilities", "resource_proof", "role_namespace",
             "role_namespace_stable", "root_dumpable", "root_identity", "rootfs_instance", "rootfs_parent", "safe_group",
             "single_bootstrap", "source_channel", "source_fd_identity", "source_package_identity", "source_package_prefix", "static_native_elf",
-            "subreaper", "supervision", "unmount_private_view", "unmounted_view_identity", "unshare_mount", "verify_bounding_ambient",
+            "subreaper", "supervision", "supervision_member_stat", "supervision_member_cgroup",
+            "supervision_member_namespace", "supervision_member_identity", "supervision_worker_proof", "supervision_anchors",
+            "supervision_controller_identity", "supervision_finish_predicates",
+            "unmount_private_view", "unmounted_view_identity", "unshare_mount", "verify_bounding_ambient",
             "verify_caps", "verify_gids", "verify_group_count", "verify_groups", "verify_guest_nproc", "verify_ids",
             "verify_nnp", "verify_uids", "verify_zero_caps", "view_layout", "view_unmount_name", "watchdog_namespace"
         )

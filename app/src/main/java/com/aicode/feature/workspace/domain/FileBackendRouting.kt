@@ -1,6 +1,7 @@
 package com.aicode.feature.workspace.domain
 
 import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import javax.inject.Inject
@@ -45,9 +46,14 @@ class RouteCapture internal constructor(
         }
         val local = isLocalFolderPath(path)
         val root = if (local) snapshot.rootFor(path) else null
+        if (!local && execution.executionBackend?.capabilities?.filesystem == false) {
+            throw UnsupportedOperationException("This execution backend does not support files")
+        }
         val backend = if (local) host else default
         val namespace = when {
             local -> "host"
+            execution.workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN ->
+                "plugin:" + execution.workspaceRef.backendInstanceId
             execution.localRuntimeCapture != null -> "chroot:${execution.localRuntimeCapture.digest}"
             execution.mode == ExecutionMode.LOCAL_PROOT -> "host"
             else -> "remote:" + (execution.remoteSource?.identity?.generation?.toString() ?: execution.fileCacheIdentity)
@@ -105,7 +111,9 @@ class RouteCapture internal constructor(
         }
         return execution.useCaptured {
             val runtime = execution.localRuntimeCapture
-            val roots = if (runtime != null) listOf("/", "/root/workspace", "/root/.aicode")
+            val roots = if (execution.workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN) {
+                listOfNotNull(execution.workspacePath, "/")
+            } else if (runtime != null) listOf("/", "/root/workspace", "/root/.aicode")
                 else listOfNotNull(execution.remoteSource?.workspaceRoot, "/")
             roots.flatMap { root ->
                 listOf(execution.fileAccess.resolvePath(root, false), execution.fileAccess.resolvePath(root, true))

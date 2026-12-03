@@ -4,6 +4,7 @@ import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
 import com.aicode.feature.agent.domain.provider.StreamApiException
+import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -42,6 +43,9 @@ internal object CompactionStreamErrors {
         if (error is CompactionStreamException) return error
         if (error is CancellationException) return CompactionStreamException("compaction_cancelled")
         val chain = generateSequence(error) { it.cause }.take(8).toList()
+        if (chain.any { it is ResponsesWebSocketOutcomeUnknownException }) {
+            return CompactionStreamException("compaction_ws_outcome_unknown")
+        }
         val http = chain.firstNotNullOfOrNull {
             when (it) {
                 is EnrichedHttpException -> it.statusCode

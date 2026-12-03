@@ -1,15 +1,20 @@
 package com.aicode.feature.agent.domain.container
 
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import io.mockk.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.*
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -24,12 +29,24 @@ import java.util.concurrent.TimeUnit
 
 class RemoteBuiltinDefinitionStoreTest {
     @get:Rule val temp = TemporaryFolder()
+    private val connections = mutableListOf<RemoteSshConnection>()
     private val agents = mapOf("探索员.md" to "---\nname: 探索员\n---\nprompt".toByteArray())
     private val skills = mapOf("dev-god" to mapOf(
         "SKILL.md" to "---\nname: dev-god\n---\nbody".toByteArray(),
         "source/a/b.md" to ByteArray(90000) { (it % 251).toByte() },
         "scripts/x.py" to "not executed".toByteArray()
     ))
+
+    @After fun release() {
+        connections.forEach { connection ->
+            try {
+                runBlocking { connection.disconnect() }
+            } finally {
+                (connection.javaClass.getDeclaredField("sftpScope").apply { isAccessible = true }
+                    .get(connection) as CoroutineScope).cancel()
+            }
+        }
+    }
 
     private inner class Server {
         val disk = temp.newFolder()
@@ -127,7 +144,11 @@ class RemoteBuiltinDefinitionStoreTest {
         every { owner.isConnected } returns true
         every { owner.isAuthenticated } returns true
         every { owner.newSFTPClient() } returns server.client
-        val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk())
+        val settings = mockk<GeneralSettingsRepository> {
+            every { sftpChannelLimitFlow } returns flowOf(3)
+        }
+        val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk(), settings)
+        connections += connection
         setField(connection, "sshClient", owner)
         setField(connection, "remoteHome", server.home)
         setField(connection, "activeIdentity", RemoteConnectionIdentity(owner, server.home))
@@ -249,12 +270,26 @@ class RemoteBuiltinDefinitionStoreTest {
         val server = Server()
         val (connection, owner) = connection(server)
         val cached = mockk<SFTPClient>(relaxed = true)
-        setField(connection, "sftpClient", cached)
-        val channel = connection.openReadChannel(connection.captureIdentity())
-        assertSame(server.client, channel)
-        verify(exactly = 0) { server.client.close(); cached.close() }
-        channel.close()
-        verify(exactly = 1) { owner.newSFTPClient(); server.client.close() }
+        every { cached.sftpEngine.subsystem.isOpen } returns true
+        every { owner.newSFTPClient() } returnsMany listOf(cached, server.client)
+        setField(connection, "sftpSshClient", owner)
+        setField(connection, "sftpIdentity", connection.captureIdentity())
+        connection.acquireSftp().use { lease ->
+            assertSame(cached, lease.client)
+            val channel = connection.openReadChannel(connection.captureIdentity())
+            assertSame(server.client, channel)
+            assertNotSame(lease.client, channel)
+            verify(exactly = 0) { server.client.close(); cached.close() }
+            channel.close()
+            verify(exactly = 2) { owner.newSFTPClient() }
+            verify(exactly = 1) { server.client.close() }
+            verify(exactly = 0) { cached.close() }
+        }
+        connection.acquireSftp().use { assertSame(cached, it.client) }
+        verify(exactly = 2) { owner.newSFTPClient() }
+        verify(exactly = 0) { cached.close() }
+        connection.disconnect()
+        verify(exactly = 1) { cached.close(); server.client.close() }
     }
 
     @Test fun cancellationDuringChannelAcquisitionClosesTheAcquiredResource() = runBlocking {

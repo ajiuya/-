@@ -7,14 +7,13 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
-import java.io.BufferedWriter
 import java.io.File
-import java.io.FileOutputStream
-import java.io.OutputStreamWriter
 import java.io.Writer
-import java.util.concurrent.ConcurrentHashMap
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * AI 提供商「完整请求 / 响应」日志：**每个会话(sessionId)一个文件**，逐次详细落盘每一次
@@ -25,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * 文件落在外部私有目录 `getExternalFilesDir/ai-logs/session-<id>.log`（不可用时回退内部
  * `filesDir/ai-logs/`）。所有写入串行化到单线程后台执行，不阻塞调用方协程。
- * 请求体不含 API Key（密钥在 HTTP 头，本类只记录 URL 与 body），可安全留存。
+ * URL、请求体与响应内容可能含凭据或私人信息，分享日志前应检查内容。
  *
  * 不做长度截断：请求/响应体在写入线程里序列化后直接写盘，不构造整段大字符串；原始 SSE 分批
  * 落盘——因此长历史 / 大附件也不会 OOM。单个会话文件超过 20MB 时按份滚动归档（保留最近
@@ -59,6 +58,7 @@ object AILogger {
 
     /** 承载 base64 的常见字段名（Anthropic `source.data`、附件 `base64Data`、OpenAI `image_url.url` 等）。 */
     private val BASE64_FIELD_NAMES = setOf("data", "base64Data", "image_data", "url")
+    private val LOG_FILE_NAME_REGEX = Regex("session-[A-Za-z0-9_-]*\\.log(?:\\.[1-3])?")
 
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ai-logger").apply { isDaemon = true }
@@ -71,17 +71,54 @@ object AILogger {
     @Volatile
     private var logDir: File? = null
 
-    /** 每会话的调用计数：用于把同一次交互的 REQUEST / RESPONSE 配上同一序号。 */
-    private val counters = ConcurrentHashMap<String, AtomicInteger>()
+    private data class SessionCounter(var sequence: Int = 0, var invalidatedThrough: Int = 0)
+
+    private val lifecycleLock = Any()
+    private val counters = mutableMapOf<String, SessionCounter>()
+    private val processNonce = UUID.randomUUID().toString().replace("-", "")
+    private var levelConfigured = false
+
+    @Volatile
+    private var recordingEpoch = 0L
+
+    @Volatile
+    var minLevel: LogLevel = LogLevel.VERBOSE
+        private set
+
+    fun setMinLevel(level: LogLevel) {
+        synchronized(lifecycleLock) {
+            levelConfigured = true
+            updateMinLevel(level)
+        }
+    }
+
+    fun isLoggingEnabled(): Boolean = minLevel.ordinal <= LogLevel.DEBUG.ordinal
+
+    private fun updateMinLevel(level: LogLevel) {
+        if (isLoggingEnabled() && level.ordinal > LogLevel.DEBUG.ordinal) {
+            counters.values.forEach { it.invalidatedThrough = it.sequence }
+            recordingEpoch++
+        }
+        minLevel = level
+    }
 
     /** 初始化日志目录。重复调用安全。 */
     fun init(context: Context) {
         if (logDir != null) return
-        // 优先外部私有目录，便于（root 或 adb 下）取出；不可用时回退内部存储。
+        val debuggable = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val base = context.getExternalFilesDir(null) ?: context.filesDir
-        val dir = File(base, "ai-logs").apply { mkdirs() }
-        logDir = dir
-        ioExecutor.execute { cleanupOldLogs(dir) }
+        val dir = File(base, "ai-logs")
+        synchronized(lifecycleLock) {
+            if (logDir != null) return
+            if (!levelConfigured) updateMinLevel(if (debuggable) LogLevel.VERBOSE else LogLevel.INFO)
+            logDir = dir
+            ioExecutor.execute {
+                runCatching {
+                    LoggerFiles.createDirectory(dir)
+                    cleanupOldLogs(dir)
+                }.onFailure { Log.e(TAG, "初始化 AI 会话日志目录失败", it) }
+            }
+        }
         FileLogger.i(TAG, "AILogger 初始化完成，AI 会话日志目录: ${dir.absolutePath}")
     }
 
@@ -93,12 +130,18 @@ object AILogger {
      *   会让 REQUEST 与 RESPONSE/ERROR 的编号错配——响应晚到时读到的是最新计数器值。
      */
     fun logRequest(sessionId: String?, provider: String, model: String, method: String, url: String, body: Any?): Int {
-        val n = counter(sessionId).incrementAndGet()
-        appendToSession(sessionId) { w ->
+        if (!isLoggingEnabled()) return 0
+        val (n, epoch) = synchronized(lifecycleLock) {
+            if (!isLoggingEnabled()) return 0
+            val counter = counters.getOrPut(sessionId ?: "unknown") { SessionCounter() }
+            counter.sequence = Math.incrementExact(counter.sequence)
+            counter.sequence to recordingEpoch
+        }
+        appendToSession(sessionId, epoch) { w ->
             w.write("\n")
             w.write("=".repeat(78))
             w.write("\n")
-            w.write("${now()}  REQUEST #$n   [$provider / $model]\n")
+            w.write("${now()}  REQUEST #$n   [$provider / $model] [call=$processNonce:$n]\n")
             w.write("$method $url\n")
             w.write("--- request body ---\n")
             writeBody(w, body)
@@ -109,8 +152,9 @@ object AILogger {
 
     /** 记录一次非流式响应对象（用 Gson 序列化为 JSON）。[seq] 必须来自对应 [logRequest] 的返回值。 */
     fun logResponse(sessionId: String?, provider: String, body: Any?, seq: Int) {
-        appendToSession(sessionId) { w ->
-            w.write("${now()}  RESPONSE #$seq   [$provider]\n")
+        val epoch = currentEpoch(sessionId, seq) ?: return
+        appendToSession(sessionId, epoch) { w ->
+            w.write("${now()}  RESPONSE #$seq   [$provider] [call=$processNonce:$seq]\n")
             w.write("--- response body ---\n")
             writeBody(w, body)
             w.write("\n")
@@ -124,8 +168,9 @@ object AILogger {
      * 追加 `--- error response body ---` 段落记录完整原文（脱敏后），不截断。
      */
     fun logError(sessionId: String?, provider: String, throwable: Throwable, seq: Int) {
-        appendToSession(sessionId) { w ->
-            w.write("${now()}  ERROR #$seq   [$provider]\n")
+        val epoch = currentEpoch(sessionId, seq) ?: return
+        appendToSession(sessionId, epoch) { w ->
+            w.write("${now()}  ERROR #$seq   [$provider] [call=$processNonce:$seq]\n")
             w.write("${throwable.javaClass.name}: ${throwable.message ?: ""}\n")
             val rawBody = (throwable as? UpstreamErrorBodyCarrier)?.upstreamErrorBody
             if (!rawBody.isNullOrBlank()) {
@@ -143,84 +188,98 @@ object AILogger {
      * @param seq 必须来自对应 [logRequest] 的返回值。
      */
     fun beginRawSse(sessionId: String?, provider: String, seq: Int): RawSseLog =
-        RawSseLog(sessionId, provider, seq)
+        RawSseLog(sessionId, provider, seq, currentEpoch(sessionId, seq))
 
     /** 一次流式响应的原始 SSE 日志缓冲句柄，累积到阈值即分批落盘。 */
     class RawSseLog internal constructor(
         private val sessionId: String?,
         private val provider: String,
-        private val seq: Int
+        private val seq: Int,
+        private val epoch: Long?
     ) {
         private val buffer = StringBuilder()
-        private var headerWritten = false
+        private var chunkWritten = false
+        private var finished = false
 
+        @Synchronized
         fun append(line: String) {
+            if (!isActive()) return
             buffer.append(redactString(line, null)).append('\n')
             if (buffer.length >= SSE_FLUSH_CHARS) flush()
         }
 
+        @Synchronized
         fun finish() {
-            if (buffer.isEmpty() && !headerWritten) {
-                headerWritten = true
-                writeChunk(header() + "(空响应)\n")
-            } else {
+            if (!isActive()) return
+            if (buffer.isNotEmpty()) {
                 flush()
+            } else if (!chunkWritten) {
+                writeChunk("(空响应)\n")
             }
+            finished = true
+        }
+
+        private fun isActive(): Boolean {
+            if (finished) return false
+            if (epoch == null || !isCurrentEpoch(epoch)) {
+                buffer.setLength(0)
+                finished = true
+                return false
+            }
+            return true
         }
 
         private fun flush() {
-            if (buffer.isEmpty() && headerWritten) return
             val chunk = buffer.toString()
             buffer.setLength(0)
-            val prefix = if (!headerWritten) {
-                headerWritten = true
-                header()
-            } else ""
-            writeChunk(prefix + chunk)
+            chunkWritten = true
+            writeChunk(chunk)
         }
 
-        private fun header(): String =
-            "${now()}  RESPONSE #$seq   [$provider / stream]\n--- raw SSE ---\n"
-
         private fun writeChunk(text: String) {
-            appendToSession(sessionId) { w -> w.write(text) }
+            appendToSession(sessionId, epoch ?: return) { w ->
+                w.write("${now()}  RESPONSE #$seq   [$provider / stream] [call=$processNonce:$seq]\n")
+                w.write("--- raw SSE ---\n")
+                w.write(text)
+            }
         }
     }
 
-    private fun counter(sessionId: String?): AtomicInteger =
-        counters.getOrPut(sessionId ?: "unknown") { AtomicInteger(0) }
+    private fun currentEpoch(sessionId: String?, seq: Int): Long? {
+        if (seq <= 0 || !isLoggingEnabled()) return null
+        return synchronized(lifecycleLock) {
+            if (!isLoggingEnabled()) return null
+            val counter = counters[sessionId ?: "unknown"] ?: return null
+            if (seq <= counter.invalidatedThrough || seq > counter.sequence) return null
+            recordingEpoch
+        }
+    }
+
+    private fun isCurrentEpoch(epoch: Long): Boolean = isLoggingEnabled() && recordingEpoch == epoch
+
+    fun logDirectory(): File? = logDir
 
     /** 返回当前所有会话日志文件，按文件名排序，供占用统计与清理使用。 */
     fun listLogFiles(): List<File> {
         val dir = logDir ?: return emptyList()
-        return dir.listFiles { f -> f.isFile && f.name.startsWith("session-") }
-            ?.sortedBy { it.name }
-            ?: emptyList()
+        return LoggerFiles.list(dir, ::isLogFileName).sortedBy { it.name }
     }
 
-    /**
-     * 删除全部会话日志，返回释放的字节数。
-     *
-     * 排到 [ioExecutor] 上执行，避免与排队中的追加写交错（本类每次写入都是 append 后即关，不持有句柄）。
-     * 同时重置调用序号，清空后新日志从 #1 开始。
-     */
-    fun clearLogs(): Long {
-        val dir = logDir ?: return 0L
-        val freed = java.util.concurrent.atomic.AtomicLong(0)
-        val latch = java.util.concurrent.CountDownLatch(1)
-        ioExecutor.execute {
-            runCatching {
-                dir.listFiles { f -> f.isFile && f.name.startsWith("session-") }?.forEach { file ->
-                    val size = file.length()
-                    if (file.delete()) freed.addAndGet(size)
-                }
-                counters.clear()
-            }.onFailure { Log.e(TAG, "清空 AI 会话日志失败", it) }
-            latch.countDown()
+    fun deleteLogFile(fileName: String): Boolean {
+        if (!isLogFileName(fileName)) throw java.io.IOException("无效的 AI 日志文件名: $fileName")
+        return LoggerFiles.await(ioExecutor) {
+            val dir = logDir ?: return@await false
+            LoggerFiles.delete(dir, fileName) != null
         }
-        runCatching { latch.await(5, java.util.concurrent.TimeUnit.SECONDS) }
-        return freed.get()
     }
+
+    fun clearLogs(): Long = LoggerFiles.await(ioExecutor) {
+        val dir = logDir ?: return@await 0L
+        LoggerFiles.clear(dir, ::isLogFileName)
+    }
+
+    private fun isLogFileName(name: String): Boolean =
+        LoggerFiles.isLeafName(name) && LOG_FILE_NAME_REGEX.matches(name)
 
     private fun now(): String = timestampFormat.format(java.time.Instant.now())
 
@@ -290,14 +349,19 @@ object AILogger {
             this == '+' || this == '/' || this == '=' || this == '_' || this == '-'
 
     /** 在后台单线程上打开会话日志文件（追加模式）执行写入块；文件超上限则先滚动归档。 */
-    private fun appendToSession(sessionId: String?, block: (Writer) -> Unit) {
-        val dir = logDir ?: return // 未初始化则直接丢弃，避免在无目录时报错刷屏
+    private fun appendToSession(sessionId: String?, epoch: Long, block: (Writer) -> Unit) {
+        if (!isCurrentEpoch(epoch)) return
+        val dir = logDir ?: return
         val safeId = (sessionId ?: "unknown").replace(Regex("[^A-Za-z0-9_-]"), "_")
         ioExecutor.execute {
+            if (!isCurrentEpoch(epoch)) return@execute
             runCatching {
+                LoggerFiles.directory(dir) ?: throw NoSuchFileException(dir.path)
                 val file = File(dir, "session-$safeId.log")
-                if (file.length() > MAX_FILE_BYTES) rotate(file)
-                BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8)).use { w ->
+                if ((LoggerFiles.regularFile(file.toPath())?.size() ?: 0L) > MAX_FILE_BYTES) rotate(file)
+                if (!isCurrentEpoch(epoch)) return@execute
+                LoggerFiles.appendWriter(file).use { w ->
+                    if (!isCurrentEpoch(epoch)) return@use
                     block(w)
                     w.flush()
                 }
@@ -311,19 +375,26 @@ object AILogger {
      */
     private fun rotate(file: File) {
         val dir = file.parentFile ?: return
-        File(dir, "${file.name}.$MAX_ARCHIVE_FILES").delete()
+        LoggerFiles.delete(dir, "${file.name}.$MAX_ARCHIVE_FILES")
         for (i in MAX_ARCHIVE_FILES - 1 downTo 1) {
-            val src = File(dir, "${file.name}.$i")
-            if (src.exists()) src.renameTo(File(dir, "${file.name}.${i + 1}"))
+            val src = File(dir, "${file.name}.$i").toPath()
+            val target = File(dir, "${file.name}.${i + 1}").toPath()
+            if (LoggerFiles.regularFile(src) != null) {
+                LoggerFiles.regularFile(target)
+                Files.move(src, target, StandardCopyOption.REPLACE_EXISTING)
+            }
         }
-        file.renameTo(File(dir, "${file.name}.1"))
+        val target = File(dir, "${file.name}.1").toPath()
+        LoggerFiles.regularFile(target)
+        Files.move(file.toPath(), target, StandardCopyOption.REPLACE_EXISTING)
     }
 
     /** 删除超过 [MAX_AGE_DAYS] 天未更新的会话日志文件。 */
     private fun cleanupOldLogs(dir: File) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_DAYS * 24L * 60 * 60 * 1000
-        dir.listFiles { f -> f.isFile && f.name.startsWith("session-") }?.forEach { file ->
-            if (file.lastModified() < cutoff) runCatching { file.delete() }
+        LoggerFiles.list(dir, ::isLogFileName).forEach { file ->
+            val modified = LoggerFiles.regularFile(file.toPath())?.lastModifiedTime()?.toMillis() ?: return@forEach
+            if (modified < cutoff) LoggerFiles.delete(dir, file.name)
         }
     }
 

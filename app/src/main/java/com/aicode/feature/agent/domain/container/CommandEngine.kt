@@ -18,6 +18,15 @@ sealed interface CommandEvent {
  */
 data class CommandResult(val output: String, val exitCode: Int?, val outputTruncated: Boolean = false)
 
+class ContainerNotInitializedException(
+    message: String = "The PRoot container is not initialized. Open its container terminal to initialize it.",
+    cause: Throwable? = null
+) : IllegalStateException(message, cause) {
+    companion object {
+        const val CODE = "CONTAINER_NOT_INITIALIZED"
+    }
+}
+
 /**
  * 命令执行后端抽象：把"在哪执行命令"从硬编码的本地 PRoot 解耦。
  *

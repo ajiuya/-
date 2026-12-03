@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.provider
 
 import com.aicode.feature.agent.domain.model.ReasoningCapability
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -11,24 +12,32 @@ import java.util.concurrent.ConcurrentHashMap
  * - `level "minimal" not supported, valid levels: low, medium, high, xhigh, max`
  * - `Unsupported value: 'none' is not supported with the 'gpt-6-astra' model. Supported values are: 'low', 'medium', …`
  *
- * 学习结果按 `providerId:model` 缓存（同一模型换渠道白名单可能不同），后续请求直接用学到的档位，
+ * 学习结果按供应商、模型和请求端点隔离，同一模型换渠道时不会复用另一端点的白名单，
  * 不再重复踩同一个 400；不自动重发被拒的请求，避免重复计费。
  */
 object ReasoningLearning {
 
-    private val learned = ConcurrentHashMap<String, ReasoningCapability>()
+    private data class LearningKey(val providerId: String, val model: String, val endpointHash: String?)
+
+    private val learned = ConcurrentHashMap<LearningKey, ReasoningCapability>()
 
     /** 取某个渠道下该模型学到的档位（没学过返回 null）。 */
-    fun recall(providerId: String, model: String): ReasoningCapability? {
+    fun recall(providerId: String, model: String, baseUrl: String? = null): ReasoningCapability? {
         if (providerId.isBlank() || model.isBlank()) return null
-        return learned[key(providerId, model)]
+        return learned[key(providerId, model, baseUrl)]
     }
 
     /**
      * 记录一次失败：能解析出白名单就覆盖档位集合，解析不出则什么都不做。
      * [current] 是当前已知能力，用来保留「能否关闭」等无法从错误里读到的信息。
      */
-    fun observe(providerId: String, model: String, error: Throwable?, current: ReasoningCapability?) {
+    fun observe(
+        providerId: String,
+        model: String,
+        error: Throwable?,
+        current: ReasoningCapability?,
+        baseUrl: String? = null
+    ) {
         val message = error?.message ?: return
         val levels = parseSupportedLevels(message) ?: return
         if (providerId.isBlank() || model.isBlank()) return
@@ -41,7 +50,7 @@ object ReasoningLearning {
             base.disableKind == ReasoningCapability.DisableKind.EFFORT_NONE -> noneAllowed
             else -> base.canDisable || noneAllowed
         }
-        learned[key(providerId, model)] = base.copy(
+        learned[key(providerId, model, baseUrl)] = base.copy(
             levels = levels.filter { it != ReasoningEffort.NONE },
             canDisable = canDisable,
             disableKind = when {
@@ -67,6 +76,7 @@ object ReasoningLearning {
             .map { it.trim().trim('\'', '"', '.', '`') }
             .mapNotNull { ReasoningEffort.fromApiValue(it) }
             .distinct()
+            .sortedBy { it.ordinal }
         return levels.takeIf { it.isNotEmpty() }
     }
 
@@ -76,14 +86,17 @@ object ReasoningLearning {
             learned.clear()
             return
         }
-        if (model.isNullOrBlank()) {
-            learned.keys.removeIf { it.startsWith("$providerId:") }
-        } else {
-            learned.remove(key(providerId, model))
-        }
+        learned.keys.removeIf { it.providerId == providerId && (model.isNullOrBlank() || it.model == model) }
     }
 
-    private fun key(providerId: String, model: String) = "$providerId:$model"
+    private fun key(providerId: String, model: String, baseUrl: String?) = LearningKey(
+        providerId,
+        model,
+        baseUrl?.let { endpoint ->
+            MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
+    )
 
     /** `valid levels: low, medium, high` */
     private val VALID_LEVELS = Regex("""valid levels?:\s*([a-zA-Z_,\s]+)""")

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.domain.LocalizedText
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -216,6 +218,101 @@ class PluginPageSecurityTest {
         } finally { bridge.close(); owner.cancel(); view.destroy() }
     }
 
+    @Test fun closingOnlyTheBridgeDropsQueuedCallsEvenWhileItsOwnerScopeIsActive(): Unit = runTest {
+        val fixture = fixture()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context)
+        view.loadUrl(fixture.assets.entryUrl)
+        var calls = 0
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { _, _ -> calls++; JsonPrimitive("unexpected") }, { fixture.invalidations++ }, dispatcher)
+        try {
+            bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, message())
+            bridge.close()
+            runCurrent()
+            assertTrue(owner.isActive)
+            assertEquals(0, calls)
+            assertEquals(0, fixture.invalidations)
+            assertNull(shadowOf(view).lastEvaluatedJavascript)
+        } finally { bridge.close(); owner.cancel(); view.destroy() }
+    }
+
+    @Test fun closingOnlyTheBridgeDropsLateHostResultsWithoutInvalidatingAnotherPage(): Unit = runTest {
+        val fixture = fixture()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context)
+        view.loadUrl(fixture.assets.entryUrl)
+        val result = CompletableDeferred<JsonElement>()
+        var calls = 0
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { _, _ -> calls++; result.await() }, { fixture.invalidations++ }, dispatcher)
+        try {
+            bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, message())
+            runCurrent()
+            assertEquals(1, calls)
+            bridge.close()
+            result.complete(JsonPrimitive("late"))
+            runCurrent()
+            assertTrue(owner.isActive)
+            assertEquals(0, fixture.invalidations)
+            assertNull(shadowOf(view).lastEvaluatedJavascript)
+        } finally { bridge.close(); owner.cancel(); view.destroy() }
+    }
+
+    @Test fun pagesFromTheSameInstallationCannotUseEachOthersOriginsOrViews(): Unit = runTest {
+        val fixture = fixture()
+        val otherAssets = PluginPageAssets(fixture.capture, requireNotNull(fixture.capture.content.configPage), fixture.capture::checkCurrent, {})
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context)
+        val otherView = WebView(context)
+        view.loadUrl(fixture.assets.entryUrl)
+        otherView.loadUrl(otherAssets.entryUrl)
+        var calls = 0
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { _, _ -> calls++; JsonPrimitive("first") }, { fixture.invalidations++ }, dispatcher)
+        val otherBridge = PluginPageBridge(otherView, otherAssets, owner, fixture.capture::checkCurrent,
+            { _, _ -> calls++; JsonPrimitive("second") }, { fixture.invalidations++ }, dispatcher)
+        try {
+            assertNotEquals(fixture.assets.origin, otherAssets.origin)
+            bridge.onMessage(view, Uri.parse(otherAssets.origin), true, message())
+            otherBridge.onMessage(otherView, Uri.parse(fixture.assets.origin), true, message())
+            bridge.onMessage(otherView, Uri.parse(fixture.assets.origin), true, message())
+            runCurrent()
+            assertEquals(0, calls)
+            assertNull(shadowOf(view).lastEvaluatedJavascript)
+            assertNull(shadowOf(otherView).lastEvaluatedJavascript)
+            otherBridge.onMessage(otherView, Uri.parse(otherAssets.origin), true, message())
+            runCurrent()
+            assertEquals(1, calls)
+            assertNull(shadowOf(view).lastEvaluatedJavascript)
+            assertTrue(shadowOf(otherView).lastEvaluatedJavascript.contains("second"))
+        } finally { bridge.close(); otherBridge.close(); owner.cancel(); otherAssets.close(); view.destroy(); otherView.destroy() }
+    }
+
+    @Test fun pageBridgePreservesRawLocalAndPrefixedManagementMethodsForItsRouter(): Unit = runTest {
+        val fixture = fixture()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context)
+        view.loadUrl(fixture.assets.entryUrl)
+        val received = mutableListOf<String>()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { method, _ -> received += method; JsonPrimitive(method) }, { fixture.invalidations++ }, dispatcher)
+        val methods = listOf("plugin.invoke", "host.plugin.invoke", "ui.close", "host.ui.close", "ui.overlay",
+            "fs.watch", "fs.unwatch", "host.fs.watch", "overlay.close", "host.overlay.close", "overlay.postMessage", "host.overlay.postMessage")
+        try {
+            for (method in methods) {
+                bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, message(method))
+                runCurrent()
+            }
+            assertEquals(methods, received)
+            assertEquals(0, fixture.invalidations)
+        } finally { bridge.close(); owner.cancel(); view.destroy() }
+    }
+
     @Test fun replacingOrDisablingContentWhileCallWaitsInvalidatesRatherThanDelivering(): Unit = runTest {
         val fixture = fixture()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -371,6 +468,29 @@ class PluginPageSecurityTest {
             assertFalse(script.contains("internal-do-not-show"))
             assertFalse(script.contains(IllegalStateException::class.java.simpleName))
         }
+    }
+
+    @Test
+    @Config(qualifiers = "zh")
+    fun missingContainerIsLocalizedWithoutLosingTypedHostOrProcessCodes(): Unit = runTest {
+        val raw = "/private/container/rootfs is missing"
+        val failures = listOf(
+            ContainerNotInitializedException(raw),
+            PluginHostException("CONTAINER_NOT_INITIALIZED", raw),
+            PluginProcessException("CONTAINER_NOT_INITIALIZED", raw)
+        )
+        for (language in listOf("zh", "en")) {
+            for (failure in failures) {
+                val script = assertBridgeFailure(language, "host.terminal.start", failure,
+                    "CONTAINER_NOT_INITIALIZED", R.string.common_container_not_initialized)
+                assertFalse(script.contains(raw))
+            }
+            val localized = localizedContext(language).getString(R.string.common_container_not_initialized)
+            assertTrue(localized.contains("PRoot"))
+            assertTrue(localized.contains(if (language == "zh") "对应容器的终端" else "terminal for that container"))
+        }
+        assertNotEquals(localizedContext("zh").getString(R.string.common_container_not_initialized),
+            localizedContext("en").getString(R.string.common_container_not_initialized))
     }
 
     @Test fun staleHostFailuresInvalidateWithoutRepliesOrEnablingPlugin(): Unit = runTest {

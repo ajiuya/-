@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -38,7 +39,7 @@ class MemoryRepositoryManagementTest {
         project = temporary.newFolder("workspace")
         installer = mockk { every { aicodeDir } returns aicode }
         holder = ExecutionModeHolder()
-        projectAicodeRoot = mockk()
+        projectAicodeRoot = mockk { every { workspaceRefForPath(any()) } returns null }
         repository = MemoryRepository(GlobalMemorySource(installer), holder, installer, projectAicodeRoot)
         target = repository.captureStorageTarget(project.path)
     }
@@ -453,7 +454,10 @@ class MemoryRepositoryManagementTest {
             every { port } returns 2222
         }
         every { ssh.config } answers { config }
-        val roots = ProjectAicodeRoot(mockk<WorkspaceRepository>(), holder, installer, ssh)
+        val workspaces = mockk<WorkspaceRepository> {
+            every { selection } returns MutableStateFlow(WorkspaceRepository.Selection(null))
+        }
+        val roots = ProjectAicodeRoot(workspaces, holder, installer, ssh)
         val remoteRepository = MemoryRepository(GlobalMemorySource(installer), holder, installer, roots)
         val remotePath = "/home/test/workspace"
         val frozen = remoteRepository.captureStorageTarget(remotePath)

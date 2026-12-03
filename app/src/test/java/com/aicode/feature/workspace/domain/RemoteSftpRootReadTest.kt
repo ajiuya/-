@@ -3,6 +3,7 @@ package com.aicode.feature.workspace.domain
 import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.SftpChannelPool
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.remote.RemoteAuth
@@ -32,6 +33,7 @@ import java.util.concurrent.TimeUnit
 class RemoteSftpRootReadTest {
     private val connection = mockk<RemoteSshConnection>()
     private val workspace = mockk<WorkspaceRepository>()
+    private val lease = mockk<SftpChannelPool.Lease>(relaxed = true)
     private val channels = mutableListOf<SFTPClient>()
     private val handles = mutableListOf<RemoteFile>()
     private var identity = RemoteConnectionIdentity(mockk(), "/home/alice")
@@ -54,6 +56,7 @@ class RemoteSftpRootReadTest {
     @Before
     fun prepare() {
         every { workspace.currentPath() } answers { workspacePath }
+        coEvery { connection.acquireSftp(any()) } returns lease
         every { connection.config } returns RemoteConnectionConfig(
             "test.invalid", username = "alice", auth = RemoteAuth.Password("test-only"), remoteWorkspacePath = "/fallback",
         )
@@ -79,7 +82,7 @@ class RemoteSftpRootReadTest {
         assertSame(identity, root.source.identity)
         verify(exactly = 1) { channels.single().close() }
         verify(exactly = 0) { channels.single().open(any<String>()) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
     }
 
     @Test
@@ -92,8 +95,8 @@ class RemoteSftpRootReadTest {
         channels.forEach { channel -> verify(exactly = 1) { channel.close() } }
         verify(exactly = 1) { channels.last().open("/projects/one/site/entry.html") }
         verify(exactly = 1) { handles.last().close() }
-        coVerify(exactly = 0) { connection.sftp() }
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
+        verify(exactly = 0) { lease.invalidate() }
     }
 
     @Test
@@ -282,7 +285,7 @@ class RemoteSftpRootReadTest {
         val failure = IOException("broken private read")
         onChannel = { channel -> every { channel.open(any<String>()) } throws failure }
         assertSame(failure, assertThrows(IOException::class.java) { access.openRootRead("~/workspace/site/entry.html", root, 100) })
-        coVerify(exactly = 0) { connection.invalidateSftp() }
+        verify(exactly = 0) { lease.invalidate() }
         verify(exactly = 1) { channels.last().close() }
     }
 
@@ -293,7 +296,7 @@ class RemoteSftpRootReadTest {
         access.openRootRead("~/workspace/site/entry.html", root, 100).close()
         assertEquals(3, channels.size)
         coVerify(exactly = 3) { connection.openReadChannel(identity) }
-        coVerify(exactly = 0) { connection.sftp() }
+        coVerify(exactly = 0) { connection.acquireSftp(any()) }
         coVerify(exactly = 0) { connection.disconnect() }
     }
 

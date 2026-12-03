@@ -14,9 +14,12 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
+import kotlin.coroutines.CoroutineContext
 
 data class MemoryUiState(
     val entries: List<MemoryEntry> = emptyList(),
@@ -87,8 +91,9 @@ class MemoryViewModel internal constructor(
         )
         observer?.cancel()
         observer = viewModelScope.launch {
-            combine(workspaceRepository.current, executionModeHolder.mode, remoteSshConnection.connectionState) { _, _, _ -> Unit }
-                .collect { isCurrent(captured) }
+            combine(workspaceRepository.selection, workspaceRepository.current, executionModeHolder.mode,
+                remoteSshConnection.connectionState) { _, _, _, _ -> Unit }
+                .collect { isCurrent(captured, currentCoroutineContext()) }
         }
         refresh(captured)
     }
@@ -108,9 +113,8 @@ class MemoryViewModel internal constructor(
         val generation = ++refreshGeneration
         _state.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            if (!isCurrent(captured)) return@launch
-            val result = withContext(ioDispatcher) { repository.listEntries(captured.storage) }
-            if (!isCurrent(captured) || generation != refreshGeneration) return@launch
+            val result = withStorage(captured) { repository.listEntries(captured.storage) } ?: return@launch
+            if (!isCurrent(captured, currentCoroutineContext()) || generation != refreshGeneration) return@launch
             _state.update {
                 when (result) {
                     is MemoryManagementResult.Success -> it.copy(entries = result.value, loading = false)
@@ -126,9 +130,8 @@ class MemoryViewModel internal constructor(
         val generation = ++detailGeneration
         _state.update { it.copy(selectedEntry = entry, document = null, detailLoading = true, error = null) }
         viewModelScope.launch {
-            if (!isCurrent(captured)) return@launch
-            val result = withContext(ioDispatcher) { repository.readEntry(captured.storage, entry) }
-            if (!isCurrent(captured) || generation != detailGeneration) return@launch
+            val result = withStorage(captured) { repository.readEntry(captured.storage, entry) } ?: return@launch
+            if (!isCurrent(captured, currentCoroutineContext()) || generation != detailGeneration) return@launch
             _state.update {
                 when (result) {
                     is MemoryManagementResult.Success -> it.copy(document = result.value, selectedEntry = result.value.entry, detailLoading = false)
@@ -165,9 +168,10 @@ class MemoryViewModel internal constructor(
         }
         _state.update { it.copy(saving = true, error = null) }
         viewModelScope.launch {
-            if (!isCurrent(captured)) return@launch
-            val result = withContext(ioDispatcher) { repository.createOnly(captured.storage, scope, name, description, content) }
-            if (!isCurrent(captured)) return@launch
+            val result = withStorage(captured) {
+                repository.createOnly(captured.storage, scope, name, description, content)
+            } ?: return@launch
+            if (!isCurrent(captured, currentCoroutineContext())) return@launch
             when (result) {
                 is MemoryManagementResult.Success -> {
                     _state.update { it.copy(saving = false, creating = false, createdScope = scope) }
@@ -193,9 +197,8 @@ class MemoryViewModel internal constructor(
         if (!isCurrent(captured) || _state.value.deleting) return
         _state.update { it.copy(deleting = true, error = null) }
         viewModelScope.launch {
-            if (!isCurrent(captured)) return@launch
-            val result = withContext(ioDispatcher) { repository.deleteEntry(captured.storage, entry) }
-            if (!isCurrent(captured)) return@launch
+            val result = withStorage(captured) { repository.deleteEntry(captured.storage, entry) } ?: return@launch
+            if (!isCurrent(captured, currentCoroutineContext())) return@launch
             when (result) {
                 is MemoryManagementResult.Success -> {
                     _state.update { it.copy(deleting = false, pendingDelete = null) }
@@ -218,9 +221,34 @@ class MemoryViewModel internal constructor(
         )
     }
 
-    private fun isCurrent(captured: Page): Boolean {
+    private suspend fun <T> withStorage(
+        captured: Page,
+        action: () -> MemoryManagementResult<T>
+    ): MemoryManagementResult<T>? {
+        val context = currentCoroutineContext()
+        if (!isCurrent(captured, context)) return null
+        return try {
+            withContext(ioDispatcher) { action() }
+        } catch (cancelled: CancellationException) {
+            context.ensureActive()
+            if (isCurrent(captured, context)) throw cancelled
+            null
+        }
+    }
+
+    private fun isCurrent(captured: Page, context: CoroutineContext = viewModelScope.coroutineContext): Boolean {
         if (page !== captured) return false
-        if (captured.identity == identity()) return true
+        context.ensureActive()
+        val sourceCurrent = try {
+            captured.storage.checkCurrent()
+            true
+        } catch (_: CancellationException) {
+            context.ensureActive()
+            false
+        }
+        context.ensureActive()
+        if (page !== captured) return false
+        if (sourceCurrent && captured.identity == identity()) return true
         page = null
         _state.value = MemoryUiState(loading = false, targetChanged = true)
         return false

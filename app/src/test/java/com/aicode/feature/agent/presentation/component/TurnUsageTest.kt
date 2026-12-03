@@ -124,4 +124,162 @@ class TurnUsageTest {
         val messages = listOf(assistant("a1", 2_000, input = 100))
         assertTrue(computeTurnUsage(messages, lastTurnFinished = true).isEmpty())
     }
+
+    private fun timedAssistant(
+        id: String,
+        ts: Long,
+        output: Int,
+        ttfb: Int? = 100,
+        window: Int? = 1_000
+    ) = assistant(id, ts, output = output).copy(ttfbMillis = ttfb, generationWindowMillis = window)
+
+    @Test
+    fun outputSpeedWeightsAllOutputCallsByTheirGenerationWindows() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("a1", 2_000, output = 100, ttfb = 8_000, window = 1_000),
+            tool("t1", 90_000),
+            timedAssistant("a2", 120_000, output = 300, ttfb = 20_000, window = 9_000)
+                .copy(turnDurationMs = 119_000)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = true)
+
+        assertEquals(setOf("a2"), usage.keys)
+        assertEquals(400, usage.getValue("a2").outputTokens)
+        assertEquals(40.0, requireNotNull(usage.getValue("a2").outputTokensPerSecond), 0.000001)
+    }
+
+    @Test
+    fun anyOutputCallMissingTtfbOrGenerationWindowMakesTheWholeTurnSpeedUnknown() {
+        for ((ttfb, window) in listOf(null to 1_000, 100 to null, null to null)) {
+            for (incompleteFirst in listOf(true, false)) {
+                val complete = timedAssistant("complete", 2_000, output = 100)
+                val incomplete = timedAssistant("incomplete", 3_000, output = 200, ttfb = ttfb, window = window)
+                val calls = if (incompleteFirst) listOf(incomplete, complete) else listOf(complete, incomplete)
+                val usage = computeTurnUsage(listOf(user("u1", 1_000)) + calls, lastTurnFinished = true)
+
+                assertEquals(300, usage.getValue(calls.last().id).outputTokens)
+                assertNull(usage.getValue(calls.last().id).outputTokensPerSecond)
+            }
+        }
+    }
+
+    @Test
+    fun negativeTtfbAndNonPositiveGenerationWindowsMakeOutputSpeedUnknown() {
+        for ((ttfb, window) in listOf(-1 to 1_000, 0 to 0, 100 to -1)) {
+            val messages = listOf(
+                user("u1", 1_000),
+                timedAssistant("complete", 2_000, output = 100),
+                timedAssistant("invalid", 3_000, output = 200, ttfb = ttfb, window = window)
+            )
+
+            assertNull(computeTurnUsage(messages, true).getValue("invalid").outputTokensPerSecond)
+        }
+    }
+
+    @Test
+    fun zeroOutputCallsDoNotRequireTimingOrContributeGenerationWindows() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("missing", 2_000, output = 0, ttfb = null, window = null),
+            timedAssistant("output", 3_000, output = 40, ttfb = 0, window = 2_000),
+            timedAssistant("invalid", 4_000, output = 0, ttfb = -1, window = -1),
+            timedAssistant("zero-tail", 5_000, output = 0, ttfb = 900, window = Int.MAX_VALUE)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = true)
+
+        assertEquals(setOf("zero-tail"), usage.keys)
+        assertEquals(40, usage.getValue("zero-tail").outputTokens)
+        assertEquals(20.0, requireNotNull(usage.getValue("zero-tail").outputTokensPerSecond), 0.000001)
+    }
+
+    @Test
+    fun turnWithoutAnyOutputCallHasUnknownSpeedEvenWithCompleteTiming() {
+        val messages = listOf(user("u1", 1_000), timedAssistant("a1", 2_000, output = 0))
+
+        assertNull(computeTurnUsage(messages, lastTurnFinished = true).getValue("a1").outputTokensPerSecond)
+    }
+
+    @Test
+    fun unfinishedTurnDoesNotPublishSpeedAndKeepsThePreviousFinishedTurn() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("finished", 2_000, output = 30),
+            user("u2", 3_000),
+            timedAssistant("running", 4_000, output = 80, window = 2_000)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = false)
+
+        assertEquals(setOf("finished"), usage.keys)
+        assertEquals(30.0, requireNotNull(usage.getValue("finished").outputTokensPerSecond), 0.000001)
+        assertNull(usage["running"])
+    }
+
+    @Test
+    fun speedUsesLongSumsWhenOutputTokensAndWindowsExceedTheIntRange() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("a1", 2_000, output = Int.MAX_VALUE, window = Int.MAX_VALUE),
+            timedAssistant("a2", 3_000, output = Int.MAX_VALUE, window = Int.MAX_VALUE - 1)
+        )
+        val expected = 4_294_967_294L * 1_000.0 / 4_294_967_293L
+
+        assertEquals(expected, requireNotNull(computeTurnUsage(messages, true).getValue("a2").outputTokensPerSecond), 0.000000001)
+    }
+
+    @Test
+    fun compactionMarkersSummariesAndFailuresDoNotSplitOrInvalidateSpeed() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("a1", 2_000, output = 100, window = 1_000),
+            user("marker", 3_000, marker = true),
+            assistant("summary", 3_001, output = 500, summary = true),
+            assistant("failure", 3_002, output = 500).copy(isCompactionFailure = true),
+            timedAssistant("a2", 4_000, output = 300, window = 9_000)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = true)
+
+        assertEquals(setOf("a2"), usage.keys)
+        assertEquals(400, usage.getValue("a2").outputTokens)
+        assertEquals(40.0, requireNotNull(usage.getValue("a2").outputTokensPerSecond), 0.000001)
+    }
+
+    @Test
+    fun backgroundNotificationsKeepAllOutputCallsInTheSameTurn() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("a1", 2_000, output = 100, window = 1_000),
+            user("notice", 3_000).copy(isBackgroundNotification = true),
+            timedAssistant("a2", 4_000, output = 300, window = 9_000)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = true)
+
+        assertEquals(setOf("a2"), usage.keys)
+        assertEquals(40.0, requireNotNull(usage.getValue("a2").outputTokensPerSecond), 0.000001)
+    }
+
+    @Test
+    fun recoveryContinuationKeepsTheOriginalTurnAndUnrelatedInputStartsANewOne() {
+        val messages = listOf(
+            user("u1", 1_000),
+            timedAssistant("a1", 2_000, output = 100, window = 1_000),
+            user("resume", 3_000).copy(continuationOfMessageId = "u1"),
+            timedAssistant("a2", 4_000, output = 300, window = 9_000),
+            user("u2", 5_000),
+            timedAssistant("a3", 6_000, output = 90, window = 3_000)
+        )
+
+        val usage = computeTurnUsage(messages, lastTurnFinished = true)
+
+        assertEquals(setOf("a2", "a3"), usage.keys)
+        assertEquals(400, usage.getValue("a2").outputTokens)
+        assertEquals(40.0, requireNotNull(usage.getValue("a2").outputTokensPerSecond), 0.000001)
+        assertEquals(90, usage.getValue("a3").outputTokens)
+        assertEquals(30.0, requireNotNull(usage.getValue("a3").outputTokensPerSecond), 0.000001)
+    }
 }

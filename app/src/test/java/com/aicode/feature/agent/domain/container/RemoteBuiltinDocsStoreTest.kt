@@ -2,12 +2,16 @@ package com.aicode.feature.agent.domain.container
 
 import android.app.Application
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import io.mockk.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -46,12 +50,23 @@ class RemoteBuiltinDocsStoreTest {
     @get:Rule val temp = TemporaryFolder()
     private val state = BuiltinDocsSync.STATE_FILE
     private val docs = mapOf("guide/a.md" to "A", "advanced/b.md" to "B")
+    private val connections = mutableListOf<RemoteSshConnection>()
 
     @Before fun prepare() {
         mockkObject(FileLogger)
         every { FileLogger.i(any(), any()) } just Runs
     }
-    @After fun release() { unmockkObject(FileLogger) }
+    @After fun release() {
+        try {
+            connections.forEach { connection -> runBlocking { connection.disconnect() } }
+        } finally {
+            connections.forEach { connection ->
+                (connection.javaClass.getDeclaredField("sftpScope").apply { isAccessible = true }
+                    .get(connection) as CoroutineScope).cancel()
+            }
+            unmockkObject(FileLogger)
+        }
+    }
 
     private inner class Server(val disk: File = temp.newFolder()) {
         val client = mockk<SFTPClient>(relaxed = true)
@@ -176,12 +191,18 @@ class RemoteBuiltinDocsStoreTest {
     private fun field(connection: RemoteSshConnection, name: String, value: Any?) {
         RemoteSshConnection::class.java.getDeclaredField(name).apply { isAccessible = true }.set(connection, value)
     }
+    private fun newConnection(): RemoteSshConnection {
+        val settings = mockk<GeneralSettingsRepository> {
+            every { sftpChannelLimitFlow } returns flowOf(3)
+        }
+        return RemoteSshConnection(mockk(), mockk(), mockk(), mockk(), settings).also { connections += it }
+    }
     private fun connected(server: Server): Pair<RemoteSshConnection, SSHClient> {
         val owner = mockk<SSHClient>(relaxed = true)
         every { owner.isConnected } returns true
         every { owner.isAuthenticated } returns true
         every { owner.newSFTPClient() } returns server.client
-        val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk())
+        val connection = newConnection()
         attach(connection, owner, server.home)
         return connection to owner
     }
@@ -189,6 +210,18 @@ class RemoteBuiltinDocsStoreTest {
         field(connection, "sshClient", owner)
         field(connection, "remoteHome", home)
         field(connection, "activeIdentity", RemoteConnectionIdentity(owner, home))
+    }
+    private suspend fun pooledChannel(
+        connection: RemoteSshConnection, owner: SSHClient, dedicated: SFTPClient
+    ): SftpChannelPool.Lease {
+        val channel = mockk<SFTPClient>(relaxed = true)
+        every { channel.sftpEngine.subsystem.isOpen } returns true
+        every { owner.newSFTPClient() } returns channel
+        field(connection, "sftpSshClient", owner)
+        field(connection, "sftpIdentity", connection.captureIdentity())
+        return connection.acquireSftp().also {
+            every { owner.newSFTPClient() } returns dedicated
+        }
     }
     private fun permission(file: File) = PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath()))
 
@@ -471,8 +504,8 @@ class RemoteBuiltinDocsStoreTest {
         val other = Server()
         val (connection, owner) = connected(server)
         val (_, newOwner) = connected(other)
-        val cached = mockk<SFTPClient>(relaxed = true)
-        field(connection, "sftpClient", cached)
+        val pooled = pooledChannel(connection, owner, server.client)
+        val cached = pooled.client
         val part = "${server.root}/${BuiltinDocsSync.temporaryPath("guide/a.md")}"
         server.onWrite = { if (it == part) attach(connection, newOwner, other.home) }
         try { connection.uploadDocs(docs); fail("stale copy must cancel") } catch (_: CancellationException) { }
@@ -481,14 +514,17 @@ class RemoteBuiltinDocsStoreTest {
         assertFalse(other.file("${other.home}/.aicode").exists())
         verify(exactly = 1) { server.client.close() }
         verify(exactly = 0) { owner.close(); owner.disconnect(); cached.close(); newOwner.newSFTPClient() }
+        pooled.close()
+        connection.disconnect()
+        verify(exactly = 1) { cached.close(); server.client.close() }
     }
 
     @Test fun blockedReadCancellationClosesOwnedSftpAndUnblocksWithoutSuccess() = runBlocking {
         val server = Server()
         server.sync()
         val (connection, owner) = connected(server)
-        val cached = mockk<SFTPClient>(relaxed = true)
-        field(connection, "sftpClient", cached)
+        val pooled = pooledChannel(connection, owner, server.client)
+        val cached = pooled.client
         val reading = CountDownLatch(1)
         val closed = CountDownLatch(1)
         every { server.client.close() } answers { closed.countDown() }
@@ -508,7 +544,10 @@ class RemoteBuiltinDocsStoreTest {
             assertEquals("A", server.document("guide/a.md").readText())
             verify(exactly = 1) { server.client.close() }
             verify(exactly = 0) { owner.close(); owner.disconnect(); cached.close() }
-        } finally { job.cancel(); closed.countDown() }
+        } finally { job.cancel(); closed.countDown(); pooled.close() }
+        connection.acquireSftp().use { assertSame(cached, it.client) }
+        connection.disconnect()
+        verify(exactly = 1) { cached.close(); server.client.close() }
     }
 
     @Test fun cancellationDuringPartWriteKeepsOldBodyAndRetryRecoversDirtyJournal() = runBlocking {
@@ -604,7 +643,7 @@ class RemoteBuiltinDocsStoreTest {
     }
 
     @Test fun emptyUploadDoesNotRequireConnectionOrMutateAnyServer() = runBlocking {
-        RemoteSshConnection(mockk(), mockk(), mockk(), mockk()).uploadDocs(emptyMap())
+        newConnection().uploadDocs(emptyMap())
         val server = Server()
         server.sync()
         val (connection, owner) = connected(server)

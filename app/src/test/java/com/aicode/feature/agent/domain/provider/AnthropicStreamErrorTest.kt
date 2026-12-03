@@ -1,19 +1,29 @@
 package com.aicode.feature.agent.domain.provider
 
 import com.aicode.core.net.NetworkStatus
+import com.aicode.core.network.HttpRequestBodyTransformed
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicMessageRequest
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicMessageResponse
+import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.tool.ToolCall
+import com.google.gson.Gson
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.filterNot
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -24,12 +34,14 @@ import okio.Timeout
 import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import retrofit2.Call
 import retrofit2.Callback
+import retrofit2.HttpException
 import retrofit2.Response
 
 class AnthropicStreamErrorTest {
@@ -202,9 +214,12 @@ class AnthropicStreamErrorTest {
             }
         }
         val chunks = mutableListOf<AIStreamChunk>()
+        val adapter = adapter(api, maxRetries = 2)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
 
         try {
-            adapter(api, maxRetries = 2).completeStream("", emptyList()).buffer(0).toList(chunks)
+            adapter.completeStream("", emptyList()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
             throw AssertionError("Expected CancellationException")
         } catch (e: CancellationException) {
             assertEquals(cancellation.message, e.message)
@@ -213,6 +228,7 @@ class AnthropicStreamErrorTest {
         assertEquals(1, api.calls.size)
         assertTrue(chunks.isEmpty())
         assertTrue(closed)
+        assertEquals(0, keySwitches)
     }
 
     @Test
@@ -239,6 +255,246 @@ class AnthropicStreamErrorTest {
         assertTrue(response.toolCalls.isEmpty())
         assertTrue(chunks.none { it is AIStreamChunk.Retrying || it is AIStreamChunk.KeySwitched })
         assertEquals(1, api.calls.size)
+    }
+
+    @Test
+    fun httpSignatureErrorBeforeContent_mapsFinalRequestAndNeverSwitchesKey() = runTest {
+        val raw = signatureBody("messages.3.content.1: Invalid `signature` in `thinking` block")
+        val api = FakeApi { throw AssertionError("Expected HTTP failure") }.apply {
+            httpResponse = { Response.error(400, raw.toResponseBody("application/json".toMediaType())) }
+        }
+        val adapter = adapter(api, maxRetries = 2)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ -> keySwitches++; KeySwitchOutcome("replacement", 2, 2) }
+        val chunks = mutableListOf<AIStreamChunk>()
+
+        val error = try {
+            adapter.completeStream("", signatureHistory()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
+            throw AssertionError("Expected signature recovery")
+        } catch (e: ThinkingSignatureInvalidException) {
+            e
+        }
+
+        assertEquals(listOf("assistant-a", "assistant-b"), error.sourceMessageIds)
+        assertEquals("assistant-b", error.fromMessageId)
+        assertEquals(raw, error.upstreamErrorBody)
+        assertTrue(error.cause is HttpException)
+        assertEquals(400, (error.cause as HttpException).code())
+        assertEquals(0, keySwitches)
+        assertEquals(listOf("test-key-1"), api.requestedKeys)
+        assertEquals(1, api.calls.size)
+        assertTrue(chunks.isEmpty())
+        assertEquals(listOf("user", "assistant", "user", "assistant"), api.requests.single().messages.map { it.role })
+    }
+
+    @Test
+    fun maskedHttpSignatureErrorBeforeContent_hasOnlySentSignedSources() = runTest {
+        val raw = signatureBody("messages.***.content.***: Invalid signature in thinking block")
+        val api = FakeApi { throw AssertionError("Expected HTTP failure") }.apply {
+            httpResponse = { Response.error(400, raw.toResponseBody("application/json".toMediaType())) }
+        }
+
+        val error = try {
+            adapter(api).completeStream("", signatureHistory()).buffer(0).toList()
+            throw AssertionError("Expected signature recovery")
+        } catch (e: ThinkingSignatureInvalidException) {
+            e
+        }
+
+        assertEquals(listOf("assistant-a", "assistant-b"), error.sourceMessageIds)
+        assertNull(error.fromMessageId)
+        assertEquals(1, api.calls.size)
+    }
+
+    @Test
+    fun transformedHttpSignatureErrors_preserveBodyWithoutRecoveryKeySwitchOrRetry() = runTest {
+        for (prefix in listOf("messages.3.content.1: ", "", "messages.***.content.***: ")) {
+            val raw = signatureBody(prefix + "Invalid signature in thinking block")
+            val response = transformedHttpResponse(raw)
+            val api = FakeApi { throw AssertionError("Expected HTTP failure") }.apply {
+                httpResponse = { response }
+            }
+            val adapter = adapter(api, maxRetries = 2)
+            var keySwitches = 0
+            adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+            val chunks = mutableListOf<AIStreamChunk>()
+
+            val error = try {
+                adapter.completeStream("", signatureHistory()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
+                throw AssertionError("Expected HTTP error for transformed request")
+            } catch (e: EnrichedHttpException) {
+                e
+            }
+
+            assertEquals(400, error.statusCode)
+            assertEquals(raw, error.upstreamErrorBody)
+            val httpError = error.cause as HttpException
+            assertSame(response, httpError.response())
+            assertSame(HttpRequestBodyTransformed, httpError.response()!!.raw().request.tag(HttpRequestBodyTransformed::class.java))
+            assertEquals(1, api.calls.size)
+            assertEquals(0, keySwitches)
+            assertEquals(listOf("test-key-1"), api.requestedKeys)
+            assertEquals("test-key-1", adapter.apiKey)
+            assertTrue(chunks.isEmpty())
+        }
+    }
+
+    @Test
+    fun invalidHttpSignaturePosition_preservesBodyWithoutRecoveryOrKeySwitch() = runTest {
+        val raw = signatureBody("messages.2.content.0: Invalid signature in thinking block")
+        val api = FakeApi { throw AssertionError("Expected HTTP failure") }.apply {
+            httpResponse = { Response.error(400, raw.toResponseBody("application/json".toMediaType())) }
+        }
+        val adapter = adapter(api)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+
+        val error = try {
+            adapter.completeStream("", signatureHistory()).buffer(0).toList()
+            throw AssertionError("Expected HTTP failure")
+        } catch (e: EnrichedHttpException) {
+            e
+        }
+
+        assertEquals(raw, error.upstreamErrorBody)
+        assertEquals(0, keySwitches)
+        assertEquals(1, api.calls.size)
+    }
+
+    @Test
+    fun partialContentThenHttpSignatureError_neverCreatesRecoveryOrSwitchesKey() = runTest {
+        val prefixes = listOf(
+            textLine("partial"),
+            """data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"partial thought"}}""",
+            """data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"readFile","input":{}}}"""
+        )
+        for (prefix in prefixes) {
+            val raw = signatureBody("messages.1.content.0: Invalid signature in thinking block")
+            val httpError = HttpException(Response.error<ResponseBody>(400, raw.toResponseBody("application/json".toMediaType())))
+            val contentConsumed = CountDownLatch(1)
+            val api = FakeApi { failingBody(prefix, httpError) {
+                check(contentConsumed.await(5, TimeUnit.SECONDS)) { "Partial content was not consumed before the HTTP failure" }
+            } }
+            val adapter = adapter(api, maxRetries = 2)
+            var keySwitches = 0
+            adapter.keySwitcher = { _, _, _ -> keySwitches++; KeySwitchOutcome("replacement", 2, 2) }
+            val chunks = mutableListOf<AIStreamChunk>()
+
+            val error = try {
+                adapter.completeStream("", signatureHistory()).buffer(0).collect { chunk ->
+                    chunks += chunk
+                    if (chunk is AIStreamChunk.TextDelta || chunk is AIStreamChunk.ReasoningDelta || chunk is AIStreamChunk.ToolCallDeclared) {
+                        contentConsumed.countDown()
+                    }
+                }
+                throw AssertionError("Expected HTTP error after content")
+            } catch (e: EnrichedHttpException) {
+                e
+            } finally {
+                contentConsumed.countDown()
+            }
+
+            assertSame(httpError, error.cause)
+            assertEquals(raw, error.upstreamErrorBody)
+            assertEquals(0, keySwitches)
+            assertEquals(1, api.calls.size)
+            assertTrue(chunks.any { it is AIStreamChunk.TextDelta || it is AIStreamChunk.ReasoningDelta || it is AIStreamChunk.ToolCallDeclared })
+            assertTrue(chunks.none { it is AIStreamChunk.Retrying || it is AIStreamChunk.KeySwitched || it is AIStreamChunk.Final })
+        }
+    }
+
+    @Test
+    fun signatureErrorAfterNetworkRetry_doesNotRecoverPreviouslyDeliveredContent() = runTest {
+        val raw = signatureBody("messages.1.content.0: Invalid signature in thinking block")
+        val api = FakeApi { sseBody(textLine("partial"), errorLine("server_error")) }.apply {
+            httpResponse = { attempt ->
+                if (attempt == 0) Response.success(sseBody(textLine("partial"), errorLine("server_error")))
+                else Response.error(400, raw.toResponseBody("application/json".toMediaType()))
+            }
+        }
+        val adapter = adapter(api, maxRetries = 1)
+        var keySwitches = 0
+        adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
+        val chunks = mutableListOf<AIStreamChunk>()
+
+        val error = try {
+            adapter.completeStream("", signatureHistory()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
+            throw AssertionError("Expected HTTP error after retry")
+        } catch (e: EnrichedHttpException) {
+            e
+        }
+
+        assertEquals(raw, error.upstreamErrorBody)
+        assertEquals(0, keySwitches)
+        assertEquals(2, api.calls.size)
+        assertEquals(1, chunks.filterIsInstance<AIStreamChunk.Retrying>().size)
+        assertEquals("partial", chunks.filterIsInstance<AIStreamChunk.TextDelta>().single().text)
+        assertTrue(chunks.none { it is AIStreamChunk.KeySwitched || it is AIStreamChunk.Final })
+    }
+
+    @Test
+    fun signatureTextInSseError_isNotAnHttp400Recovery() = runTest {
+        val detail = "Invalid signature in thinking block"
+        val api = FakeApi { sseBody("""data: {"type":"error","error":{"type":"invalid_request_error","message":"$detail"}}""") }
+        val chunks = mutableListOf<AIStreamChunk>()
+
+        val error = expectStreamError(adapter(api), chunks)
+
+        assertEquals(detail, error.message)
+        assertEquals(1, api.calls.size)
+        assertTrue(chunks.isEmpty())
+    }
+
+    private fun signatureHistory(): List<AgentMessage> {
+        val calls = listOf("c1", "c2").map { ToolCall(it, "readFile", JsonObject(emptyMap())) }
+        return listOf(
+            AgentMessage.UserMessage(content = "hi"),
+            AgentMessage.ToolResultMessage(id = "orphan", toolName = "readFile", result = "ignored"),
+            AgentMessage.AssistantMessage(id = "empty", content = ""),
+            AgentMessage.AssistantMessage(id = "assistant-a", content = "", signature = "sig-a", reasoning = "a", toolCalls = calls),
+            AgentMessage.ToolResultMessage(id = "c1", toolName = "readFile", result = "a"),
+            AgentMessage.ToolResultMessage(id = "c2", toolName = "readFile", result = "b"),
+            AgentMessage.AssistantMessage(id = "empty-2", content = ""),
+            AgentMessage.AssistantMessage(
+                id = "assistant-b",
+                content = "answer",
+                thinkingBlocksJson = """[{"type":"redacted_thinking","data":"opaque"},{"type":"thinking","thinking":"b","signature":"sig-b"}]"""
+            )
+        )
+    }
+
+    private fun signatureBody(message: String) = Gson().toJson(mapOf("error" to mapOf("message" to message)))
+
+    private fun transformedHttpResponse(raw: String): Response<ResponseBody> {
+        val request = Request.Builder()
+            .url("https://example.com/v1/messages")
+            .tag(HttpRequestBodyTransformed::class.java, HttpRequestBodyTransformed)
+            .build()
+        val rawResponse = okhttp3.Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(400)
+            .message("Bad Request")
+            .build()
+        return Response.error(raw.toResponseBody("application/json".toMediaType()), rawResponse)
+    }
+
+    private fun failingBody(prefix: String, failure: Exception, beforeFailure: (() -> Unit)? = null): ResponseBody {
+        val source = object : ForwardingSource(Buffer().writeUtf8(prefix + "\n\n")) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                val read = super.read(sink, byteCount)
+                if (read == -1L) {
+                    beforeFailure?.invoke()
+                    throw failure
+                }
+                return read
+            }
+        }.buffer()
+        return object : ResponseBody() {
+            override fun contentType(): MediaType = "text/event-stream".toMediaType()
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = source
+        }
     }
 
     private suspend fun assertBoundedRetry(code: String, kind: RetryErrorKind) {
@@ -271,7 +527,7 @@ class AnthropicStreamErrorTest {
         adapter: AnthropicAdapter,
         chunks: MutableList<AIStreamChunk>
     ): StreamApiException = try {
-        adapter.completeStream("", emptyList()).buffer(0).toList(chunks)
+        adapter.completeStream("", emptyList()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
         throw AssertionError("Expected StreamApiException")
     } catch (e: StreamApiException) {
         e
@@ -298,6 +554,8 @@ class AnthropicStreamErrorTest {
     private class FakeApi(private val newBody: (Int) -> ResponseBody) : AnthropicApi {
         val calls = mutableListOf<FakeCall>()
         val requestedKeys = mutableListOf<String>()
+        val requests = mutableListOf<AnthropicMessageRequest>()
+        var httpResponse: ((Int) -> Response<ResponseBody>)? = null
 
         override suspend fun createMessage(
             url: String,
@@ -316,13 +574,14 @@ class AnthropicStreamErrorTest {
         ): Call<ResponseBody> {
             val attempt = calls.size
             requestedKeys += apiKey
-            return FakeCall(url) { newBody(attempt) }.also { calls += it }
+            requests += request
+            return FakeCall(url) { httpResponse?.invoke(attempt) ?: Response.success(newBody(attempt)) }.also { calls += it }
         }
     }
 
     private class FakeCall(
         private val url: String,
-        private val newBody: () -> ResponseBody
+        private val newResponse: () -> Response<ResponseBody>
     ) : Call<ResponseBody> {
         @Volatile private var executed = false
         @Volatile private var cancelled = false
@@ -330,7 +589,7 @@ class AnthropicStreamErrorTest {
         override fun execute(): Response<ResponseBody> {
             check(!executed)
             executed = true
-            return Response.success(newBody())
+            return newResponse()
         }
 
         override fun enqueue(callback: Callback<ResponseBody>) {
@@ -340,7 +599,7 @@ class AnthropicStreamErrorTest {
         override fun isExecuted(): Boolean = executed
         override fun cancel() { cancelled = true }
         override fun isCanceled(): Boolean = cancelled
-        override fun clone(): Call<ResponseBody> = FakeCall(url, newBody)
+        override fun clone(): Call<ResponseBody> = FakeCall(url, newResponse)
         override fun request(): Request = Request.Builder().url(url).build()
         override fun timeout(): Timeout = Timeout.NONE
     }

@@ -23,6 +23,7 @@ import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryStage
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
 import com.aicode.feature.agent.domain.recovery.RecoveryToolCall
+import com.aicode.feature.agent.domain.session.WORKSPACE_MOVE_PENDING
 import com.aicode.feature.agent.domain.tool.ToolCall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -151,6 +152,9 @@ interface AgentRecoveryDao {
     @Query("UPDATE agent_messages SET turnDurationMs = COALESCE(turnDurationMs, :durationMs) WHERE sessionId = :sessionId AND id = :messageId AND role = 'ASSISTANT'")
     suspend fun updateRecoveryTurnDurationRow(sessionId: String, messageId: String, durationMs: Long): Int
 
+    @Query("UPDATE agent_messages SET signature = NULL, thinkingBlocksJson = NULL WHERE sessionId = :sessionId AND role = 'ASSISTANT' AND id IN (:messageIds)")
+    suspend fun clearRecoveryThinkingSnapshotRows(sessionId: String, messageIds: List<String>): Int
+
     @Query("SELECT EXISTS(SELECT 1 FROM todo_items WHERE id = :itemId AND sessionId != :sessionId)")
     suspend fun todoOwnedByAnotherSession(itemId: String, sessionId: String): Boolean
 
@@ -220,6 +224,7 @@ interface AgentRecoveryDao {
     @Transaction
     suspend fun enqueueRequest(request: RecoveryRequestEntity): RecoveryRequestEntity? {
         val session = sessionGate(request.sessionId) ?: return null
+        if (session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) return null
         val existing = requestRow(request.id)
         if (existing != null) {
             require(existing.sessionId == request.sessionId && existing.generation == session.executionGeneration &&
@@ -315,7 +320,7 @@ interface AgentRecoveryDao {
     ): RecoveryRunEntity? {
         val request = pendingRequestInScope(scope, target) ?: return null
         val session = sessionGate(target.sessionId) ?: return null
-        if (request.environment != environment || session.autoDispatchBlockedReason == "PLAN_REJECTED" ||
+        if (request.environment != environment || session.autoDispatchBlockedReason in setOf("PLAN_REJECTED", WORKSPACE_MOVE_PENDING) ||
             hasRunning(target.sessionId, target.generation)) return null
         val unknown = toolsForRequest(request.id)
             .filter { it.status == "UNKNOWN" || it.status == "STARTED" && it.assistantMessageId != null }
@@ -396,6 +401,32 @@ interface AgentRecoveryDao {
         deleteDraftRow(run.id)
         updateRunRow(run.copy(revision = next.revision, updatedAt = now))
         return next
+    }
+
+    @Transaction
+    suspend fun clearRecoveryThinkingSnapshots(
+        runId: String,
+        ownerFence: String,
+        sessionId: String,
+        marker: RecoveryStep,
+        messageIds: List<String>
+    ): Boolean {
+        val run = ownedRunning(runId, ownerFence) ?: return false
+        if (run.sessionId != sessionId || !run.matches(marker) || run.committedStep >= marker.step ||
+            messageIds.isEmpty() || messageIds.any { it.isBlank() } || messageIds.distinct().size != messageIds.size) return false
+        if (toolsForRun(runId).any { it.step == marker.step }) return false
+        val draft = draftRow(runId)
+        if (draft != null && draft.step == marker.step && draft.revision == marker.revision && draft.text.isNotEmpty()) return false
+        for (id in messageIds) {
+            val message = messageRow(id) ?: return false
+            if (message.sessionId != sessionId || message.role != "ASSISTANT") return false
+        }
+        for (ids in messageIds.chunked(900)) {
+            check(clearRecoveryThinkingSnapshotRows(sessionId, ids) == ids.size) {
+                "Thinking snapshot ownership changed"
+            }
+        }
+        return true
     }
 
     @Transaction
@@ -684,7 +715,9 @@ interface AgentRecoveryDao {
             if (request.status !in listOf("COMPLETED", "ABANDONED")) retireRequest(request, "ABANDONED", now)
         }
         retireRecoveryNotifications(sessionId, now)
-        if (exists) updateSessionGate(sessionId, reason, if (generationBump) 1 else 0)
+        if (exists && sessionGate(sessionId)?.autoDispatchBlockedReason != WORKSPACE_MOVE_PENDING) {
+            updateSessionGate(sessionId, reason, if (generationBump) 1 else 0)
+        }
         return exists
     }
 
@@ -703,6 +736,7 @@ interface AgentRecoveryDao {
     @Transaction
     suspend fun holdRecoverySession(sessionId: String, reason: String, now: Long): Boolean {
         val session = sessionGate(sessionId) ?: return false
+        if (session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) return false
         updateSessionGate(sessionId, reason, 0)
         for (request in requestsForSession(sessionId)) {
             if (request.generation != session.executionGeneration || request.status in listOf("COMPLETED", "ABANDONED")) continue
@@ -722,7 +756,8 @@ interface AgentRecoveryDao {
 
     @Transaction
     suspend fun clearRecoveryHold(sessionId: String): Boolean {
-        if (sessionGate(sessionId) == null) return false
+        val session = sessionGate(sessionId) ?: return false
+        if (session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) return false
         return updateSessionGate(sessionId, null, 0) == 1
     }
 

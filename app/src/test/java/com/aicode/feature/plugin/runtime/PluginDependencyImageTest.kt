@@ -18,6 +18,8 @@ class PluginDependencyImageTest {
         .associate { it.relativeTo(root).invariantSeparatorsPath to it.readBytes().toList() }
     private fun directory(capture: PluginCapture) = fixture.manager.dependencyDirectory(capture)
     private fun marker(capture: PluginCapture) = File(directory(capture), "prepared-input.sha256")
+    private fun generation(capture: PluginCapture) = fixture.selection(capture).python.parentFile
+    private fun image(capture: PluginCapture) = fixture.selection(capture).image
 
     @Test fun npmCopiesBothCommonJsAndEsModulesIntoThePrivateExecutionImage() = runBlocking<Unit> {
         val capture = fixture.install()
@@ -30,11 +32,11 @@ class PluginDependencyImageTest {
         }
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
         val image = PluginDependencyImage.verify(capture, directory(capture))
-        assertEquals(File(directory(capture), "image"), image)
+        assertEquals(File(generation(capture), "images/${capture.contentHash}"), image)
         assertEquals(before.getValue("src/main.cjs"), File(image, "src/main.cjs").readBytes().toList())
         assertEquals(before.getValue("src/main.mjs"), File(image, "src/main.mjs").readBytes().toList())
-        assertTrue(File(image, "node_modules/fixture-dep/index.js").isFile)
-        assertEquals(image.path, fixture.launches.single().workingDirectory)
+        assertTrue(File(generation(capture), "node_modules/fixture-dep/index.js").isFile)
+        assertEquals(generation(capture).path, fixture.launches.single().workingDirectory)
         assertEquals(before, tree(capture.installDir))
         assertFalse(File(capture.installDir, "node_modules").exists())
     }
@@ -45,7 +47,7 @@ class PluginDependencyImageTest {
         val image = PluginDependencyImage.verify(capture, directory(capture))
         assertEquals("src/main.mjs", capture.content.runtime!!.command.last())
         assertTrue(File(image, "package.json").isFile)
-        assertTrue(File(image, "node_modules").isDirectory)
+        assertTrue(File(image.parentFile.parentFile, "node_modules").isDirectory)
         assertTrue(File(image, "src/main.mjs").isFile)
     }
 
@@ -75,7 +77,7 @@ class PluginDependencyImageTest {
         val capture = fixture.install(tool = "pip")
         val before = tree(capture.installDir)
         fixture.onStart = { launch ->
-            File(File(launch.workingDirectory).parentFile, "python/fixture_dep/__init__.py").apply {
+            File(File(launch.command[launch.command.indexOf("--target") + 1]), "fixture_dep/__init__.py").apply {
                 parentFile.mkdirs(); writeText("value = 1\n")
             }
             DependencyFakeProcess()
@@ -84,10 +86,10 @@ class PluginDependencyImageTest {
         val launch = fixture.launches.single()
         val target = launch.command.indexOf("--target")
         assertTrue(target >= 0)
-        assertEquals("../python", launch.command[target + 1])
+        assertEquals(fixture.selection(capture).python.path, launch.command[target + 1])
         assertEquals("requirements.txt", launch.command.last())
-        assertTrue(File(directory(capture), "python/fixture_dep/__init__.py").isFile)
-        assertEquals(File(directory(capture), "image"), PluginDependencyImage.verify(capture, directory(capture)))
+        assertTrue(File(fixture.selection(capture).python, "fixture_dep/__init__.py").isFile)
+        assertEquals(File(generation(capture), "images/${capture.contentHash}"), PluginDependencyImage.verify(capture, directory(capture)))
         assertEquals(before, tree(capture.installDir))
         assertFalse(File(capture.installDir, "python").exists())
     }
@@ -110,7 +112,7 @@ class PluginDependencyImageTest {
     @Test fun changingOneCopiedModuleRejectsTheWholeImage() = runBlocking<Unit> {
         val capture = fixture.install()
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
-        File(directory(capture), "image/src/main.mjs").appendText("\nchanged")
+        File(image(capture), "src/main.mjs").appendText("\nchanged")
         val failure = assertThrows(PluginProcessException::class.java) { PluginDependencyImage.verify(capture, directory(capture)) }
         assertEquals("PLUGIN_IMAGE_CHANGED", failure.code)
     }
@@ -118,29 +120,31 @@ class PluginDependencyImageTest {
     @Test fun anUndeclaredRootFileCannotBeAddedToTheExecutionImage() = runBlocking<Unit> {
         val capture = fixture.install()
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
-        File(directory(capture), "image/injected.js").writeText("module.exports = 1;")
+        File(image(capture), "injected.js").writeText("module.exports = 1;")
         val failure = assertThrows(PluginProcessException::class.java) { PluginDependencyImage.verify(capture, directory(capture)) }
         assertEquals("PLUGIN_IMAGE_CHANGED", failure.code)
     }
 
     @Test fun theNpmOutputRootCannotBeASymlinkToAnotherDirectory() = runBlocking<Unit> {
         val capture = fixture.install()
+        assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
         val dir = directory(capture)
-        val image = PluginDependencyImage.copy(capture, dir)
-        marker(capture).writeText(PluginDependencyImage.inputs(capture).digest)
+        val output = File(generation(capture), "node_modules")
+        Files.delete(output.toPath())
         val outside = temp.newFolder("outside-npm")
-        Files.createSymbolicLink(File(image, "node_modules").toPath(), outside.toPath())
+        Files.createSymbolicLink(output.toPath(), outside.toPath())
         assertThrows(PluginProcessException::class.java) { PluginDependencyImage.verify(capture, dir) }
         assertTrue(outside.isDirectory)
     }
 
     @Test fun thePipOutputRootCannotBeASymlinkToAnotherDirectory() = runBlocking<Unit> {
         val capture = fixture.install(tool = "pip")
+        assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
         val dir = directory(capture)
-        PluginDependencyImage.copy(capture, dir)
-        marker(capture).writeText(PluginDependencyImage.inputs(capture).digest)
+        val output = fixture.selection(capture).python
+        Files.delete(output.toPath())
         val outside = temp.newFolder("outside-python")
-        Files.createSymbolicLink(File(dir, "python").toPath(), outside.toPath())
+        Files.createSymbolicLink(output.toPath(), outside.toPath())
         val failure = assertThrows(PluginProcessException::class.java) { PluginDependencyImage.verify(capture, dir) }
         assertEquals("PLUGIN_IMAGE_CHANGED", failure.code)
         assertTrue(outside.isDirectory)
@@ -148,9 +152,9 @@ class PluginDependencyImageTest {
 
     @Test fun aCopiedBundleWithoutDependencyOutputIsNotConsideredPrepared() = runBlocking<Unit> {
         val capture = fixture.install()
+        assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
         val dir = directory(capture)
-        PluginDependencyImage.copy(capture, dir)
-        marker(capture).writeText(PluginDependencyImage.inputs(capture).digest)
+        Files.delete(File(generation(capture), "node_modules").toPath())
         val failure = assertThrows(PluginProcessException::class.java) { PluginDependencyImage.verify(capture, dir) }
         assertEquals("PLUGIN_IMAGE_CHANGED", failure.code)
     }

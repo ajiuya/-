@@ -12,6 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Android-green.svg" alt="Android Platform" />
   <a href="https://github.com/jieapi/aicode/releases"><img src="https://img.shields.io/github/v/release/jieapi/aicode?display_name=tag&include_prereleases" alt="Latest Release" /></a>
+  <a href="https://ifdian.net/a/jieapi"><img src="https://img.shields.io/badge/爱发电-支持上游%20AiCode-946ce6" alt="爱发电：支持上游 AiCode" /></a>
 </p>
 
 <p align="center">
@@ -43,14 +44,16 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 
 上手无需任何准备：装上 App、在「AI 供应商」配好模型即可直接开发，不用电脑，也不用自己搭建环境。AiCode 不内置模型、不绑定供应商，支持 OpenAI / Anthropic / Gemini 三类协议与自定义供应商，模型、密钥与端点都由你自行配置。
 
-## 赞助商
+## 上游 AiCode 赞助商
+
+以下为上游 AiCode 公布的赞助与推广信息，不代表这些服务赞助了阿九工作台。
 
 | 图标 | 描述 |
 |------|------|
-| <img src="https://www.rainyun.com/favicon.ico" width="24" alt="RainYun" /> | **[雨云](https://www.rainyun.com/logins_)** — 本项目服务器赞助商，国产云服务商，主营云服务器与游戏云（Minecraft 等预装服务端一键开服），兼有裸金属物理机与对象存储，新用户优惠 |
+| <img src="https://www.rainyun.com/favicon.ico" width="24" alt="RainYun" /> | **[雨云](https://www.rainyun.com/logins_)** — 上游 AiCode 服务器赞助商，国产云服务商，主营云服务器与游戏云（Minecraft 等预装服务端一键开服），兼有裸金属物理机与对象存储，新用户优惠 |
 | <img src="https://ai.onyxaxis.org/api/site/logo" width="24" alt="Axis AI" /> | **[Axis AI](https://ai.onyxaxis.org/register?invite=FOAICODE)** — 汇聚前沿大模型能力的免费公益 AI 平台，使用邀请码 `FOAICODE` 注册可享 7 天 Go 权益 |
 
-## 广告
+## 上游广告
 
 | 图标 | 描述 |
 |------|------|
@@ -67,6 +70,7 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 - **检查点与撤销** — Agent 改代码前自动记录文件快照，对话中可一键回滚代码、对话或两者
 - **技能与自动记忆** — 支持全局/项目级技能（Skills）与长期记忆，AI 可跨会话复用经验与项目约定
 - **MCP 协议** — 支持连接本地（stdio）与远程（HTTP）MCP 服务器，动态扩展 AI 工具能力
+- **插件系统（Beta）** — 通过发现页、本地 ZIP 或开发目录扩展技能、子代理、工具、页面、模型渠道、执行后端与会话工作流；安装前预览，新装及更新后默认停用，启用需另行确认信任。Node.js / Python 脚本以受信任的真实进程运行，能直接联网、启动子进程及访问运行环境可见文件，不是安全沙箱。详见[插件使用指南](docs-site/docs/guide/plugins.md)与[插件开发指南](docs-site/docs/advanced/plugin/index.md)
 - **工具授权与自定义提示词** — 逐工具配置授权规则，系统提示词支持用户覆盖且 App 升级不丢失
 
 ### 模型与供应商
@@ -102,9 +106,11 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 | 更新记录 | [Releases](https://github.com/jieapi/aicode/releases)（历史版本与更新说明） |
 | 使用指南 | [在线文档](https://aicode.murk.top)：快速上手、使用手册与进阶教程（与 App 内置文档同源） |
 
-## Star
+## 支持上游 AiCode
 
-如果 AiCode 对你有帮助，欢迎 [Star](https://github.com/jieapi/aicode) 支持，让更多开发者看到这个项目。
+阿九工作台基于上游 AiCode 发展。如果它对你有帮助，欢迎为[上游 AiCode 点亮 Star](https://github.com/jieapi/aicode)，或通过[爱发电](https://ifdian.net/a/jieapi)支持上游作者。上述赞助入口属于上游 AiCode，不是阿九工作台的收款或赞助入口。
+
+App 内可从「设置 → 帮助 → 支持上游 AiCode」查看支持方式；提醒行为见[关于与 Star 提醒](docs-site/docs/guide/about.md#支持上游-aicode-与-star-提醒)，赞助页操作见[支持说明](docs-site/docs/guide/sponsor.md)。
 
 ## Star History
 

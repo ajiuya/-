@@ -100,6 +100,7 @@ class TabFinishedEventTest {
         every { engine.buildProotInvocation(any(), any()) } returns ProotInvocation(listOf("/fixture/proot"), emptyMap())
         every { workspace.currentPath() } returns "/workspace/fixture"
         every { connection.isConnected() } returns true
+        every { connection.gitCredentialEnvironmentPrefix(any()) } returns ""
         every { connection.captureIdentity() } answers { identity }
         every { connection.checkIdentity(any()) } answers {
             if (firstArg<RemoteConnectionIdentity>() !== identity) throw kotlinx.coroutines.CancellationException("Changed identity")
@@ -514,6 +515,74 @@ class TabFinishedEventTest {
         verify(exactly = 1) { session.close() }
         verify(exactly = 0) { session.startShell() }
         verify(exactly = 0) { connection.startShellSession() }
+    }
+
+    @Test
+    fun managementOwnershipCoversHistoryWriteCloseAndBufferedNotificationUntilExactDeliveryIsAcknowledged() = runBlocking(execution) {
+        val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "session-1")
+        val tab = local.tab(local.startBackgroundCommand("build", null, true, owner.scopeId))!!
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        historyFiles.afterWrite = { record ->
+            if (record.status == TerminalTaskStatus.FINISHED) {
+                entered.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        val finishing = launch(Dispatchers.Default) { finish(local, tab, 0) }
+        try {
+            entered.await()
+            every { tab.session.isRunning } returns false
+            assertTrue(local.closeTab(tab.id))
+            assertTrue(local.listOwnedTabs(owner).isEmpty())
+            assertEquals("NOTIFICATION_PENDING", local.listAllOwnedTabs(owner).single().cleanupStatus)
+            assertTrue(local.pendingFinishedEvents().isEmpty())
+            release.countDown()
+            finishing.join()
+            dispatcher.scheduler.runCurrent()
+            val pending = local.pendingFinishedEvents().single()
+            assertSame(pending, local.pendingFinishedEvents().single())
+            assertEquals("NOTIFICATION_PENDING", local.listAllOwnedTabs(owner).single().cleanupStatus)
+            local.acknowledgeFinishedEvent(pending.copy())
+            assertFalse(local.listAllOwnedTabs(owner).isEmpty())
+            local.acknowledgeFinishedEvent(pending)
+            assertTrue(local.listAllOwnedTabs(owner).isEmpty())
+            assertTrue(local.pendingFinishedEvents().isEmpty())
+        } finally {
+            release.countDown()
+            historyFiles.afterWrite = null
+            finishing.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun completionEventsKeepTheSessionGenerationCapturedAtTabCreation() = runBlocking(execution) {
+        val received = mutableListOf<TabFinishedEvent>()
+        val localCollector = launch(start = CoroutineStart.UNDISPATCHED) { local.tabFinishedEvents.collect { received += it } }
+        val remoteCollector = launch(start = CoroutineStart.UNDISPATCHED) { remote.tabFinishedEvents.collect { received += it } }
+        try {
+            val first = withContext(com.aicode.feature.agent.domain.session.SessionExecutionGeneration("session-1", 7)) {
+                local.startBackgroundCommand("build", "Build", true, "session-1")
+            }
+            holder.setMode(ExecutionMode.REMOTE_SSH)
+            val remoteExecution = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "remote-generation", mockk(), null, null) {}
+            val second = withContext(remoteExecution + com.aicode.feature.agent.domain.session.SessionExecutionGeneration("session-2", 12)) {
+                remote.startBackgroundCommand("remote", "Remote", true, "session-2")
+            }
+            val localTab = requireNotNull(local.tab(first))
+            val remoteTab = requireNotNull(remote.tab(second))
+            assertEquals(7L, localTab.executionGeneration)
+            assertEquals(12L, remoteTab.executionGeneration)
+            withContext(com.aicode.feature.agent.domain.session.SessionExecutionGeneration("session-1", 99)) {
+                finish(local, localTab, 0)
+                finish(remote, remoteTab, 0)
+            }
+            yield()
+            assertEquals(mapOf("session-1" to 7L, "session-2" to 12L), received.associate { it.sourceSessionId to it.executionGeneration })
+        } finally {
+            localCollector.cancelAndJoin()
+            remoteCollector.cancelAndJoin()
+        }
     }
 
     private fun finish(manager: Any, tab: TerminalTab, exitCode: Int) {

@@ -6,8 +6,13 @@ import com.aicode.core.util.toUserMessage
 import com.aicode.feature.agent.domain.provider.joinUrl
 import com.aicode.feature.settings.domain.model.ProviderType
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -15,10 +20,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -73,7 +80,7 @@ class ModelApiService @Inject constructor(
         val start = System.nanoTime()
         var capturedUrl = ""
         var capturedHeaders: Map<String, String> = emptyMap()
-        runCatching {
+        val result = runCatching {
             if (apiKey.isBlank()) error(context.getString(R.string.provider_api_key_required))
 
             val modelsPath = if (type == ProviderType.GEMINI) "v1beta/models" else "v1/models"
@@ -96,7 +103,7 @@ class ModelApiService @Inject constructor(
             }
             capturedHeaders = reqHeadersMap
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).executeCancellable { response ->
                 val latency = (System.nanoTime() - start) / 1_000_000
                 val body = response.body?.string().orEmpty()
                 val respHeadersMap = response.headers.names().associateWith { response.header(it).orEmpty() }
@@ -158,7 +165,10 @@ class ModelApiService @Inject constructor(
                 )
                 FetchModelsResult(modelList, debug)
             }
-        }.recoverCatching { e ->
+        }
+        currentCoroutineContext().ensureActive()
+        result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        result.recoverCatching { e ->
             if (e is FetchModelsException) {
                 throw e
             }
@@ -267,7 +277,7 @@ class ModelApiService @Inject constructor(
             }
             capturedHeaders = reqHeadersMap
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).executeCancellable { response ->
                 val latency = (System.nanoTime() - start) / 1_000_000
                 val body = response.body?.string().orEmpty()
                 val respHeadersMap = response.headers.names().associateWith { response.header(it).orEmpty() }
@@ -299,7 +309,10 @@ class ModelApiService @Inject constructor(
                     ))
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             val latency = (System.nanoTime() - start) / 1_000_000
             TestAttempt(
                 result = ModelTestResult(
@@ -313,6 +326,27 @@ class ModelApiService @Inject constructor(
                 ),
                 failure = e
             )
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    private suspend fun <T> Call.executeCancellable(block: (Response) -> T): T {
+        val coroutineContext = currentCoroutineContext()
+        coroutineContext.ensureActive()
+        val cancellation = coroutineContext.job.invokeOnCompletion(onCancelling = true, invokeImmediately = true) {
+            if (it != null) cancel()
+        }
+        try {
+            coroutineContext.ensureActive()
+            return execute().use { response ->
+                coroutineContext.ensureActive()
+                block(response).also { coroutineContext.ensureActive() }
+            }
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            throw e
+        } finally {
+            cancellation.dispose()
         }
     }
 

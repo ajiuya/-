@@ -27,8 +27,8 @@ class ProjectProgressTerminalTracker @Inject constructor() {
         active[sessionId]?.let { values -> if (values.apply { remove(collector) }.isEmpty()) active.remove(sessionId) }
     }
 
-    @Synchronized fun clearSession(sessionId: String) {
-        deletedSessions.add(sessionId)
+    @Synchronized fun clearSession(sessionId: String, permanently: Boolean = true) {
+        if (permanently) deletedSessions.add(sessionId)
         val collectors = active.remove(sessionId).orEmpty() + owners.filterKeys { it.sessionId == sessionId }.values
         collectors.toSet().forEach { it.block() }
         owners.keys.removeAll { it.sessionId == sessionId }

@@ -99,6 +99,10 @@ class RootCommandManager internal constructor(
         authority.withLock { permits.remove(permitId) }
     }
 
+    fun revokeSessionPermits(sessionId: String) {
+        authority.withLock { permits.entries.removeAll { it.value.sessionId == sessionId } }
+    }
+
     suspend fun execute(
         command: String,
         timeoutMs: Long,

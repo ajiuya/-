@@ -38,6 +38,7 @@ class ExecutionModeRepository @Inject constructor(
 ) {
     private companion object {
         val MODE_KEY = stringPreferencesKey("execution_mode")
+        val BACKEND_KEY = stringPreferencesKey("execution_backend")
     }
 
     /** 当前执行通道；无值时默认本地，具体运行时取所选容器配置（默认 PRoot）。 */
@@ -45,6 +46,13 @@ class ExecutionModeRepository @Inject constructor(
         prefs[MODE_KEY]?.let {
             runCatching { ExecutionMode.valueOf(it) }.getOrNull()
         } ?: ExecutionMode.LOCAL_PROOT
+    }
+
+    val selectedBackendIdFlow: Flow<String?> = context.executionModeDataStore.data.map { it[BACKEND_KEY] }
+
+    suspend fun setSelectedBackendId(id: String?) {
+        require(id == null || id.isNotBlank() && id.length <= 256 && id.none(Char::isISOControl))
+        context.executionModeDataStore.edit { if (id == null) it.remove(BACKEND_KEY) else it[BACKEND_KEY] = id }
     }
 
     suspend fun setExecutionMode(mode: ExecutionMode) {

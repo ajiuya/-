@@ -125,6 +125,23 @@ class RootCommandManagerTest {
     }
 
     @Test
+    fun sessionRevocationOnlyConsumesThatSessionsUnusedPermits() = runTest {
+        val fixture = fixture()
+        fixture.manager.setEnabled(true)
+        val before = fixture.manager.accessSnapshot()
+        val moved = fixture.permit(session = "moved")
+        val other = fixture.permit(session = "other")
+        fixture.manager.revokeSessionPermits("moved")
+        fixture.manager.revokeSessionPermits("moved")
+        assertEquals(before, fixture.manager.accessSnapshot())
+        assertEquals(RootCommandManager.EXIT_APPROVAL_REQUIRED,
+            fixture.manager.execute("printf done", 1_000, "moved", moved).exitCode)
+        assertTrue(fixture.factory.commands.isEmpty())
+        assertEquals(0, fixture.manager.execute("printf done", 1_000, "other", other).exitCode)
+        assertEquals(listOf("printf done"), fixture.factory.commands)
+    }
+
+    @Test
     fun concurrentExecutionsCannotBothConsumeTheSamePermit() = runTest {
         val fixture = fixture()
         fixture.manager.setEnabled(true)

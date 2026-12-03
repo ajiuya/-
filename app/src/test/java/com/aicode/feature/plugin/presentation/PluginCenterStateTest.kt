@@ -13,18 +13,23 @@ import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.data.PluginStoreSettingsRepository
 import com.aicode.feature.plugin.data.index.DownloadedPluginPackage
 import com.aicode.feature.plugin.data.index.PluginIndexClient
+import com.aicode.feature.plugin.data.index.PluginIndexDocument
+import com.aicode.feature.plugin.data.index.PluginIndexSnapshot
 import com.aicode.feature.plugin.data.index.PluginIndexPlugin
 import com.aicode.feature.plugin.data.index.PluginIndexSource
 import com.aicode.feature.plugin.data.index.PluginIndexSourceRepository
 import com.aicode.feature.plugin.data.index.PluginReleaseAsset
 import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.LocalizedText
+import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginContent
 import com.aicode.feature.plugin.domain.PluginError
 import com.aicode.feature.plugin.domain.PluginErrorCode
 import com.aicode.feature.plugin.domain.PluginInstallResult
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.domain.PluginManifest
+import com.aicode.feature.plugin.domain.PluginOperationResult
+import com.aicode.feature.plugin.overlay.PluginOverlayManager
 import com.aicode.feature.plugin.domain.PluginPreview
 import com.aicode.feature.plugin.domain.PluginPreviewResult
 import com.aicode.feature.plugin.domain.PluginRiskSummary
@@ -117,7 +122,7 @@ class PluginCenterStateTest {
     }
 
     @Test fun indexFailureIsNotOverwrittenByPackageOrSourceValidationFailure(): Unit = runTest {
-        val fixture = StoreFixture()
+        val fixture = StoreFixture(loadSource = false)
         coEvery { fixture.client.fetchIndex(SOURCE, any()) } throws IOException("index unavailable")
         fixture.sourceList.value = listOf(SOURCE)
         val indexFailure = fixture.viewModel.state.awaitValue { !it.loading && it.problem != null }.problem
@@ -164,15 +169,15 @@ class PluginCenterStateTest {
         val fixture = StoreFixture()
         fixture.viewModel.download(item())
         fixture.viewModel.state.awaitValue { it.preview != null && it.downloading == null }
-        fixture.viewModel.install("wrong-token")
+        fixture.viewModel.install("wrong-token", "test/plugin")
         assertEquals("preview-token", fixture.viewModel.state.value.preview?.preview?.token)
         coVerify(exactly = 0) { fixture.manager.install(any()) }
         val release = CompletableDeferred<PluginInstallResult>()
         coEvery { fixture.manager.install("preview-token") } coAnswers { release.await() }
-        fixture.viewModel.install("preview-token")
+        fixture.viewModel.install("preview-token", "test/plugin")
         assertNull(fixture.viewModel.state.value.preview)
         assertEquals(item().key, fixture.viewModel.state.value.downloading)
-        fixture.viewModel.install("preview-token")
+        fixture.viewModel.install("preview-token", "test/plugin")
         release.complete(PluginInstallResult.Success(installed()))
         val completed = fixture.viewModel.state.awaitValue { it.installedId == ID && it.downloading == null }
         assertEquals(R.string.plugin_install_disabled, completed.notice)
@@ -190,7 +195,7 @@ class PluginCenterStateTest {
         fixture.viewModel.download(item())
         fixture.viewModel.state.awaitValue { it.preview != null && it.downloading == null }
         coEvery { fixture.manager.install("preview-token") } returns PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
-        fixture.viewModel.install("preview-token")
+        fixture.viewModel.install("preview-token", "test/plugin")
         val failed = fixture.viewModel.state.awaitValue { it.downloading == null && item().key in it.itemProblems }
         assertEquals(PluginError(PluginErrorCode.CONTENT_CHANGED).toProblem(), failed.itemProblems.getValue(item().key))
         assertNull(failed.problem)
@@ -217,7 +222,7 @@ class PluginCenterStateTest {
         assertTrue(cancelled.itemProblems.isEmpty())
         assertNull(cancelled.problem)
         assertNull(cancelled.preview)
-        coVerify(exactly = 0) { fixture.client.download(any()) }
+        coVerify(exactly = 0) { fixture.client.download(any(), any()) }
         fixture.viewModel.download(item().copy(compatible = false))
         assertNull(fixture.viewModel.state.value.downloading)
         coVerify(exactly = 1) { fixture.client.resolveRelease(any()) }
@@ -290,20 +295,50 @@ class PluginCenterStateTest {
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
     }
 
-    private inner class StoreFixture {
+    @Test fun nativeRevokeRoutesOnlyOverlayThroughSerializedCleanup(): Unit = runTest {
+        val fixture = NativeFixture()
+        coEvery { fixture.overlays.revokePermissionAndClosePlugin(ID) } returns PluginOperationResult.Success
+        coEvery { fixture.capabilities.revoke(ID, any()) } returns PluginOperationResult.Success
+        for (capability in PluginCapability.entries) {
+            fixture.viewModel.revokeCapability(ID, capability)
+            fixture.viewModel.state.awaitValue { !it.busy }
+        }
+        coVerify(exactly = 1) { fixture.overlays.revokePermissionAndClosePlugin(ID) }
+        coVerify(exactly = 0) { fixture.capabilities.revoke(ID, PluginCapability.OVERLAY) }
+        for (capability in PluginCapability.entries.filter { it != PluginCapability.OVERLAY }) {
+            coVerify(exactly = 1) { fixture.capabilities.revoke(ID, capability) }
+        }
+    }
+
+    @Test fun nativeOverlayRevokeReportsPersistenceFailureAfterCleanup(): Unit = runTest {
+        val fixture = NativeFixture()
+        coEvery { fixture.overlays.revokePermissionAndClosePlugin(ID) } returns
+            PluginOperationResult.Failure(listOf(PluginError(PluginErrorCode.STORAGE_FAILED)))
+        fixture.viewModel.revokeCapability(ID, PluginCapability.OVERLAY)
+        val completed = fixture.viewModel.state.awaitValue { !it.busy }
+        assertEquals(listOf(PluginError(PluginErrorCode.STORAGE_FAILED).toProblem()), completed.problems)
+        coVerify(exactly = 0) { fixture.capabilities.revoke(any(), any()) }
+    }
+
+    private inner class StoreFixture(loadSource: Boolean = true) {
         val client = mockk<PluginIndexClient>()
         val sources = mockk<PluginIndexSourceRepository>()
         val settings = mockk<PluginStoreSettingsRepository>()
         val manager = manager()
-        val sourceList = MutableStateFlow<List<PluginIndexSource>>(emptyList())
+        val sourceList = MutableStateFlow(if (loadSource) listOf(SOURCE) else emptyList())
         val preview = preview()
         val viewModel: PluginStoreViewModel
 
         init {
             every { sources.sources } returns sourceList
             every { settings.downloadMirror } returns MutableStateFlow("")
+            coEvery { client.readCachedIndex(any()) } returns null
+            coEvery { client.fetchIndex(any(), any()) } returns PluginIndexSnapshot(
+                PluginIndexDocument(1, plugins = listOf(item().plugin)), false, System.currentTimeMillis())
+            every { client.isCompatible(any()) } returns true
+            coEvery { sources.markFetched(any(), any()) } returns Unit
             coEvery { client.resolveRelease(any()) } returns ASSET
-            coEvery { client.download(any()) } answers {
+            coEvery { client.download(any(), any()) } answers {
                 DownloadedPluginPackage(temporary.newFile().apply { writeBytes(byteArrayOf(1, 2, 3)) }, ASSET, HASH, ASSET.url)
             }
             coEvery { manager.preview(any(), any(), any()) } returns PluginPreviewResult.Success(preview)
@@ -314,11 +349,12 @@ class PluginCenterStateTest {
 
     private inner class NativeFixture {
         val manager = manager()
+        val capabilities = mockk<PluginCapabilityRepository>()
+        val overlays = mockk<PluginOverlayManager>()
         val uri = Uri.parse("content://plugin-test/archive.zip")
         val viewModel: NativePluginViewModel
 
         init {
-            val capabilities = mockk<PluginCapabilityRepository>()
             val resolver = mockk<ContentResolver>()
             val context = mockk<Context>()
             every { capabilities.grants } returns MutableStateFlow(emptyMap())
@@ -326,7 +362,7 @@ class PluginCenterStateTest {
             every { resolver.openInputStream(uri) } answers { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
             coEvery { manager.preview(any(), any(), any()) } returns PluginPreviewResult.Success(preview())
             coEvery { manager.install("preview-token") } returns PluginInstallResult.Success(installed())
-            viewModel = NativePluginViewModel(manager, mockk(), mockk(), mockk(), capabilities, mockk(), mockk(), context)
+            viewModel = NativePluginViewModel(manager, mockk(), mockk(), mockk(), capabilities, mockk(), mockk(), context, overlays)
                 .also { viewModels += it }
         }
     }
@@ -347,11 +383,11 @@ class PluginCenterStateTest {
         private val SOURCE = PluginIndexSource("test-source", "Test source", "https://example.invalid/index.json", false)
         private val ASSET = PluginReleaseAsset("1.0.0", "${ID}_1.0.0.zip", "https://example.invalid/archive.zip", 3)
         private fun item(id: String = ID) = PluginStoreItem(
-            PluginIndexPlugin(id, LocalizedText.single(id), LocalizedText.single("Plugin description"), "Publisher", "https://example.invalid/repository", version = "1.0.0"),
+            PluginIndexPlugin(id, LocalizedText.single(id), LocalizedText.single("Plugin description"), "Publisher", "https://github.com/test/plugin", version = "1.0.0"),
             SOURCE, null, false, true
         )
         private fun manifest() = PluginManifest(1, ID, LocalizedText.single("Sample plugin"), SemVer(1, 0, 0),
-            "Publisher", "https://example.invalid/repository", LocalizedText.single("Plugin description"), "MIT", "1.0.0")
+            "Publisher", "https://github.com/test/plugin", LocalizedText.single("Plugin description"), "MIT", "1.0.0")
         private fun installed() = InstalledPlugin(
             PluginRecord(ID, "1.0.0", false, 1, archiveSha256 = HASH, manifestSha256 = HASH,
                 installRevision = "revision-one", contentHash = HASH, fileHashes = emptyMap()),

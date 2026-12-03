@@ -2,6 +2,7 @@ package com.aicode.core.util
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import java.io.IOException
 
 /**
@@ -12,6 +13,9 @@ import java.io.IOException
  * 而丢掉原文又不利于排查。空 message 的异常回退到异常类名（直接使用会显示成 "null"）。
  */
 fun Throwable.toUserMessage(context: Context): String {
+    if (generateSequence(this) { it.cause }.take(8).any {
+            it is com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
+        }) return context.getString(R.string.provider_response_websocket_outcome_unknown)
     val parts = mutableListOf<String>()
     var current: Throwable? = this
     var depth = 0
@@ -19,7 +23,9 @@ fun Throwable.toUserMessage(context: Context): String {
         val t = current
         val msg = t.message?.trim().orEmpty()
         val label = t.networkLabel(context)
-        if (label != null) {
+        if (t is ContainerNotInitializedException) {
+            parts.addIfAbsent(context.getString(R.string.common_container_not_initialized))
+        } else if (label != null) {
             parts.addIfAbsent(label)
             if (msg.isNotEmpty()) parts.addIfAbsent(msg)
         } else {

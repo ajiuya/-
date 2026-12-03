@@ -6,6 +6,9 @@ import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.data.PluginInstallTransaction
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.data.PluginRegistryStore
+import com.aicode.feature.plugin.runtime.PluginDependencyStore
+import com.aicode.feature.plugin.runtime.PluginDependencyImage
+import com.aicode.feature.plugin.runtime.PluginDependencyTarget
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
@@ -16,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -39,6 +43,69 @@ class PluginManagerTest {
         assertNull(manager.capture("sample.plugin"))
         assertTrue(manager.skills().isEmpty())
         assertTrue(installedPath(installed.record.installRevision).isDirectory)
+    }
+    @Test fun workBuddyMinimalGatewayPreviewPreservesAnnotationsAndNeverInstallsOrExecutes() = runBlocking<Unit> {
+        val manager = manager()
+        val repository = "https://github.com/Hakusho1dhsj/wuziqi"
+        val manifest = PluginCoreFixtures.replaceField(PluginCoreFixtures.manifest(
+            """"tools":[{"id":"gateway","title":"Gateway","inputSchema":"schemas/gateway.input.json","handler":"gateway"}]""",
+            runtime = """{"type":"javascript","entry":"main.js"}""", id = "lcs.workbuddy"), "repository", JsonPrimitive(repository))
+        val schema = """{"${'$'}schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"op":{"type":"string","enum":["status","start"],"default":"status"}},"additionalProperties":false}"""
+        val script = "require('fs').writeFileSync(require('path').join(__dirname, 'should-not-exist'), 'executed'); throw new Error('must not execute')"
+        val archive = PluginCoreFixtures.zip(listOf("plugin.json" to manifest.toByteArray(), "main.js" to script.toByteArray(),
+            "schemas/gateway.input.json" to schema.toByteArray()))
+        val source = PluginInstallOrigin(PluginInstallOriginKind.INDEX, "workbuddy-fixture", "Minimal WorkBuddy fixture",
+            "https://example.invalid/plugins/index.json", repository)
+        val expected = PluginPackageExpectation("lcs.workbuddy", "1.0.0", "lcs", repository, PluginFiles.sha256(archive))
+        val result = manager.preview(archive.inputStream(), source, expected)
+        assertTrue("Minimal WorkBuddy preview must succeed", result is PluginPreviewResult.Success)
+        val preview = (result as PluginPreviewResult.Success).preview
+        assertEquals("lcs.workbuddy", preview.manifest.id)
+        assertEquals("1.0.0", preview.manifest.version.toString())
+        assertEquals(source, preview.source)
+        assertEquals(expected.archiveSha256, preview.archiveSha256)
+        assertEquals(PluginJson.parse(schema), preview.content.tools.single().inputSchema)
+        assertFalse(preview.content.tools.single().inputSchema.containsKey("required"))
+        assertTrue(preview.risks.nativeProcess)
+        assertNull(preview.installedVersion)
+        assertTrue(manager.plugins.value.isEmpty())
+        assertTrue(manager.snapshot.value.errors.isEmpty())
+        assertTrue(PluginRegistryStore(registry()).load().isEmpty())
+        assertNull(manager.capture("lcs.workbuddy"))
+        val stage = File(root(), "staging").listFiles()!!.single()
+        assertEquals(script, File(stage, "main.js").readText())
+        assertFalse(File(stage, "should-not-exist").exists())
+        assertFalse(File(root(), "installed/lcs.workbuddy").exists())
+        manager.discardPreview(preview.token)
+        assertTrue(File(root(), "staging").listFiles()!!.isEmpty())
+        assertTrue(manager.plugins.value.isEmpty())
+    }
+    @Test fun invalidPreviewKeepsSchemaAndMcpSecretsOutOfContentErrors() = runBlocking<Unit> {
+        val manager = manager()
+        val cases = listOf(
+            Triple(""""tools":[{"id":"gateway","title":"Gateway","inputSchema":"schemas/gateway.input.json","handler":"gateway"}]""",
+                "schemas/gateway.input.json", """{"type":"object","default":"synthetic-default-secret","description":"synthetic-description-secret","format":"synthetic-unsupported-format"}"""),
+            Triple(""""mcp":[{"id":"remote","file":"mcp/servers.json"}]""", "mcp/servers.json",
+                """{"mcpServers":{"server":{"url":"https://example.invalid/mcp","headers":{"Authorization":{"value":"synthetic-header-secret"}}}}}"""),
+            Triple(""""mcp":[{"id":"remote","file":"mcp/servers.json"}]""", "mcp/servers.json",
+                """{"mcpServers":{"server":{"command":"never-execute","env":{"TOKEN":{"value":"synthetic-env-secret"}}}}}""")
+        )
+        for ((contributions, path, text) in cases) {
+            val manifest = PluginCoreFixtures.manifest(contributions, runtime = """{"type":"javascript","entry":"main.js"}""", id = "lcs.workbuddy")
+            val archive = PluginCoreFixtures.zip(listOf("plugin.json" to manifest.toByteArray(),
+                "main.js" to "throw new Error('must not execute')".toByteArray(), path to text.toByteArray()))
+            val result = manager.preview(archive.inputStream()) as PluginPreviewResult.Failure
+            val error = result.errors.single()
+            assertEquals(PluginErrorCode.CONTENT_INVALID, error.code)
+            assertEquals(if (path.startsWith("schemas/")) "tools.gateway.inputSchema:$path unsupported_schema"
+                else "mcp.remote.file:$path invalid_mcp", error.detail)
+            for (secret in listOf("synthetic-default-secret", "synthetic-description-secret", "synthetic-header-secret", "synthetic-env-secret", "synthetic-unsupported-format")) {
+                assertFalse(error.toString().contains(secret))
+            }
+            assertTrue(manager.plugins.value.isEmpty())
+            assertNull(manager.capture("lcs.workbuddy"))
+            assertTrue(File(root(), "staging").listFiles()!!.isEmpty())
+        }
     }
     @Test fun onlyNativeTrustChallengeEnablesAndChallengeIsSingleUse() = runBlocking<Unit> {
         val manager = manager()
@@ -437,13 +504,76 @@ class PluginManagerTest {
         File(deps, "node_modules/dependency/index.js").apply { parentFile.mkdirs(); writeText("dependency") }
         assertFalse(deps.toPath().startsWith(capture.installDir.toPath()))
         assertEquals(PluginErrorCode.CONTENT_CHANGED, operationError(manager.markDependenciesPrepared(capture, "f".repeat(64))))
-        assertEquals(PluginOperationResult.Success, manager.markDependenciesPrepared(capture))
+        assertEquals(PluginErrorCode.CONTENT_CHANGED, operationError(manager.markDependenciesPrepared(capture)))
+        val inputs = PluginDependencyImage.inputs(capture)
+        val target = PluginDependencyTarget(com.aicode.feature.agent.domain.container.ContainerProfile.BUILTIN_ALPINE, "manager-fixture") {}
+        val store = PluginDependencyStore(manager.dependencyCacheDirectory(capture))
+        val generation = store.create(store.key(capture, inputs, target), inputs)
+        store.prepareInstallInputs(capture, generation, inputs)
+        store.complete(capture, generation, inputs, target)
+        val binding = store.bind(capture, generation, inputs, target)
+        assertEquals(PluginOperationResult.Success, manager.markDependenciesPrepared(capture, bindingHash = binding.bindingHash) {
+            store.verify(capture, binding.directory, target.fingerprint)
+        })
         assertTrue(manager.areDependenciesPrepared(capture))
         assertTrue(manager.checkCurrent(capture))
         manager.disable(capture.id)
         assertTrue(manager.markDependenciesPrepared(capture) is PluginOperationResult.Failure)
         assertNull(manager.capture(capture.id))
     }
+    @Test fun failedRuntimeQuiescencePreservesTheInstalledRecordAndAllDependencyData() = runBlocking<Unit> {
+        val manager = manager()
+        PluginCoreFixtures.install(manager)
+        val capture = PluginCoreFixtures.activate(manager)
+        val cache = File(manager.dataDirectory(capture.id), "dependencies/cache-v2/keep").apply { parentFile.mkdirs(); writeText("still in use") }
+        val registration = manager.registerRuntimeQuiescence { false }
+        try {
+            assertEquals(PluginErrorCode.STORAGE_FAILED, operationError(manager.uninstall(capture.id, deleteData = true)))
+            assertEquals(capture.installRevision, manager.plugins.value.single().record.installRevision)
+            assertEquals("still in use", cache.readText())
+            assertTrue(capture.installDir.isDirectory)
+            assertFalse(manager.plugins.value.single().isActive)
+        } finally { registration.close() }
+        assertEquals(PluginOperationResult.Success, manager.uninstall(capture.id, deleteData = true))
+        assertFalse(cache.exists())
+    }
+
+    @Test fun dataDeletionWaitsForTheRegisteredRuntimeToActuallyBecomeQuiescent() = runBlocking<Unit> {
+        val manager = manager()
+        PluginCoreFixtures.install(manager)
+        val capture = PluginCoreFixtures.activate(manager)
+        val cache = File(manager.dataDirectory(capture.id), "dependencies/keep").apply { parentFile.mkdirs(); writeText("pending close") }
+        val entered = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val registration = manager.registerRuntimeQuiescence { entered.complete(Unit); stopped.await(); true }
+        try {
+            val uninstall = async { manager.uninstall(capture.id, deleteData = true) }
+            entered.await()
+            assertFalse(uninstall.isCompleted)
+            assertTrue(cache.isFile)
+            assertEquals(capture.installRevision, manager.plugins.value.single().record.installRevision)
+            stopped.complete(Unit)
+            assertEquals(PluginOperationResult.Success, uninstall.await())
+            assertFalse(cache.exists())
+            assertTrue(manager.plugins.value.isEmpty())
+        } finally { stopped.complete(Unit); registration.close() }
+    }
+
+    @Test fun legacyReadyRecordsWithoutANewBindingCannotSelectAnExecutionImage() = runBlocking<Unit> {
+        val manager = manager()
+        val manifest = PluginCoreFixtures.manifest(runtime = """{"type":"javascript","entry":"main.js","dependencies":{"tool":"npm","file":"package.json"}}""")
+        PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest, listOf("main.js" to "// not run".toByteArray(), "package.json" to "{}".toByteArray())))
+        val capture = PluginCoreFixtures.activate(manager)
+        val legacy = capture.record.copy(dependenciesReady = true, dependenciesHash = capture.content.runtime!!.dependencies!!.sha256)
+        PluginRegistryStore(registry()).save(listOf(legacy))
+        val restored = manager()
+        restored.ensureLoaded()
+        val current = requireNotNull(restored.capture(capture.id))
+        assertFalse(restored.areDependenciesPrepared(current))
+        assertNull(restored.dependencyBindingHash(current))
+        assertEquals(legacy.installRevision, current.installRevision)
+    }
+
     @Test fun snapshotKeepsRevisionAndListAtomicAcrossLifecycle() = runBlocking<Unit> {
         val manager = manager()
         manager.ensureLoaded()
