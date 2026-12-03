@@ -243,7 +243,83 @@ class AgentRunManager internal constructor(
     private val _startupError = MutableStateFlow<String?>(null)
     val startupError: StateFlow<String?> = _startupError.asStateFlow()
 
-    private val sessionJobs = mutableMapOf<String, Job>()
+    private val admissionLock = Any()
+    private val admissionOwners = mutableMapOf<String, Job>()
+    private val pendingRequestRegistrations = mutableMapOf<String, Pair<Job, CompletableDeferred<Unit>>>()
+
+    private fun finishRequestRegistration(sessionId: String, owner: Job) = synchronized(admissionLock) {
+        val pending = pendingRequestRegistrations[sessionId] ?: return@synchronized
+        if (pending.first === owner || sessionJobs[sessionId] === owner && commandOwners[sessionId] === pending.first) {
+            pendingRequestRegistrations.remove(sessionId)
+            pending.second.complete(Unit)
+        }
+    }
+    private data class AdmissionHandoff(val owner: Job, val retainOwner: Boolean)
+    private val sessionJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    private fun isSessionBusy(sessionId: String): Boolean = synchronized(admissionLock) {
+        sessionId in stoppingSessions || !stopAllSettled.value ||
+            admissionOwners[sessionId]?.isCompleted == false || sessionJobs[sessionId]?.isCompleted == false ||
+            commandOwners[sessionId]?.isCompleted == false || compressionCommandOwners[sessionId]?.isCompleted == false ||
+            localCommandJobs[sessionId].orEmpty().any { !it.isCompleted } ||
+            sessionId in _recoveryBusySessions.value
+    }
+
+    private fun admitSession(
+        sessionId: String,
+        job: Job,
+        source: Result<RunSource>,
+        epoch: Long,
+        handoff: AdmissionHandoff? = null,
+        notificationSeqs: List<Long> = emptyList(),
+        reserveRequestOrder: Boolean = false,
+        register: () -> Unit = {}
+    ): Boolean = synchronized(admissionLock) {
+        val occupied = if (handoff == null) isSessionBusy(sessionId) else
+            admissionOwners[sessionId] !== handoff.owner || !handoff.owner.isActive ||
+                handoff.retainOwner && (commandOwners[sessionId] !== handoff.owner || sessionJobs[sessionId]?.isCompleted == false)
+        if (job.isCancelled || job.isCompleted || sessionId in managedSessions || sessionId in deletedSessionIds ||
+            sessionId in stoppingSessions || !stopAllSettled.value ||
+            epoch != acceptanceEpoch || occupied) {
+            return@synchronized false
+        }
+        if (handoff?.retainOwner != true) admissionOwners[sessionId] = job
+        if (reserveRequestOrder) {
+            val pending = pendingRequestRegistrations[sessionId]?.takeIf { it.first === handoff?.owner }?.second
+                ?: CompletableDeferred<Unit>()
+            pendingRequestRegistrations[sessionId] = (if (handoff?.retainOwner == true) handoff.owner else job) to pending
+        }
+        val drainFence = queueDrainFence(sessionId, source).copy(epoch = epoch)
+        register()
+        job.invokeOnCompletion {
+            val released = synchronized(admissionLock) {
+                finishRequestRegistration(sessionId, job)
+                if (sessionJobs[sessionId] === job) sessionJobs.remove(sessionId)
+                if (commandOwners[sessionId] === job) {
+                    commandOwners.remove(sessionId)
+                    if (localCommandJobs[sessionId].orEmpty().none { !it.isCompleted }) _runningCommandSessions.update { it - sessionId }
+                }
+                if (compressionCommandOwners[sessionId] === job) compressionCommandOwners.remove(sessionId)
+                if (admissionOwners[sessionId] === job) {
+                    admissionOwners.remove(sessionId)
+                    true
+                } else false
+            }
+            if (released) managerScope.launch {
+                processNextInQueue(sessionId, drainFence)
+                if (notificationSeqs.isEmpty() || agentNotificationCenter.peek(sessionId).none { it.seq in notificationSeqs }) {
+                    flushPendingNotifications(sessionId, drainFence)
+                }
+            }
+        }
+        job.start()
+        true
+    }
+
+    private fun rejectedAdmission(acceptance: RequestAcceptanceObserver?): Job {
+        acceptance?.invoke(null)
+        return Job().apply { cancel(CancellationException("Session is busy")) }
+    }
     private val requestAcceptance = Mutex()
     private val managedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val managementRevisions = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -284,6 +360,7 @@ class AgentRunManager internal constructor(
     private val queueMutations = mutableMapOf<String, Int>()
     private val queueMutationRevisions = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private data class QueueMutationFence(val epoch: Long, val revision: Long, val source: Result<RunSource>?)
+    private data class QueueSubmissionFence(val source: Result<RunSource>, val epoch: Long, val managementRevision: Long)
     private val queueDrainFences = mutableMapOf<String, QueueMutationFence>()
     private val deferredQueueDrains = mutableMapOf<String, QueueMutationFence>()
     private val activeQueueDrainFences = mutableMapOf<String, Pair<Job, QueueMutationFence>>()
@@ -327,8 +404,9 @@ class AgentRunManager internal constructor(
     val compactingSessions: StateFlow<Map<String, Boolean>> = _compactingSessions.asStateFlow()
     private data class CompactionOwner(val job: Job, val attemptId: String, val phase: CompactionPhase = CompactionPhase.PREPARING)
     private val compactionOwners = HashMap<String, CompactionOwner>()
-    private val compressionCommandOwners = HashMap<String, Job>()
-    private val commandOwners = HashMap<String, Job>()
+    private val compressionCommandOwners = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val commandOwners = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val localCommandJobs = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Job>>()
     private val _compactionPercents = MutableStateFlow<Map<String, Int>>(emptyMap())
     val compactionPercents: StateFlow<Map<String, Int>> = _compactionPercents.asStateFlow()
     private val _contextUsages = MutableStateFlow<Map<String, AgentEvent.ContextUsage>>(emptyMap())
@@ -957,7 +1035,8 @@ class AgentRunManager internal constructor(
                 if (pendingNotificationStops > 0 || sessionId in managedSessions || sessionId in deletedSessionIds || sessionId in planRejectedSessions || sessionId in stoppingSessions) return@withLock
                 val permit = pendingQueueDrain(sessionId, drainFence) ?: return@withLock
                 if (!recoveryRepository.canDispatch(sessionId)) return@withLock
-                if (!canStartRecovery(sessionId) || sessionId in _recoveryBusySessions.value) {
+                if (!canStartRecovery(sessionId) || sessionId in _recoveryBusySessions.value ||
+                    !_queuedRequests.value[sessionId].isNullOrEmpty()) {
                     deferQueueDrain(sessionId, permit)
                     return@withLock
                 }
@@ -969,36 +1048,44 @@ class AgentRunManager internal constructor(
                     return@withLock
                 }
                 val root = sessionUseCase.getSessionById(sessionId)?.workspacePath ?: return@withLock
-                val currentPermit = pendingQueueDrain(sessionId, permit) ?: return@withLock
-                if (!canStartRecovery(sessionId) || sessionId in _recoveryBusySessions.value) {
-                    deferQueueDrain(sessionId, currentPermit)
-                    return@withLock
+                synchronized(admissionLock) {
+                    val currentPermit = pendingQueueDrain(sessionId, permit) ?: return@withLock
+                    if (!canStartRecovery(sessionId) || sessionId in _recoveryBusySessions.value ||
+                        !_queuedRequests.value[sessionId].isNullOrEmpty()) {
+                        deferQueueDrain(sessionId, currentPermit)
+                        return@withLock
+                    }
+                    consumeQueueDrain(sessionId)
+                    executeAgentRequestStream(
+                        request = AgentNotificationFormatter.buildMessage(items),
+                        projectRoot = root,
+                        targetSessionId = sessionId,
+                        notificationSeqs = items.map { it.seq }
+                    )
                 }
-                consumeQueueDrain(sessionId)
-                executeAgentRequestStream(
-                    request = AgentNotificationFormatter.buildMessage(items),
-                    projectRoot = root,
-                    targetSessionId = sessionId,
-                    notificationSeqs = items.map { it.seq }
-                )
             }
         }
     }
 
-    private fun canStartRecovery(sessionId: String): Boolean =
-        sessionId !in managedSessions && sessionId !in deletedSessionIds && sessionId !in stoppingSessions && sessionId !in queueMutations && !isSessionRunning(sessionId) &&
+    private fun canStartRecovery(sessionId: String, reservation: Job? = null): Boolean {
+        val ownsReservation = reservation != null && synchronized(admissionLock) {
+            admissionOwners[sessionId] === reservation && reservation.isActive
+        }
+        return sessionId !in managedSessions && sessionId !in deletedSessionIds && sessionId !in stoppingSessions &&
+            (ownsReservation || sessionId !in queueMutations && !isSessionBusy(sessionId)) &&
             sessionId !in _runningCommandSessions.value && sessionId !in _compactingSessions.value
+    }
 
     fun continueRecovery(scope: RecoveryScope, targets: List<PendingRecoveryTarget>, unknownToolsVerified: Boolean = false) {
         if (!unknownToolsVerified && targets.any { it.unknownTools.isNotEmpty() }) return
         val source = captureSource()
-        runRecoveryBatch(scope, targets.filter { canStartRecovery(it.sessionId) }, source) { target, epoch ->
-            resumePendingRecovery(scope, target, source, epoch, unknownToolsVerified)
+        runRecoveryBatch(scope, targets.filter { canStartRecovery(it.sessionId) }, source, reserve = true) { target, epoch, reservation ->
+            resumePendingRecovery(scope, target, source, epoch, unknownToolsVerified, requireNotNull(reservation))
         }
     }
 
     fun abandonRecovery(scope: RecoveryScope, targets: List<PendingRecoveryTarget>) {
-        runRecoveryBatch(scope, targets, captureSource()) { target, _ ->
+        runRecoveryBatch(scope, targets, captureSource()) { target, _, _ ->
             val payload = recoveryRepository.payload(target.requestId)
             if (recoveryRepository.abandonPending(scope, target)) {
                 consumeRecoveryTarget(target)
@@ -1011,16 +1098,27 @@ class AgentRunManager internal constructor(
         scope: RecoveryScope,
         targets: List<PendingRecoveryTarget>,
         source: Result<RunSource>,
-        action: suspend (PendingRecoveryTarget, Long) -> Unit
-    ) {
+        reserve: Boolean = false,
+        action: suspend (PendingRecoveryTarget, Long, Job?) -> Unit
+    ) { synchronized(admissionLock) {
         val batch = targets.distinctBy { it.sessionId }.sortedBy { it.sessionId != scope.sessionId }
         val sessions = batch.mapTo(mutableSetOf()) { it.sessionId }
         if (sessions.isEmpty() || sessions.any { it in managedSessions || it in _recoveryBusySessions.value }) return
         val epoch = acceptanceEpoch
         val drainFences = sessions.associateWith { queueDrainFence(it, source) }
         val managementFences = sessions.associateWith { managementRevisions.getOrDefault(it, 0) }
-        _recoveryBusySessions.value += sessions
-        managerScope.launch {
+        val reservations = if (reserve) sessions.associateWith { Job(ownerJob) } else emptyMap()
+        if (reserve && sessions.any { !canStartRecovery(it) }) {
+            reservations.values.forEach { it.cancel() }
+            return@synchronized
+        }
+        reservations.forEach { (sid, reservation) ->
+            check(admitSession(sid, reservation, source, epoch))
+        }
+        _recoveryBusySessions.update { it + sessions }
+        var entered = false
+        val batchJob = managerScope.launch(start = CoroutineStart.LAZY) {
+            entered = true
             var ready = false
             try {
                 if (!awaitReady(scope.sessionId)) return@launch
@@ -1030,18 +1128,22 @@ class AgentRunManager internal constructor(
                     if (epoch != acceptanceEpoch || !isSessionFenceCurrent(target.sessionId, managementFences.getValue(target.sessionId)) ||
                         scope.sessionId in managedSessions || scope.sessionId in deletedSessionIds) break
                     try {
-                        action(target, epoch)
+                        val reservation = reservations[target.sessionId]
+                        if (reservation == null) action(target, epoch, null)
+                        else withContext(reservation) { action(target, epoch, reservation) }
                     } catch (cancelled: CancellationException) {
                         currentCoroutineContext().ensureActive()
                     } catch (failure: Exception) {
                         FileLogger.w(TAG, "Recovery action failed for session ${target.sessionId}", failure)
-                        if (canStartRecovery(target.sessionId)) {
+                        if (epoch == acceptanceEpoch && isSessionFenceCurrent(target.sessionId, managementFences.getValue(target.sessionId)) &&
+                            canStartRecovery(target.sessionId, reservations[target.sessionId])) {
                             setAgentState(target.sessionId, AgentUIState.Error(context.getString(R.string.recovery_continue_failed)))
                         }
                     }
                 }
             } finally {
-                _recoveryBusySessions.value -= sessions
+                reservations.values.forEach { it.complete() }
+                _recoveryBusySessions.update { it - sessions }
                 if (ready && stopAllSettled.value) {
                     for (target in batch) {
                         if (!recoveryRepository.isInScope(scope, target)) continue
@@ -1052,14 +1154,22 @@ class AgentRunManager internal constructor(
                 }
             }
         }
-    }
+        batchJob.invokeOnCompletion {
+            if (!entered) {
+                reservations.values.forEach { it.complete() }
+                _recoveryBusySessions.update { it - sessions }
+            }
+        }
+        batchJob.start()
+    } }
 
     private suspend fun resumePendingRecovery(
         scope: RecoveryScope,
         target: PendingRecoveryTarget,
         source: Result<RunSource>,
         epoch: Long,
-        unknownToolsVerified: Boolean
+        unknownToolsVerified: Boolean,
+        reservation: Job
     ) {
         val sessionId = target.sessionId
         val drainFence = queueDrainFence(sessionId, source)
@@ -1067,7 +1177,7 @@ class AgentRunManager internal constructor(
         var releasedHold: String? = null
         var handedOff = false
         try {
-            if (!canStartRecovery(sessionId)) return
+            if (!canStartRecovery(sessionId, reservation)) return
             val fixedSource = source.getOrThrow()
             checkSource(fixedSource)
             val item = recoveryRepository.observePending(sessionId).first()
@@ -1085,14 +1195,14 @@ class AgentRunManager internal constructor(
                 capturedEnvironment.identity, capturedEnvironment.channelGeneration, ::assertScopeCurrent
             )
             assertScopeCurrent()
-            if (epoch != acceptanceEpoch || !canStartRecovery(sessionId)) return
+            if (epoch != acceptanceEpoch || !canStartRecovery(sessionId, reservation)) return
             val run = recoveryRepository.claimPending(scope, target, environment, unknownToolsVerified) ?: return
             claimed = run
             consumeRecoveryTarget(target)
             releasedHold = item.holdReason
             val images = messagePersistenceUseCase.loadAttachmentImages(payload.inputAttachments)
             assertScopeCurrent()
-            if (epoch != acceptanceEpoch || scope.sessionId in deletedSessionIds || !canStartRecovery(sessionId)) return
+            if (epoch != acceptanceEpoch || scope.sessionId in deletedSessionIds || !canStartRecovery(sessionId, reservation)) return
             val interruptedResults = (item.unknownTools + item.pendingTools).distinctBy { it.toolCallId }.map { tool ->
                 val unknown = tool.status in setOf(RecoveryToolStatus.UNKNOWN, RecoveryToolStatus.STARTED)
                 val text = if (unknown) "Execution outcome unknown after interruption. Do not replay this call; verify current state first."
@@ -1109,12 +1219,12 @@ class AgentRunManager internal constructor(
             }
             val resume = run.resumeSnapshot?.inputMessageExists == true
             assertScopeCurrent()
-            if (epoch != acceptanceEpoch || scope.sessionId in deletedSessionIds || !canStartRecovery(sessionId)) return
+            if (epoch != acceptanceEpoch || scope.sessionId in deletedSessionIds || !canStartRecovery(sessionId, reservation)) return
             val childEvent = if (sessionId != scope.sessionId) SubAgentEvent(
                 subSessionId = sessionId, parentSessionId = scope.sessionId, type = SubAgentEventType.STARTED,
                 generation = target.generation, parentGeneration = scope.generation
             ) else null
-            val execution = executeAgentRequestStream(
+            val execution = executeAdmittedRequest(
                 request = if (resume) context.getString(R.string.recovery_continue_request) else payload.request,
                 modelRequest = payload.modelRequest, currentFile = payload.currentFile, selectedCode = payload.selectedCode,
                 projectRoot = payload.projectRoot, inputImages = images, inputAttachments = payload.inputAttachments,
@@ -1124,9 +1234,10 @@ class AgentRunManager internal constructor(
                 allowSlashCommand = !resume &&
                     (payload.origin == RecoveryOrigin.USER || payload.origin == RecoveryOrigin.COMMAND) &&
                     !payload.isAutoTrigger && payload.persistUserMessage &&
-                    payload.subAgentInstructionId == null && payload.notificationSeqs.isEmpty()
+                    payload.subAgentInstructionId == null && payload.notificationSeqs.isEmpty(),
+                handoff = AdmissionHandoff(reservation, retainOwner = false),
+                onAdmitted = { handedOff = true }
             )
-            handedOff = true
             // The job can exit before entering the workflow's cleanup block. Finish only if this run still owns the row.
             execution.invokeOnCompletion {
                 managerScope.launch {
@@ -1284,54 +1395,84 @@ class AgentRunManager internal constructor(
         targetSessionId: String?,
         subAgentInstructionId: String? = null,
         onAcceptance: ((String?) -> Unit)? = null
-    ): Unit = withRequestAcceptance(onAcceptance) { acceptance ->
+    ): Unit = enqueueCapturedRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
+        inputAttachments, isAutoTrigger, persistUserMessage, targetSessionId, subAgentInstructionId, onAcceptance)
+
+    private fun enqueueCapturedRequest(
+        request: String,
+        modelRequest: String,
+        currentFile: String?,
+        selectedCode: String?,
+        projectRoot: String,
+        inputImages: List<AgentImage>,
+        inputAttachments: List<AgentAttachment>,
+        isAutoTrigger: Boolean,
+        persistUserMessage: Boolean,
+        targetSessionId: String?,
+        subAgentInstructionId: String?,
+        onAcceptance: ((String?) -> Unit)?,
+        submission: QueueSubmissionFence? = null
+    ): Unit = withRequestAcceptance(onAcceptance) { acceptance -> synchronized(admissionLock) {
         val images = inputImages.map { it.copy() }
         val attachments = inputAttachments.map { it.copy() }
-        val source = captureSource()
+        val source = submission?.source ?: captureSource()
         val sid = targetSessionId
+        if (submission != null && (submission.epoch != acceptanceEpoch || sid == null ||
+                !isSessionFenceCurrent(sid, submission.managementRevision) ||
+                runCatching { checkSource(source.getOrThrow()) }.isFailure)) {
+            acceptance?.invoke(null)
+            return@withRequestAcceptance
+        }
         if (sid != null && (sid in managedSessions || sid in deletedSessionIds)) {
             acceptance?.invoke(null)
             return@withRequestAcceptance
         }
         if (!isAutoTrigger && sid != null) planRejectedSessions.remove(sid)
         val isCurrentRunning = sid != null &&
-            (sessionJobs[sid]?.isCompleted == false || sid in _runningCommandSessions.value || sid in stoppingSessions ||
+            (isSessionBusy(sid) || sid in _runningCommandSessions.value || sid in stoppingSessions ||
                 sid in _recoveryBusySessions.value || sid in queueMutations || !_queuedRequests.value[sid].isNullOrEmpty())
         if (isCurrentRunning) {
             val queueSessionId = requireNotNull(sid)
-            val epoch = acceptanceEpoch
+            val epoch = submission?.epoch ?: acceptanceEpoch
             val initialFence = queueDrainFence(queueSessionId, source).copy(epoch = epoch)
+            val registration = pendingRequestRegistrations[queueSessionId]?.second
             managerScope.launch {
                 beginQueueMutation(queueSessionId, source)
                 val fence = initialFence
+                fun isSubmissionCurrent(): Boolean = isQueueMutationCurrent(queueSessionId, fence) &&
+                    (submission == null || isSessionFenceCurrent(queueSessionId, submission.managementRevision))
                 var acceptedId: String? = null
                 var queued = false
                 try {
                     if (!awaitReady(queueSessionId)) return@launch
                     stopAllSettled.first { it }
+                    registration?.await()
                     requestAcceptance.withLock {
-                        if (!isQueueMutationCurrent(queueSessionId, fence)) return@withLock
+                        if (!isSubmissionCurrent()) return@withLock
                         val entity = sessionUseCase.getSessionById(queueSessionId) ?: return@withLock
-                        if (!isQueueMutationCurrent(queueSessionId, fence) || entity.workspacePath != projectRoot ||
+                        if (!isSubmissionCurrent() || entity.workspacePath != projectRoot ||
                             entity.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) return@withLock
                         val fixedSource = source.getOrThrow()
                         checkSessionSource(entity, fixedSource)
                         val capture = projectMemoryIdentityResolver.capture(entity.workspacePath)?.let { freezeCapture(it, fixedSource) } ?: return@withLock
                         capture.assertCurrent()
-                        if (!isQueueMutationCurrent(queueSessionId, fence)) return@withLock
-                        if (!isAutoTrigger) recoveryRepository.clearExplicitHold(queueSessionId)
-                        if (!isQueueMutationCurrent(queueSessionId, fence)) return@withLock
+                        if (!isSubmissionCurrent()) return@withLock
+                        if (!isAutoTrigger) {
+                            planRejectedSessions.remove(queueSessionId)
+                            recoveryRepository.clearExplicitHold(queueSessionId)
+                        }
+                        if (!isSubmissionCurrent()) return@withLock
                         val accepted = recoveryRepository.enqueue(queueSessionId,
                             recoveryPayload(request, modelRequest, currentFile, selectedCode, entity.workspacePath,
                                 attachments, isAutoTrigger, persistUserMessage, subAgentInstructionId),
                             recoveryCodec.encodeToString(capture.identity))
                         acceptedId = accepted.id
-                        if (!isQueueMutationCurrent(queueSessionId, fence)) {
+                        if (!isSubmissionCurrent()) {
                             recoveryRepository.abandon(accepted.id)
                             return@withLock
                         }
                         capture.assertCurrent()
-                        if (!isQueueMutationCurrent(queueSessionId, fence)) {
+                        if (!isSubmissionCurrent()) {
                             recoveryRepository.abandon(accepted.id)
                             return@withLock
                         }
@@ -1359,7 +1500,7 @@ class AgentRunManager internal constructor(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    if (isQueueMutationCurrent(queueSessionId, fence)) {
+                    if (isSubmissionCurrent()) {
                         setAgentState(queueSessionId, AgentUIState.Error(context.getString(R.string.recovery_request_not_saved)))
                     }
                 } finally {
@@ -1373,7 +1514,7 @@ class AgentRunManager internal constructor(
                 }
             }.also { acceptance?.observe(it) }
         } else {
-            executeAgentRequestStream(
+            executeAdmittedRequest(
                 request = request,
                 modelRequest = modelRequest,
                 currentFile = currentFile,
@@ -1385,11 +1526,12 @@ class AgentRunManager internal constructor(
                 isAutoTrigger = isAutoTrigger,
                 persistUserMessage = persistUserMessage,
                 subAgentInstructionId = subAgentInstructionId,
-                onAcceptance = acceptance
+                onAcceptance = acceptance,
+                enqueueIfResolvedBusy = sid == null
             )
         }
         Unit
-    }
+    } }
 
     fun removeQueuedRequest(sessionId: String, id: String) = managerScope.launch {
         val fence = beginQueueMutation(sessionId)
@@ -1517,20 +1659,18 @@ class AgentRunManager internal constructor(
         }
     }
 
-    private fun processNextInQueue(sessionId: String, drainFence: QueueMutationFence) {
+    private fun processNextInQueue(sessionId: String, drainFence: QueueMutationFence) { synchronized(admissionLock) {
         if (sessionId in managedSessions || sessionId in planRejectedSessions || sessionId in stoppingSessions || sessionId in deletedSessionIds) return
         val permit = pendingQueueDrain(sessionId, drainFence) ?: return
-        if (sessionId in queueMutations || sessionJobs[sessionId]?.isCompleted == false || sessionId in _runningCommandSessions.value ||
+        if (sessionId in queueMutations || isSessionBusy(sessionId) || sessionId in _runningCommandSessions.value ||
             sessionId in _recoveryBusySessions.value) {
             deferQueueDrain(sessionId, permit)
             return
         }
         val queue = _queuedRequests.value[sessionId] ?: return
         val next = queue.firstOrNull() ?: return
-        _queuedRequests.value += sessionId to queue.drop(1)
         val dispatchSource = queuedSources[next.recoveryRequestId ?: next.id]
-        if (dispatchSource == null || runCatching { checkSource(dispatchSource) }.isSuccess) consumeQueueDrain(sessionId)
-        executeAgentRequestStream(
+        executeAdmittedRequest(
             request = next.request,
             modelRequest = next.modelRequest,
             currentFile = next.currentFile,
@@ -1542,9 +1682,16 @@ class AgentRunManager internal constructor(
             isAutoTrigger = next.isAutoTrigger,
             persistUserMessage = next.persistUserMessage,
             subAgentInstructionId = next.subAgentInstructionId,
-            recoveryRequestId = next.recoveryRequestId
+            recoveryRequestId = next.recoveryRequestId,
+            onAdmitted = {
+                _queuedRequests.update { all ->
+                    all + (sessionId to all[sessionId].orEmpty().filterNot { it.id == next.id })
+                }
+                queuedSources.remove(next.recoveryRequestId ?: next.id)
+                if (dispatchSource == null || runCatching { checkSource(dispatchSource) }.isSuccess) consumeQueueDrain(sessionId)
+            }
         )
-    }
+    } }
 
     private fun runResolvedCommand(
         resolved: ResolvedCommand,
@@ -1557,7 +1704,9 @@ class AgentRunManager internal constructor(
         acceptedRecoveryRun: RecoveryRun? = null,
         acceptedCapture: ProjectMemoryCapture? = null,
         recoveryRequestId: String? = null,
-        acceptance: RequestAcceptanceObserver? = null
+        acceptance: RequestAcceptanceObserver? = null,
+        handoff: AdmissionHandoff? = null,
+        onAdmitted: (() -> Unit)? = null
     ): Job {
         if (sessionId in managedSessions || sessionId in deletedSessionIds) {
             acceptance?.invoke(null)
@@ -1689,9 +1838,10 @@ class AgentRunManager internal constructor(
                         checkCommandOwner()
                         capture.assertCurrent()
                         check(delegated == null) { "Command already delegated" }
-                        val execution = executeAgentRequestStream(prompt, currentFile = currentFile, selectedCode = selectedCode,
+                        val execution = executeAdmittedRequest(prompt, currentFile = currentFile, selectedCode = selectedCode,
                             projectRoot = workspacePath, targetSessionId = sessionId, isAutoTrigger = true,
-                            acceptedRecoveryRun = recoveryRun, acceptedCapture = capture)
+                            acceptedRecoveryRun = recoveryRun, acceptedCapture = capture,
+                            handoff = AdmissionHandoff(owner, retainOwner = true))
                         delegated = execution
                         execution.join()
                     }
@@ -1700,11 +1850,9 @@ class AgentRunManager internal constructor(
                             checkCommandOwner()
                             if (sessionId in stoppingSessions) return
                             val compaction = startContextCompaction(sessionId, true, workspacePath, currentFile, selectedCode, sourceCapture,
-                                onFinished = { compactionOutcome = it })
-                            if (recoveryRun != null) {
-                                commandCompaction = compaction
-                                invocationScope.launch { compaction?.join() }
-                            }
+                                onFinished = { compactionOutcome = it }, handoff = AdmissionHandoff(owner, retainOwner = true))
+                            commandCompaction = compaction
+                            invocationScope.launch { compaction?.join() }
                         }
                         override fun showUsage() {
                             invocationScope.launch { showUsageNow(sessionId, source) }
@@ -1759,17 +1907,24 @@ class AgentRunManager internal constructor(
                 if (commandOwners[sessionId] === owner) {
                     commandOwners.remove(sessionId)
                     if (compress && compressionCommandOwners[sessionId] === owner) compressionCommandOwners.remove(sessionId)
-                    _runningCommandSessions.value -= sessionId
+                    if (localCommandJobs[sessionId].orEmpty().none { !it.isCompleted }) _runningCommandSessions.update { it - sessionId }
                     flushPendingNotifications(sessionId, queueDrainFence)
                     processNextInQueue(sessionId, queueDrainFence)
                 }
             }
         }
-        commandOwners[sessionId] = job
-        if (compress) compressionCommandOwners[sessionId] = job
-        _runningCommandSessions.value += sessionId
         acceptance?.observe(job)
-        job.start()
+        if (!admitSession(sessionId, job, acceptedSource, epoch, handoff,
+                reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
+                commandOwners[sessionId] = job
+                if (handoff != null && sessionJobs[sessionId] === handoff.owner) sessionJobs.remove(sessionId)
+                if (compress) compressionCommandOwners[sessionId] = job
+                _runningCommandSessions.update { it + sessionId }
+                onAdmitted?.invoke()
+            }) {
+            job.cancel()
+            return rejectedAdmission(acceptance)
+        }
         return job
     }
 
@@ -1795,6 +1950,35 @@ class AgentRunManager internal constructor(
         // Routing only: recovery confirmation must not turn an automatic body into a command.
         allowSlashCommand: Boolean = true,
         onAcceptance: ((String?) -> Unit)? = null
+    ): Job = executeAdmittedRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
+        inputAttachments, targetSessionId, isAutoTrigger, persistUserMessage, skipTitleUpdate, notificationSeqs,
+        subAgentInstructionId, recoveryRequestId, acceptedRecoveryRun, acceptedCapture, resuming, expectedSubAgentEvent,
+        allowSlashCommand, onAcceptance)
+
+    private fun executeAdmittedRequest(
+        request: String,
+        modelRequest: String = request,
+        currentFile: String? = null,
+        selectedCode: String? = null,
+        projectRoot: String,
+        inputImages: List<AgentImage> = emptyList(),
+        inputAttachments: List<AgentAttachment> = emptyList(),
+        targetSessionId: String?,
+        isAutoTrigger: Boolean = false,
+        persistUserMessage: Boolean = true,
+        skipTitleUpdate: Boolean = false,
+        notificationSeqs: List<Long> = emptyList(),
+        subAgentInstructionId: String? = null,
+        recoveryRequestId: String? = null,
+        acceptedRecoveryRun: RecoveryRun? = null,
+        acceptedCapture: ProjectMemoryCapture? = null,
+        resuming: Boolean = false,
+        expectedSubAgentEvent: SubAgentEvent? = null,
+        allowSlashCommand: Boolean = true,
+        onAcceptance: ((String?) -> Unit)? = null,
+        handoff: AdmissionHandoff? = null,
+        onAdmitted: (() -> Unit)? = null,
+        enqueueIfResolvedBusy: Boolean = false
     ): Job = withRequestAcceptance(onAcceptance) { acceptance ->
         if (targetSessionId != null && (targetSessionId in managedSessions || targetSessionId in deletedSessionIds)) {
             acceptance?.invoke(null)
@@ -1806,7 +1990,7 @@ class AgentRunManager internal constructor(
         val inputAttachments = inputAttachments.map { it.copy() }
         val notificationSeqs = notificationSeqs.toList()
         val expectedSubAgentEvent = expectedSubAgentEvent?.copy(runMessageIds = expectedSubAgentEvent.runMessageIds.toSet())
-        val source = recoveryRequestId?.let { queuedSources.remove(it) }?.let { Result.success(it) } ?: captureSource()
+        val source = recoveryRequestId?.let { queuedSources[it] }?.let { Result.success(it) } ?: captureSource()
         val resolved = if (
             allowSlashCommand && !resuming && expectedSubAgentEvent?.type != SubAgentEventType.SPAWNED &&
             subAgentInstructionId == null && !isAutoTrigger && persistUserMessage && notificationSeqs.isEmpty() &&
@@ -1814,7 +1998,7 @@ class AgentRunManager internal constructor(
         ) slashCommandRegistry.resolve(request) else null
         if (resolved != null && targetSessionId != null) {
             return@withRequestAcceptance runResolvedCommand(resolved, request, targetSessionId, projectRoot, currentFile, selectedCode, source,
-                acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance)
+                acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance, handoff, onAdmitted)
         }
         val epoch = acceptanceEpoch
         val job = managerScope.launch(start = CoroutineStart.LAZY) {
@@ -1828,22 +2012,39 @@ class AgentRunManager internal constructor(
             }
             val revision = admissionRevision ?: unresolvedRevisions.getOrDefault(sessionId, 0)
             if (!isSessionFenceCurrent(sessionId, revision)) return@launch
+            val requestJob = requireNotNull(coroutineContext[Job])
+            if (targetSessionId == null && !admitSession(sessionId, requestJob, source, epoch,
+                    reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
+                    sessionJobs[sessionId] = requestJob
+                }) {
+                synchronized(admissionLock) {
+                    if (enqueueIfResolvedBusy && requestJob.isActive && epoch == acceptanceEpoch &&
+                        isSessionFenceCurrent(sessionId, revision) &&
+                        runCatching { checkSource(source.getOrThrow()) }.isSuccess && isSessionBusy(sessionId)) {
+                        enqueueCapturedRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
+                            inputAttachments, isAutoTrigger, persistUserMessage, sessionId, subAgentInstructionId, acceptance,
+                            QueueSubmissionFence(source, epoch, revision))
+                    } else acceptance?.invoke(null)
+                }
+                return@launch
+            }
             if (resolved != null) {
                 requireSessionFence(sessionId, revision, projectRoot)
-                runResolvedCommand(resolved, request, sessionId, projectRoot, currentFile, selectedCode, source,
-                    acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance).join()
+                val command = runResolvedCommand(resolved, request, sessionId, projectRoot, currentFile, selectedCode, source,
+                    acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance,
+                    AdmissionHandoff(requestJob, retainOwner = false))
+                try {
+                    command.join()
+                } finally {
+                    withContext(NonCancellable) { if (!command.isCompleted) command.cancelAndJoin() }
+                }
                 return@launch
             }
-            if (targetSessionId == null && sessionJobs[sessionId]?.isCompleted == false) {
-                enqueueAgentRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
-                    inputAttachments, isAutoTrigger, persistUserMessage, sessionId, subAgentInstructionId, onAcceptance = acceptance)
-                return@launch
-            }
-            val requestJob = requireNotNull(coroutineContext[Job])
-            if (targetSessionId != null && sessionJobs[sessionId] !== requestJob) return@launch
-            if (targetSessionId == null) sessionJobs[sessionId] = requestJob
+            if (sessionJobs[sessionId] !== requestJob) return@launch
             val queueDrainFence = rememberQueueDrainFence(sessionId, requestJob, source, epoch)
             val currentSession = sessionUseCase.getSessionById(sessionId)
+            if (acceptedRecoveryRun == null && recoveryRequestId == null && !resuming && notificationSeqs.isNotEmpty() &&
+                agentNotificationCenter.peek(sessionId).none { it.seq in notificationSeqs }) return@launch
             if (currentSession == null || currentSession.id != sessionId || currentSession.workspacePath != projectRoot ||
                 acceptedRecoveryRun != null && currentSession.executionGeneration != acceptedRecoveryRun.generation ||
                 epoch != acceptanceEpoch || sessionJobs[sessionId] !== requestJob) return@launch
@@ -1951,6 +2152,7 @@ class AgentRunManager internal constructor(
                             else payload
                         }.copy(notificationSeqs = notificationSeqs), environment)
                 acceptedRequestId = accepted.id
+                finishRequestRegistration(sessionId, requestJob)
                 checkSessionIdentity()
                 if (accepted.environment != environment || accepted.sessionId != sessionId ||
                     accepted.generation != currentSession.executionGeneration) throw CancellationException("Recovery environment changed")
@@ -2595,14 +2797,17 @@ class AgentRunManager internal constructor(
                 }
             }
         }
-        if (targetSessionId != null) {
-            sessionJobs[targetSessionId] = job
-            job.invokeOnCompletion {
-                if (sessionJobs[targetSessionId] === job) sessionJobs.remove(targetSessionId)
-            }
-        }
         acceptance?.observe(job)
-        job.start()
+        if (targetSessionId == null) {
+            job.start()
+        } else if (!admitSession(targetSessionId, job, source, epoch, handoff, notificationSeqs,
+                reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
+                sessionJobs[targetSessionId] = job
+                onAdmitted?.invoke()
+            }) {
+            job.cancel()
+            return@withRequestAcceptance rejectedAdmission(acceptance)
+        }
         job
     }
 
@@ -2636,7 +2841,10 @@ class AgentRunManager internal constructor(
         queueDrainFences.clear()
         deferredQueueDrains.clear()
         activeQueueDrainFences.clear()
-        val jobs = (sessionJobs.values + compressionCommandOwners.values + commandOwners.values).distinct().filter { !it.isCompleted }
+        val jobs = synchronized(admissionLock) {
+            (admissionOwners.values + sessionJobs.values + compressionCommandOwners.values + commandOwners.values +
+                localCommandJobs.values.flatMap { it.toList() }).distinct().filter { !it.isCompleted }
+        }
         compressionCommandOwners.clear()
         commandOwners.clear()
         val stoppedSessions = (sessionJobs.keys + _agentStates.value.keys + _runningCommandSessions.value +
@@ -2693,7 +2901,9 @@ class AgentRunManager internal constructor(
         if (!queueAlreadyFenced) queueMutationRevisions[sessionId] = queueMutationRevisions.getOrDefault(sessionId, 0) + 1
         if (sessionId in queueMutations) planRejectedSessions.add(sessionId)
         val commandJob = commandOwners[sessionId]
-        val job = sessionJobs[sessionId] ?: compressionCommandOwners[sessionId] ?: commandJob ?: return
+        val controls = localCommandJobs[sessionId].orEmpty().toList()
+        val job = sessionJobs[sessionId] ?: compressionCommandOwners[sessionId] ?: commandJob ?: controls.firstOrNull { !it.isCompleted }
+            ?: synchronized(admissionLock) { admissionOwners[sessionId] } ?: return
         if (!job.isActive) return
         stoppingSessions.add(sessionId)
         setRequestQueueState(sessionId, null)
@@ -2713,11 +2923,13 @@ class AgentRunManager internal constructor(
         FileLogger.d(TAG, "stopAgent: sid=$sessionId runningTools=${runningTools.size} pendingPerm=${pendingPermission?.id} state=${_agentStates.value[sessionId]}")
         job.cancel()
         if (commandJob !== job) commandJob?.cancel()
+        controls.forEach { it.cancel() }
         managerScope.launch {
             var sessionExists = false
             try {
                 job.join()
                 commandJob?.join()
+                controls.forEach { it.join() }
                 sessionExists = sessionUseCase.getSessionById(sessionId) != null
                 if (!sessionExists) return@launch
                 if (recoveryAtStop == null && runningTools.isNotEmpty()) {
@@ -2788,6 +3000,7 @@ class AgentRunManager internal constructor(
         projectProgressTerminalTracker.clearSession(sessionId)
         compressionCommandOwners.remove(sessionId)?.cancel()
         commandOwners.remove(sessionId)?.cancel()
+        localCommandJobs[sessionId].orEmpty().forEach { it.cancel() }
         _runningCommandSessions.value -= sessionId
         setCompacting(sessionId, false)
         _preparingToolArguments.value -= sessionId
@@ -2814,6 +3027,7 @@ class AgentRunManager internal constructor(
     private fun assertManagementIdle(ids: Set<String>) {
         val busy = ids.filterTo(linkedSetOf()) { id ->
             sessionJobs[id]?.isCompleted == false || commandOwners[id]?.isCompleted == false ||
+                localCommandJobs[id].orEmpty().any { !it.isCompleted } ||
                 compressionCommandOwners[id]?.isCompleted == false || compactionOwners[id]?.job?.isCompleted == false ||
                 id in _compactingSessions.value || id in _runningCommandSessions.value || id in _recoveryBusySessions.value ||
                 id in activeRecoveryRuns || id in stoppingSessions || id in queueMutations ||
@@ -3204,12 +3418,9 @@ class AgentRunManager internal constructor(
                 if (sid.isBlank() || sid in managedSessions || sid in deletedSessionIds) return@launch
                 val expectedRevision = revision ?: unresolvedRevisions.getOrDefault(sid, 0)
                 val expected = requireSessionFence(sid, expectedRevision, workspacePath)
-                if (sessionId == null) {
-                    commandOwners[sid] = owner
-                    _runningCommandSessions.value += sid
-                }
-                if (commandOwners[sid] !== owner) return@launch
-                drainFence = rememberQueueDrainFence(sid, owner, source, epoch)
+                if (sessionId == null && !registerLocalCommand(sid, owner, source, epoch)) return@launch
+                if (owner !in localCommandJobs[sid].orEmpty()) return@launch
+                drainFence = queueDrainFence(sid, source).copy(epoch = epoch)
                 val fixedSource = source.getOrThrow()
                 checkSource(fixedSource)
                 checkSessionSource(expected, fixedSource)
@@ -3223,9 +3434,7 @@ class AgentRunManager internal constructor(
             } finally {
                 sid?.let { id ->
                     releaseQueueDrainFence(id, owner)
-                    if (commandOwners[id] === owner) {
-                        commandOwners.remove(id)
-                        _runningCommandSessions.value -= id
+                    if (owner in localCommandJobs[id].orEmpty()) {
                         drainFence?.let {
                             flushPendingNotifications(id, it)
                             processNextInQueue(id, it)
@@ -3234,12 +3443,35 @@ class AgentRunManager internal constructor(
                 }
             }
         }
-        if (sessionId != null) {
-            commandOwners[sessionId] = job
-            _runningCommandSessions.value += sessionId
+        if (sessionId != null && !registerLocalCommand(sessionId, job, source, epoch)) {
+            job.cancel()
+            return job
         }
         job.start()
         return job
+    }
+
+    private fun registerLocalCommand(sid: String, job: Job, source: Result<RunSource>, epoch: Long): Boolean = synchronized(admissionLock) {
+        if (job.isCancelled || job.isCompleted || sid in managedSessions || sid in deletedSessionIds || epoch != acceptanceEpoch) return@synchronized false
+        localCommandJobs.getOrPut(sid) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(job)
+        _runningCommandSessions.update { it + sid }
+        val fence = queueDrainFence(sid, source).copy(epoch = epoch)
+        job.invokeOnCompletion {
+            synchronized(admissionLock) {
+                localCommandJobs[sid]?.let { jobs ->
+                    jobs.remove(job)
+                    if (jobs.isEmpty()) localCommandJobs.remove(sid, jobs)
+                }
+                if (commandOwners[sid]?.isCompleted != false && localCommandJobs[sid].isNullOrEmpty()) {
+                    _runningCommandSessions.update { it - sid }
+                }
+            }
+            managerScope.launch {
+                processNextInQueue(sid, fence)
+                flushPendingNotifications(sid, fence)
+            }
+        }
+        true
     }
 
     private suspend fun showUsageNow(sid: String, source: RunSource) {
@@ -3423,7 +3655,8 @@ class AgentRunManager internal constructor(
     private fun startContextCompaction(
         sid: String, allowCommand: Boolean, expectedWorkspace: String, currentFile: String? = null, selectedCode: String? = null,
         acceptedCapture: ProjectMemoryCapture? = null,
-        onFinished: ((RecoveryStatus) -> Unit)? = null
+        onFinished: ((RecoveryStatus) -> Unit)? = null,
+        handoff: AdmissionHandoff? = null
     ): Job? {
         if (sid in managedSessions || sid in deletedSessionIds || sid in stoppingSessions || sid in approvalSessionIds.value ||
             (!allowCommand && (sid in _runningCommandSessions.value || sid in _recoveryBusySessions.value)) ||
@@ -3546,8 +3779,10 @@ class AgentRunManager internal constructor(
                 }
             }
         }
-        sessionJobs[sid] = job
-        job.start()
+        if (!admitSession(sid, job, source, epoch, handoff) { sessionJobs[sid] = job }) {
+            job.cancel()
+            return null
+        }
         return job
     }
 

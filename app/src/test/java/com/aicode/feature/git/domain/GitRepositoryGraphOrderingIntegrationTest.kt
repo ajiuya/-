@@ -126,6 +126,10 @@ class GitRepositoryGraphOrderingIntegrationTest {
             put("GIT_CONFIG_NOSYSTEM", "1")
             put("GIT_CONFIG_GLOBAL", "/dev/null")
             put("GIT_TEMPLATE_DIR", "")
+            put("GIT_AUTHOR_NAME", "Graph Fixture")
+            put("GIT_AUTHOR_EMAIL", "graph-fixture@example.invalid")
+            put("GIT_COMMITTER_NAME", "Graph Fixture")
+            put("GIT_COMMITTER_EMAIL", "graph-fixture@example.invalid")
             putAll(environment)
         }
         val process = builder.start()

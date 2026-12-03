@@ -10,6 +10,9 @@ import com.aicode.feature.agent.domain.command.InitCommandHandler
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry
 import com.aicode.feature.agent.domain.command.UsageCommandHandler
 import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRequest
@@ -175,12 +178,14 @@ class AgentRunManagerSlashCommandTest {
     @Test
     fun notificationAndSubInstructionUsageBodiesEachReachTheWorkflow() = runTest(dispatcher, timeout = 20.seconds) {
         val notification = harness()
-        notification.manager.executeAgentRequestStream("/usage", projectRoot = ROOT, targetSessionId = PARENT, notificationSeqs = listOf(17L)).join()
+        val seq = notification.fixture.notifications.enqueue(PARENT, PendingNotification(
+            AgentNotificationKind.BACKGROUND_TASK, "terminal", "Finished", NotificationOutcome.COMPLETED))
+        notification.manager.executeAgentRequestStream("/usage", projectRoot = ROOT, targetSessionId = PARENT, notificationSeqs = listOf(seq)).join()
         notification.assertWorkflow("/usage")
         notification.assertUser("/usage")
-        notification.assertPayload("/usage", seqs = listOf(17L))
+        notification.assertPayload("/usage", seqs = listOf(seq))
         coVerify(exactly = 1) { notification.fixture.persistence.persist(PARENT, MessageRole.USER, "/usage",
-            id = any(), recoveryRunId = any(), notificationSeqs = listOf(17L)) }
+            id = any(), recoveryRunId = any(), notificationSeqs = listOf(seq)) }
         notification.assertNoLocalEffects()
         val instruction = harness()
         instruction.manager.executeAgentRequestStream("/usage", projectRoot = ROOT, targetSessionId = PARENT, subAgentInstructionId = "instruction").join()

@@ -569,7 +569,7 @@ class WorkflowModelSwitchTest {
             val events = mutableListOf<AgentEvent>()
             val job = launch { collect(events, listOf(tool)) }
             tool.entered.await()
-            configurations["provider-a"] = configurations.getValue("provider-a").copy(name = "renamed", apiKey = "replacement-test-key")
+            configurations["provider-a"] = configurations.getValue("provider-a").copy(maxConcurrentRequests = 3)
             tool.release.complete(Unit)
             job.join()
 
@@ -585,6 +585,59 @@ class WorkflowModelSwitchTest {
             assertStatistics(Selection("provider-a", "model-a"), Selection("provider-a", "model-a"))
             assertRequestBudgets(events, 80_000, 80_000)
             coVerify(exactly = 1) { factory.create(any(), "session") }
+        }
+    }
+
+    @Test
+    fun sameProviderAndModelRebuildInstanceForChangedNameAndKeyWhilePreservingNativeHistory() = runBlocking {
+        withTimeout(10_000) {
+            val createdConfigs = mutableListOf<AIProviderConfig>()
+            coEvery { factory.create(any(), any()) } answers {
+                val config = firstArg<AIProviderConfig>()
+                assertEquals("session", secondArg<String?>())
+                createdConfigs += config
+                newProvider(config)
+            }
+            val originalConfig = configurations.getValue("provider-a")
+            val changedConfig = originalConfig.copy(name = "renamed", apiKey = "replacement-test-key")
+            val tool = GatedTool("next")
+            register(tool)
+            val call = ToolCall("next-id", tool.name, emptyMap())
+            responses(
+                AIResponse("first body", listOf(call), signature = "same-model-signature", thinkingBlocksJson = "[{\"signature\":\"same-model-signature\"}]", inputTokens = 101),
+                AIResponse("done", inputTokens = 102)
+            )
+            val events = mutableListOf<AgentEvent>()
+            val job = launch { collect(events, listOf(tool)) }
+            tool.entered.await()
+            assertEquals(1, requests.size)
+            assertEquals(listOf(originalConfig), createdConfigs)
+            configurations["provider-a"] = changedConfig
+            tool.release.complete(Unit)
+            job.join()
+
+            assertCompleted(events)
+            assertEquals(2, requests.size)
+            assertEquals(2, created.size)
+            assertFalse(requests[0].provider === requests[1].provider)
+            assertSame(created[0].provider, requests[0].provider)
+            assertSame(created[1].provider, requests[1].provider)
+            assertEquals(listOf(originalConfig, changedConfig), createdConfigs)
+            assertEquals(listOf("test-key", "replacement-test-key"), createdConfigs.map { it.apiKey })
+            assertEquals(listOf("provider-a", "renamed"), createdConfigs.map { it.name })
+            assertEquals(listOf(Selection("provider-a", "model-a"), Selection("provider-a", "model-a")), requests.map { it.selection })
+            val replayed = requests[1].messages.filterIsInstance<AgentMessage.AssistantMessage>().single()
+            assertEquals("first body", replayed.content)
+            assertEquals("same-model-signature", replayed.signature)
+            assertEquals("[{\"signature\":\"same-model-signature\"}]", replayed.thinkingBlocksJson)
+            assertEquals("same-model-signature", events.filterIsInstance<AgentEvent.AssistantText>().first().signature)
+            assertToolPairs(requests[1], listOf(call), listOf(tool))
+            assertSame(requests[0].provider, compactions[0].windowProvider)
+            assertSame(requests[1].provider, compactions[1].windowProvider)
+            assertStatistics(Selection("provider-a", "model-a"), Selection("provider-a", "model-a"))
+            assertEquals(listOf(101, 102), statistics.map { it.inputTokens })
+            assertRequestBudgets(events, 80_000, 80_000)
+            coVerify(exactly = 2) { factory.create(any(), "session") }
         }
     }
 

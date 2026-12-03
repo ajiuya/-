@@ -88,24 +88,28 @@ class ProviderKeyBaseUrlTest {
     }
 
     @Test
-    fun duplicateIdentityKeepsTheFirstWholeEntry() {
+    fun sameValueDifferentAddressesKeepWholeEntriesAfterSanitizing() {
         val config = config().copy(apiKeys = listOf(
             ProviderKey("first", 2, "https://first.test/v1"),
             ProviderKey(" first ", 9, "https://duplicate.test/v9"),
             ProviderKey("second", 3, "http://second.test:8080/v2")
         )).sanitized()
-        assertEquals(listOf("first", "second"), config.apiKeys.map { it.value })
-        assertEquals(listOf(2, 3), config.apiKeys.map { it.weight })
+        assertEquals(listOf("first", "first", "second"), config.apiKeys.map { it.value })
+        assertEquals(listOf(2, 9, 3), config.apiKeys.map { it.weight })
         assertEquals("https://first.test/v1", config.effectiveBaseUrl("first"))
+        assertEquals("https://duplicate.test/v9", config.effectiveBaseUrl(config.apiKeys[1]))
     }
 
     @Test
-    fun duplicateWithoutOverrideDoesNotBorrowALaterDuplicatesUrl() {
+    fun sameValueDefaultAndOverrideEntriesStayIndependentWithoutBorrowingAddress() {
         val config = config().copy(apiKeys = listOf(
             ProviderKey("first", 2), ProviderKey("first", 9, "https://duplicate.test/v9")
         ))
         assertEquals("https://provider.test/", config.effectiveBaseUrl("first"))
-        assertEquals(listOf(ProviderKey("first", 2)), config.sanitized().apiKeys)
+        val sanitized = config.sanitized()
+        assertEquals(listOf(ProviderKey("first", 2), ProviderKey("first", 9, "https://duplicate.test/v9")), sanitized.apiKeys)
+        assertEquals("https://provider.test/", sanitized.effectiveBaseUrl(sanitized.apiKeys[0]))
+        assertEquals("https://duplicate.test/v9", sanitized.effectiveBaseUrl(sanitized.apiKeys[1]))
     }
 
     @Test

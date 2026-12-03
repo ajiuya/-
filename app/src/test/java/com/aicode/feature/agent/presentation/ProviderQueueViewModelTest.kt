@@ -268,7 +268,7 @@ class ProviderQueueViewModelTest {
     }
 
     @Test
-    fun delayedCleanupFromAnOldJobCannotClearTheReplacementRequestsQueue() = runTest(dispatcher) {
+    fun delayedCleanupRejectsReplacementAndCannotClearTheQueuedSuccessorsProviderQueue() = runTest(dispatcher) {
         val cleanupEntered = CompletableDeferred<Unit>()
         val releaseCleanup = CompletableDeferred<Unit>().also { cleanupReleases += it }
         val old = startTurn("old")
@@ -284,46 +284,98 @@ class ProviderQueueViewModelTest {
         cleanupEntered.await()
         assertFalse(old.job.isCompleted)
 
-        val replacement = startTurn("replacement")
-        replacement.turn.events.send(AgentEvent.RequestQueued(7))
-        vm.requestQueueState.first { it?.requestsAhead == 7 }
-        assertSame(replacement.job, fixture.jobs[PARENT])
+        val rejections = mutableListOf<String?>()
+        val rejected = manager.executeAgentRequestStream("rejected replacement", projectRoot = "/work",
+            targetSessionId = PARENT, persistUserMessage = false, onAcceptance = { rejections += it })
+        rejected.join()
+        assertTrue(rejected.isCancelled)
+        assertEquals(listOf<String?>(null), rejections)
+        assertSame(old.job, fixture.jobs[PARENT])
+        val queued = CompletableDeferred<String?>()
+        manager.enqueueAgentRequest("replacement", projectRoot = "/work", targetSessionId = PARENT,
+            persistUserMessage = false, onAcceptance = { queued.complete(it) })
+        assertEquals(PARENT, queued.await())
+        assertEquals(listOf("replacement"), manager.queuedRequests.value[PARENT].orEmpty().map { it.request })
+        assertTrue(starts.tryReceive().isFailure)
         try {
             releaseCleanup.complete(Unit)
             old.job.join()
+            val replacement = RunningTurn(starts.receive(), fixture.jobs.getValue(PARENT)).also { jobs += it.job }
+            assertEquals("replacement", replacement.turn.request)
+            replacement.turn.events.send(AgentEvent.RequestQueued(7))
+            vm.requestQueueState.first { it?.requestsAhead == 7 }
+            assertSame(replacement.job, fixture.jobs[PARENT])
             runCurrent()
 
             assertSame(replacement.job, fixture.jobs[PARENT])
             assertTrue(replacement.job.isActive)
             assertEquals(mapOf(PARENT to RequestQueueState(7)), manager.requestQueueStates.value)
             assertEquals(RequestQueueState(7), vm.requestQueueState.value)
+            assertSame(AgentUIState.Streaming, vm.agentStates.value[PARENT])
+            assertTrue(old.job.isCompleted)
+            assertTrue(manager.queuedRequests.value[PARENT].isNullOrEmpty())
+            assertEquals(listOf<String?>(null), rejections)
+            finish(replacement)
         } finally {
             releaseCleanup.complete(Unit)
         }
-        finish(replacement)
     }
 
     @Test
-    fun lateQueuedStartedAndCompletedEventsFromAnOldJobCannotMutateTheNewQueue() = runTest(dispatcher) {
+    fun stoppedOwnerRejectsReplacementAndItsLateProviderEventsCannotMutateTheQueuedSuccessor() = runTest(dispatcher) {
         val old = startTurn("old")
         old.turn.events.send(AgentEvent.RequestQueued(2))
         vm.requestQueueState.first { it?.requestsAhead == 2 }
-        val replacement = startTurn("replacement")
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>().also { cleanupReleases += it }
+        val oldRunId = requireNotNull(old.turn.context.recoveryRunId)
+        coEvery { fixture.recoveryRepository.finish(oldRunId, RecoveryStatus.INTERRUPTED, any()) } coAnswers {
+            cleanupEntered.complete(Unit)
+            releaseCleanup.await()
+            true
+        }
+        vm.stopAgentSession(PARENT)
+        cleanupEntered.await()
+        assertFalse(old.job.isCompleted)
+        val rejections = mutableListOf<String?>()
+        val rejected = manager.executeAgentRequestStream("rejected replacement", projectRoot = "/work",
+            targetSessionId = PARENT, persistUserMessage = false, onAcceptance = { rejections += it })
+        rejected.join()
+        assertTrue(rejected.isCancelled)
+        assertEquals(listOf<String?>(null), rejections)
+        assertSame(old.job, fixture.jobs[PARENT])
+        val queued = CompletableDeferred<String?>()
+        manager.enqueueAgentRequest("replacement", projectRoot = "/work", targetSessionId = PARENT,
+            persistUserMessage = false, onAcceptance = { queued.complete(it) })
+        assertEquals(PARENT, queued.await())
+        assertEquals(listOf("replacement"), manager.queuedRequests.value[PARENT].orEmpty().map { it.request })
+        assertTrue(starts.tryReceive().isFailure)
+        releaseCleanup.complete(Unit)
+        old.job.join()
+        val replacement = RunningTurn(starts.receive(), fixture.jobs.getValue(PARENT)).also { jobs += it.job }
+        assertEquals("replacement", replacement.turn.request)
         replacement.turn.events.send(AgentEvent.RequestQueued(9))
         vm.requestQueueState.first { it?.requestsAhead == 9 }
 
+        assertTrue(old.job.isCompleted)
         old.turn.events.send(AgentEvent.RequestQueued(0))
         old.turn.events.send(AgentEvent.RequestStarted)
         old.turn.events.send(AgentEvent.Completed)
         old.turn.events.close()
         old.job.join()
         runCurrent()
+        assertEquals(AgentEvent.RequestQueued(0), old.turn.events.tryReceive().getOrThrow())
+        assertSame(AgentEvent.RequestStarted, old.turn.events.tryReceive().getOrThrow())
+        assertSame(AgentEvent.Completed, old.turn.events.tryReceive().getOrThrow())
+        assertTrue(old.turn.events.tryReceive().isClosed)
 
         assertSame(replacement.job, fixture.jobs[PARENT])
         assertTrue(replacement.job.isActive)
         assertEquals(mapOf(PARENT to RequestQueueState(9)), manager.requestQueueStates.value)
         assertEquals(RequestQueueState(9), vm.requestQueueState.value)
         assertSame(AgentUIState.Streaming, vm.agentStates.value[PARENT])
+        assertTrue(manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        assertEquals(listOf<String?>(null), rejections)
         finish(replacement)
     }
 

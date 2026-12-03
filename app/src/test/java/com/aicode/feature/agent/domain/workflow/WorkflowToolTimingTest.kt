@@ -61,6 +61,7 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.workspace.domain.ExecutionSourceChangedException
@@ -175,7 +176,7 @@ class WorkflowToolTimingTest {
         aiProviderRepository = providers,
         providerFactory = com.aicode.feature.agent.domain.provider.ProviderInstanceFactory(
             openAIApi, mockk(), mockk(), metadata, mockk(relaxed = true),
-            mockk { every { activeKey(any(), any()) } returns "test-key" },
+            mockk { every { activeEntry(any(), any()) } returns ProviderKey("test-key") },
             ProviderRequestConcurrencyLimiter(),
             webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
             httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) }

@@ -406,6 +406,7 @@
     <string name="tool_output_omitted">\n\n[已省略中间 %1$d 个字符。%2$s]\n\n</string>
     <string name="chat_context_usage_estimated">预计占可用输入预算 %1$d%%</string>
     <string name="agent_input_budget_exceeded">上下文超过当前模型的可用输入预算，请缩短输入或减少工具定义。</string>
+    <string name="agent_output_budget_insufficient">当前模型的剩余输出预算不足以容纳所选思考预算和正文，请缩短上下文或调整模型/思考档位后重试。</string>
 
     <!-- 设置页菜单标题 -->
     <string name="settings_title">设置</string>

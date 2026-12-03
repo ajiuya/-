@@ -54,9 +54,13 @@ The management page has three sections:
 
 Each key can have a **custom Base URL**. Leave it blank to use the provider URL. Switching keys also switches addresses; switching to a key without an override restores the provider URL. Enter a valid absolute HTTP or HTTPS address. Invalid input keeps the current edits and does not overwrite the saved configuration.
 
+The same API key can be saved with different custom addresses as separate candidates. Each entry has its own scheduling weight and failure cooldown. An unavailable address does not put another entry into cooldown just because the key text matches.
+
 All keys share the provider's API format, models, custom headers and **Full URL** option. When Full URL is enabled, each override must be a complete request endpoint. Do not mix incompatible protocols in one key list.
 
 Chat selects a key using the pickup strategy. Vision and image generation use the address belonging to the key selected for that request. Standalone vision returns an error when no key can be scheduled; check candidate weights or wait for cooldown to end. Model discovery and connectivity tests use the first usable key in the list; the dashboard uses the current active key without advancing chat rotation. Key placeholders in custom headers follow the same selected key.
+
+These requests follow the complete entry even when two entries share the same key text. Vision, image generation, dashboard environment variables and script address placeholders use the matching entry's address. Standalone vision does not switch entries and resend after a failure. A key-related image generation failure only updates the candidate for later requests; it does not automatically resend a paid image request. When no entry can be scheduled, standalone vision and image generation do not fall back to the first entry. Cancelling a request does not trigger failure cooldown.
 
 Existing keys, weights and ordering remain readable. Older app versions are not guaranteed to read a key list saved by this version; keep a backup made before upgrading if you need to roll back.
 
@@ -120,6 +124,8 @@ Switch to the "Models" tab of the edit page.
 - **Reasoning levels**: tick the levels this model really accepts and whether thinking can be turned off. Leave empty to use the built-in capability table; filled values win (useful when a relay renamed the model).
 
 Your values take priority; unfilled ones fall back to auto-detected results. If auto-detection can't match the model name, it retries after stripping common suffixes like `-thinking`, `-preview`, `-high` — so most renamed relay models are still recognized.
+
+Anthropic chat uses the model's output window rather than treating the input budget's reserve as a fixed reply limit. For long conversations, the app temporarily reduces the output allowance using the estimated context usage. This does not change the model settings, so a later short request can use the original output window. If the remaining space cannot fit the selected thinking budget and response, the app reports insufficient budget before sending. Compress or shorten the context, or choose another model or thinking level, then retry. The app does not silently lower thinking effort to fit.
 
 **Thinking effort**: the lightning icon above the input box controls reasoning depth, and the label right of it always shows the level in effect (e.g. **High**; it reads **Off** when thinking is turned off, or the lowest level actually sent when the model can't be turned off). Tapping it opens a sheet with a **Thinking** switch at the top (only shown for models that can actually turn thinking off) and, below it, only the levels the model really supports — the provider default is tagged **Default**.
 

@@ -10,6 +10,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.OkHttpClient
@@ -17,7 +18,18 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 
 internal class KeyRoutingWireFixture(vararg replies: Reply) : Closeable {
-    class Reply(val body: String, val status: Int = 200, val streaming: Boolean = false)
+    class Reply(
+        val body: String,
+        val status: Int = 200,
+        val streaming: Boolean = false,
+        val flushPrefix: String? = null,
+        val continueAfterPrefix: CountDownLatch? = null
+    ) {
+        init {
+            require((flushPrefix == null) == (continueAfterPrefix == null))
+            require(flushPrefix == null || body.startsWith(flushPrefix))
+        }
+    }
 
     class RecordedRequest(
         val method: String,
@@ -29,6 +41,7 @@ internal class KeyRoutingWireFixture(vararg replies: Reply) : Closeable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val recorded = Collections.synchronizedList(mutableListOf<RecordedRequest>())
     private val failure = AtomicReference<Throwable?>()
+    private val responseGates = replies.mapNotNull { it.continueAfterPrefix }
     @Volatile private var activeSocket: Socket? = null
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
@@ -71,8 +84,19 @@ internal class KeyRoutingWireFixture(vararg replies: Reply) : Closeable {
                     val reason = if (reply.status == 200) "OK" else "Rejected"
                     socket.getOutputStream().apply {
                         write("HTTP/1.1 ${reply.status} $reason\r\nContent-Type: $type\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                        write(payload)
-                        flush()
+                        val prefix = reply.flushPrefix?.toByteArray(Charsets.UTF_8)
+                        if (prefix == null) {
+                            write(payload)
+                            flush()
+                        } else {
+                            write(payload, 0, prefix.size)
+                            flush()
+                            check(requireNotNull(reply.continueAfterPrefix).await(2, TimeUnit.SECONDS)) {
+                                "Stream content was not consumed before the fixture failure"
+                            }
+                            write(payload, prefix.size, payload.size - prefix.size)
+                            flush()
+                        }
                     }
                     activeSocket = null
                 }
@@ -99,6 +123,7 @@ internal class KeyRoutingWireFixture(vararg replies: Reply) : Closeable {
     override fun close() {
         server.close()
         activeSocket?.close()
+        responseGates.forEach { it.countDown() }
         worker.join(2_000)
         client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdownNow()

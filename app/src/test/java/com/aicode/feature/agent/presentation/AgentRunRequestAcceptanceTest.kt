@@ -479,51 +479,47 @@ class AgentRunRequestAcceptanceTest {
     }
 
     @Test
-    fun replacingAnUnstartedRequestSettlesOnlyThatDispatchAsRejected() = runTest(dispatcher, timeout = 15.seconds) {
+    fun unstartedOwnerIsRetainedAndTheLaterDispatchIsRejectedOnce() = runTest(dispatcher, timeout = 15.seconds) {
         val old = Receipt()
         val replacement = Receipt()
-        val oldJob = execute("superseded", old)
+        val oldJob = execute("first owner", old)
         val replacementJob = execute("replacement", replacement)
-        oldJob.join()
-        assertEquals(listOf<String?>(null), old.values)
-        assertEquals(PARENT, replacement.first.await())
+        replacementJob.join()
+        assertTrue(replacementJob.isCancelled)
+        assertSame(oldJob, fixture.jobs[PARENT])
+        assertEquals(listOf<String?>(null), replacement.values)
+        assertEquals(PARENT, old.first.await())
         val turn = starts.receive()
-        assertEquals("replacement", turn.request)
-        assertTrue(replacementJob.isActive)
+        assertEquals("first owner", turn.request)
+        assertTrue(oldJob.isActive)
         finish(turn)
-        assertEquals(listOf(PARENT), replacement.values)
-        assertEquals(listOf("replacement"), executions)
+        assertEquals(listOf(PARENT), old.values)
+        assertEquals(listOf<String?>(null), replacement.values)
+        assertEquals(listOf("first owner"), executions)
         assertEquals(1, ledger.requests.size)
     }
 
     @Test
-    fun resolvedBusyHandoffCannotRejectFromTheOriginalJobsCompletionOrAcknowledgeTwice() = runTest(dispatcher, timeout = 15.seconds) {
+    fun resolvedBusyDirectDispatchRejectsOnceWithoutImplicitEnqueue() = runTest(dispatcher, timeout = 15.seconds) {
         val current = startCurrent()
-        val gate = Gate().also { beforeEnqueue = it }
         val receipt = Receipt()
         val original = manager.executeAgentRequestStream("rerouted", projectRoot = WORKSPACE, targetSessionId = null,
             onAcceptance = receipt.callback)
         original.join()
-        gate.entered.await()
-        assertTrue(original.isCompleted)
-        assertTrue(receipt.values.isEmpty())
-        assertTrue(current.job.isActive)
-        gate.release.complete(Unit)
-        assertEquals(PARENT, receipt.first.await())
         runCurrent()
-        assertEquals(listOf(PARENT), receipt.values)
-        assertEquals(listOf("rerouted"), queue().map { it.request })
+        assertTrue(original.isCompleted)
+        assertEquals(listOf<String?>(null), receipt.values)
+        assertSame(current.job, fixture.jobs[PARENT])
+        assertTrue(queue().isEmpty())
         finish(current)
-        val next = starts.receive()
-        assertEquals("rerouted", next.request)
-        finish(next)
-        assertEquals(listOf(PARENT), receipt.values)
-        assertEquals(listOf("current", "rerouted"), executions)
-        assertEquals(2, ledger.runs.size)
+        runCurrent()
+        assertEquals(listOf<String?>(null), receipt.values)
+        assertEquals(listOf("current"), executions)
+        assertEquals(1, ledger.runs.size)
     }
 
     @Test
-    fun rejectedBusyHandoffReportsOneNullAfterItsNewOwnerFails() = runTest(dispatcher, timeout = 15.seconds) {
+    fun resolvedBusyDirectRejectionDoesNotAttemptAFailingDurableEnqueue() = runTest(dispatcher, timeout = 15.seconds) {
         val current = startCurrent()
         val gate = Gate().also { beforeEnqueue = it }
         rejectEnqueue = true
@@ -531,13 +527,12 @@ class AgentRunRequestAcceptanceTest {
         val original = manager.executeAgentRequestStream("refused reroute", projectRoot = WORKSPACE, targetSessionId = null,
             onAcceptance = receipt.callback)
         original.join()
-        gate.entered.await()
-        assertTrue(receipt.values.isEmpty())
-        gate.release.complete(Unit)
         assertNull(receipt.first.await())
         runCurrent()
+        assertFalse(gate.entered.isCompleted)
         assertEquals(listOf<String?>(null), receipt.values)
         assertTrue(current.job.isActive)
+        assertSame(current.job, fixture.jobs[PARENT])
         assertTrue(queue().isEmpty())
         assertEquals(1, ledger.requests.size)
     }
@@ -718,7 +713,7 @@ class AgentRunRequestAcceptanceTest {
     }
 
     @Test
-    fun replacingTheOwnerDuringFinalSlashCaptureCannotAcknowledgeTheOldCommand() = runTest(dispatcher, timeout = 15.seconds) {
+    fun finalSlashCaptureRetainsItsOwnerAndRejectsTheCompetingCommandOnce() = runTest(dispatcher, timeout = 15.seconds) {
         val oldHandler = fixture.installCommand("/old-capture")
         val replacementHandler = fixture.installCommand("/replacement-capture")
         val gate = gateFinalSlashCapture()
@@ -729,15 +724,16 @@ class AgentRunRequestAcceptanceTest {
         coEvery { fixture.projectIdentityResolver.capture(any(), any(), any()) } returns fixture.projectCapture
         val replacement = Receipt()
         execute("/replacement-capture", replacement).join()
-        assertEquals(listOf(PARENT), replacement.values)
+        assertEquals(listOf<String?>(null), replacement.values)
         assertTrue(job.isActive)
+        assertTrue(PARENT in manager.runningCommandSessions.value)
         gate.release.complete(Unit)
         job.join()
-        assertTrue(job.isCancelled)
-        assertEquals(listOf<String?>(null), old.values)
-        assertEquals(listOf(PARENT), replacement.values)
-        verify(exactly = 0) { oldHandler.execute(any(), any()) }
-        verify(exactly = 1) { replacementHandler.execute(any(), any()) }
+        assertFalse(job.isCancelled)
+        assertEquals(listOf(PARENT), old.values)
+        assertEquals(listOf<String?>(null), replacement.values)
+        verify(exactly = 1) { oldHandler.execute(any(), any()) }
+        verify(exactly = 0) { replacementHandler.execute(any(), any()) }
     }
 
     @Test
@@ -775,7 +771,7 @@ class AgentRunRequestAcceptanceTest {
     }
 
     @Test
-    fun freshSlashSessionLookupCannotAcceptAnOwnerReplacedWhileTheLookupWaited() = runTest(dispatcher, timeout = 15.seconds) {
+    fun freshSlashSessionLookupRetainsItsOwnerAndRejectsTheCompetingCommandOnce() = runTest(dispatcher, timeout = 15.seconds) {
         val oldHandler = fixture.installCommand("/session-lookup")
         val replacementHandler = fixture.installCommand("/lookup-replacement")
         val lookup = Gate()
@@ -792,11 +788,11 @@ class AgentRunRequestAcceptanceTest {
         execute("/lookup-replacement", replacement).join()
         lookup.release.complete(Unit)
         job.join()
-        assertTrue(job.isCancelled)
-        assertEquals(listOf<String?>(null), old.values)
-        assertEquals(listOf(PARENT), replacement.values)
-        verify(exactly = 0) { oldHandler.execute(any(), any()) }
-        verify(exactly = 1) { replacementHandler.execute(any(), any()) }
+        assertFalse(job.isCancelled)
+        assertEquals(listOf(PARENT), old.values)
+        assertEquals(listOf<String?>(null), replacement.values)
+        verify(exactly = 1) { oldHandler.execute(any(), any()) }
+        verify(exactly = 0) { replacementHandler.execute(any(), any()) }
     }
 
     @Test
@@ -831,7 +827,7 @@ class AgentRunRequestAcceptanceTest {
     }
 
     @Test
-    fun resolvedSlashHandoffRejectsOnceWhenCancelledBeforePersistence() = runTest(dispatcher, timeout = 15.seconds) {
+    fun resolvedSlashHandoffPropagatesCancellationAndRejectsOnceBeforePersistence() = runTest(dispatcher, timeout = 15.seconds) {
         val handler = fixture.installCommand("/cancel")
         val gate = Gate().also { beforePersist = it }
         val receipt = Receipt()
@@ -840,8 +836,7 @@ class AgentRunRequestAcceptanceTest {
         gate.entered.await()
         original.cancelAndJoin()
         runCurrent()
-        assertTrue(receipt.values.isEmpty())
-        manager.stopAgentSession(PARENT)
+        assertFalse(PARENT in manager.runningCommandSessions.value)
         assertNull(receipt.first.await())
         runCurrent()
         assertEquals(listOf<String?>(null), receipt.values)

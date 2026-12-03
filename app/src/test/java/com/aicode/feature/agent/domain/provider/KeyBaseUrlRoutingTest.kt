@@ -14,7 +14,9 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -330,7 +332,12 @@ class KeyBaseUrlRoutingTest {
     }
 
     private fun afterContentFailure(protocol: Protocol) = runBlocking(Dispatchers.IO) {
-        KeyRoutingWireFixture(KeyRoutingWireFixture.Reply(contentEvent(protocol) + errorEvent(protocol), streaming = true)).use { a ->
+        val contentConsumed = CountDownLatch(1)
+        val content = contentEvent(protocol)
+        KeyRoutingWireFixture(KeyRoutingWireFixture.Reply(
+            content + errorEvent(protocol), streaming = true,
+            flushPrefix = content, continueAfterPrefix = contentConsumed
+        )).use { a ->
             KeyRoutingWireFixture(success(protocol, true)).use { b ->
                 val id = providerId()
                 val aUrl = a.baseUrl + "a/"
@@ -344,7 +351,12 @@ class KeyBaseUrlRoutingTest {
                     KeySwitchOutcome("synthetic-b", 2, 2, bUrl)
                 }
                 val chunks = mutableListOf<AIStreamChunk>()
-                val failure = runCatching { provider.completeStream("sys", user, reasoningEffort = "high").toList(chunks) }.exceptionOrNull()
+                val failure = runCatching {
+                    provider.completeStream("sys", user, reasoningEffort = "high").collect { chunk ->
+                        chunks.add(chunk)
+                        if (chunk is AIStreamChunk.TextDelta) contentConsumed.countDown()
+                    }
+                }.exceptionOrNull()
                 assertTrue(failure is StreamApiException)
                 assertEquals(1, switches)
                 assertEquals("partial", chunks.filterIsInstance<AIStreamChunk.TextDelta>().joinToString("") { it.text })

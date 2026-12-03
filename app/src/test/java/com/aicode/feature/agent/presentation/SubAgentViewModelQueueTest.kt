@@ -216,7 +216,7 @@ class SubAgentViewModelQueueTest {
     }
 
     @Test
-    fun stoppingWithoutJobQueuesAndCommandCompletionCannotFlushOrConsumeIt() = runTest(dispatcher) {
+    fun stoppingWithoutJobQueuesAndRejectsCommandsWithoutFlushingOrConsumingIt() = runTest(dispatcher) {
         val vm = fixture.viewModel
         fixture.stopping.add(CHILD)
         vm.selectSession(CHILD)
@@ -236,9 +236,10 @@ class SubAgentViewModelQueueTest {
         command.join()
         runCurrent()
 
-        verify(exactly = 1) { handler.execute(invocation.captured, "") }
-        coVerify(exactly = 1) {
-            fixture.persistence.persist(CHILD, MessageRole.ASSISTANT, match { it.startsWith("| ") }, id = any(), isContextExcluded = true)
+        assertTrue(command.isCancelled)
+        verify(exactly = 0) { handler.execute(any(), any()) }
+        coVerify(exactly = 0) {
+            fixture.persistence.persist(CHILD, MessageRole.ASSISTANT, any(), id = any(), isContextExcluded = true)
         }
         coVerify(exactly = 0) {
             fixture.persistence.persist(PARENT, MessageRole.ASSISTANT, any(), id = any(), isContextExcluded = true)
@@ -389,7 +390,7 @@ class SubAgentViewModelQueueTest {
     }
 
     @Test
-    fun oldStopAuditCannotClearReplacementJobOrConsumeItsQueue() = runTest(dispatcher) {
+    fun oldStopAuditRetainsOwnerThenCannotClearTheAdmittedSuccessorOrItsQueue() = runTest(dispatcher) {
         val vm = fixture.viewModel
         val historyStarted = CompletableDeferred<Unit>()
         val auditStarted = CompletableDeferred<Unit>()
@@ -414,20 +415,27 @@ class SubAgentViewModelQueueTest {
         try {
             assertTrue(auditStarted.isCompleted)
             vm.enqueueAgentRequest("pending run", targetSessionId = CHILD, subAgentInstructionId = "pending")
-            val replacement = vm.executeAgentRequestStream("replacement run", targetSessionId = CHILD)
+            val rejected = vm.executeAgentRequestStream("replacement run", targetSessionId = CHILD)
+            vm.enqueueAgentRequest("after successor", targetSessionId = CHILD, subAgentInstructionId = "tail")
             runCurrent()
-            assertTrue(replacement.isActive)
-            assertSame(replacement, fixture.jobs[CHILD])
+            assertTrue(rejected.isCancelled)
+            assertSame(oldJob, fixture.jobs[CHILD])
+            assertEquals(listOf("pending", "tail"), vm.queuedRequests.value.map { it.subAgentInstructionId })
             releaseAudit.complete(Unit)
             oldJob.join()
             runCurrent()
 
-            assertSame(replacement, fixture.jobs[CHILD])
-            assertTrue(replacement.isActive)
+            val successor = fixture.jobs.getValue(CHILD)
+            assertNotSame(oldJob, successor)
+            assertNotSame(rejected, successor)
+            assertTrue(successor.isActive)
             assertSame(AgentUIState.Streaming, vm.agentStates.value[CHILD])
-            assertEquals("pending", vm.queuedRequests.value.single().subAgentInstructionId)
+            assertEquals("tail", vm.queuedRequests.value.single().subAgentInstructionId)
             assertFalse(CHILD in fixture.stopping)
             coVerify(exactly = 2) { fixture.persistence.buildHistory(CHILD, any()) }
+            runCurrent()
+            assertSame(successor, fixture.jobs[CHILD])
+            assertEquals("tail", vm.queuedRequests.value.single().subAgentInstructionId)
         } finally {
             releaseAudit.complete(Unit)
         }
@@ -463,7 +471,7 @@ class SubAgentViewModelQueueTest {
     }
 
     @Test
-    fun stopAllFinishesOldCleanupBeforeAcceptingNextExplicitRequest() = runTest(dispatcher) {
+    fun stopAllRejectsDirectDispatchAndFinishesOldCleanupBeforeAcceptingTheQueuedRequest() = runTest(dispatcher) {
         val started = CompletableDeferred<Unit>()
         val releaseCleanup = CompletableDeferred<Unit>()
         val nextStarted = CompletableDeferred<Unit>()
@@ -493,13 +501,20 @@ class SubAgentViewModelQueueTest {
         val old = fixture.viewModel.executeAgentRequestStream("old", targetSessionId = PARENT)
         started.await()
         fixture.viewModel.stopAllAgents()
-        val next = fixture.viewModel.executeAgentRequestStream("next", targetSessionId = PARENT)
+        val rejected = fixture.viewModel.executeAgentRequestStream("direct while stopping", targetSessionId = PARENT)
+        fixture.viewModel.enqueueAgentRequest("next", targetSessionId = PARENT)
         runCurrent()
+        assertTrue(rejected.isCancelled)
         assertFalse(nextStarted.isCompleted)
         releaseCleanup.complete(Unit)
         old.join()
-        next.join()
+        nextStarted.await()
+        runCurrent()
+        fixture.jobs[PARENT]?.join()
         assertTrue(nextStarted.isCompleted)
+        assertTrue(fixture.manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        verify(exactly = 0) { fixture.workflow.executeEvents("direct while stopping", any(), any()) }
+        verify(exactly = 1) { fixture.workflow.executeEvents("next", any(), any()) }
         assertTrue(order.indexOf("hold:$PARENT") < order.lastIndexOf("clear:$PARENT"))
         assertTrue(order.lastIndexOf("clear:$PARENT") < order.indexOf("next"))
     }

@@ -53,7 +53,7 @@ class ProviderProxyRegistry @Inject constructor(
                         val baseUrls = listOf(entry.baseUrl) + if (entry.multiKeyEnabled) {
                             entry.effectiveApiKeys.mapNotNull { key ->
                                 try {
-                                    entry.effectiveBaseUrl(key.value)
+                                    entry.effectiveBaseUrl(key)
                                 } catch (_: IllegalArgumentException) {
                                     null
                                 }

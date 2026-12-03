@@ -343,10 +343,11 @@ class ViewImageTool @Inject constructor(
                 it.speedTierSource = generalSettingsRepository::speedTier
             }
         }
-        val apiKey = keyRotator.activeKey(config, sessionId)
+        val key = keyRotator.activeEntry(config, sessionId)
             ?: throw IllegalStateException(appContext.getString(R.string.provider_multi_key_unavailable))
-        provider.apiKey = apiKey
-        provider.baseUrl = config.effectiveBaseUrl(apiKey)
+        provider.keyEntry = key
+        provider.apiKey = key.value
+        provider.baseUrl = config.effectiveBaseUrl(key)
         provider.model = config.effectiveModel
         provider.useFullUrl = config.useFullUrl
         provider.useResponseApi = config.useResponseApi

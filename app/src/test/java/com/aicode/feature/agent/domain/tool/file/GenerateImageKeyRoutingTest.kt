@@ -227,7 +227,7 @@ class GenerateImageKeyRoutingTest {
             assertEquals("Invalid provider key base URL", result.message)
         }
         assertTrue(requests.isEmpty())
-        verify(exactly = 0) { rotator.reportFailure(any(), any(), any(), any()) }
+        verify(exactly = 0) { rotator.reportEntryFailure(any(), any(), any(), any()) }
         verify { files wasNot Called }
     }
 
@@ -240,7 +240,7 @@ class GenerateImageKeyRoutingTest {
         assertEquals(cancelled.message, caught?.message)
         assertTrue(generateSequence(caught) { it.cause }.any { it === cancelled })
         assertEquals(1, requests.size)
-        verify(exactly = 0) { rotator.reportFailure(any(), any(), any(), any()) }
+        verify(exactly = 0) { rotator.reportEntryFailure(any(), any(), any(), any()) }
         verify { files wasNot Called }
     }
 
@@ -297,7 +297,7 @@ class GenerateImageKeyRoutingTest {
             else -> "v1/images/generations"
         }
         assertRequest(route, "https://second.example.test/b/$expectedPath", "fake-second")
-        verify(exactly = 1) { rotator.reportFailure(config.id, sessionId, "fake-second", emptySet()) }
+        verify(exactly = 1) { rotator.reportEntryFailure(config.id, sessionId, config.apiKeys[1].id, emptySet()) }
         assertEquals("fake-first", rotator.currentKey(config))
         verify { files wasNot Called }
     }

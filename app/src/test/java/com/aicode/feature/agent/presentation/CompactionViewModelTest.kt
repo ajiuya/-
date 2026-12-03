@@ -16,6 +16,7 @@ import com.aicode.feature.agent.domain.context.CompactionProgress
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.workflow.AgentEvent
@@ -73,6 +74,7 @@ class CompactionViewModelTest {
     private val automaticRuns = Channel<AutomaticRun>(Channel.UNLIMITED)
     private val manualRuns = Channel<ManualRun>(Channel.UNLIMITED)
     private val persisted = mutableListOf<PersistedMessage>()
+    private val cleanupReleases = mutableListOf<CompletableDeferred<Unit>>()
     private var compressPersistenceGate: CompletableDeferred<Unit>? = null
     private var compressPersistEntered = CompletableDeferred<CommandInvocation>()
     private val vm get() = fixture.viewModel
@@ -103,6 +105,7 @@ class CompactionViewModelTest {
     @After
     fun tearDown() {
         try {
+            cleanupReleases.forEach { it.complete(Unit) }
             if (::fixture.isInitialized) fixture.close()
             dispatcher.scheduler.runCurrent()
         } finally {
@@ -245,23 +248,57 @@ class CompactionViewModelTest {
     }
 
     @Test
-    fun oldAutomaticJobCannotClearReplacementWithCompactionOrWorkflowTerminalEventsOrFinally() = runTest(dispatcher, timeout = 15.seconds) {
+    fun automaticOwnerRetainsAdmissionUntilAuditEndsAndItsLateEventsCannotClearTheQueuedSuccessor() = runTest(dispatcher, timeout = 15.seconds) {
         val old = startAutomatic(PARENT)
         old.send(USAGE)
         old.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
         old.send(progress(37))
-        val replacement = startAutomatic(PARENT)
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>().also { cleanupReleases += it }
+        val oldRunId = requireNotNull(old.context.recoveryRunId)
+        coEvery { fixture.recoveryRepository.finish(oldRunId, RecoveryStatus.INTERRUPTED, any()) } coAnswers {
+            cleanupEntered.complete(Unit)
+            releaseCleanup.await()
+            true
+        }
+        vm.stopAgentSession(PARENT)
+        cleanupEntered.await()
+        assertFalse(old.owner.isCompleted)
+        val rejections = mutableListOf<String?>()
+        val rejected = fixture.manager.executeAgentRequestStream("competing automatic", projectRoot = WORKSPACE,
+            targetSessionId = PARENT, persistUserMessage = false, onAcceptance = { rejections += it })
+        rejected.join()
+        assertTrue(rejected.isCancelled)
+        assertEquals(listOf<String?>(null), rejections)
+        assertSame(old.owner, fixture.jobs[PARENT])
+        val queued = CompletableDeferred<String?>()
+        fixture.manager.enqueueAgentRequest("queued automatic", projectRoot = WORKSPACE, targetSessionId = PARENT,
+            persistUserMessage = false, onAcceptance = { queued.complete(it) })
+        assertEquals(PARENT, queued.await())
+        assertEquals(listOf("queued automatic"), fixture.manager.queuedRequests.value[PARENT].orEmpty().map { it.request })
+        assertTrue(automaticRuns.tryReceive().isFailure)
+        releaseCleanup.complete(Unit)
+        old.owner.join()
+        val replacement = automaticRuns.receive()
         replacement.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
         replacement.send(progress(90))
         assertNotSame(old.owner, replacement.owner)
+        assertTrue(old.owner.isCompleted)
 
-        old.send(AgentEvent.CompactionStarted(18_000, "old-retry"))
-        old.send(progress(100, phase = CompactionPhase.COMPLETED))
-        old.send(AgentEvent.CompactionFinished(ATTEMPT))
-        old.send(AgentEvent.CompactionFailed("compaction_fakecode: $FAKE_SECRET", ATTEMPT))
-        old.send(AgentEvent.Failed("obsolete workflow"))
-        old.send(AgentEvent.Completed)
+        val lateDeliveries = listOf(
+            AgentEvent.CompactionStarted(18_000, "old-retry"),
+            progress(100, phase = CompactionPhase.COMPLETED),
+            AgentEvent.CompactionFinished(ATTEMPT),
+            AgentEvent.CompactionFailed("compaction_fakecode: $FAKE_SECRET", ATTEMPT),
+            AgentEvent.Failed("obsolete workflow"),
+            AgentEvent.Completed
+        ).map { event ->
+            val consumed = CompletableDeferred<Unit>()
+            old.events.send(Delivery(event, consumed))
+            consumed
+        }
         assertCompacting(PARENT, 90)
+        assertTrue(lateDeliveries.none { it.isCompleted })
         old.events.close()
         old.owner.join()
         assertCompacting(PARENT, 90)
@@ -270,18 +307,47 @@ class CompactionViewModelTest {
         assertTrue(replacement.owner.isActive)
         assertEquals(USAGE, vm.contextUsages.value[PARENT])
         assertTrue(persisted.isEmpty())
+        assertTrue(fixture.manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        assertEquals(listOf<String?>(null), rejections)
         cancel(replacement.owner)
     }
 
     @Test
-    fun oldManualCallbackAndFinallyCannotClearNewAutomaticOwnerEvenWithSameAttemptId() = runTest(dispatcher, timeout = 15.seconds) {
+    fun manualOwnerRetainsAdmissionUntilStopAuditEndsAndItsLateCallbackCannotClearTheQueuedSuccessor() = runTest(dispatcher, timeout = 15.seconds) {
         seedUsage(PARENT, USAGE)
         val old = startManual(PARENT)
         old.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
         old.send(progress(37))
-        val replacement = startAutomatic(PARENT)
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>().also { cleanupReleases += it }
+        coEvery { fixture.sessions.getSessionById(PARENT) } coAnswers {
+            if (PARENT in fixture.stopping) {
+                cleanupEntered.complete(Unit)
+                releaseCleanup.await()
+            }
+            fixture.sessionRows[PARENT]
+        }
+        vm.stopAgentSession(PARENT)
+        cleanupEntered.await()
+        old.owner.join()
+        assertTrue(PARENT in fixture.stopping)
+        val rejections = mutableListOf<String?>()
+        val rejected = fixture.manager.executeAgentRequestStream("competing automatic", projectRoot = WORKSPACE,
+            targetSessionId = PARENT, persistUserMessage = false, onAcceptance = { rejections += it })
+        rejected.join()
+        assertTrue(rejected.isCancelled)
+        assertEquals(listOf<String?>(null), rejections)
+        val queued = CompletableDeferred<String?>()
+        fixture.manager.enqueueAgentRequest("queued automatic", projectRoot = WORKSPACE, targetSessionId = PARENT,
+            persistUserMessage = false, onAcceptance = { queued.complete(it) })
+        dispatcher.scheduler.runCurrent()
+        assertTrue(automaticRuns.tryReceive().isFailure)
+        releaseCleanup.complete(Unit)
+        assertEquals(PARENT, queued.await())
+        val replacement = automaticRuns.receive()
         replacement.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
         replacement.send(progress(90))
+        assertNotSame(old.owner, replacement.owner)
 
         old.send(AgentEvent.CompactionStarted(18_000, "obsolete"))
         old.send(progress(100, phase = CompactionPhase.COMPLETED))
@@ -295,6 +361,9 @@ class CompactionViewModelTest {
         assertTrue(replacement.owner.isActive)
         assertEquals(USAGE, vm.contextUsages.value[PARENT])
         assertTrue(persisted.isEmpty())
+        assertTrue(fixture.manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        assertEquals(listOf<String?>(null), rejections)
+        assertSame(AgentUIState.Streaming, vm.agentStates.value[PARENT])
         cancel(replacement.owner)
     }
 
@@ -589,8 +658,6 @@ class CompactionViewModelTest {
         assertHidden(OTHER)
         compressPersistenceGate!!.complete(Unit)
         val call = manualRuns.receive()
-        command.join()
-        invocation.owner.join()
         assertEquals(PARENT, call.sessionId)
         assertEquals(PARENT, call.context.sessionId)
         assertEquals("/work/src/Original.kt", call.context.currentFile)
@@ -607,6 +674,8 @@ class CompactionViewModelTest {
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
         coVerify(exactly = 0) { fixture.workflow.compactSession(OTHER, any(), any(), any()) }
         finish(call, changed = true)
+        command.join()
+        invocation.owner.join()
     }
 
     @Test

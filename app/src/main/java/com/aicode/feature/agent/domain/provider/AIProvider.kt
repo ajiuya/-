@@ -5,6 +5,7 @@ import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.ReasoningCapability
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.settings.domain.model.ProviderKey
 import kotlinx.coroutines.flow.Flow
 
 data class AIResponse(
@@ -92,7 +93,8 @@ data class KeySwitchOutcome(
     val newKey: String,
     val newIndex: Int,
     val total: Int,
-    val newBaseUrl: String? = null
+    val newBaseUrl: String? = null,
+    val newEntry: ProviderKey? = null
 )
 
 /**
@@ -142,6 +144,9 @@ sealed class AIStreamChunk {
 
 interface AIProvider {
     var apiKey: String
+    var keyEntry: ProviderKey?
+        get() = null
+        set(_) {}
     var baseUrl: String
     var useFullUrl: Boolean
 
@@ -189,7 +194,7 @@ interface AIProvider {
 
     /**
      * 多 Key 自动切换钩子，由工作流在装配 provider 时注入；为 null 表示不启用（如生图等旁路）。
-     * 入参为本次失败异常、当前使用的 Key、本次请求已试过的 Key 集合。返回非 null 表示已切到
+     * 入参为本次失败异常、当前条目身份、本次请求已试过的条目身份集合（未设置条目时退回 Key 值）。返回非 null 表示已切到
      * [KeySwitchOutcome.newKey]，adapter 应改写 [apiKey] 并重发；返回 null 表示不是「Key 不可用」
      * 类失败或候选已用尽（用尽时实现方抛 [AllKeysFailedException]）。
      */
@@ -326,16 +331,19 @@ fun fixedTemperature(modelId: String): Float? {
  */
 /**
  * 上报一次 Key 失败并切到下一个可用 Key。返回 null 表示 [keySwitcher] 未注入、判定为非 Key 故障、
- * 或没有可切换的候选；切换成功时改写 [AIProvider.apiKey] 并把新 Key 并入 [triedKeys]。
+ * 或没有可切换的候选；切换成功时同步凭据、地址与条目，并把新条目身份并入 [triedKeys]。
  */
 suspend fun AIProvider.switchKeyOnFailure(error: Throwable, triedKeys: MutableSet<String>): KeySwitchOutcome? {
     val switcher = keySwitcher ?: return null
-    val outcome = switcher(error, apiKey, triedKeys) ?: return null
-    apiKey = outcome.newKey
+    val outcome = switcher(error, currentKeyId(), triedKeys) ?: return null
+    apiKey = outcome.newEntry?.value ?: outcome.newKey
     outcome.newBaseUrl?.let { baseUrl = it }
-    triedKeys += outcome.newKey
+    keyEntry = outcome.newEntry
+    triedKeys += outcome.newEntry?.id ?: outcome.newKey
     return outcome
 }
+
+fun AIProvider.currentKeyId(): String = keyEntry?.takeIf { it.value == apiKey }?.id ?: apiKey
 
 fun joinUrl(baseUrl: String, path: String): String {
     val base = baseUrl.trim().trimEnd('/')

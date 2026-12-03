@@ -651,9 +651,6 @@ class StatefulAgentWorkflow @Inject constructor(
             )
             metadata = modelMetadataService.resolve(providerConfig.id, providerConfig.type, providerConfig.effectiveModel)
             aiProvider.reasoningCapability = metadata.toReasoningCapability()
-            (aiProvider as? AnthropicAdapter)?.let {
-                it.maxOutputTokens = ModelContextPolicy.outputReserveTokens(metadata)
-            }
         }
 
         private suspend fun initializeBaseline() {
@@ -759,9 +756,6 @@ class StatefulAgentWorkflow @Inject constructor(
                 val nextProvider = createStandaloneProvider(selectedConfig, currentContext.sessionId)
                 val nextMetadata = modelMetadataService.resolve(selectedConfig.id, selectedConfig.type, selectedConfig.effectiveModel)
                 nextProvider.reasoningCapability = nextMetadata.toReasoningCapability()
-                if (nextProvider is AnthropicAdapter) {
-                    nextProvider.maxOutputTokens = ModelContextPolicy.outputReserveTokens(nextMetadata)
-                }
                 withContext(NonCancellable) { runCatching { aiProvider.close() } }
                 providerConfig = selectedConfig
                 aiProvider = nextProvider
@@ -834,19 +828,38 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun streamRequest(request: LlmRequest) {
             // 发送前按实际模型的视觉能力处理图片（同 execute 路径）。
             val messagesToSend = sanitizeImagesForModel(request.compactedMessages, request.requestMetadata.supportsVision)
-            coroutineScope {
-                val speedUpdates = launch {
-                    while (isActive) {
-                        delay(GenerationSpeedTracker.UPDATE_INTERVAL_MS)
-                        request.stream.emitSpeed()
+            val provider = request.providerInUse
+            val modelOutputLimit = provider.maxOutputTokens
+            val requestOutputLimit = if (provider is AnthropicAdapter) {
+                val contextWindow = request.requestMetadata.contextTokens.takeIf { it > 0 }
+                    ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
+                val outputLimit = modelOutputLimit?.takeIf { it > 0 }
+                    ?: ModelContextPolicy.outputReserveTokens(request.requestMetadata)
+                minOf(outputLimit, contextWindow - request.predictedInput)
+            } else null
+            try {
+                if (provider is AnthropicAdapter) provider.maxOutputTokens = requestOutputLimit
+                coroutineScope {
+                    val speedUpdates = launch {
+                        while (isActive) {
+                            delay(GenerationSpeedTracker.UPDATE_INTERVAL_MS)
+                            request.stream.emitSpeed()
+                        }
+                    }
+                    try {
+                        val response = if (provider is AnthropicAdapter) {
+                            provider.completeStream(systemPrompt, messagesToSend, currentTools,
+                                currentContext.reasoningEffort, requestOutputLimit)
+                        } else {
+                            provider.completeStream(systemPrompt, messagesToSend, currentTools, currentContext.reasoningEffort)
+                        }
+                        response.collect { chunk -> onStreamChunk(request, chunk) }
+                    } finally {
+                        speedUpdates.cancelAndJoin()
                     }
                 }
-                try {
-                    request.providerInUse.completeStream(systemPrompt, messagesToSend, currentTools, currentContext.reasoningEffort)
-                        .collect { chunk -> onStreamChunk(request, chunk) }
-                } finally {
-                    speedUpdates.cancelAndJoin()
-                }
+            } finally {
+                if (provider is AnthropicAdapter) provider.maxOutputTokens = modelOutputLimit
             }
         }
 
@@ -1040,6 +1053,12 @@ class StatefulAgentWorkflow @Inject constructor(
 
         private suspend fun handleStreamFailure(request: LlmRequest, e: Exception) {
             request.callError = e.message ?: e.javaClass.simpleName
+            if (e is AnthropicAdapter.OutputBudgetExceededException) {
+                actionQueue.addLast(AgentAction.LlmError(
+                    appContext.getString(R.string.agent_output_budget_insufficient), "output_budget_insufficient"
+                ))
+                return
+            }
             if (e is ThinkingSignatureInvalidException && recoverThinkingSignature(request, e)) return
             val stream = request.stream
             if (!overflowRecoveryAttempted && stream.text.isEmpty() && stream.reasoning.isEmpty() && isContextOverflow(e)) {

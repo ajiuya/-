@@ -72,6 +72,8 @@ The first-time container preparation (extracting the system, installing base too
 
 Type in the input box and hit send. There is no Agent work-mode selector. Local containers and remote SSH remain available as execution environments.
 
+Each conversation processes one request at a time. New messages wait while the AI is generating, running a local command or finishing cleanup after a stop; they do not replace the request already being handled. Queued messages continue when the previous item has finished. If a submission is rejected, its draft is kept so you can send it again when the conversation is idle.
+
 Ordinary tools run automatically, subject to explicit project/global deny rules. Root and Shizuku operations that modify Android host files, or whose behavior cannot be confirmed as read-only, require approval. Applicable PRoot/SSH elevation checks remain separate. Depending on the request, the dialog offers **Reject**, **Allow once**, and **Always allow in this session**.
 
 Session approvals are held in memory and cleared when the app process restarts. They belong to the requesting chat, tool and execution source; they are not inherited by other chats or subagents. A host-operation session approval covers later operations only while the source and Root/Shizuku identity remain the same. PRoot/SSH command approvals continue to match the exact full command. Source, profile, instance or connection changes require fresh checks; explicit deny rules always take precedence. The `elevate` flag does not replace host-operation approval or actual system authorization.

@@ -163,13 +163,16 @@ class AIProviderConfigSanitizeTest {
     }
 
     @Test
-    fun keyBaseUrls_valueDeduplicationKeepsFirstUrlAndWeight() {
+    fun keyBaseUrls_entryIdentityKeepsDistinctUrlsAndWeightsWhileDroppingEmptyKeys() {
         val sanitized = config().copy(apiKeys = listOf(
             ProviderKey(" first ", 2, "https://first.test/v1"),
             ProviderKey("first", 9, "https://duplicate.test/v9"),
             ProviderKey(" \n", 7, "https://empty.test/v1")
         )).sanitized()
 
-        assertEquals(listOf(ProviderKey("first", 2, "https://first.test/v1")), sanitized.apiKeys)
+        assertEquals(listOf(
+            ProviderKey("first", 2, "https://first.test/v1"),
+            ProviderKey("first", 9, "https://duplicate.test/v9")
+        ), sanitized.apiKeys)
     }
 }

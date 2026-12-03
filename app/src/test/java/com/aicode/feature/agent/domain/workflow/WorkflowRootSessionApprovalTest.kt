@@ -42,6 +42,7 @@ import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepositor
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
@@ -194,7 +195,7 @@ class WorkflowRootSessionApprovalTest {
             aiProviderRepository = providers,
             providerFactory = ProviderInstanceFactory(
                 mockk(), mockk(), mockk(), metadata, mockk(relaxed = true),
-                mockk { every { activeKey(any(), any()) } returns "test-key" },
+                mockk { every { activeEntry(any(), any()) } returns ProviderKey("test-key") },
                 ProviderRequestConcurrencyLimiter(),
                 webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
                 httpHooks = javax.inject.Provider { mockk<PluginHookDispatcher>(relaxed = true) }

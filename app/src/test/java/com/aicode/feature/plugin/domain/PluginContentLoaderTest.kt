@@ -1,9 +1,6 @@
 package com.aicode.feature.plugin.domain
 
 import com.aicode.feature.plugin.data.PluginFiles
-import io.mockk.every
-import io.mockk.mockkObject
-import io.mockk.unmockkObject
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.CancellationException
@@ -220,11 +217,13 @@ class PluginContentLoaderTest {
     }
     @Test fun contentLoadingPropagatesCancellationInsteadOfReportingInvalidContent() {
         val cancelled = CancellationException("synthetic-cancellation-secret")
-        mockkObject(PluginFiles)
-        try {
-            every { PluginFiles.readRegular(any(), any(), any()) } throws cancelled
-            assertSame(cancelled, assertThrows(CancellationException::class.java) { content() })
-        } finally { unmockkObject(PluginFiles) }
+        val directory = object : File(temporary.root, "cancelled-content") {
+            override fun getAbsoluteFile(): File = throw cancelled
+        }
+        val manifest = PluginCoreFixtures.manifestValue(PluginCoreFixtures.manifest())
+        assertSame(cancelled, assertThrows(CancellationException::class.java) {
+            PluginContentLoader.load(directory, manifest)
+        })
     }
     @Test fun configWorkspaceAndSlotPagesAreAllStaticHtmlContributions() {
         val manifest = PluginCoreFixtures.manifest(""""configPage":"config.html","workspaceTools":[{"id":"work","title":"Work","pageFile":"work.html"}],"uiEntries":[{"id":"settings","slot":"settings.general","title":"Settings","page":"settings.html"}]""")

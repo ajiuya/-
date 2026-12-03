@@ -16,6 +16,7 @@ import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.modelToolResultText
 import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.model.defaultProviderApiPath
 import com.google.gson.JsonParser
@@ -41,6 +42,7 @@ class AnthropicAdapter @Inject constructor(
 ) : AIProvider {
 
     override var apiKey = ""
+    override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://api.anthropic.com/"
     override var useFullUrl = false
@@ -125,7 +127,7 @@ class AnthropicAdapter @Inject constructor(
         var request = buildRequest(requestBaseUrl)
         val seq = AILogger.logRequest(logSessionId, "Anthropic", model, "POST", url, request)
 
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
@@ -199,12 +201,20 @@ class AnthropicAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?
+    ): Flow<AIStreamChunk> = completeStream(systemPrompt, messages, tools, reasoningEffort, null)
+
+    internal fun completeStream(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        requestOutputTokenLimit: Int?
     ): Flow<AIStreamChunk> = flow {
         withRequestPermit(
             onQueued = { emit(AIStreamChunk.RequestQueued(it)) },
             onAdmitted = { emit(AIStreamChunk.RequestStarted) }
         ) {
-            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort))
+            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort, requestOutputTokenLimit))
         }
     }
 
@@ -212,7 +222,8 @@ class AnthropicAdapter @Inject constructor(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        requestOutputTokenLimit: Int?
     ): Flow<AIStreamChunk> = channelFlow {
         val converted = convertToAnthropicMessages(messages, cacheBreakpointsEnabled)
         val toolDefs = tools.takeIf { it.isNotEmpty() }?.mapIndexed { index, tool ->
@@ -233,7 +244,7 @@ class AnthropicAdapter @Inject constructor(
                 model = model,
                 messages = converted.messages,
                 system = buildSystemPayload(systemPrompt),
-                max_tokens = resolveMaxTokens(thinking),
+                max_tokens = resolveMaxTokens(thinking, requestOutputTokenLimit),
                 temperature = if (thinking != null) null else temperature,
                 thinking = thinking,
                 output_config = outputConfig,
@@ -247,12 +258,13 @@ class AnthropicAdapter @Inject constructor(
         val sseLog = AILogger.beginRawSse(logSessionId, "Anthropic", seq)
 
         // 流式请求整体可重试；重试前上层会收到 Retrying 事件并清空已展示文本。
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         var contentObserved = false
         try {
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
+                    if (e is OutputBudgetExceededException) throw e
                     val signatureError = e.thinkingSignatureError()
                     if (signatureError != null) {
                         if (canRetry && !contentObserved) {
@@ -517,14 +529,23 @@ class AnthropicAdapter @Inject constructor(
         )
     }
 
+    internal class OutputBudgetExceededException(val availableTokens: Int, val requiredTokens: Long) :
+        IllegalStateException("Output token budget insufficient: available=$availableTokens, required=$requiredTokens")
+
     /**
      * 最大输出 token：优先用模型元数据的输出上限，缺失时回退 [DEFAULT_MAX_TOKENS]。
      * 开启 thinking 时思考预算计入 max_tokens，须留出正文空间，故不得低于预算 + [MIN_CONTENT_TOKENS]。
      */
-    private fun resolveMaxTokens(thinking: AnthropicThinkingConfig?): Int {
+    private fun resolveMaxTokens(thinking: AnthropicThinkingConfig?, requestOutputTokenLimit: Int? = null): Int {
         val limit = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS
-        val budget = thinking?.budget_tokens ?: return limit
-        return maxOf(limit, budget + MIN_CONTENT_TOKENS)
+        val budget = thinking?.budget_tokens
+        if (requestOutputTokenLimit != null) {
+            val cappedLimit = minOf(limit, requestOutputTokenLimit)
+            val required = budget?.toLong()?.plus(MIN_CONTENT_TOKENS) ?: 1L
+            if (cappedLimit < required) throw OutputBudgetExceededException(cappedLimit, required)
+            return cappedLimit
+        }
+        return if (budget == null) limit else maxOf(limit, budget + MIN_CONTENT_TOKENS)
     }
 
     /** thinking / redacted_thinking 块原样序列化为快照；无块时 null。 */

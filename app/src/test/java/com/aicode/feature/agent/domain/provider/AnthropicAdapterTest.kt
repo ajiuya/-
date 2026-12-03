@@ -608,6 +608,76 @@ class AnthropicAdapterTest {
         }
     }
 
+    @Test(timeout = 15_000)
+    fun strictStreamCapPreservesExactThinkingBoundaryAndLegacyFourArgumentBehavior() = kotlinx.coroutines.runBlocking {
+        val reply = KeyRoutingWireFixture.Reply("data: {\"type\":\"message_stop\"}\n\n", streaming = true)
+        KeyRoutingWireFixture(reply, reply).use { wire ->
+            val provider = AnthropicAdapter(wire.api(AnthropicApi::class.java)).apply {
+                baseUrl = wire.baseUrl
+                model = "claude-sonnet-4-5"
+                apiKey = "synthetic-key"
+                maxOutputTokens = 64_000
+                maxNetworkRetries = 0
+            }
+            val messages = listOf(AgentMessage.UserMessage(content = "hi"))
+            val bounded = provider.completeStream("sys", messages, emptyList(), "high", 12_288)
+            val rejected = provider.completeStream("sys", messages, emptyList(), "high", 12_287)
+            val failure = runCatching { rejected.toList() }.exceptionOrNull()
+            assertTrue(failure is AnthropicAdapter.OutputBudgetExceededException)
+            assertEquals(12_287, (failure as AnthropicAdapter.OutputBudgetExceededException).availableTokens)
+            assertEquals(12_288L, failure.requiredTokens)
+            assertTrue(wire.requests().isEmpty())
+            bounded.toList()
+            assertEquals(12_288, wire.requests().single().body["max_tokens"].asInt)
+            assertEquals(8_192, wire.requests().single().body.getAsJsonObject("thinking")["budget_tokens"].asInt)
+            provider.maxOutputTokens = 2_048
+            provider.completeStream("sys", messages, emptyList(), "high").toList()
+            assertEquals(12_288, wire.requests()[1].body["max_tokens"].asInt)
+            assertEquals(2_048, provider.maxOutputTokens)
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun strictCapIsCheckedAgainBeforeSendingToAKeyEndpointWithALargerThinkingBudget() = kotlinx.coroutines.runBlocking {
+        val id = "anthropic-strict-cap-${java.util.UUID.randomUUID()}"
+        val modelId = "claude-sonnet-4-5"
+        try {
+            KeyRoutingWireFixture(KeyRoutingWireFixture.Reply("{\"error\":{\"message\":\"rejected\"}}", 401)).use { a ->
+                KeyRoutingWireFixture(KeyRoutingWireFixture.Reply("data: {\"type\":\"message_stop\"}\n\n", streaming = true)).use { b ->
+                    ReasoningLearning.observe(id, modelId, IllegalArgumentException("valid levels: low"), null, a.baseUrl)
+                    var switches = 0
+                    val provider = AnthropicAdapter(a.api(AnthropicApi::class.java)).apply {
+                        providerId = id
+                        model = modelId
+                        baseUrl = a.baseUrl
+                        apiKey = "synthetic-a"
+                        maxOutputTokens = 64_000
+                        maxNetworkRetries = 0
+                        keySwitcher = { _, _, _ ->
+                            switches++
+                            KeySwitchOutcome("synthetic-b", 2, 2, b.baseUrl)
+                        }
+                    }
+                    val failure = runCatching {
+                        provider.completeStream("sys", listOf(AgentMessage.UserMessage(content = "hi")),
+                            emptyList(), "high", 6_000).toList()
+                    }.exceptionOrNull()
+                    assertTrue(failure is AnthropicAdapter.OutputBudgetExceededException)
+                    assertEquals(6_000, (failure as AnthropicAdapter.OutputBudgetExceededException).availableTokens)
+                    assertEquals(12_288L, failure.requiredTokens)
+                    val sent = a.requests().single().body
+                    assertEquals(6_000, sent["max_tokens"].asInt)
+                    assertEquals(1_024, sent.getAsJsonObject("thinking")["budget_tokens"].asInt)
+                    assertEquals(1, switches)
+                    assertTrue(b.requests().isEmpty())
+                    assertEquals(64_000, provider.maxOutputTokens)
+                }
+            }
+        } finally {
+            ReasoningLearning.clear(id)
+        }
+    }
+
     @Test
     fun cancellation_neverSwitchesKeyOrEndpointForCompleteAndStream() = runTest {
         for (streaming in listOf(false, true)) {

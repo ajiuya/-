@@ -41,16 +41,17 @@ class ProviderInstanceFactory @Inject constructor(
             }
         }
         val activeKeys = config.effectiveApiKeys
-        val activeKey = keyRotator.activeKey(config, sessionId)
+        val activeEntry = keyRotator.activeEntry(config, sessionId)
             ?: throw IllegalStateException("「${config.name}」的 Key 均在冷却中，请稍后重试")
-        provider.apiKey = activeKey
-        provider.baseUrl = config.effectiveBaseUrl(activeKey)
+        provider.apiKey = activeEntry.value
+        provider.baseUrl = config.effectiveBaseUrl(activeEntry)
+        provider.keyEntry = activeEntry
         provider.keySwitcher = if (activeKeys.size > 1) {
-            { error, failedKey, triedKeys ->
+            { error, failedEntryId, triedEntryIds ->
                 if (!error.isKeySwitchFailure(config.effectiveKeySwitchStatusCodes)) {
                     null
                 } else {
-                    val switched = keyRotator.reportFailure(config.id, sessionId, failedKey, triedKeys)
+                    val switched = keyRotator.reportEntryFailure(config.id, sessionId, failedEntryId, triedEntryIds)
                         ?: throw AllKeysFailedException(
                             "「${config.name}」的 ${activeKeys.size} 个 Key 均失败：${error.message ?: error.javaClass.simpleName}", error
                         )
@@ -58,7 +59,8 @@ class ProviderInstanceFactory @Inject constructor(
                         newKey = switched.newKey,
                         newIndex = switched.newIndex,
                         total = switched.total,
-                        newBaseUrl = config.effectiveBaseUrl(switched.newKey)
+                        newBaseUrl = config.effectiveBaseUrl(switched.newEntry),
+                        newEntry = switched.newEntry
                     )
                 }
             }

@@ -713,8 +713,9 @@ class ProviderDashboardRunner @Inject constructor(
         val effectiveModel = context?.model?.ifBlank { null }
             ?: provider.selectedModel.ifBlank { provider.defaultModel }
         // 多 Key 模式下查当前活动的 Key，否则面板会报一个已被切走的 Key 的余额。
-        val effectiveApiKey = keyRotator.currentKey(provider) ?: provider.firstUsableApiKey
-        val effectiveBaseUrl = provider.effectiveBaseUrl(effectiveApiKey)
+        val currentEntry = keyRotator.currentEntry(provider)
+        val effectiveApiKey = currentEntry?.value.orEmpty()
+        val effectiveBaseUrl = currentEntry?.let { provider.effectiveBaseUrl(it) } ?: provider.baseUrl
 
         val envs = mutableListOf(
             "AICODE_PROVIDER_ID=${escape(provider.id)}",

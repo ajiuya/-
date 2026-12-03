@@ -21,6 +21,7 @@ import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepositor
 import com.aicode.feature.settings.data.repository.ProviderKeyRotator
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import io.mockk.Called
@@ -145,7 +146,7 @@ class ManualCompactionBudgetTest {
         coEvery { defaultSettings.getDefaultModel() } returns mainConfig.effectiveModel
         coEvery { providers.getProviderById(mainConfig.id) } returns mainConfig
         coEvery { providers.getProviderById(summaryConfig.id) } returns summaryConfig
-        every { keyRotator.activeKey(any(), any()) } returns "test-key"
+        every { keyRotator.activeEntry(any(), any()) } returns ProviderKey("test-key")
         coEvery { metadata.resolve(mainConfig.id, ProviderType.OPENAI, "main-model") } returns
             ModelMetadata("main-model", contextTokens = 64_000, inputTokens = 48_000, outputTokens = 4_096, supportsTools = true)
         coEvery { metadata.resolve(summaryConfig.id, ProviderType.OPENAI, "summary-model") } returns

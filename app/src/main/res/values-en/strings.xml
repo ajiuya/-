@@ -406,6 +406,7 @@
     <string name="tool_output_omitted">\n\n[Omitted %1$d characters from the middle. %2$s]\n\n</string>
     <string name="chat_context_usage_estimated">Estimated input budget usage: %1$d%%</string>
     <string name="agent_input_budget_exceeded">Context exceeds the model input budget. Shorten the input or reduce tool definitions.</string>
+    <string name="agent_output_budget_insufficient">The remaining output budget cannot fit the selected thinking budget and response. Shorten the context or choose another model or thinking level, then retry.</string>
 
     <!-- Settings menu titles -->
     <string name="settings_title">Settings</string>

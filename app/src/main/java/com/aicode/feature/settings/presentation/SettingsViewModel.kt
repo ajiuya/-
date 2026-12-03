@@ -3156,9 +3156,10 @@ class SettingsViewModel @Inject constructor(
         val request = ++fetchRevision
         viewModelScope.launch {
             _fetchState.value = FetchState.Loading
-            val apiKey = provider.firstUsableApiKey
+            val firstEntry = provider.effectiveApiKeys.firstOrNull()
+            val apiKey = firstEntry?.value.orEmpty()
             val baseUrl = try {
-                provider.effectiveBaseUrl(apiKey)
+                firstEntry?.let { provider.effectiveBaseUrl(it) } ?: provider.baseUrl
             } catch (error: IllegalArgumentException) {
                 if (request == fetchRevision && metadataProviders[provider.id] == owner) {
                     _fetchState.value = FetchState.Error(error.message ?: context.getString(R.string.settings_models_fetch_failed))
@@ -3360,9 +3361,10 @@ class SettingsViewModel @Inject constructor(
      */
     suspend fun runModelTest(provider: AIProviderConfig, model: String): ModelTestResult {
         val snapshot = provider.copy(apiKeys = provider.apiKeys.toList(), customHeaders = provider.customHeaders.toMap())
-        val apiKey = snapshot.firstUsableApiKey
+        val firstEntry = snapshot.effectiveApiKeys.firstOrNull()
+        val apiKey = firstEntry?.value.orEmpty()
         val baseUrl = try {
-            snapshot.effectiveBaseUrl(apiKey)
+            firstEntry?.let { snapshot.effectiveBaseUrl(it) } ?: snapshot.baseUrl
         } catch (error: IllegalArgumentException) {
             return ModelTestResult(
                 success = false,

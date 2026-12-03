@@ -78,11 +78,11 @@ class ProviderInstanceFactoryTest {
         configure()
         val multi = config.copy(multiKeyEnabled = true, apiKeys = listOf(ProviderKey("one"), ProviderKey("two")))
         val first = factory.create(multi, "session")
-        val switched = first.keySwitcher!!.invoke(StreamApiException("insufficient_quota", "quota"), "one", setOf("one"))
+        val switched = first.keySwitcher!!.invoke(StreamApiException("insufficient_quota", "quota"), multi.apiKeys[0].id, setOf(multi.apiKeys[0].id))
         assertEquals("two", switched?.newKey)
         assertEquals("two", factory.create(multi, "session").apiKey)
         try {
-            first.keySwitcher!!.invoke(StreamApiException("insufficient_quota", "quota"), "two", setOf("one", "two"))
+            first.keySwitcher!!.invoke(StreamApiException("insufficient_quota", "quota"), multi.apiKeys[1].id, multi.apiKeys.map { it.id }.toSet())
             fail("Expected all keys failed")
         } catch (_: AllKeysFailedException) { }
     }
@@ -105,16 +105,16 @@ class ProviderInstanceFactoryTest {
                 apiKeys = listOf(ProviderKey("one", baseUrl = "https://first.invalid"), ProviderKey("two")))
             val sessionId = "session-$type"
             val provider = factory.create(multi, sessionId)
-            val tried = mutableSetOf("one")
+            val tried = mutableSetOf(provider.keyEntry!!.id)
             assertEquals("one", provider.apiKey)
             assertEquals("https://first.invalid", provider.baseUrl)
 
             val switched = provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), tried)!!
 
-            assertEquals(KeySwitchOutcome("two", 2, 2, config.baseUrl), switched)
+            assertEquals(KeySwitchOutcome("two", 2, 2, config.baseUrl, newEntry = multi.apiKeys[1]), switched)
             assertEquals("two", provider.apiKey)
             assertEquals(config.baseUrl, provider.baseUrl)
-            assertEquals(setOf("one", "two"), tried)
+            assertEquals(multi.apiKeys.map { it.id }.toSet(), tried)
             val next = factory.create(multi, sessionId)
             assertNotSame(provider, next)
             assertEquals("two", next.apiKey)
@@ -159,9 +159,9 @@ class ProviderInstanceFactoryTest {
         assertEquals("one", provider.apiKey)
         assertEquals("https://first.invalid", provider.baseUrl)
 
-        val switched = provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf("one"))!!
+        val switched = provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf(provider.keyEntry!!.id))!!
 
-        assertEquals(KeySwitchOutcome("two", 3, 3, config.baseUrl), switched)
+        assertEquals(KeySwitchOutcome("two", 3, 3, config.baseUrl, newEntry = multi.apiKeys[2]), switched)
         assertEquals(config.baseUrl, provider.baseUrl)
     }
 
@@ -182,7 +182,7 @@ class ProviderInstanceFactoryTest {
 
     @Test fun allCoolingKeysDoNotProduceAProviderWithFallbackCredentials() = runBlocking<Unit> {
         val coolingKeys = mockk<ProviderKeyRotator>()
-        every { coolingKeys.activeKey(any(), any()) } returns null
+        every { coolingKeys.activeEntry(any(), any()) } returns null
         val coolingFactory = ProviderInstanceFactory(mockk(), mockk(), mockk(), metadata, settings, coolingKeys, limiter,
             webSocketClient = mockk<okhttp3.OkHttpClient>(relaxed = true),
             httpHooks = javax.inject.Provider { mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true) })
@@ -203,13 +203,13 @@ class ProviderInstanceFactoryTest {
         val multi = config.copy(multiKeyEnabled = true, apiKeys = listOf(
             ProviderKey("one", baseUrl = "https://first.invalid"), ProviderKey("two")))
         val provider = factory.create(multi, "session")
-        val tried = mutableSetOf("one")
+        val tried = mutableSetOf(provider.keyEntry!!.id)
 
         assertNull(provider.switchKeyOnFailure(IllegalStateException("HTTP 500 upstream failure"), tried))
 
         assertEquals("one", provider.apiKey)
         assertEquals("https://first.invalid", provider.baseUrl)
-        assertEquals(setOf("one"), tried)
+        assertEquals(setOf(multi.apiKeys[0].id), tried)
         assertEquals("one", factory.create(multi, "session").apiKey)
         assertEquals("one", factory.create(multi, "another-session").apiKey)
     }
@@ -219,7 +219,7 @@ class ProviderInstanceFactoryTest {
         val multi = config.copy(multiKeyEnabled = true, apiKeys = listOf(
             ProviderKey("one", baseUrl = "https://first.invalid"), ProviderKey("two")))
         val provider = factory.create(multi, "session")
-        val tried = mutableSetOf("one")
+        val tried = mutableSetOf(provider.keyEntry!!.id)
         provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), tried)
         val terminalFailure = StreamApiException("insufficient_quota", "quota")
 
@@ -232,7 +232,7 @@ class ProviderInstanceFactoryTest {
 
         assertEquals("two", provider.apiKey)
         assertEquals(config.baseUrl, provider.baseUrl)
-        assertEquals(setOf("one", "two"), tried)
+        assertEquals(multi.apiKeys.map { it.id }.toSet(), tried)
         val nextSession = factory.create(multi, "another-session")
         assertEquals("two", nextSession.apiKey)
         assertEquals(config.baseUrl, nextSession.baseUrl)
@@ -243,7 +243,7 @@ class ProviderInstanceFactoryTest {
         val multi = config.copy(multiKeyEnabled = true, keySwitchStatusCodes = listOf(418), apiKeys = listOf(
             ProviderKey("one", baseUrl = "https://first.invalid"), ProviderKey("two")))
         val provider = factory.create(multi, "session")
-        val tried = mutableSetOf("one")
+        val tried = mutableSetOf(provider.keyEntry!!.id)
 
         assertNull(provider.switchKeyOnFailure(IllegalStateException("HTTP 401 rejected"), tried))
         assertEquals("https://first.invalid", provider.baseUrl)
@@ -255,6 +255,7 @@ class ProviderInstanceFactoryTest {
     @Test fun legacyThreeArgumentOutcomePreservesCurrentAddress() = runBlocking<Unit> {
         configure()
         val provider = factory.create(config, "session")
+        provider.keyEntry = null
         provider.baseUrl = "https://legacy.invalid"
         provider.keySwitcher = { _, currentKey, attempted ->
             assertEquals("one", currentKey)
@@ -285,7 +286,7 @@ class ProviderInstanceFactoryTest {
         assertEquals("one", replacement.apiKey)
         assertEquals("https://edited.invalid", replacement.baseUrl)
         assertEquals("https://old.invalid", existing.baseUrl)
-        replacement.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf("one"))
+        replacement.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf(replacement.keyEntry!!.id))
         assertEquals("https://new-default.invalid", replacement.baseUrl)
         assertEquals("one", existing.apiKey)
         assertEquals("https://old.invalid", existing.baseUrl)
@@ -302,7 +303,7 @@ class ProviderInstanceFactoryTest {
         val first = factory.create(firstConfig, "session")
         val other = factory.create(otherConfig, "session")
 
-        first.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf("one"))
+        first.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf(first.keyEntry!!.id))
 
         assertEquals("two", first.apiKey)
         assertEquals(config.baseUrl, first.baseUrl)
@@ -323,7 +324,7 @@ class ProviderInstanceFactoryTest {
                 val provider = factory.create(multi, session)
                 val untouched = factory.create(multi, session)
                 assertNotSame(provider, untouched)
-                provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf("one"))
+                provider.switchKeyOnFailure(StreamApiException("insufficient_quota", "quota"), mutableSetOf(provider.keyEntry!!.id))
                 assertEquals("one", untouched.apiKey)
                 assertEquals("https://first.invalid", untouched.baseUrl)
                 val next = factory.create(multi, session)

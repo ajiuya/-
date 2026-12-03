@@ -93,6 +93,14 @@ data class AIProviderConfig(
         require(isValidProviderKeyBaseUrl(overrideUrl)) { "Invalid provider key base URL" }
         return overrideUrl
     }
+
+    fun effectiveBaseUrl(key: ProviderKey): String {
+        if (!multiKeyEnabled || key.value.isBlank()) return baseUrl
+        val overrideUrl = key.baseUrl.trim()
+        if (overrideUrl.isEmpty()) return baseUrl
+        require(isValidProviderKeyBaseUrl(overrideUrl)) { "Invalid provider key base URL" }
+        return overrideUrl
+    }
 }
 
 /**
@@ -104,7 +112,9 @@ data class ProviderKey(
     val value: String,
     val weight: Int = DEFAULT_KEY_WEIGHT,
     val baseUrl: String = ""
-)
+) {
+    val id: String get() = "$value\u0000${baseUrl.trim()}"
+}
 
 internal fun isValidProviderKeyBaseUrl(value: String): Boolean {
     val trimmed = value.trim()
@@ -147,7 +157,7 @@ fun AIProviderConfig.sanitized(): AIProviderConfig = copy(
             )
         }
         .filter { it.value.isNotEmpty() }
-        .distinctBy { it.value },
+        .distinctBy { it.id },
     keySwitchStatusCodes = keySwitchStatusCodes.filter { it in 100..599 }.distinct(),
     baseUrl = baseUrl.stripAllWhitespace(),
     defaultModel = defaultModel.stripLineBreaks(),
