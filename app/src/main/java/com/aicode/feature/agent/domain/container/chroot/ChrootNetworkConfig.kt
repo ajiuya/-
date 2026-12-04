@@ -68,18 +68,33 @@ internal fun chrootEnvironment(
     profileEnvironment: Map<String, String>,
     extraEnvironment: Map<String, String>,
     proxyEnvironment: Map<String, String>
-): List<String> = (mapOf(
-    "HOME" to "/root",
-    "PATH" to "/root/.aicode/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-    "TMPDIR" to "/tmp",
-    "LANG" to "C.UTF-8",
-    "TERM" to "xterm-256color",
-    // The bind-mounted workspace can be App/FUSE-owned while the guest is root.
-    // Trust only this guest path; Git-panel subrepositories add their exact cwd per command.
-    "GIT_CONFIG_COUNT" to "1",
-    "GIT_CONFIG_KEY_0" to "safe.directory",
-    "GIT_CONFIG_VALUE_0" to "/root/workspace"
-) + ChrootNetworkConfig.proxyEnvironment(proxyEnvironment) + profileEnvironment + extraEnvironment +
-    mapOf("APT_CONFIG" to "/root/.aicode/apt-runtime.conf"))
-    .toSortedMap()
-    .map { "${it.key}=${it.value}" }
+): List<String> {
+    val environment = (mapOf(
+        "HOME" to "/root",
+        "PATH" to "/root/.aicode/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "TMPDIR" to "/tmp", "LANG" to "C.UTF-8", "TERM" to "xterm-256color"
+    ) + ChrootNetworkConfig.proxyEnvironment(proxyEnvironment) + profileEnvironment + extraEnvironment).toMutableMap()
+    // Preserve caller Git configuration entries, then append only our exact workspace trust and helper include.
+    val count = environment["GIT_CONFIG_COUNT"]?.let {
+        require(it.matches(Regex("0|[1-9][0-9]?"))) { "Invalid Git configuration count" }
+        it.toInt().also { n -> require(n <= 32) }
+    } ?: 0
+    for (index in 0 until count) {
+        require(!environment["GIT_CONFIG_KEY_$index"].isNullOrBlank() && environment.containsKey("GIT_CONFIG_VALUE_$index"))
+    }
+    environment.keys.filter { key ->
+        (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) &&
+            key.substringAfterLast('_').toIntOrNull()?.let { it >= count } != false
+    }.toList().forEach(environment::remove)
+    environment["GIT_CONFIG_KEY_$count"] = "safe.directory"
+    environment["GIT_CONFIG_VALUE_$count"] = "/root/workspace"
+    environment["GIT_CONFIG_KEY_${count + 1}"] = "includeIf.gitdir:/root/workspace/.path"
+    environment["GIT_CONFIG_VALUE_${count + 1}"] = "/root/.aicode/git-auth/gitconfig.credential"
+    environment["GIT_CONFIG_COUNT"] = (count + 2).toString()
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["GIT_ASKPASS"] = "/bin/false"
+    environment["SSH_ASKPASS"] = "/bin/false"
+    environment["AICODE_CRED_NO_PROMPT"] = "1"
+    environment["APT_CONFIG"] = "/root/.aicode/apt-runtime.conf"
+    return environment.toSortedMap().map { "${it.key}=${it.value}" }
+}

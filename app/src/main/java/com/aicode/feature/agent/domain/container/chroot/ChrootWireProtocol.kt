@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
 
 internal enum class ChrootFrameType(val wire: Int) {
     LAUNCH(1), GO(2), STDIN(3), STDIN_EOF(4), RESIZE(5), SIGNAL(6), HEARTBEAT(7), STOP(8),
-    READY(128), STDOUT(129), STDERR(130), EXIT(131), CLEANUP(132), ERROR(133)
+    READY(128), STDOUT(129), STDERR(130), EXIT(131), CLEANUP(132), ERROR(133), STOP_REASON(134)
 }
 
 internal class ChrootFrame(val type: ChrootFrameType, body: ByteArray) {
@@ -84,6 +84,21 @@ internal object ChrootWireProtocol {
         return if (body[0].toInt() == 0) ChrootCleanupResult.VERIFIED else ChrootCleanupResult.UNKNOWN
     }
 
+    fun stopReason(body: ByteArray): ChrootNativeStopEvidence {
+        if (body.size != 16) throw ProtocolException("Invalid runtime stop reason frame")
+        val buffer = ByteBuffer.wrap(body)
+        val reason = ChrootNativeStopReason.entries.firstOrNull { it.id == buffer.getInt(0) }
+            ?: throw ProtocolException("Invalid runtime stop reason")
+        val signal = buffer.getInt(4)
+        val errno = buffer.getInt(8)
+        val senderPid = buffer.getInt(12)
+        if (signal !in setOf(0, 1, 2, 15) || errno !in 0..4095 || senderPid < 0) {
+            throw ProtocolException("Invalid runtime stop reason fields")
+        }
+        return ChrootNativeStopEvidence(reason, signal.takeUnless { it == 0 }, errno.takeUnless { it == 0 },
+            senderPid.takeUnless { it == 0 })
+    }
+
     private fun validateLength(type: ChrootFrameType, length: Int) {
         val valid = length in 0..ChrootLaunch.MAX_PAYLOAD_BYTES && when (type) {
             ChrootFrameType.LAUNCH -> length > 0
@@ -94,6 +109,7 @@ internal object ChrootWireProtocol {
             ChrootFrameType.READY -> length == 32
             ChrootFrameType.EXIT -> length == 8
             ChrootFrameType.ERROR -> length in 1..1024
+            ChrootFrameType.STOP_REASON -> length == 16
         }
         if (!valid) throw ProtocolException("Invalid runtime frame length")
     }

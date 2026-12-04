@@ -116,6 +116,38 @@ class ChrootWireProtocolTest {
     }
 
     @Test
+    fun stopReasonUsesTheNativeIdAndFixedBigEndianFieldsWithoutChangingTaskOrCleanupStatus() {
+        val body = ByteBuffer.allocate(16).putInt(5).putInt(15).putInt(4).putInt(1234).array()
+        val bytes = encoded(ChrootFrameType.STOP_REASON, body)
+        assertArrayEquals(byteArrayOf(65, 74, 67, 82, 0, 1, 0, -122, 0, 0, 0, 16), bytes.copyOf(12))
+        val frame = checkNotNull(ChrootWireProtocol.read(ByteArrayInputStream(bytes)))
+        assertEquals(ChrootFrameType.STOP_REASON, frame.type)
+        assertEquals(ChrootNativeStopEvidence(ChrootNativeStopReason.HELPER_SIGNAL, 15, 4, 1234), ChrootWireProtocol.stopReason(frame.body))
+        ChrootNativeStopReason.entries.forEach { reason ->
+            assertEquals(ChrootNativeStopEvidence(reason, null, null, null),
+                ChrootWireProtocol.stopReason(ByteBuffer.allocate(16).putInt(reason.id).putInt(0).putInt(0).putInt(0).array()))
+        }
+        assertEquals(ChrootNativeStopEvidence(ChrootNativeStopReason.SUPERVISION_ERROR, 2, 4095, Int.MAX_VALUE),
+            ChrootWireProtocol.stopReason(ByteBuffer.allocate(16).putInt(12).putInt(2).putInt(4095).putInt(Int.MAX_VALUE).array()))
+        assertEquals(ChrootCleanupResult.UNKNOWN, ChrootWireProtocol.cleanup(byteArrayOf(1)))
+    }
+
+    @Test
+    fun malformedStopReasonLengthsIdsSignalsErrnoAndUnsignedOverflowAreRejected() {
+        for (size in listOf(0, 15, 17, 1024)) {
+            rejects { encoded(ChrootFrameType.STOP_REASON, ByteArray(size)) }
+            rejects { ChrootWireProtocol.stopReason(ByteArray(size)) }
+        }
+        for ((reason, signal, errno, pid) in listOf(
+            listOf(0, 0, 0, 0), listOf(13, 0, 0, 0), listOf(-1, 0, 0, 0),
+            listOf(5, 9, 0, 0), listOf(5, -1, 0, 0), listOf(5, 15, -1, 0),
+            listOf(5, 15, 4096, 0), listOf(5, 15, 4, -1)
+        )) {
+            rejects { ChrootWireProtocol.stopReason(ByteBuffer.allocate(16).putInt(reason).putInt(signal).putInt(errno).putInt(pid).array()) }
+        }
+    }
+
+    @Test
     fun frameCopiesItsInputAndControlsStayWithinNativeRanges() {
         val source = byteArrayOf(1, 2, 3)
         val frame = ChrootFrame(ChrootFrameType.STDOUT, source)

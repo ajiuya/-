@@ -1,7 +1,15 @@
 package com.aicode.feature.terminal.domain
 
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
+import io.mockk.Runs
+import io.mockk.every
+import io.mockk.just
+import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
@@ -41,6 +49,19 @@ class ChrootSessionBackendTest {
         assertEquals(1, task.stops)
         assertEquals(0, sibling.stops)
         assertNull(task.cleanupState.value)
+    }
+
+    @Test
+    fun explicitCloseCarriesTerminalReasonWithoutChangingTaskOrCleanupEvidence() {
+        val task = mockk<LocalRuntimeProcess>()
+        val taskState = MutableStateFlow<LocalRuntimeTaskResult?>(null)
+        every { task.taskState } returns taskState
+        every { task.stop(LocalRuntimeStopReason.TERMINAL_CLOSED) } just Runs
+        val backend = ChrootSessionBackend(task)
+        backend.close()
+        backend.close()
+        verify(exactly = 1) { task.stop(LocalRuntimeStopReason.TERMINAL_CLOSED) }
+        assertNull(taskState.value)
     }
 
     @Test

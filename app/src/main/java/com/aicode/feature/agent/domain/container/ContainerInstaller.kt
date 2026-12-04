@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.container
 import android.content.Context
 import android.system.Os
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.credentials.data.repository.GitCredentialFileStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -144,18 +145,33 @@ class ContainerInstaller @Inject constructor(
          * git 仍能裸跑报认证失败，不致命）。
          */
         fun extractCredentialHelper(context: Context) {
-            val dest = File(File(context.filesDir, "aicode"), "git-credential-aicode")
-            runCatching {
-                dest.parentFile?.mkdirs()
-                context.assets.open("aicode/git-credential-aicode").use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+            runCatching { prepareGitAuthentication(context) }.onFailure {
+                FileLogger.w(TAG, "Git authentication resources are unavailable")
+            }
+        }
+
+        /** Strict preparation is required before CHROOT exposes the stable read-only directory. */
+        internal fun prepareGitAuthentication(context: Context) {
+            val files = context.filesDir.canonicalFile
+            val store = GitCredentialFileStore(files)
+            val helper = context.assets.open("aicode/git-credential-aicode").use { it.readBytes() }
+            store.publishHelper(helper)
+            val legacy = File(files, "aicode/git-credential-aicode")
+            val expected = java.nio.file.Paths.get("git-auth/git-credential-aicode")
+            if (Files.isSymbolicLink(legacy.toPath())) {
+                if (Files.readSymbolicLink(legacy.toPath()) != expected) throw IOException("Invalid legacy Git helper alias")
+            } else {
+                if (Files.exists(legacy.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    (!Files.isRegularFile(legacy.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                        (Files.getAttribute(legacy.toPath(), "unix:nlink", LinkOption.NOFOLLOW_LINKS) as Number).toInt() != 1)) {
+                    throw IOException("Invalid legacy Git helper source")
                 }
-                // 对所有用户赋可执行位（proot 进程以 App uid 运行，参照 [copyAsset] 的 0o111 模式）。
-                if (!dest.setExecutable(true, false)) {
-                    FileLogger.w(TAG, "setExecutable 返回 false: ${dest.absolutePath}")
-                }
-            }.onFailure {
-                FileLogger.w(TAG, "提取 git credential helper 失败: ${it.message}", it)
+                val temporary = File(legacy.parentFile, ".git-helper.${java.util.UUID.randomUUID()}.link")
+                try {
+                    Files.createSymbolicLink(temporary.toPath(), expected)
+                    Files.move(temporary.toPath(), legacy.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                } finally { Files.deleteIfExists(temporary.toPath()) }
             }
         }
 
@@ -672,6 +688,14 @@ class ContainerInstaller @Inject constructor(
 
     /** 从 assets 提取 git credential helper 到 ~/.aicode/git-credential-aicode 并赋可执行位。 */
     fun extractCredentialHelper() = extractCredentialHelper(context)
+
+    internal fun credentialHelperForRemote(): String = context.assets.open("aicode/git-credential-aicode").use {
+        val source = it.readBytes()
+        if (source.size !in 10..65536 || source.any { byte -> byte == 0.toByte() }) throw IOException("Invalid Git credential helper asset")
+        source.toString(Charsets.UTF_8).also { text ->
+            if (!text.startsWith("#!/bin/sh\n")) throw IOException("Invalid Git credential helper header")
+        }
+    }
 
     /** 从 assets 提取容器初始化依赖安装脚本到 ~/.aicode/provision.sh 并赋可执行位。 */
     fun extractProvisionScript() = extractProvisionScript(context)

@@ -10,6 +10,7 @@ import com.aicode.R
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
@@ -28,7 +29,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -329,13 +332,17 @@ class TerminalSessionManager @Inject constructor(
             listOf(shell, "-c", script)
         }
         val task = runtimeCommands.startPty(capture, argv, columns = DEFAULT_COLUMNS, rows = DEFAULT_ROWS)
-        try {
+        var startedSession: TerminalSession? = null
+        var registeredTab: TerminalTab? = null
+        val tab = try {
+            currentCoroutineContext().ensureActive()
             execution.checkCurrent()
             val (session, client) = openSession(onOutput) { inputClient ->
-                TerminalSession(TRANSCRIPT_ROWS, inputClient, ChrootSessionBackend(task))
+                TerminalSession(TRANSCRIPT_ROWS, inputClient, ChrootSessionBackend(task)).also { startedSession = it }
             }
+            currentCoroutineContext().ensureActive()
             execution.checkCurrent()
-            val tab = TerminalTab(
+            val created = TerminalTab(
                 id, title ?: id, session, command != null, command,
                 notifyOnExit = notify, sourceSessionId = sourceSessionId, client = client,
                 runState = RunState.Running, sourceMode = ExecutionMode.LOCAL_PROOT.name,
@@ -344,21 +351,37 @@ class TerminalSessionManager @Inject constructor(
                 capturedExecution = execution,
                 executionGeneration = currentCoroutineContext()[SessionExecutionGeneration]?.forSession(sourceSessionId)
             )
-            addTab(tab)
-            if (pluginOwner == null && _activeTabId.value == null) _activeTabId.value = id
-            if (task.taskState.value != null) finishTab(tab, task.exitValue())
-            monitorScope.launch(Dispatchers.Main.immediate) {
-                task.awaitCleanup()
-                if (tab(id) === tab) bumpRevision()
+            registeredTab = created
+            addTab(created)
+            val caller = currentCoroutineContext()
+            task.retainForTerminal {
+                caller.ensureActive()
+                execution.checkCurrent()
+                check(tab(id) === created) { "CHROOT terminal tab was closed before ownership handoff" }
+                caller.ensureActive()
             }
-            return id
+            created.retainChrootExecutionForTerminal()
+            created
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
-                task.stop()
+                task.stop(if (failure is CancellationException) LocalRuntimeStopReason.CALLER_CANCELLED else LocalRuntimeStopReason.STARTUP_FAILED)
+                val registered = registeredTab
+                if (registered != null && tab(id) === registered) runCatching { closeTab(id) }
+                startedSession?.let { session ->
+                    runCatching { session.setRawOutputListener(null) }
+                    runCatching { session.finishIfRunning() }
+                }
                 if (pluginOwner == null) task.awaitCleanup() else awaitPluginCleanup(task)
             }
             throw failure
         }
+        if (pluginOwner == null && _activeTabId.value == null) _activeTabId.value = id
+        if (task.taskState.value != null) finishTab(tab, task.exitValue())
+        monitorScope.launch(Dispatchers.Main.immediate) {
+            task.awaitCleanup()
+            if (tab(id) === tab) bumpRevision()
+        }
+        return id
     }
 
     override suspend fun startPluginCommand(command: String, title: String?, owner: TerminalResourceOwner, onOutput: (ByteArray) -> Unit): String {

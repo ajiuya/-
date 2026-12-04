@@ -4,7 +4,9 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -70,6 +72,56 @@ class ChrootPublicProcessTest {
         second.completeTask(ChrootTaskResult.Exited(ChrootProcessExit(0, null)))
         second.completeCleanup(ChrootCleanupResult.VERIFIED)
         runCurrent()
+    }
+
+    @Test fun parentCancelledBeforeTerminalHandoffStopsWithoutInventingExitOrCleanup() = runTest {
+        val stops = AtomicInteger()
+        val owner = Job()
+        val handle = handle("89abcdef0123456789abcdef") { stops.incrementAndGet() }
+        val process = ChrootPublicProcess(handle, backgroundScope, owner, terminalHandoffAllowed = true)
+        owner.cancel()
+        assertEquals(1, stops.get())
+        assertTrue(runCatching { process.retainForTerminal {} }.exceptionOrNull() is CancellationException)
+        assertTrue(process.isAlive)
+        assertNull(process.taskState.value)
+        assertNull(process.cleanupState.value)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        handle.completeCleanup(ChrootCleanupResult.VERIFIED)
+        assertEquals(LocalRuntimeCleanup.VERIFIED, process.awaitCleanup())
+    }
+
+    @Test fun terminalHandoffSurvivesParentCancellationAndStillSupportsSignalResizeAndExplicitClose() = runTest {
+        val stops = AtomicInteger()
+        val owner = Job()
+        val handle = handle("89abcdef0123456789abcdef") { stops.incrementAndGet() }
+        val process = ChrootPublicProcess(handle, backgroundScope, owner, terminalHandoffAllowed = true)
+        process.retainForTerminal {}
+        owner.cancel()
+        assertEquals(0, stops.get())
+        assertTrue(process.isAlive)
+        assertTrue(process.signal(2))
+        assertTrue(process.resize(132, 43))
+        process.close()
+        process.destroy()
+        assertEquals(1, stops.get())
+        assertNull(process.cleanupState.value)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        handle.completeCleanup(ChrootCleanupResult.UNKNOWN)
+        assertEquals(LocalRuntimeCleanup.UNKNOWN, process.awaitCleanup())
+    }
+
+    @Test fun stdioProcessCannotDetachCallerCancellationByRequestingTerminalHandoff() = runTest {
+        val stops = AtomicInteger()
+        val owner = Job()
+        val handle = handle("89abcdef0123456789abcdef") { stops.incrementAndGet() }
+        val process = ChrootPublicProcess(handle, backgroundScope, owner)
+        assertTrue(runCatching { process.retainForTerminal {} }.exceptionOrNull() is IllegalStateException)
+        owner.cancel()
+        assertEquals(1, stops.get())
+        assertNull(process.cleanupState.value)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        handle.completeCleanup(ChrootCleanupResult.VERIFIED)
+        assertEquals(LocalRuntimeCleanup.VERIFIED, process.awaitCleanup())
     }
 
     @Test fun ownerIdentityIsTypedBoundedAndNotPrintedInDiagnostics() {

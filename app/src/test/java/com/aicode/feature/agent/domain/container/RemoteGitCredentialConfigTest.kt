@@ -76,6 +76,7 @@ class RemoteGitCredentialConfigTest {
         File(local, "git-credential-aicode").writeText("#!/bin/sh\nexit 0\n")
         every { installer.aicodeDir } returns local
         every { installer.extractCredentialHelper() } just Runs
+        every { installer.credentialHelperForRemote() } returns "#!/bin/sh\nexit 0\n"
         every { owner.isConnected } returns true
         every { owner.isAuthenticated } returns true
         every { owner.newSFTPClient() } returns channel
@@ -162,6 +163,17 @@ class RemoteGitCredentialConfigTest {
         verify(exactly = 0) { channel.close() }
         connection.disconnect()
         verify(exactly = 1) { channel.close() }
+    }
+
+    @Test
+    fun missingTrustedHelperDoesNotUploadALegacyLocalScriptOrPublishScope() = runBlocking {
+        every { installer.credentialHelperForRemote() } throws IOException("synthetic asset unavailable")
+        assertFalse(connection.uploadGitCredentialConfig(emptyList(), root))
+        assertNull(connection.gitCredentialWorkspaceRoot)
+        assertFalse(remote("$home/.aicode/git-credential-aicode").exists())
+        assertFalse(remote("$home/.aicode/git-credentials").exists())
+        verify(exactly = 0) { installer.extractCredentialHelper() }
+        verify(exactly = 0) { channel.open(any<String>(), any<Set<OpenMode>>()) }
     }
 
     @Test

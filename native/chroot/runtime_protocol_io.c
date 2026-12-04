@@ -90,6 +90,11 @@ int ajiu_read_frame(int fd, struct ajiu_frame_header *header, unsigned char *bod
     }
     if (decoded.length && read_part(fd, body, decoded.length, deadline, 0) < 0)
         return -1;
+    if (decoded.type == AJIU_STOP_REASON) {
+        struct ajiu_stop_reason reason;
+        if (ajiu_decode_stop_reason(body, decoded.length, &reason) < 0)
+            return -1;
+    }
     *header = decoded;
     return 1;
 }
@@ -139,6 +144,11 @@ int ajiu_write_frame(int fd, uint16_t type, const unsigned char *body,
     if (timeout_ms == 0 || timeout_ms > 30000 || (length != 0 && body == NULL)) {
         errno = EINVAL;
         return -1;
+    }
+    if (type == AJIU_STOP_REASON) {
+        struct ajiu_stop_reason reason;
+        if (ajiu_decode_stop_reason(body, length, &reason) < 0)
+            return -1;
     }
     unsigned char bytes[AJIU_HEADER_BYTES];
     if (ajiu_encode_header(bytes, type, length) < 0)

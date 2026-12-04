@@ -35,6 +35,7 @@ static unsigned int checks;
 struct deadline_case {
     struct ajiu_launch launch;
     struct runtime runtime;
+    struct shared shared;
     int alive[2];
     bool stopped;
     int64_t stop_at;
@@ -44,8 +45,8 @@ static void open_deadline(struct deadline_case *c)
 {
     *c = (struct deadline_case){ .launch = { .lease_ms = 5000, .command_timeout_ms = 2000 } };
     CHECK(pipe2(c->alive, O_CLOEXEC | O_NONBLOCK) == 0);
-    c->runtime = (struct runtime){ .launch = &c->launch, .app_fd = c->alive[0] };
-    interrupted = 0;
+    c->runtime = (struct runtime){ .launch = &c->launch, .app_fd = c->alive[0], .shared = &c->shared };
+    interrupted = interrupted_signal = interrupted_sender = 0;
 }
 
 static int deadline_step(struct deadline_case *c, bool ready, int64_t now, int64_t lease, int64_t command)
@@ -65,12 +66,17 @@ static void check_running_timeouts(void)
     open_deadline(&c);
     CHECK(deadline_step(&c, true, 2999, 1000, 1000) == 0 && !c.stopped && !c.stop_at);
     CHECK(deadline_step(&c, true, 3000, 1000, 1000) == ETIMEDOUT && c.stopped && c.stop_at == 3000);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_COMMAND_TIMEOUT && c.shared.stop_reason.error_number == ETIMEDOUT);
+    c.shared = (struct shared){0};
     c.stopped = false; c.stop_at = 0;
     CHECK(deadline_step(&c, true, 5999, 1000, 0) == 0 && !c.stopped);
     CHECK(deadline_step(&c, true, 6000, 1000, 0) == ETIMEDOUT && c.stopped && c.stop_at == 6000);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_LEASE_EXPIRED && !c.shared.stop_reason.signal_number && !c.shared.stop_reason.sender_pid);
+    c.shared = (struct shared){0};
     c.stopped = false; c.stop_at = 0;
     CHECK(deadline_step(&c, false, 15999, 15999, 0) == 0 && !c.stopped);
     CHECK(deadline_step(&c, false, 16000, 16000, 0) == ETIMEDOUT && c.stopped && c.stop_at == 16000);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_STARTUP_TIMEOUT && !c.shared.stop_reason.signal_number && !c.shared.stop_reason.sender_pid);
     c.stopped = false; c.stop_at = 0; c.launch.command_timeout_ms = 0;
     CHECK(deadline_step(&c, true, 90000, 90000, 1000) == 0 && !c.stopped);
     close_deadline(&c);
@@ -109,6 +115,7 @@ static void check_removal_receipt_stops_runtime(void)
     receipt_base_fd = lock;
     receipt_present = true;
     CHECK(deadline_step(&c, true, 1200, 1000, 1000) == ECANCELED && c.stopped && c.stop_at == 1200);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_SOURCE_REVOKED && c.shared.stop_reason.error_number == EBUSY);
     receipt_present = false;
     CHECK(deadline_step(&c, true, 1300, 1000, 1000) == 0 && c.stopped && c.stop_at == 1200);
     receipt_base_fd = -1;
@@ -122,10 +129,12 @@ static void check_stop_safety(void)
     open_deadline(&c);
     interrupted = 1;
     CHECK(deadline_step(&c, true, 1200, 1000, 1000) == ECANCELED && c.stopped && c.stop_at == 1200);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_HELPER_SIGNAL && !c.shared.stop_reason.signal_number && !c.shared.stop_reason.sender_pid);
     CHECK(deadline_step(&c, true, 1300, 1000, 1000) == ECANCELED && c.stop_at == 1200);
     interrupted = 0;
     CHECK(write(c.alive[1], "x", 1) == 1);
     CHECK(deadline_step(&c, true, 1400, 1000, 1000) == ETIMEDOUT && c.stop_at == 1200);
+    CHECK(c.shared.stop_reason.reason == AJIU_STOP_HELPER_SIGNAL && !c.shared.stop_reason.error_number);
     close_deadline(&c);
 }
 
@@ -588,16 +597,16 @@ static void check_late_failure(void)
     CHECK(controller_resize(&packet, &io, true, true, true) == -1 && errno == EPROTO);
     bool reported = false, stopped = true;
     int64_t stop_at = 1000;
-    controller_failure(sockets[0], errno, &reported, &stopped, &stop_at, 1200);
+    controller_failure(sockets[0], errno, &reported, &stopped, &stop_at, 1200, NULL);
     CHECK(reported && stopped && stop_at == 1000);
     CHECK(receive_packet(sockets[1], &packet) == 1 && packet.type == MSG_FAILURE && packet.length == 4);
     uint32_t error;
     memcpy(&error, packet.body, sizeof(error));
     CHECK(error == EPROTO);
-    controller_failure(sockets[0], EIO, &reported, &stopped, &stop_at, 1300);
+    controller_failure(sockets[0], EIO, &reported, &stopped, &stop_at, 1300, NULL);
     CHECK(receive_packet(sockets[1], &packet) == 0 && stop_at == 1000);
     reported = false; stopped = false; stop_at = 0;
-    controller_failure(sockets[0], EPROTO, &reported, &stopped, &stop_at, 1400);
+    controller_failure(sockets[0], EPROTO, &reported, &stopped, &stop_at, 1400, NULL);
     CHECK(reported && stopped && stop_at == 1400);
     CHECK(receive_packet(sockets[1], &packet) == 1 && packet.type == MSG_FAILURE);
     CHECK(close(sockets[0]) == 0 && close(sockets[1]) == 0);
@@ -616,7 +625,7 @@ static void check_pty_paused_cancellation(void)
     CHECK(deadline_step(&d, true, 6000, 1000, 0) == ETIMEDOUT && d.stopped && d.stop_at == 6000);
     CHECK(controller_output_step(c.sockets[0], &c.io, true, false, false, &paused, &probe_at, 1001) == 0 && paused);
     CHECK(deadline_step(&d, true, 7000, 1000, 0) == 0 && d.stop_at == 6000);
-    d.stopped = false; d.stop_at = 0;
+    d.stopped = false; d.stop_at = 0; d.shared = (struct shared){0};
     int childfd = (int)syscall(SYS_pidfd_open, c.pid, 0);
     CHECK(childfd >= 0 && pidfd_dead(childfd) == 0);
     d.runtime.app_fd = childfd;
@@ -626,6 +635,8 @@ static void check_pty_paused_cancellation(void)
     active_pty_child = -1;
     CHECK(pidfd_dead(childfd) == 1);
     CHECK(deadline_step(&d, true, 1100, 1000, 0) == ETIMEDOUT && d.stopped && d.stop_at == 1100);
+    CHECK(d.shared.stop_reason.reason == AJIU_STOP_APP_EXITED && !d.shared.stop_reason.signal_number &&
+        !d.shared.stop_reason.error_number && !d.shared.stop_reason.sender_pid);
     CHECK(deadline_step(&d, true, 1200, 1000, 0) == ETIMEDOUT && d.stop_at == 1100);
     CHECK(close(childfd) == 0);
     close_deadline(&d);
@@ -638,10 +649,10 @@ static void check_pty_paused_cancellation(void)
     int64_t stop_at = 0;
     int error = 0;
     CHECK(ajiu_write_frame(control[1], AJIU_STOP, NULL, 0, FRAME_WAIT) == 0);
-    CHECK(read_control(control[0], &session, true, &header, command, &stopped, 1500, &stop_at, &error));
+    CHECK(read_control(control[0], &session, true, &header, command, &stopped, 1500, &stop_at, &error, NULL));
     CHECK(header.type == AJIU_STOP && session.phase == AJIU_PHASE_STOPPING && !error);
     CHECK(shutdown(control[1], SHUT_WR) == 0);
-    CHECK(!read_control(control[0], &session, true, &header, command, &stopped, 1600, &stop_at, &error));
+    CHECK(!read_control(control[0], &session, true, &header, command, &stopped, 1600, &stop_at, &error, NULL));
     CHECK(stopped && stop_at == 1600 && !error);
     CHECK(now_ms() - start < 500);
     CHECK(close(control[0]) == 0 && close(control[1]) == 0);

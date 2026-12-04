@@ -44,7 +44,7 @@ class ChrootRuntimeDiagnosticsTest {
         assertEquals(first, evidence.failure)
         assertEquals(native, evidence.nativeFailure)
         assertEquals(ChrootCleanupResult.UNKNOWN, evidence.cleanup)
-        assertEquals("launch=$launch;failure=TRANSPORT/HELPER_STDERR;native=runtime_failed/supervision;errno=22;cleanup=UNKNOWN",
+        assertEquals("launch=$launch;failure=TRANSPORT/HELPER_STDERR;native=runtime_failed/supervision;errno=22;cleanup=UNKNOWN;stopReason=UNRECORDED",
             evidence.summary())
         assertNull(reloaded.latestUnknown("abcdef0123456789abcdef01"))
     }
@@ -66,7 +66,7 @@ class ChrootRuntimeDiagnosticsTest {
         assertEquals(ChrootRuntimeFailureStage.STOP_DEADLINE, original.failure!!.stage)
         assertNull(original.failure.journalFailure)
         assertNull(original.completionEvidence)
-        assertEquals("launch=$launch;failure=TIMEOUT/STOP_DEADLINE;cleanup=UNKNOWN", original.summary())
+        assertEquals("launch=$launch;failure=TIMEOUT/STOP_DEADLINE;cleanup=UNKNOWN;stopReason=UNRECORDED", original.summary())
         store.record(instance, launch, nativeFailure = native)
         val upgraded = ChrootRuntimeDiagnostics(file)
         assertTrue(upgraded.isHealthy)
@@ -100,9 +100,129 @@ class ChrootRuntimeDiagnosticsTest {
         store.record(instance, launch, journal)
         val upgraded = ChrootRuntimeDiagnostics(file)
         assertTrue(upgraded.isHealthy)
-        assertEquals(3, file.readBytes()[7].toInt())
+        assertEquals(4, file.readBytes()[7].toInt())
         assertEquals(original.copy(failure = first.copy(journalFailure = journal.journalFailure)), upgraded.latestUnknown(instance))
         assertTrue(upgraded.latestUnknown(instance)!!.summary().contains("failure=TRANSPORT/HELPER_STDERR;journal=SYNC;journalErrno=5"))
+    }
+
+    @Test fun legacyVersionThreeRetainsJournalUnknownWithoutInventingStopAudit() {
+        val file = File(temporary.newFolder(), "failures.bin")
+        DataOutputStream(file.outputStream()).use {
+            it.writeInt(0x414a4446); it.writeInt(3); it.writeInt(1)
+            it.writeUTF(instance); it.writeUTF(launch)
+            it.writeBoolean(true); it.writeUTF("CLEANUP"); it.writeUTF("CLEANUP_JOURNAL")
+            it.writeBoolean(true); it.writeUTF("SYNC"); it.writeBoolean(true); it.writeInt(5)
+            it.writeBoolean(false); it.writeUTF("UNKNOWN"); it.writeBoolean(false)
+        }
+        val before = file.readBytes()
+        val store = ChrootRuntimeDiagnostics(file)
+        assertTrue(store.isHealthy)
+        assertTrue(before.contentEquals(file.readBytes()))
+        val original = store.latestUnknown(instance)!!
+        assertNull(original.stopAudit)
+        assertEquals(ChrootJournalFailure(ChrootJournalFailureReason.SYNC, 5), original.failure!!.journalFailure)
+        assertTrue(original.summary().contains(";stopReason=UNRECORDED"))
+        store.record(instance, launch, nativeFailure = native, cleanup = ChrootCleanupResult.VERIFIED)
+        val restored = ChrootRuntimeDiagnostics(file)
+        assertTrue(restored.isHealthy)
+        assertEquals(4, file.readBytes()[7].toInt())
+        assertEquals(original.copy(nativeFailure = native), restored.latestUnknown(instance))
+        assertNull(restored.latestUnknown(instance)!!.stopAudit)
+    }
+
+    @Test fun firstReasonSignalAndNativeEvidenceSurviveReloadAndOutOfOrderLaterSnapshotsWithoutClearingUnknown() {
+        val file = File(temporary.newFolder(), "failures.bin")
+        var time = 11L
+        val recorder = ChrootStopAuditRecorder { time }
+        recorder.recordControl(ChrootControlKind.HEARTBEAT, ChrootControlSendResult.SENT)
+        time = 12L
+        recorder.recordReason(ChrootStopReason.CALLER_CANCELLED)
+        recorder.recordControl(ChrootControlKind.SIGNAL, ChrootControlSendResult.REJECTED, 2)
+        val firstAudit = recorder.snapshot()
+        time = 13L
+        recorder.recordReason(ChrootStopReason.ROOT_AUTHORITY_REVOKED)
+        recorder.recordControl(ChrootControlKind.STOP, ChrootControlSendResult.SENT)
+        val nativeStop = ChrootNativeStopEvidence(ChrootNativeStopReason.CONTROL_STOP, null, null, null)
+        assertTrue(recorder.recordNativeStop(nativeStop))
+        assertFalse(recorder.recordNativeStop(ChrootNativeStopEvidence(ChrootNativeStopReason.APP_EXITED, null, null, null)))
+        val finalAudit = recorder.snapshot()
+        val store = ChrootRuntimeDiagnostics(file)
+        store.record(instance, launch, first, cleanup = ChrootCleanupResult.UNKNOWN, stopAudit = firstAudit)
+        store.record(instance, launch, cleanup = ChrootCleanupResult.VERIFIED, stopAudit = finalAudit)
+        store.record(instance, launch, stopAudit = firstAudit)
+        val restored = ChrootRuntimeDiagnostics(file)
+        assertTrue(restored.isHealthy)
+        val diagnostic = restored.latestUnknown(instance)!!
+        assertEquals(ChrootCleanupResult.UNKNOWN, diagnostic.cleanup)
+        assertEquals(finalAudit, diagnostic.stopAudit)
+        assertEquals(ChrootStopReason.CALLER_CANCELLED, diagnostic.stopAudit!!.firstReason)
+        assertEquals(12L, diagnostic.stopAudit.firstAtMonotonicMs)
+        assertEquals(11L, diagnostic.stopAudit.lastHeartbeatMonotonicMs)
+        assertEquals(ChrootSignalRequest(2, 12, ChrootControlSendResult.REJECTED), diagnostic.stopAudit.firstSignal)
+        assertEquals(ChrootControlKind.STOP, diagnostic.stopAudit.lastControl!!.kind)
+        assertEquals(ChrootControlSendResult.SENT, diagnostic.stopAudit.lastControl.result)
+        assertEquals(nativeStop, diagnostic.stopAudit.nativeStop)
+        assertTrue(diagnostic.summary().contains(";stopReason=CALLER_CANCELLED;stopAtMonotonicMs=12"))
+        assertTrue(diagnostic.summary().contains(";requestedSignal=2;signalAtMonotonicMs=12;signalSend=REJECTED"))
+    }
+
+    @Test fun allFixedStopReasonsAndSendOutcomesRoundTripWithinTheBoundedFile() {
+        val file = File(temporary.newFolder(), "failures.bin")
+        val store = ChrootRuntimeDiagnostics(file)
+        ChrootStopReason.entries.forEachIndexed { index, reason ->
+            val result = ChrootControlSendResult.entries[index % ChrootControlSendResult.entries.size]
+            val audit = ChrootStopAudit(reason, index.toLong(), Long.MAX_VALUE,
+                ChrootSignalRequest(15, 0, result), ChrootControlSend(Long.MAX_VALUE, ChrootControlKind.STOP, Long.MAX_VALUE, result),
+                ChrootNativeStopEvidence(ChrootNativeStopReason.SUPERVISION_ERROR, 15, 4095, Int.MAX_VALUE))
+            store.record(instance, "%024x".format(index), first, native, ChrootCleanupResult.UNKNOWN, stopAudit = audit)
+        }
+        val restored = ChrootRuntimeDiagnostics(file)
+        assertTrue(restored.isHealthy)
+        assertEquals(store.snapshot(), restored.snapshot())
+        assertTrue(file.length() <= 65_536L)
+    }
+
+    @Test fun malformedAuditFieldsAndOversizedLengthsRejectTheWholeFileWithoutSavingPrivateData() {
+        val payloads = listOf(
+            byteArrayOf(32), byteArrayOf(1, 127), byteArrayOf(1, 0),
+            byteArrayOf(1, 1) + java.nio.ByteBuffer.allocate(8).putLong(-1).array(),
+            byteArrayOf(2) + java.nio.ByteBuffer.allocate(8).putLong(-1).array(),
+            byteArrayOf(4, 9) + ByteArray(8) + byteArrayOf(1),
+            byteArrayOf(4, 2) + ByteArray(8) + byteArrayOf(127),
+            byteArrayOf(8) + java.nio.ByteBuffer.allocate(8).putLong(0).array() + byteArrayOf(5) + ByteArray(8) + byteArrayOf(1),
+            byteArrayOf(16) + java.nio.ByteBuffer.allocate(16).putInt(13).putInt(0).putInt(0).putInt(0).array(),
+            byteArrayOf(0, 0)
+        )
+        for (payload in payloads + listOf(ByteArray(0), ByteArray(65), ByteArray(65_535))) {
+            val file = File(temporary.newFolder(), "failures.bin")
+            DataOutputStream(file.outputStream()).use {
+                it.writeInt(0x414a4446); it.writeInt(4); it.writeInt(1)
+                it.writeUTF(instance); it.writeUTF(launch)
+                it.writeBoolean(false); it.writeBoolean(false); it.writeUTF("UNKNOWN"); it.writeBoolean(false)
+                it.writeBoolean(true); it.writeShort(payload.size); it.write(payload)
+            }
+            val original = file.readBytes()
+            val restored = ChrootRuntimeDiagnostics(file)
+            assertFalse("payload size=${payload.size}", restored.isHealthy)
+            assertTrue(restored.snapshot().isEmpty())
+            restored.record(instance, launch, first, cleanup = ChrootCleanupResult.UNKNOWN)
+            assertTrue(original.contentEquals(file.readBytes()))
+            assertNull(restored.latestUnknown(instance)!!.stopAudit)
+        }
+    }
+
+    @Test fun oversizedLegacyUtfFieldsAreRejectedBeforeAcceptingAnyEntry() {
+        val file = File(temporary.newFolder(), "failures.bin")
+        DataOutputStream(file.outputStream()).use {
+            it.writeInt(0x414a4446); it.writeInt(3); it.writeInt(1)
+            it.writeUTF(instance); it.writeUTF(launch)
+            it.writeBoolean(true); it.writeUTF("private_credential_marker".repeat(100))
+        }
+        val original = file.readBytes()
+        val restored = ChrootRuntimeDiagnostics(file)
+        assertFalse(restored.isHealthy)
+        assertTrue(restored.snapshot().isEmpty())
+        assertTrue(original.contentEquals(file.readBytes()))
     }
 
     @Test fun journalReasonsAndOptionalErrnoRoundTripWithoutSavingPrivateExceptionData() {
@@ -198,7 +318,7 @@ class ChrootRuntimeDiagnosticsTest {
         val store = ChrootRuntimeDiagnostics(file)
         store.record(instance, launch, first, cleanup = ChrootCleanupResult.UNKNOWN,
             completionEvidence = ChrootCompletionEvidence(ChrootStopTrigger.STOP, 0))
-        val malformed = file.readBytes().also { it[it.lastIndex - 1] = 2 }
+        val malformed = file.readBytes().also { it[it.lastIndex - 2] = 2 }
         file.writeBytes(malformed)
         val reloaded = ChrootRuntimeDiagnostics(file)
         assertFalse(reloaded.isHealthy)
@@ -227,13 +347,18 @@ class ChrootRuntimeDiagnosticsTest {
         val file = File(temporary.newFolder(), "failures.bin")
         val store = ChrootRuntimeDiagnostics(file)
         val evidence = ChrootCompletionEvidence(ChrootStopTrigger.TASK_EXIT, ChrootCompletionEvidence.ALL_FLAGS)
-        repeat(80) { store.record(instance, "%024x".format(it), first, native, ChrootCleanupResult.UNKNOWN, evidence) }
+        val audit = ChrootStopAudit(ChrootStopReason.CALLER_CANCELLED, Long.MAX_VALUE, Long.MAX_VALUE,
+            ChrootSignalRequest(15, Long.MAX_VALUE, ChrootControlSendResult.ERROR),
+            ChrootControlSend(Long.MAX_VALUE, ChrootControlKind.STOP, Long.MAX_VALUE, ChrootControlSendResult.REJECTED),
+            ChrootNativeStopEvidence(ChrootNativeStopReason.SUPERVISION_ERROR, 15, 4095, Int.MAX_VALUE))
+        repeat(80) { store.record(instance, "%024x".format(it), first, native, ChrootCleanupResult.UNKNOWN, evidence, audit) }
         assertEquals(64, store.snapshot().size)
         val reloaded = ChrootRuntimeDiagnostics(file)
         assertTrue(reloaded.isHealthy)
         assertEquals((16 until 80).map { "%024x".format(it) }, reloaded.snapshot().map { it.launchId })
         assertTrue(file.length() in 12..65_536L)
         assertTrue(reloaded.snapshot().all { it.completionEvidence == evidence })
+        assertTrue(reloaded.snapshot().all { it.stopAudit == audit })
     }
 
     @Test fun corruptOrOversizedFilesAreUnavailableWithoutTrustingPartialEvidence() {
@@ -242,7 +367,7 @@ class ChrootRuntimeDiagnosticsTest {
             ChrootRuntimeDiagnostics(file).record(instance, launch, first, native, ChrootCleanupResult.UNKNOWN)
             when (corruption) {
                 "trailing" -> file.appendBytes(byteArrayOf(0))
-                "version" -> file.writeBytes(file.readBytes().also { it[7] = 4 })
+                "version" -> file.writeBytes(file.readBytes().also { it[7] = 5 })
                 "oversized" -> file.writeBytes(ByteArray(65_537))
                 "native" -> file.writeBytes(String(file.readBytes(), Charsets.ISO_8859_1)
                     .replace("supervision", "SECRETVALUE!").toByteArray(Charsets.ISO_8859_1))

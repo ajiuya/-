@@ -64,7 +64,11 @@ enum supervision_stage {
     SUPERVISION_MEMBER_NAMESPACE, SUPERVISION_MEMBER_IDENTITY, SUPERVISION_WORKER_PROOF,
     SUPERVISION_ANCHORS, SUPERVISION_CONTROLLER_IDENTITY, SUPERVISION_FINISH_PREDICATES
 };
+enum stop_observation_state { STOP_UNOBSERVED, STOP_CLAIMED, STOP_PUBLISHED, STOP_TASK_EXITED };
 struct shared {
+    /* Diagnostic state only. None of these fields participates in cleanup proofs. */
+    unsigned int stop_state, stop_attempted;
+    struct ajiu_stop_reason stop_reason;
     pid_t bootstrap;
     uint64_t start;
     dev_t guest_ns_dev;
@@ -91,10 +95,47 @@ struct child_result { uint32_t magic, kind, status, error; };
 struct attached { char target[96]; struct anchor anchor; };
 struct controller_io { int input, output, error, master, slave; int in[2], out[2], err[2]; };
 static const char *stage = "entry";
-static volatile sig_atomic_t interrupted;
+static volatile sig_atomic_t interrupted, interrupted_signal, interrupted_sender;
+static struct shared *signal_shared;
+_Static_assert(__GCC_ATOMIC_INT_LOCK_FREE == 2, "signal evidence requires lock-free atomics");
+_Static_assert(__GCC_ATOMIC_POINTER_LOCK_FREE == 2, "signal evidence pointer must be lock-free");
 
 static unsigned int load(const unsigned int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void store(unsigned int *p, unsigned int value) { __atomic_store_n(p, value, __ATOMIC_RELEASE); }
+
+static void remember_stop(struct shared *shared, unsigned int reason, unsigned int sig, int error, unsigned int sender)
+{
+    if (!shared || reason < AJIU_STOP_CONTROL_STOP || reason > AJIU_STOP_SUPERVISION_ERROR) return;
+    if (sig != 1 && sig != 2 && sig != 15) sig = 0;
+    if (error < 0 || error >= 4096) error = EIO;
+    if (sender > INT_MAX) sender = 0;
+    unsigned int expected = STOP_UNOBSERVED;
+    if (!__atomic_compare_exchange_n(&shared->stop_state, &expected, STOP_CLAIMED, false,
+        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    shared->stop_reason = (struct ajiu_stop_reason){ reason, sig, (unsigned int)error, sender };
+    store(&shared->stop_state, STOP_PUBLISHED);
+}
+
+static void observe_task_exit(struct shared *shared)
+{
+    if (!shared) return;
+    unsigned int expected = STOP_UNOBSERVED;
+    (void)__atomic_compare_exchange_n(&shared->stop_state, &expected, STOP_TASK_EXITED, false,
+        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void observe_supervisor_reap(struct shared *shared, bool controller_exited, bool bootstrap_reaped, bool quiet)
+{
+    /* A reparented bootstrap EXIT must not hide controller loss in the same waitpid batch. */
+    if (controller_exited && !quiet) remember_stop(shared, AJIU_STOP_CONTROLLER_LOST, 0, 0, 0);
+    if (bootstrap_reaped) observe_task_exit(shared);
+}
+
+static void observe_interruption(struct shared *shared)
+{
+    if (interrupted) remember_stop(shared, AJIU_STOP_HELPER_SIGNAL,
+        (unsigned int)interrupted_signal, 0, (unsigned int)interrupted_sender);
+}
 
 static const char *supervision_stage_name(enum supervision_stage point)
 {
@@ -121,7 +162,21 @@ static void remember_member_failure(struct shared *shared, int error)
     remember_failure(shared, SUPERVISION_MEMBER_IDENTITY, error);
 }
 
-static void stop_signal(int sig) { (void)sig; interrupted = 1; }
+static void stop_signal(int sig, siginfo_t *info, void *context)
+{
+    (void)context;
+    int saved = errno;
+    if (!interrupted) {
+        interrupted_signal = sig;
+        /* SI_QUEUE can supply a forged si_pid. Only kernel-attributed senders are recorded. */
+        interrupted_sender = info && (info->si_code == SI_USER || info->si_code == SI_TKILL) &&
+            info->si_pid > 0 ? info->si_pid : 0;
+        remember_stop(__atomic_load_n(&signal_shared, __ATOMIC_ACQUIRE), AJIU_STOP_HELPER_SIGNAL,
+            (unsigned int)sig, 0, (unsigned int)interrupted_sender);
+    }
+    interrupted = 1;
+    errno = saved;
+}
 
 static int64_t now_ms(void)
 {
@@ -140,10 +195,17 @@ static int signals(bool guest)
 {
     struct sigaction sa = { .sa_handler = SIG_DFL };
     if (sigemptyset(&sa.sa_mask) < 0 || sigprocmask(SIG_SETMASK, &sa.sa_mask, NULL) < 0) return -1;
+    if (guest) __atomic_store_n(&signal_shared, NULL, __ATOMIC_RELEASE);
     for (int sig = 1; sig < NSIG; ++sig) {
         if (sig == SIGKILL || sig == SIGSTOP || (sig >= 32 && sig < SIGRTMIN)) continue;
-        sa.sa_handler = !guest && sig == SIGPIPE ? SIG_IGN :
-            !guest && (sig == SIGHUP || sig == SIGINT || sig == SIGTERM) ? stop_signal : SIG_DFL;
+        sa.sa_flags = 0;
+        if (sigemptyset(&sa.sa_mask) < 0) return -1;
+        if (!guest && (sig == SIGHUP || sig == SIGINT || sig == SIGTERM)) {
+            sa.sa_sigaction = stop_signal;
+            sa.sa_flags = SA_SIGINFO;
+            if (sigaddset(&sa.sa_mask, SIGHUP) < 0 || sigaddset(&sa.sa_mask, SIGINT) < 0 ||
+                sigaddset(&sa.sa_mask, SIGTERM) < 0) return -1;
+        } else sa.sa_handler = !guest && sig == SIGPIPE ? SIG_IGN : SIG_DFL;
         if (sigaction(sig, &sa, NULL) < 0) return -1;
     }
     return 0;
@@ -1057,6 +1119,24 @@ static int receive_packet(int socket, struct packet *packet)
     return 1;
 }
 
+static int receive_controller_packet(struct shared *shared, int socket, struct packet *packet, bool quiet)
+{
+    int rc = receive_packet(socket, packet);
+    if (rc < 0 && !quiet) remember_stop(shared, AJIU_STOP_CONTROLLER_LOST, 0, errno, 0);
+    return rc;
+}
+
+static void notify_stop_reason(struct shared *shared, int socket, bool *attempted)
+{
+    if (*attempted || !shared || load(&shared->stop_state) != STOP_PUBLISHED) return;
+    int saved = errno;
+    *attempted = true;
+    unsigned char body[AJIU_STOP_REASON_BYTES];
+    if (ajiu_encode_stop_reason(body, &shared->stop_reason) == 0)
+        (void)send_packet(socket, AJIU_STOP_REASON, body, sizeof(body), 50);
+    errno = saved;
+}
+
 static int wait_pidfd(int fd, unsigned int timeout)
 {
     struct pollfd p = { .fd = fd, .events = POLLIN };
@@ -1091,7 +1171,10 @@ static void open_sources_child(struct runtime *r, int socket, pid_t parent)
     int fds[32];
     for (uint32_t i = 0; i < r->launch->mountc; ++i) {
         fds[i] = open_mount_source(&r->launch->mounts[i]);
-        if (fds[i] < 0) _exit(3);
+        if (fds[i] < 0) {
+            remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
+            _exit(3);
+        }
     }
     uint32_t count = r->launch->mountc;
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(fds))]; } control = {0};
@@ -1760,9 +1843,11 @@ static int controller_resize(const struct packet *packet, const struct controlle
     return 0;
 }
 
-static void controller_failure(int socket, int error, bool *reported, bool *stopped, int64_t *stop_at, int64_t now)
+static void controller_failure(int socket, int error, bool *reported, bool *stopped, int64_t *stop_at, int64_t now,
+    struct shared *shared)
 {
     if (!error || *reported) return;
+    remember_stop(shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
     uint32_t code = (uint32_t)(error > 0 && error < 4096 ? error : EIO);
     (void)send_packet(socket, MSG_FAILURE, &code, sizeof(code), FRAME_WAIT);
     *reported = true;
@@ -1778,7 +1863,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
     pid_t pid = -1;
     bool prepared = false, running = false, stopped = false, killed = false, exited = false, no_children = false;
     bool input_eof = false, peer_dead = false, quiet = false, exit_sent = false, migration_resolved = false;
-    bool pty_paused = false, failure_sent = false;
+    bool pty_paused = false, failure_sent = false, proof_notified = false;
     int error = 0, result_status = 0;
     int64_t start = now_ms(), stop_at = 0, last_parent = start, pty_probe_at = 0;
     unsigned char pending[AJIU_MAX_FRAME_BYTES]; size_t pending_used = 0, pending_offset = 0;
@@ -1812,24 +1897,37 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
         if (guestfd < 0 || proc_start(pid, &enroll.start, &ppid) < 0 || ppid != getpid() ||
             send_packet(socket, MSG_ENROLL, &enroll, sizeof(enroll), FRAME_WAIT) < 0) error = errno ? errno : ESTALE;
     }
-    controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now_ms());
+    controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now_ms(), r->shared);
     struct packet packet;
     for (;;) {
         int64_t now = now_ms();
         if (now < 0) { now = start + r->launch->lease_ms + CLEANUP_WAIT; error = EIO; }
         int parent_state = protected_role(r, parent, parentfd, parent_start);
+        int parent_error = parent_state < 0 ? errno : 0;
         if (parent_state < 0) remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, errno);
-        if ((r->instance_locked && !stopped && removal_receipt_absent(r->instance_lock) < 0) ||
-            parent_state != 0 || interrupted || now - last_parent >= r->launch->lease_ms ||
+        bool source_revoked = r->instance_locked && !stopped && removal_receipt_absent(r->instance_lock) < 0;
+        if (source_revoked || parent_state != 0 || interrupted || now - last_parent >= r->launch->lease_ms ||
             (!prepared && now - start >= 15000) || (running && r->launch->command_timeout_ms &&
             now - start >= r->launch->command_timeout_ms)) {
+            if (source_revoked) remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
+            else if (parent_state != 0) remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0,
+                parent_state > 0 ? 0 : parent_error ? parent_error : ESTALE, 0);
+            else if (interrupted) observe_interruption(r->shared);
+            else if (now - last_parent >= r->launch->lease_ms)
+                remember_stop(r->shared, AJIU_STOP_LEASE_EXPIRED, 0, ETIMEDOUT, 0);
+            else if (!prepared && now - start >= 15000)
+                remember_stop(r->shared, AJIU_STOP_STARTUP_TIMEOUT, 0, ETIMEDOUT, 0);
+            else remember_stop(r->shared, AJIU_STOP_COMMAND_TIMEOUT, 0, ETIMEDOUT, 0);
             if (!stopped) { stopped = true; stop_at = now; }
             if (parent_state != 0) peer_dead = true;
         }
         bool can_receive = controller_input_ready(&io, pending, &pending_used, &pending_offset, stopped);
         if (!peer_dead && can_receive) {
             int rc = receive_packet(socket, &packet);
-            if (rc < 0) { peer_dead = true; if (!stopped) { stopped = true; stop_at = now; } }
+            if (rc < 0) {
+                remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, errno, 0);
+                peer_dead = true; if (!stopped) { stopped = true; stop_at = now; }
+            }
             else if (rc > 0) {
                 last_parent = now;
                 if (packet.type == AJIU_HEARTBEAT && !packet.length) { }
@@ -1848,6 +1946,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                 } else if (packet.type == AJIU_RESIZE) {
                     if (controller_resize(&packet, &io, r->launch->io_mode == AJIU_IO_PTY, running, stopped) < 0) error = errno;
                 } else if (packet.type == AJIU_STOP && !packet.length) {
+                    remember_stop(r->shared, AJIU_STOP_CONTROL_STOP, 0, 0, 0);
                     if (!stopped) { stopped = true; stop_at = now; }
                 } else if (packet.type == MSG_FINISH && !packet.length && quiet) break;
                 else error = EPROTO;
@@ -1866,7 +1965,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                     remember_failure(r->shared, SUPERVISION_MEMBER_IDENTITY, ESTALE); error = ESTALE;
                 } else {
                     store(&r->shared->dropped, 1); prepared = true;
-                    if (send_packet(socket, MSG_PREPARED, NULL, 0, FRAME_WAIT) < 0) error = errno;
+                    if (!stopped && send_packet(socket, MSG_PREPARED, NULL, 0, FRAME_WAIT) < 0) error = errno;
                 }
             } else if (n > 0 || n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) error = EPROTO;
         } else if (report[0] >= 0) {
@@ -1874,12 +1973,15 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             if (!n) { close(report[0]); report[0] = -1; }
             else if (n > 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) error = EPROTO;
         }
-        controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now);
+        controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now, r->shared);
         if (stopped) can_receive = controller_input_ready(&io, pending, &pending_used, &pending_offset, true);
-        if (flush_input(&io, pending, &pending_used, &pending_offset, input_eof, r->launch->io_mode == AJIU_IO_PTY) < 0) error = errno;
+        if (flush_input(&io, pending, &pending_used, &pending_offset, input_eof, r->launch->io_mode == AJIU_IO_PTY) < 0) {
+            error = errno; remember_stop(r->shared, AJIU_STOP_INPUT_CHANNEL_CLOSED, 0, error, 0);
+        }
         bool discard = peer_dead || (stopped && error);
         if (controller_output_step(socket, &io, r->launch->io_mode == AJIU_IO_PTY, discard, false,
             &pty_paused, &pty_probe_at, now) < 0 || output_step(socket, &io.error, AJIU_STDERR, false, discard) < 0) {
+            remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, errno, 0);
             peer_dead = true; if (!stopped) { stopped = true; stop_at = now; }
         }
         if (!migration_resolved && pidfd_dead(parentfd) == 1) migration_resolved = true;
@@ -1887,6 +1989,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             int status; pid_t got = waitpid(-1, &status, WNOHANG);
             if (got > 0) {
                 if (got == pid) {
+                    observe_task_exit(r->shared);
                     exited = true; result_status = status;
                     if (!stopped) { stopped = true; stop_at = now; }
                 }
@@ -1898,6 +2001,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
         }
         if (pid < 0) no_children = true;
         if (stopped) {
+            notify_stop_reason(r->shared, socket, &proof_notified);
             if (gate[1] >= 0) { close(gate[1]); gate[1] = -1; }
             if (!killed && now - stop_at >= (exited || error ? 0 : 500)) {
                 if (kill_group(r) < 0) error = errno;
@@ -1906,7 +2010,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             int pop = r->group_made && !load(&r->shared->unsafe) ? populated(r) : -1;
             if (r->launch->io_mode == AJIU_IO_PTY && no_children && pop == 0 &&
                 controller_output_step(socket, &io, true, discard, true, &pty_paused, &pty_probe_at, now) < 0) peer_dead = true;
-            controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now);
+            controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now, r->shared);
             bool io_done = io.output < 0 && io.error < 0;
             if (exited && !exit_sent && (io_done || error || peer_dead)) {
                 unsigned char exit_body[8] = {0};
@@ -1942,7 +2046,10 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
         struct pollfd pf[5] = { { can_receive ? socket : -1, POLLIN, 0 }, { parentfd, POLLIN, 0 },
             { controller_output_pollfd(&io, r->launch->io_mode == AJIU_IO_PTY, pty_paused), POLLIN, 0 },
             { io.error, POLLIN, 0 }, { pending_used && !pty_paused ? io.input : -1, POLLOUT, 0 } };
-        if (poll(pf, 5, 20) < 0 && errno != EINTR) { error = errno; if (!stopped) { stopped = true; stop_at = now; } }
+        if (poll(pf, 5, 20) < 0 && errno != EINTR) {
+            error = errno; remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            if (!stopped) { stopped = true; stop_at = now; }
+        }
     }
     close_runtime(r);
     close(socket); close(parentfd);
@@ -1955,6 +2062,43 @@ static int output_frame(bool *usable, uint16_t type, const unsigned char *body, 
     if (ajiu_write_frame(STDOUT_FILENO, type, body, length, FRAME_WAIT) == 0) return 0;
     *usable = false;
     return -1;
+}
+
+static int supervised_output_frame(struct shared *shared, bool *usable, uint16_t type,
+    const unsigned char *body, uint32_t length)
+{
+    int rc = output_frame(usable, type, body, length);
+    if (rc < 0) remember_stop(shared, AJIU_STOP_OUTPUT_CHANNEL_CLOSED, 0, errno, 0);
+    return rc;
+}
+
+/* Only the supervisor writes public frames. A failed attempt is never retried on a partial transport. */
+static void emit_stop_reason(struct shared *shared, bool *usable)
+{
+    if (!shared || load(&shared->stop_state) != STOP_PUBLISHED) return;
+    unsigned int expected = 0;
+    if (!__atomic_compare_exchange_n(&shared->stop_attempted, &expected, 1, false,
+        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    int saved = errno;
+    const struct ajiu_stop_reason *reason = &shared->stop_reason;
+    unsigned char body[AJIU_STOP_REASON_BYTES];
+    bool delivered = false;
+    if (*usable && ajiu_encode_stop_reason(body, reason) == 0) {
+        delivered = ajiu_write_frame(STDOUT_FILENO, AJIU_STOP_REASON, body, sizeof(body), 50) == 0;
+        if (!delivered) *usable = false;
+    }
+    store(&shared->stop_attempted, delivered ? 2U : 3U);
+    if (!delivered) {
+        char message[192];
+        int length = snprintf(message, sizeof(message),
+            "ajiu_runtime: stop_reason=%u;signal=%u;errno=%u;senderPid=%u;delivery=not_delivered\n",
+            reason->reason, reason->signal_number, reason->error_number, reason->sender_pid);
+        if (length > 0 && (size_t)length < sizeof(message)) {
+            ssize_t written = write(STDERR_FILENO, message, (size_t)length);
+            (void)written;
+        }
+    }
+    errno = saved;
 }
 
 static void public_error(bool *usable, const char *code, const char *where, int error)
@@ -2087,10 +2231,11 @@ static int connect_control(struct runtime *r)
 
 static bool read_control(int control, struct ajiu_launch_session *session, bool ready,
                          struct ajiu_frame_header *header, unsigned char command[4],
-                         bool *stopped, int64_t now, int64_t *stop_at, int *error)
+                         bool *stopped, int64_t now, int64_t *stop_at, int *error, struct shared *shared)
 {
     int rc = ajiu_read_frame(control, header, command, 4, FRAME_WAIT);
     if (rc == 0) {
+        remember_stop(shared, AJIU_STOP_CONTROL_EOF, 0, 0, 0);
         *stopped = true; *stop_at = now;
         (void)shutdown(control, SHUT_RDWR);
         return false;
@@ -2100,22 +2245,49 @@ static bool read_control(int control, struct ajiu_launch_session *session, bool 
     if (!allowed || (header->type == AJIU_GO && !ready) ||
         ajiu_launch_session_accept(session, header, command, NULL) < 0) {
         *stopped = true; *stop_at = now; *error = errno ? errno : EPROTO;
+        remember_stop(shared, AJIU_STOP_SUPERVISION_ERROR, 0, *error, 0);
         (void)shutdown(control, SHUT_RDWR);
         return false;
     }
+    if (header->type == AJIU_STOP) remember_stop(shared, AJIU_STOP_CONTROL_STOP, 0, 0, 0);
     return true;
+}
+
+static int read_input_command(struct shared *shared, int fd, struct ajiu_launch_session *session,
+    struct ajiu_frame_header *header, unsigned char *body, unsigned int timeout, int *error)
+{
+    int rc = ajiu_read_frame(fd, header, body, AJIU_MAX_FRAME_BYTES, timeout);
+    if (rc != 1 || (header->type != AJIU_STDIN && header->type != AJIU_STDIN_EOF) ||
+        ajiu_launch_session_accept(session, header, body, NULL) < 0) {
+        *error = rc == 0 ? EPIPE : errno ? errno : EPROTO;
+        remember_stop(shared, rc == 0 ? AJIU_STOP_INPUT_CHANNEL_CLOSED : AJIU_STOP_SUPERVISION_ERROR,
+            0, *error, 0);
+        return -1;
+    }
+    return 0;
 }
 
 static int supervision_stop_reason(const struct runtime *r, bool ready, int64_t start,
     int64_t lease_at, int64_t command_at, int64_t now, bool *stopped, int64_t *stop_at)
 {
     if (r->instance_locked && !*stopped && removal_receipt_absent(r->instance_lock) < 0) {
+        remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
         *stopped = true; *stop_at = now;
         return errno == EBUSY ? ECANCELED : errno;
     }
-    if (interrupted || pidfd_dead(r->app_fd) != 0 || (!*stopped &&
+    int app_state = interrupted ? 0 : pidfd_dead(r->app_fd);
+    if (interrupted || app_state != 0 || (!*stopped &&
         (now - lease_at >= r->launch->lease_ms || (!ready && now - start >= 15000) ||
         (command_at && r->launch->command_timeout_ms && now - command_at >= r->launch->command_timeout_ms)))) {
+        if (interrupted) observe_interruption(r->shared);
+        else if (app_state != 0) remember_stop(r->shared,
+            app_state > 0 ? AJIU_STOP_APP_EXITED : AJIU_STOP_SUPERVISION_ERROR, 0,
+            app_state > 0 ? 0 : errno ? errno : EIO, 0);
+        else if (now - lease_at >= r->launch->lease_ms)
+            remember_stop(r->shared, AJIU_STOP_LEASE_EXPIRED, 0, ETIMEDOUT, 0);
+        else if (!ready && now - start >= 15000)
+            remember_stop(r->shared, AJIU_STOP_STARTUP_TIMEOUT, 0, ETIMEDOUT, 0);
+        else remember_stop(r->shared, AJIU_STOP_COMMAND_TIMEOUT, 0, ETIMEDOUT, 0);
         if (!*stopped) { *stopped = true; *stop_at = now; }
         return interrupted ? ECANCELED : ETIMEDOUT;
     }
@@ -2148,6 +2320,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     if (controllerfd < 0 || proc_start(controller_pid, &controller_start, &ppid) < 0 || ppid != parent) {
         remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, ESTALE);
         error = ESTALE; stopped = true; stop_at = now_ms(); controller_ok = false;
+        remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, error, 0);
     }
     struct packet packet;
     for (;;) {
@@ -2159,19 +2332,26 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             int state = protected_role(r, controller_pid, controllerfd, controller_start);
             if (state < 0) {
                 remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, errno);
+                remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, errno, 0);
                 controller_ok = false; store(&r->shared->unsafe, 1);
                 if (!error) error = ESTALE;
                 if (!stopped) { stopped = true; stop_at = now; }
-            } else if (state > 0 && !stopped) { stopped = true; stop_at = now; }
+            } else if (state > 0 && !stopped) {
+                if (!quiet) remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, 0, 0);
+                stopped = true; stop_at = now;
+            }
         }
         if (!stopped) {
             struct pollfd input = { .fd = control, .events = POLLIN | POLLHUP };
             int rc = poll(&input, 1, 0);
-            if (rc < 0 && errno != EINTR) { error = errno; stopped = true; stop_at = now; }
+            if (rc < 0 && errno != EINTR) {
+                error = errno; stopped = true; stop_at = now;
+                remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            }
             if (rc > 0 && input.revents) {
                 struct ajiu_frame_header header;
                 unsigned char command[4];
-                if (read_control(control, session, ready, &header, command, &stopped, now, &stop_at, &error)) {
+                if (read_control(control, session, ready, &header, command, &stopped, now, &stop_at, &error, r->shared)) {
                     lease_at = now_ms();
                     if (header.type == AJIU_STOP) { stopped = true; stop_at = now; }
                     else if (header.type == AJIU_SIGNAL) {
@@ -2185,7 +2365,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             }
         }
         for (size_t drain = 0; controller_ok && drain < 4; ++drain) {
-            int rc = receive_packet(sockets[0], &packet);
+            int rc = receive_controller_packet(r->shared, sockets[0], &packet, quiet);
             if (rc < 0) {
                 controller_ok = false;
                 if (!stopped) { stopped = true; stop_at = now; }
@@ -2198,53 +2378,71 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 if (enroll_bootstrap(r, &enroll, controller_pid) < 0 || send_packet(sockets[0], MSG_GATED, NULL, 0, FRAME_WAIT) < 0) error = errno;
                 else migration_acknowledged = true;
             } else if (packet.type == MSG_PREPARED && !packet.length && !ready && !stopped && load(&r->shared->dropped)) {
-                if (members_guard(r) < 0 || output_frame(output_ok, AJIU_READY, r->launch->token, 32) < 0) error = errno;
+                if (members_guard(r) < 0 || supervised_output_frame(r->shared, output_ok, AJIU_READY, r->launch->token, 32) < 0) error = errno;
                 else ready = true;
             } else if ((packet.type == AJIU_STDOUT || packet.type == AJIU_STDERR) && session->go_seen) {
-                if (*output_ok && output_frame(output_ok, (uint16_t)packet.type, packet.body, packet.length) < 0) error = errno;
+                if (*output_ok && supervised_output_frame(r->shared, output_ok, (uint16_t)packet.type, packet.body, packet.length) < 0) error = errno;
             } else if (packet.type == MSG_EXITED && packet.length == 8 && !got_exit) {
                 if (packet.body[0] || packet.body[1] || packet.body[2] || packet.body[3] > 1 ||
                     packet.body[4] || packet.body[5] || packet.body[6]) error = EPROTO;
                 else {
+                    observe_task_exit(r->shared);
                     got_exit = true;
-                    if (*output_ok && output_frame(output_ok, AJIU_EXIT, packet.body, packet.length) < 0) error = errno;
+                    if (stopped) emit_stop_reason(r->shared, output_ok);
+                    if (*output_ok && supervised_output_frame(r->shared, output_ok, AJIU_EXIT, packet.body, packet.length) < 0) error = errno;
                 }
                 if (!stopped) { stopped = true; stop_at = now; }
             } else if (packet.type == MSG_QUIET && !packet.length && stopped && !quiet && load(&r->shared->namespace_closed)) {
                 quiet = true;
                 if (send_packet(sockets[0], MSG_FINISH, NULL, 0, FRAME_WAIT) < 0) controller_ok = false;
+            } else if (packet.type == AJIU_STOP_REASON && packet.length == AJIU_STOP_REASON_BYTES) {
+                /* A validated observation is not an instruction to stop or proof of cleanup/EXIT. */
+                struct ajiu_stop_reason observed;
+                if (ajiu_decode_stop_reason(packet.body, packet.length, &observed) < 0) error = EPROTO;
             } else if (packet.type == MSG_FAILURE && packet.length == 4) {
                 uint32_t code; memcpy(&code, packet.body, sizeof(code));
                 if (!error) error = code > 0 && code < 4096 ? (int)code : EIO;
             } else error = EPROTO;
+            if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             if (error && !stopped) { stopped = true; stop_at = now; }
         }
         if (!stopped && input_ok) {
             struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN | POLLHUP };
             int rc = poll(&input, 1, 0);
-            if (rc < 0 && errno != EINTR) { error = errno; stopped = true; stop_at = now; }
+            if (rc < 0 && errno != EINTR) {
+                error = errno; stopped = true; stop_at = now;
+                remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            }
             if (rc > 0 && input.revents) {
                 struct ajiu_frame_header header;
                 unsigned int timeout = FRAME_WAIT;
                 int64_t remaining = lease_at + r->launch->lease_ms - now;
                 if (remaining > 0 && remaining < timeout) timeout = (unsigned int)remaining;
-                rc = ajiu_read_frame(STDIN_FILENO, &header, body, AJIU_MAX_FRAME_BYTES, timeout);
-                if (rc != 1 || (header.type != AJIU_STDIN && header.type != AJIU_STDIN_EOF) ||
-                    ajiu_launch_session_accept(session, &header, body, NULL) < 0) {
-                    input_ok = false; stopped = true; stop_at = now; error = rc == 0 ? EPIPE : errno ? errno : EPROTO;
+                rc = read_input_command(r->shared, STDIN_FILENO, session, &header, body, timeout, &error);
+                if (rc < 0) {
+                    input_ok = false; stopped = true; stop_at = now;
                 } else if (send_packet(sockets[0], header.type, body, header.length, FRAME_WAIT) < 0) error = errno;
             }
         }
-        if (!*output_ok && !stopped) { stopped = true; stop_at = now; error = EPIPE; }
+        if (!*output_ok && !stopped) {
+            remember_stop(r->shared, AJIU_STOP_OUTPUT_CHANNEL_CLOSED, 0, EPIPE, 0);
+            stopped = true; stop_at = now; error = EPIPE;
+        }
+        if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
         if (error && !stopped) { stopped = true; stop_at = now; }
         if (!stopped && controller_ok && now - ping_at >= 500) {
-            if (send_packet(sockets[0], AJIU_HEARTBEAT, NULL, 0, FRAME_WAIT) < 0) { error = errno; stopped = true; stop_at = now; }
+            if (send_packet(sockets[0], AJIU_HEARTBEAT, NULL, 0, FRAME_WAIT) < 0) {
+                error = errno; stopped = true; stop_at = now;
+                remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, error, 0);
+            }
             ping_at = now;
         }
         if (!stopped && load(&r->shared->dropped) && members_guard(r) < 0) {
             error = errno; stopped = true; stop_at = now;
+            remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
         }
         if (stopped) {
+            emit_stop_reason(r->shared, output_ok);
             enrollment_closed = true;
             if (!migration_acknowledged && controller_ok &&
                 send_packet(sockets[0], MSG_ENROLL_ABORTED, NULL, 0, FRAME_WAIT) == 0) migration_acknowledged = true;
@@ -2258,11 +2456,14 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 else killed = true;
             }
         }
+        bool bootstrap_reaped = false;
         for (size_t i = 0; enrollment_closed && i < MAX_TASKS + 2; ++i) {
             int status; pid_t got = waitpid(-1, &status, WNOHANG);
             if (got > 0) {
                 if (got == controller_pid) { controller_exited = true; controller_status = status; }
                 else if (load(&r->shared->enrolled) && got == r->shared->bootstrap && !got_exit) {
+                    bootstrap_reaped = true;
+                    if (stopped) emit_stop_reason(r->shared, output_ok);
                     unsigned char exit_body[8] = {0};
                     exit_body[3] = WIFSIGNALED(status) ? 1 : 0;
                     exit_body[7] = (unsigned char)(WIFSIGNALED(status) ? WTERMSIG(status) : WIFEXITED(status) ? WEXITSTATUS(status) : 127);
@@ -2275,7 +2476,10 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             else if (got < 0 && errno != EINTR && !error) error = errno;
             break;
         }
-        if (controller_exited && !stopped) { stopped = true; stop_at = now; }
+        observe_supervisor_reap(r->shared, controller_exited, bootstrap_reaped, quiet);
+        if (controller_exited && !stopped) {
+            stopped = true; stop_at = now;
+        }
         if (stopped && controller_exited && no_children && !load(&r->shared->unsafe)) {
             if (members_guard(r) < 0) { if (!error) error = errno; }
             else if (populated(r) == 0 && r->registry.count == 0) break;
@@ -2284,7 +2488,11 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         struct pollfd pf[5] = { { !stopped && input_ok ? STDIN_FILENO : -1, POLLIN | POLLHUP, 0 },
             { !stopped ? control : -1, POLLIN | POLLHUP, 0 }, { !stopped ? r->app_fd : -1, POLLIN, 0 },
             { controller_ok ? sockets[0] : -1, POLLIN, 0 }, { controller_exited ? -1 : controllerfd, POLLIN, 0 } };
-        if (poll(pf, 5, 20) < 0 && errno != EINTR) { if (!error) error = errno; if (!stopped) { stopped = true; stop_at = now; } }
+        if (poll(pf, 5, 20) < 0 && errno != EINTR) {
+            if (!error) error = errno;
+            remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            if (!stopped) { stopped = true; stop_at = now; }
+        }
     }
     if (!controller_exited || !no_children || load(&r->shared->unsafe) || members_guard(r) < 0 ||
         populated(r) != 0 || r->registry.count || !load(&r->shared->namespace_closed) ||
@@ -2293,6 +2501,8 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         store(&r->shared->unsafe, 1);
         if (!error) error = ESTALE;
     }
+    if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+    emit_stop_reason(r->shared, output_ok);
     if (error) supervision_error(r, output_ok, error);
     if (controllerfd >= 0) close(controllerfd);
     if (sockets[0] >= 0) close(sockets[0]);
@@ -2300,6 +2510,8 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     return error ? -1 : 0;
 setup_failed:
     error = errno ? errno : EIO;
+    remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+    emit_stop_reason(r->shared, output_ok);
     if (parentfd >= 0) close(parentfd);
     if (sockets[0] >= 0) close(sockets[0]);
     if (sockets[1] >= 0) close(sockets[1]);
@@ -2351,6 +2563,8 @@ int main(int argc, char **argv)
     (void)snprintf(r.group_name, sizeof(r.group_name), "ajiu_task_%s", launch.launch_id);
     r.shared = mmap(NULL, sizeof(*r.shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (r.shared == MAP_FAILED) { public_error(&output_ok, "allocation_failed", "control_state", errno); ajiu_launch_free(&launch); free(body); return 3; }
+    __atomic_store_n(&signal_shared, r.shared, __ATOMIC_RELEASE);
+    observe_interruption(r.shared);
     bool supervised = false;
     int control = -1;
     int result = 0;
@@ -2369,6 +2583,12 @@ int main(int argc, char **argv)
     }
     if (!result) result = prepare(&r);
     if (!result) { supervised = true; result = supervisor(&r, &session, &output_ok, body, control); }
+    if (result < 0 && !supervised) {
+        observe_interruption(r.shared);
+        remember_stop(r.shared, !strcmp(stage, "removal_receipt") && errno == EBUSY ?
+            AJIU_STOP_SOURCE_REVOKED : AJIU_STOP_SUPERVISION_ERROR, 0, errno, 0);
+        emit_stop_reason(r.shared, &output_ok);
+    }
     if (control >= 0) close(control);
     if (result < 0 && !supervised) public_error(&output_ok, "prepare_failed", stage, errno);
     bool unknown = load(&r.shared->unsafe) || remove_resources(&r) < 0;
@@ -2377,6 +2597,7 @@ int main(int argc, char **argv)
     (void)output_frame(&output_ok, AJIU_CLEANUP, &cleanup, 1);
     close_runtime(&r);
     if (r.instance_locked) { close(r.instance_lock); r.instance_lock = -1; r.instance_locked = false; }
+    __atomic_store_n(&signal_shared, NULL, __ATOMIC_RELEASE);
     (void)munmap(r.shared, sizeof(*r.shared));
     ajiu_launch_free(&launch); free(body);
     return unknown ? 5 : result < 0 ? 3 : 0;

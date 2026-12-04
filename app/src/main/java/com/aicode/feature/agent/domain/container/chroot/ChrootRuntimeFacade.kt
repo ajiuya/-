@@ -18,6 +18,7 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeRemoval
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
@@ -494,12 +495,19 @@ internal class ChrootRuntimeFacade internal constructor(
     ): LocalRuntimeProcess {
         require(columns in 1..4096 && rows in 1..4096)
         val process = start(capture, argv, cwd, extraEnv, 0, ChrootIoMode.PTY)
-        if (!process.resize(columns, rows) && process.isAlive) {
-            process.stop()
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!process.resize(columns, rows) && process.isAlive) {
+                throw IOException("CHROOT terminal size could not be applied")
+            }
+            currentCoroutineContext().ensureActive()
+            capture.checkCurrent()
+            return process
+        } catch (failure: Throwable) {
+            process.stop(if (failure is CancellationException) LocalRuntimeStopReason.CALLER_CANCELLED else LocalRuntimeStopReason.STARTUP_FAILED)
             withContext(NonCancellable) { process.awaitCleanup() }
-            throw IOException("CHROOT terminal size could not be applied")
+            throw failure
         }
-        return process
     }
 
     override suspend fun startFileWorker(capture: LocalRuntimeCapture): LocalRuntimeProcess =
@@ -512,45 +520,52 @@ internal class ChrootRuntimeFacade internal constructor(
         extraEnv: Map<String, String>,
         timeoutMs: Long,
         mode: ChrootIoMode
-    ): LocalRuntimeProcess = withContext(Dispatchers.IO) {
-        capture.checkCurrent()
-        val binding = capture.binding as? Binding ?: throw IOException("CHROOT capture is invalid")
-        checkBinding(binding)
-        val request = binding.request
-        val fresh = freeze(request.sources.profile, request.revision, request.sources.workspacePath, request.owner,
-            request.fingerprint, request.root, binding.sourceCheck)
-        if (fresh.digest != request.digest) {
-            revokeBinding(binding)
-            throw CancellationException("CHROOT mounted source identity changed")
-        }
-        val instance = capture.instance
-        val launch = ChrootLaunch.freeze(
-            instance.id, nonce(), request.owner.identity, ByteArray(32).also(random::nextBytes),
-            ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode, 15_000,
-            if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
-            cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts
-        )
-        val permit = manager.authorize(binding.leaseId, launch, request.revision)
-            ?: throw IOException("CHROOT runtime launch authorization is unavailable")
-        val handle = manager.launch(binding.leaseId, permit, launch) { capture.checkCurrent() }
-            ?: throw IOException("CHROOT runtime launch was denied")
-        val process = ChrootPublicProcess(handle, scope)
-        bindCancellation(process)
+    ): LocalRuntimeProcess {
+        val cancellationOwner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
+        var started: ChrootPublicProcess? = null
         try {
-            if (!handle.awaitReady()) {
-                process.stop()
-                // A structured stderr failure can arrive just after STOP marks READY false.
-                withContext(NonCancellable) { handle.awaitCleanup() }
-                if (handle.nativeFailure.value?.nativeStage == "legacy_readonly_instance") throw IOException(legacyInstanceMessage())
-                val detail = ChrootRuntimeDiagnostic(handle.instanceId, handle.launchId, handle.failure.value,
-                    handle.nativeFailure.value, handle.cleanupState.value).summary()
-                throw IOException("CHROOT runtime could not start the requested task ($detail)")
+            return withContext(Dispatchers.IO) {
+                capture.checkCurrent()
+                val binding = capture.binding as? Binding ?: throw IOException("CHROOT capture is invalid")
+                checkBinding(binding)
+                val request = binding.request
+                val fresh = freeze(request.sources.profile, request.revision, request.sources.workspacePath, request.owner,
+                    request.fingerprint, request.root, binding.sourceCheck)
+                if (fresh.digest != request.digest) {
+                    revokeBinding(binding)
+                    throw CancellationException("CHROOT mounted source identity changed")
+                }
+                val instance = capture.instance
+                val launch = ChrootLaunch.freeze(
+                    instance.id, nonce(), request.owner.identity, ByteArray(32).also(random::nextBytes),
+                    ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode, 15_000,
+                    if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
+                    cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts
+                )
+                val permit = manager.authorize(binding.leaseId, launch, request.revision)
+                    ?: throw IOException("CHROOT runtime launch authorization is unavailable")
+                val handle = manager.launch(binding.leaseId, permit, launch) { capture.checkCurrent() }
+                    ?: throw IOException("CHROOT runtime launch was denied")
+                val process = ChrootPublicProcess(handle, scope, cancellationOwner, terminalHandoffAllowed = mode == ChrootIoMode.PTY)
+                started = process
+                if (!handle.awaitReady()) {
+                    process.stop(LocalRuntimeStopReason.STARTUP_FAILED)
+                    // A structured stderr failure can arrive just after STOP marks READY false.
+                    withContext(NonCancellable) { handle.awaitCleanup() }
+                    if (handle.nativeFailure.value?.nativeStage == "legacy_readonly_instance") throw IOException(legacyInstanceMessage())
+                    val detail = ChrootRuntimeDiagnostic(handle.instanceId, handle.launchId, handle.failure.value,
+                        handle.nativeFailure.value, handle.cleanupState.value).summary()
+                    throw IOException("CHROOT runtime could not start the requested task ($detail)")
+                }
+                currentCoroutineContext().ensureActive()
+                capture.checkCurrent()
+                process
             }
-            capture.checkCurrent()
-            process
         } catch (failure: Throwable) {
-            process.stop()
-            withContext(NonCancellable) { handle.awaitCleanup() }
+            started?.let { process ->
+                process.stop(if (failure is CancellationException) LocalRuntimeStopReason.CALLER_CANCELLED else LocalRuntimeStopReason.STARTUP_FAILED)
+                withContext(NonCancellable) { process.awaitCleanup() }
+            }
             throw failure
         }
     }
@@ -644,19 +659,8 @@ internal class ChrootRuntimeFacade internal constructor(
     }
 
     @OptIn(InternalCoroutinesApi::class)
-    private suspend fun bindCancellation(process: LocalRuntimeProcess) {
-        val owner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
-        val cancellation = owner?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) {
-            if (it is CancellationException) process.stop()
-        }
-        if (cancellation != null) scope.launch {
-            try { process.awaitCleanup() } finally { cancellation.dispose() }
-        }
-    }
-
-    @OptIn(InternalCoroutinesApi::class)
     private suspend fun cancellationHook(process: LocalRuntimeProcess) = currentCoroutineContext()[Job]
-        ?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { if (it != null) process.stop() }
+        ?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { if (it != null) process.stop(LocalRuntimeStopReason.CALLER_CANCELLED) }
 
     private fun readOutput(input: java.io.InputStream, output: BoundedOutput) {
         BoundedLineReader(InputStreamReader(input)).use { reader ->
@@ -723,6 +727,18 @@ internal class ChrootRuntimeFacade internal constructor(
         require(revision >= 0 && fingerprint.isNotBlank() && fingerprint.toByteArray(Charsets.UTF_8).size <= 4096)
         sourceCheck()
         if (settings.profileConfigurationRevision != revision) throw CancellationException("CHROOT profile configuration changed")
+        if (root != authority.accessState.value || !root.enabled) throw CancellationException("CHROOT Root authority changed")
+        if (!profile.isChroot || profile.extraBindings.isNotEmpty() || profile.extraArgs.isNotEmpty()) {
+            throw IOException("CHROOT requires a dedicated profile without PRoot arguments or bindings")
+        }
+        val workspace = File(workspacePath)
+        if (!workspace.isAbsolute || workspace.path != workspace.canonicalPath) {
+            throw IOException("CHROOT workspace requires an ordinary absolute source")
+        }
+        installer.prepareHome(checkNotNull(profile.chrootInstance), requireExisting = true)
+        sourceCheck()
+        if (settings.profileConfigurationRevision != revision) throw CancellationException("CHROOT profile configuration changed")
+        if (root != authority.accessState.value || !root.enabled) throw CancellationException("CHROOT Root authority changed")
         val captured = captureSources(profile, workspacePath)
         val appSources = captured.copy(
             profile = captured.profile.copy(
@@ -842,7 +858,7 @@ internal class ChrootRuntimeFacade internal constructor(
     ): List<String> = chrootEnvironment(profile.env, extraEnv, proxyEnvironment)
 
     private companion object {
-        const val GUEST_POLICY = "root-guest-rw-v1"
+        const val GUEST_POLICY = "root-guest-rw-git-auth-v2"
         val random = SecureRandom()
         fun nonce(): String = ByteArray(12).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
     }

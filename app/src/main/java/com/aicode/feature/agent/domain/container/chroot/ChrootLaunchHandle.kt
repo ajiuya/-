@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,8 +25,14 @@ internal class ChrootLaunchHandle internal constructor(
     private val sendEof: () -> Unit,
     private val sendResize: (Int, Int) -> Boolean,
     private val sendSignal: (Int) -> Boolean,
-    private val requestStop: () -> Unit
+    private val requestStop: () -> Unit,
+    private val onStopReason: (LocalRuntimeStopReason) -> Unit
 ) : Process() {
+    internal constructor(
+        instanceId: String, launchId: String, sendInput: (ByteArray) -> Unit, sendEof: () -> Unit,
+        sendResize: (Int, Int) -> Boolean, sendSignal: (Int) -> Boolean, requestStop: () -> Unit
+    ) : this(instanceId, launchId, sendInput, sendEof, sendResize, sendSignal, requestStop, {})
+
     private val stdout = BoundedInput()
     private val stderr = BoundedInput()
     private val ready = CompletableDeferred<Boolean>()
@@ -85,7 +92,10 @@ internal class ChrootLaunchHandle internal constructor(
         return !stopped.get() && !taskExit.isCompleted && sendSignal(signal)
     }
 
-    fun stop() {
+    @Synchronized
+    fun stop(reason: LocalRuntimeStopReason = LocalRuntimeStopReason.REQUESTED) {
+        if (stopped.get()) return
+        runCatching { onStopReason(reason) }
         if (stopped.compareAndSet(false, true)) {
             ready.complete(false)
             requestStop()

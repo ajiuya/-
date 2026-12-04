@@ -1,6 +1,7 @@
 package com.aicode.feature.terminal.domain
 
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.termux.terminal.SessionBackend
 import java.io.InputStream
@@ -29,6 +30,6 @@ class ChrootSessionBackend(private val task: LocalRuntimeProcess) : SessionBacke
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true) && task.taskState.value == null) task.stop()
+        if (closed.compareAndSet(false, true) && task.taskState.value == null) task.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
     }
 }

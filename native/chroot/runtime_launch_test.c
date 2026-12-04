@@ -181,7 +181,7 @@ int main(int argc, char **argv)
         for (size_t j = 0; j < sizeof(config_targets) / sizeof(*config_targets); ++j) {
             fixture(f, config_targets[j], private_sources[i], "A=B"); CHECK(parse(f) == -1);
         }
-    static const char *const readonly_config[] = { "skills", "agents", "docs", "bin", "lib", "prompts.custom" };
+    static const char *const readonly_config[] = { "skills", "agents", "docs", "bin", "lib", "prompts.custom", "git-auth" };
     for (size_t i = 0; i < sizeof(readonly_config) / sizeof(*readonly_config); ++i) {
         char source[128], target[128];
         CHECK(snprintf(source, sizeof(source), "/data/user/0/com.ajiu/files/aicode/%s", readonly_config[i]) > 0);
@@ -189,6 +189,12 @@ int main(int argc, char **argv)
         fixture(f, target, source, "A=B"); CHECK(parse(f) == -1);
         put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
     }
+    fixture(f, "/root/.aicode/git-auth", "/data/user/0/com.ajiu/files/aicode", "A=B");
+    put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
+    fixture(f, "/root/.aicode/git-auth", "/data/user/0/com.other/files/aicode/git-auth", "A=B");
+    put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
+    fixture(f, "/root/.aicode/git-auth/child", "/data/user/0/com.ajiu/files/aicode/git-auth", "A=B");
+    put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
     fixture(f, "/etc/resolv.conf", "/data/user/0/com.ajiu/files/chroot-dns/0123456789abcdef01234567/resolv.conf", "A=B");
     put32(f->bytes + f->kind, 2); CHECK(parse(f) == -1); put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
     valid(f); put32(f->bytes + f->mountc, 0); f->used = f->mountc + 4; CHECK(parse(f) == 0);

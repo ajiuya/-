@@ -7,6 +7,12 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.agent.domain.container.ProotInvocation
+import com.aicode.feature.agent.domain.container.chroot.ChrootCleanupResult
+import com.aicode.feature.agent.domain.container.chroot.ChrootLaunchHandle
+import com.aicode.feature.agent.domain.container.chroot.ChrootPublicProcess
+import com.aicode.feature.agent.domain.container.chroot.ChrootTaskResult
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
@@ -39,6 +45,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
@@ -52,6 +61,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -161,14 +171,24 @@ class TerminalChrootSessionManagerTest {
 
     @Test
     fun chrootBackgroundUsesOnlyTheCapturedOwnerAndRealTaskWithoutScreenMarkersOrProot() = runTest(dispatcher) {
-        val execution = execution(owner)
+        var sourceChecks = 0
+        val execution = execution(owner) { sourceChecks++ }
         val task = TestTerminalRuntimeProcess()
         coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returns task
         val previous = execution.updateThreadContext(execution)
         val id = try { manager.startOwnedBackgroundCommand("printf actual", "Task", true, owner) }
             finally { execution.restoreThreadContext(execution, previous) }
         assertEquals(owner, manager.tab(id)!!.runtimeOwner)
-        assertSame(execution, manager.tab(id)!!.capturedExecution)
+        val retained = requireNotNull(manager.tab(id)!!.capturedExecution)
+        assertNotSame(execution, retained)
+        assertSame(execution.localRuntimeCapture, retained.localRuntimeCapture)
+        assertSame(execution.runtimeOwner, retained.runtimeOwner)
+        assertSame(execution.profileSnapshot, retained.profileSnapshot)
+        assertEquals(execution.mode, retained.mode)
+        assertEquals(execution.fileCacheIdentity, retained.fileCacheIdentity)
+        val beforeCheck = sourceChecks
+        retained.checkCurrent()
+        assertTrue(sourceChecks > beforeCheck)
         coVerify(exactly = 1) { runtime.startPty(any(), listOf("/bin/sh", "-c", "printf actual"), null, emptyMap(), 80, 24) }
         verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
         coVerify(exactly = 0) { engine.ensureInstalled() }
@@ -289,6 +309,190 @@ class TerminalChrootSessionManagerTest {
         task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
         assertTrue(runCatching { start.await() }.exceptionOrNull() is CancellationException)
         assertTrue(manager.listOwnedTabs(owner).isEmpty())
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
+    fun callerCancellationAfterRuntimeReturnBeforeTabRegistrationStopsAndWaitsForCleanup() = runTest(dispatcher) {
+        lateinit var task: LocalRuntimeProcess
+        lateinit var handle: ChrootLaunchHandle
+        var stops = 0
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } coAnswers {
+            val caller = requireNotNull(currentCoroutineContext()[Job])
+            handle = ChrootLaunchHandle("a".repeat(24), "b".repeat(24), {}, {}, { _, _ -> true }, { true }, { stops++ })
+            task = ChrootPublicProcess(handle, backgroundScope, caller, terminalHandoffAllowed = true)
+            caller.cancel()
+            task
+        }
+        val start = async(execution(owner)) { manager.startOwnedBackgroundCommand("must-stop", null, true, owner) }
+        dispatcher.scheduler.runCurrent()
+        assertEquals(1, stops)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertFalse(start.isCompleted)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(start.isCompleted)
+        assertNull(task.cleanupState.value)
+        handle.completeCleanup(ChrootCleanupResult.VERIFIED)
+        assertTrue(runCatching { start.await() }.exceptionOrNull() is CancellationException)
+        assertTrue(manager.tabs.value.isEmpty())
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
+    fun parentCancellationAfterRegisteredHandoffKeepsTabAndExplicitCloseStillStopsIt() = runTest(dispatcher) {
+        lateinit var task: LocalRuntimeProcess
+        lateinit var handle: ChrootLaunchHandle
+        var stops = 0
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } coAnswers {
+            handle = ChrootLaunchHandle("a".repeat(24), "b".repeat(24), {}, {}, { _, _ -> true }, { true }, { stops++ })
+            task = ChrootPublicProcess(handle, backgroundScope, currentCoroutineContext()[Job], terminalHandoffAllowed = true)
+            task
+        }
+        every { anyConstructed<TerminalSession>().finishIfRunning() } answers {
+            task.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
+        }
+        var id: String? = null
+        var originalExecution: WorkspaceExecutionContext? = null
+        val caller = launch {
+            val frozen = execution(owner, requireNotNull(currentCoroutineContext()[Job]))
+            originalExecution = frozen
+            withContext(frozen) {
+                id = manager.startOwnedBackgroundCommand("long-lived", null, false, owner)
+                awaitCancellation()
+            }
+        }
+        dispatcher.scheduler.runCurrent()
+        val registeredId = requireNotNull(id)
+        assertSame(task, manager.tab(registeredId)?.runtimeTask)
+        caller.cancel()
+        caller.join()
+        assertEquals(0, stops)
+        assertSame(task, manager.tab(registeredId)?.runtimeTask)
+        assertTrue(task.isAlive)
+        assertTrue(runCatching { requireNotNull(originalExecution).checkCurrent() }.exceptionOrNull() is CancellationException)
+        requireNotNull(manager.tab(registeredId)?.capturedExecution).checkCurrent()
+        withContext(execution(owner)) { assertTrue(manager.writeOwnedBytes(registeredId, owner, 3)) }
+        assertTrue(manager.signalOwnedTab(registeredId, owner, 2))
+        assertTrue(manager.closeTab(registeredId))
+        assertEquals(1, stops)
+        assertNull(manager.tab(registeredId))
+        assertNull(task.cleanupState.value)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        handle.completeCleanup(ChrootCleanupResult.VERIFIED)
+        dispatcher.scheduler.runCurrent()
+        assertTrue(manager.listAllOwnedTabs(owner).isEmpty())
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
+    fun retainedTabAcceptsFreshOwnedInputAfterCallerCancellationButStillRejectsSourceAndRootRevocation() = runTest(dispatcher) {
+        var sourceCurrent = true
+        var rootCurrent = true
+        val task = TestTerminalRuntimeProcess()
+        val callerJob = Job()
+        val frozen = execution(owner, callerJob,
+            runtimeCheck = { if (!rootCurrent) throw CancellationException("Root authority revoked") }
+        ) { if (!sourceCurrent) throw CancellationException("source revoked") }
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returns task
+        val id = withContext(frozen) { manager.startOwnedBackgroundCommand("long-lived", null, false, owner) }
+        callerJob.cancel()
+        assertTrue(runCatching { frozen.checkCurrent() }.exceptionOrNull() is CancellationException)
+        val retained = requireNotNull(manager.tab(id)?.capturedExecution)
+        retained.checkCurrent()
+        withContext(execution(owner)) {
+            assertTrue(manager.sendOwnedInput(id, owner, "fresh", false))
+            sourceCurrent = false
+            assertTrue(runCatching { manager.sendOwnedInput(id, owner, "stale-source", false) }.exceptionOrNull() is CancellationException)
+            sourceCurrent = true
+            rootCurrent = false
+            assertTrue(runCatching { manager.writeOwnedBytes(id, owner, 3) }.exceptionOrNull() is CancellationException)
+        }
+        verify(exactly = 1) { manager.tab(id)!!.session.write(any<ByteArray>(), any(), any()) }
+        assertEquals(0, task.stops)
+        task.completeTask(LocalRuntimeTaskResult.Unknown)
+        task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
+    }
+
+    @Test
+    fun cancellationDuringTabRegistrationRollsBackPublishedTabAndAwaitsRealCleanup() = runTest(dispatcher) {
+        val task = TestTerminalRuntimeProcess()
+        var caller: Job? = null
+        var sawRegistered = false
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } coAnswers {
+            caller = currentCoroutineContext()[Job]
+            task
+        }
+        every { TaskKeepaliveController.acquire(any(), any(), any(), any()) } answers {
+            sawRegistered = manager.tabs.value.singleOrNull()?.runtimeTask === task
+            requireNotNull(caller).cancel()
+            false
+        }
+        val start = async(execution(owner)) { manager.startOwnedBackgroundCommand("must-stop", null, false, owner) }
+        dispatcher.scheduler.runCurrent()
+        assertTrue(sawRegistered)
+        assertEquals(1, task.stops)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertNull(manager.activeTabId.value)
+        assertFalse(start.isCompleted)
+        task.completeTask(LocalRuntimeTaskResult.Unknown)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(start.isCompleted)
+        task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
+        assertTrue(runCatching { start.await() }.exceptionOrNull() is CancellationException)
+        assertTrue(manager.listAllOwnedTabs(owner).isEmpty())
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
+    fun explicitCloseDuringTabRegistrationRejectsHandoffAndCannotReviveTheClosedLaunch() = runTest(dispatcher) {
+        lateinit var task: LocalRuntimeProcess
+        lateinit var handle: ChrootLaunchHandle
+        var stops = 0
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } coAnswers {
+            handle = ChrootLaunchHandle("a".repeat(24), "b".repeat(24), {}, {}, { _, _ -> true }, { true }, { stops++ })
+            task = ChrootPublicProcess(handle, backgroundScope, currentCoroutineContext()[Job], terminalHandoffAllowed = true)
+            task
+        }
+        every { anyConstructed<TerminalSession>().finishIfRunning() } answers {
+            task.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
+        }
+        every { TaskKeepaliveController.acquire(any(), any(), any(), any()) } answers {
+            assertTrue(manager.closeTab(manager.tabs.value.single().id))
+            false
+        }
+        val start = async(execution(owner)) { manager.startOwnedBackgroundCommand("must-stop", null, false, owner) }
+        dispatcher.scheduler.runCurrent()
+        assertEquals(1, stops)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertFalse(start.isCompleted)
+        handle.completeTask(ChrootTaskResult.Unknown)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(start.isCompleted)
+        handle.completeCleanup(ChrootCleanupResult.VERIFIED)
+        assertTrue(runCatching { start.await() }.exceptionOrNull() is CancellationException)
+        assertTrue(manager.listAllOwnedTabs(owner).isEmpty())
+        assertNull(manager.activeTabId.value)
+        verify(exactly = 0) { runtime.revokeOwner(any()) }
+    }
+
+    @Test
+    fun sourceRevokedDuringTabRegistrationRejectsHandoffAndRollsBackTheTab() = runTest(dispatcher) {
+        var current = true
+        val execution = execution(owner) { if (!current) throw CancellationException("source revoked at registration") }
+        val task = TestTerminalRuntimeProcess()
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returns task
+        every { TaskKeepaliveController.acquire(any(), any(), any(), any()) } answers { current = false; false }
+        val start = async(execution) { manager.startOwnedBackgroundCommand("must-stop", null, false, owner) }
+        dispatcher.scheduler.runCurrent()
+        assertEquals(1, task.stops)
+        assertTrue(manager.tabs.value.isEmpty())
+        assertFalse(start.isCompleted)
+        task.completeTask(LocalRuntimeTaskResult.Unknown)
+        task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
+        assertTrue(runCatching { start.await() }.exceptionOrNull() is CancellationException)
+        assertTrue(manager.listAllOwnedTabs(owner).isEmpty())
+        assertNull(manager.activeTabId.value)
         verify(exactly = 0) { runtime.revokeOwner(any()) }
     }
 
@@ -535,12 +739,18 @@ class TerminalChrootSessionManagerTest {
         verify(exactly = 0) { runtime.revokeOwner(any()) }
     }
 
-    private fun execution(owner: RuntimeOwner, check: () -> Unit = {}): WorkspaceExecutionContext {
+    private fun execution(
+        owner: RuntimeOwner,
+        cancellationJob: Job? = null,
+        runtimeCheck: () -> Unit = {},
+        check: () -> Unit = {}
+    ): WorkspaceExecutionContext {
         val capture = LocalRuntimeCapture(owner, profile.id, 1, requireNotNull(profile.chrootInstance),
-            "/data/user/0/com.ajiu/files/projects/fixture", "/root", "fixture-digest", Any(), check)
+            "/data/user/0/com.ajiu/files/projects/fixture", "/root", "fixture-digest", Any()) { check(); runtimeCheck() }
         val snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 1, 1, Any())
         return WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "fixture", mockk(), null, null,
-            runtimeOwner = owner, localRuntimeCapture = capture, profileSnapshot = snapshot, checkSource = check)
+            runtimeOwner = owner, localRuntimeCapture = capture, profileSnapshot = snapshot,
+            cancellationJob = cancellationJob, checkSource = check)
     }
 
     private fun addRuntimeTab(id: String, task: TestTerminalRuntimeProcess): TerminalTab {

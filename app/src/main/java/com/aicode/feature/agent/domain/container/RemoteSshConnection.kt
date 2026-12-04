@@ -761,12 +761,11 @@ class RemoteSshConnection @Inject constructor(
                             val creds = credentials.joinToString("\n") { c ->
                                 "https://${enc(c.username)}:${enc(c.token)}@${c.host}"
                             }.let { if (it.isNotEmpty()) "$it\n" else "" }
-                            containerInstaller.extractCredentialHelper()
-                            val helperScript = java.io.File(containerInstaller.aicodeDir, "git-credential-aicode").readText()
-                            check(helperScript.isNotBlank()) { "Git credential helper is empty" }
+                            val helperScript = containerInstaller.credentialHelperForRemote()
+                            check(helperScript.startsWith("#!/bin/sh\n")) { "Git credential helper header is invalid" }
                             val remoteHelperScript = helperScript.replaceFirst(
                                 "#!/bin/sh\n",
-                                "#!/bin/sh\nexport AICODE_CRED_NO_PROMPT=1\n"
+                                "#!/bin/sh\nexport AICODE_CRED_NO_PROMPT=1\nexport AICODE_CREDENTIAL_FILE=${shellQuote("$aicodeDir/git-credentials")}\n"
                             )
                             checkScope()
                             writeRemoteFile(channel, "$aicodeDir/git-credential-aicode", remoteHelperScript.toByteArray(Charsets.UTF_8), executable = true, checkCurrent = checkScope)

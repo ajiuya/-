@@ -1,6 +1,7 @@
 #include "runtime_protocol.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 
 static const unsigned char magic[4] = { 'A', 'J', 'C', 'R' };
@@ -13,6 +14,44 @@ static uint16_t read16(const unsigned char *p)
 static uint32_t read32(const unsigned char *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void write32(unsigned char *p, uint32_t value)
+{
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+static int valid_stop_reason(const struct ajiu_stop_reason *reason)
+{
+    return reason != NULL && reason->reason >= AJIU_STOP_CONTROL_STOP &&
+        reason->reason <= AJIU_STOP_SUPERVISION_ERROR &&
+        (reason->signal_number == 0 || reason->signal_number == 1 ||
+         reason->signal_number == 2 || reason->signal_number == 15) &&
+        reason->error_number <= 4095U && reason->sender_pid <= INT_MAX;
+}
+
+int ajiu_encode_stop_reason(unsigned char bytes[AJIU_STOP_REASON_BYTES],
+                            const struct ajiu_stop_reason *reason)
+{
+    if (bytes == NULL || !valid_stop_reason(reason)) { errno = EPROTO; return -1; }
+    write32(bytes, reason->reason);
+    write32(bytes + 4, reason->signal_number);
+    write32(bytes + 8, reason->error_number);
+    write32(bytes + 12, reason->sender_pid);
+    return 0;
+}
+
+int ajiu_decode_stop_reason(const unsigned char *bytes, size_t length,
+                            struct ajiu_stop_reason *reason)
+{
+    if (bytes == NULL || reason == NULL || length != AJIU_STOP_REASON_BYTES) { errno = EPROTO; return -1; }
+    struct ajiu_stop_reason decoded = { read32(bytes), read32(bytes + 4), read32(bytes + 8), read32(bytes + 12) };
+    if (!valid_stop_reason(&decoded)) { errno = EPROTO; return -1; }
+    *reason = decoded;
+    return 0;
 }
 
 static int valid_header(uint16_t type, uint32_t length)
@@ -34,6 +73,7 @@ static int valid_header(uint16_t type, uint32_t length)
     case AJIU_EXIT: return length == 8;
     case AJIU_CLEANUP: return length == 1;
     case AJIU_ERROR: return length > 0 && length <= 1024;
+    case AJIU_STOP_REASON: return length == AJIU_STOP_REASON_BYTES;
     default: return 0;
     }
 }

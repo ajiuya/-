@@ -132,7 +132,7 @@ class ChrootRuntimeFailureTest {
                 val diagnostic = ChrootRuntimeDiagnostic("0123456789abcdef01234567", "89abcdef0123456789abcdef",
                     failure, null, ChrootCleanupResult.VERIFIED)
                 assertEquals("launch=89abcdef0123456789abcdef;failure=STARTUP/INTENT_JOURNAL;journal=${reason.name}" +
-                    (errno?.let { ";journalErrno=$it" } ?: "") + ";cleanup=VERIFIED", diagnostic.summary())
+                    (errno?.let { ";journalErrno=$it" } ?: "") + ";cleanup=VERIFIED;stopReason=UNRECORDED", diagnostic.summary())
                 assertFalse(diagnostic.summary().contains(privateData))
             }
         }

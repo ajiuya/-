@@ -101,9 +101,19 @@ class TerminalTab(
     val runtimeOwner: RuntimeOwner = terminalRuntimeOwner(id, sourceSessionId),
     val runtimeTask: LocalRuntimeProcess? = null,
     /** Actual source used to create this session, never reconstructed from the selected profile. */
-    val capturedExecution: WorkspaceExecutionContext? = null,
+    capturedExecution: WorkspaceExecutionContext? = null,
     val executionGeneration: Long? = null
 ) {
+    var capturedExecution: WorkspaceExecutionContext? = capturedExecution
+        private set
+
+    internal fun retainChrootExecutionForTerminal() {
+        check(runtimeTask != null)
+        val execution = requireNotNull(capturedExecution)
+        check(execution.localRuntimeCapture?.owner == runtimeOwner)
+        capturedExecution = execution.retainedForTerminal()
+    }
+
     var historyError: String? = historyError
         internal set
 

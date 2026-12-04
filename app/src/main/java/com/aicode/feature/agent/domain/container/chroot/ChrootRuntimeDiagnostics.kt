@@ -4,6 +4,8 @@ import android.content.Context
 import android.system.Os
 import android.system.OsConstants
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -57,7 +59,8 @@ internal data class ChrootRuntimeDiagnostic(
     val failure: ChrootRuntimeFailure?,
     val nativeFailure: ChrootRuntimeFailure?,
     val cleanup: ChrootCleanupResult?,
-    val completionEvidence: ChrootCompletionEvidence? = null
+    val completionEvidence: ChrootCompletionEvidence? = null,
+    val stopAudit: ChrootStopAudit? = null
 ) {
     fun summary(): String = buildString {
         append("launch=").append(launchId)
@@ -70,6 +73,7 @@ internal data class ChrootRuntimeDiagnostic(
             append(";errno=").append(it.errno)
         }
         append(";cleanup=").append(cleanup?.name ?: "UNRECORDED")
+        append(stopAudit?.summary() ?: ";stopReason=UNRECORDED")
         completionEvidence?.let {
             append(";trigger=").append(it.trigger.name)
             append(";proof=").append(it.flags)
@@ -133,7 +137,8 @@ internal class ChrootRuntimeDiagnostics internal constructor(
         failure: ChrootRuntimeFailure? = null,
         nativeFailure: ChrootRuntimeFailure? = null,
         cleanup: ChrootCleanupResult? = null,
-        completionEvidence: ChrootCompletionEvidence? = null
+        completionEvidence: ChrootCompletionEvidence? = null,
+        stopAudit: ChrootStopAudit? = null
     ) = synchronized(gate) {
         require(NONCE.matches(instanceId) && NONCE.matches(launchId))
         require(nativeFailure == null || nativeFailure.nativeFailureObserved)
@@ -148,7 +153,8 @@ internal class ChrootRuntimeDiagnostics internal constructor(
         val next = ChrootRuntimeDiagnostic(
             instanceId, launchId, firstFailure, previous?.nativeFailure ?: nativeFailure,
             if (previous?.cleanup == ChrootCleanupResult.UNKNOWN) ChrootCleanupResult.UNKNOWN else cleanup ?: previous?.cleanup,
-            previous?.completionEvidence ?: completionEvidence
+            previous?.completionEvidence ?: completionEvidence,
+            previous?.stopAudit?.merge(stopAudit) ?: stopAudit
         )
         if (previous == next) return@synchronized
         val updated = LinkedHashMap(entries).apply {
@@ -181,20 +187,21 @@ internal class ChrootRuntimeDiagnostics internal constructor(
             if (count !in 0..MAX_ENTRIES) throw IOException("Invalid diagnostic count")
             val result = linkedMapOf<String, ChrootRuntimeDiagnostic>()
             repeat(count) {
-                val instanceId = input.readUTF()
-                val launchId = input.readUTF()
+                val instanceId = input.readBoundedUtf(24)
+                val launchId = input.readBoundedUtf(24)
                 val failure = input.readFailure(version)
                 val nativeFailure = input.readFailure(version)
-                val cleanup = input.readUTF().let { if (it.isEmpty()) null else ChrootCleanupResult.valueOf(it) }
+                val cleanup = input.readBoundedUtf(16).let { if (it.isEmpty()) null else ChrootCleanupResult.valueOf(it) }
                 val evidence = if (version >= 2 && input.readBoolean()) {
-                    ChrootCompletionEvidence(ChrootStopTrigger.valueOf(input.readUTF()), input.readInt())
+                    ChrootCompletionEvidence(ChrootStopTrigger.valueOf(input.readBoundedUtf(16)), input.readInt())
                 } else null
+                val stopAudit = if (version >= 4 && input.readBoolean()) input.readStopAudit() else null
                 if (!NONCE.matches(instanceId) || !NONCE.matches(launchId) || launchId in result ||
                     (nativeFailure != null && !nativeFailure.nativeFailureObserved) ||
                     (failure == null && nativeFailure == null && cleanup != ChrootCleanupResult.UNKNOWN)) {
                     throw IOException("Invalid diagnostic entry")
                 }
-                result[launchId] = ChrootRuntimeDiagnostic(instanceId, launchId, failure, nativeFailure, cleanup, evidence)
+                result[launchId] = ChrootRuntimeDiagnostic(instanceId, launchId, failure, nativeFailure, cleanup, evidence, stopAudit)
             }
             if (input.read() != -1) throw IOException("Trailing diagnostic bytes")
             result
@@ -222,6 +229,8 @@ internal class ChrootRuntimeDiagnostics internal constructor(
                     output.writeUTF(evidence.trigger.name)
                     output.writeInt(evidence.flags)
                 }
+                output.writeBoolean(it.stopAudit != null)
+                it.stopAudit?.let { audit -> output.writeStopAudit(audit) }
             }
             output.flush()
             if (channel.size() > MAX_FILE_BYTES) throw IOException("Diagnostic size exceeded")
@@ -249,24 +258,94 @@ internal class ChrootRuntimeDiagnostics internal constructor(
 
     private fun DataInputStream.readFailure(version: Int): ChrootRuntimeFailure? {
         if (!readBoolean()) return null
-        val kind = ChrootRuntimeFailureKind.valueOf(readUTF())
-        val stage = ChrootRuntimeFailureStage.valueOf(readUTF())
+        val kind = ChrootRuntimeFailureKind.valueOf(readBoundedUtf(64))
+        val stage = ChrootRuntimeFailureStage.valueOf(readBoundedUtf(64))
         val failure = if (kind == ChrootRuntimeFailureKind.NATIVE_ERROR) {
-            val parsed = ChrootRuntimeFailure.nativeError(readUTF().toByteArray(Charsets.UTF_8))
+            val parsed = ChrootRuntimeFailure.nativeError(readBoundedUtf(1024).toByteArray(Charsets.UTF_8))
             if (!parsed.nativeFailureObserved || parsed.stage != stage) throw IOException("Invalid native diagnostic")
             parsed
         } else ChrootRuntimeFailure.local(kind, stage)
         val journalFailure = if (version >= 3 && readBoolean()) {
-            ChrootJournalFailure(ChrootJournalFailureReason.valueOf(readUTF()), if (readBoolean()) readInt() else null)
+            ChrootJournalFailure(ChrootJournalFailureReason.valueOf(readBoundedUtf(64)), if (readBoolean()) readInt() else null)
         } else null
         return failure.copy(journalFailure = journalFailure)
     }
 
+    private fun DataOutputStream.writeStopAudit(audit: ChrootStopAudit) {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use { output ->
+            var flags = 0
+            if (audit.firstReason != null) flags = flags or 1
+            if (audit.lastHeartbeatMonotonicMs != null) flags = flags or 2
+            if (audit.firstSignal != null) flags = flags or 4
+            if (audit.lastControl != null) flags = flags or 8
+            if (audit.nativeStop != null) flags = flags or 16
+            output.writeByte(flags)
+            audit.firstReason?.let { output.writeByte(it.id); output.writeLong(checkNotNull(audit.firstAtMonotonicMs)) }
+            audit.lastHeartbeatMonotonicMs?.let { output.writeLong(it) }
+            audit.firstSignal?.let {
+                output.writeByte(it.signal); output.writeLong(it.atMonotonicMs); output.writeByte(it.result.id)
+            }
+            audit.lastControl?.let {
+                output.writeLong(it.sequence); output.writeByte(it.kind.id); output.writeLong(it.atMonotonicMs); output.writeByte(it.result.id)
+            }
+            audit.nativeStop?.let {
+                output.writeInt(it.reason.id); output.writeInt(it.signal ?: 0); output.writeInt(it.errno ?: 0); output.writeInt(it.senderPid ?: 0)
+            }
+        }
+        if (bytes.size() !in 1..MAX_STOP_AUDIT_BYTES) throw IOException("Invalid stop audit size")
+        writeShort(bytes.size())
+        write(bytes.toByteArray())
+    }
+
+    private fun DataInputStream.readStopAudit(): ChrootStopAudit {
+        val length = readUnsignedShort()
+        if (length !in 1..MAX_STOP_AUDIT_BYTES) throw IOException("Invalid stop audit size")
+        val bytes = ByteArray(length).also { readFully(it) }
+        return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+            val flags = input.readUnsignedByte()
+            if (flags and 31 != flags) throw IOException("Invalid stop audit fields")
+            val reason = if (flags and 1 != 0) {
+                val id = input.readUnsignedByte()
+                ChrootStopReason.entries.firstOrNull { it.id == id }
+            } else null
+            if (flags and 1 != 0 && reason == null) throw IOException("Invalid stop audit reason")
+            val at = if (reason != null) input.readLong() else null
+            val heartbeat = if (flags and 2 != 0) input.readLong() else null
+            val signal = if (flags and 4 != 0) ChrootSignalRequest(input.readUnsignedByte(), input.readLong(), input.readSendResult()) else null
+            val control = if (flags and 8 != 0) {
+                val sequence = input.readLong()
+                val kindId = input.readUnsignedByte()
+                val kind = ChrootControlKind.entries.firstOrNull { it.id == kindId } ?: throw IOException("Invalid stop audit control")
+                ChrootControlSend(sequence, kind, input.readLong(), input.readSendResult())
+            } else null
+            val native = if (flags and 16 != 0) ChrootWireProtocol.stopReason(ByteArray(16).also { input.readFully(it) }) else null
+            if (input.read() != -1) throw IOException("Trailing stop audit bytes")
+            ChrootStopAudit(reason, at, heartbeat, signal, control, native)
+        }
+    }
+
+    private fun DataInputStream.readSendResult(): ChrootControlSendResult {
+        val id = readUnsignedByte()
+        return ChrootControlSendResult.entries.firstOrNull { it.id == id } ?: throw IOException("Invalid stop audit send result")
+    }
+
+    private fun DataInputStream.readBoundedUtf(maxBytes: Int): String {
+        val length = readUnsignedShort()
+        if (length > maxBytes) throw IOException("Diagnostic field size exceeded")
+        val bytes = ByteArray(length + 2)
+        bytes[0] = (length ushr 8).toByte()
+        bytes[1] = length.toByte()
+        readFully(bytes, 2, length)
+        return DataInputStream(ByteArrayInputStream(bytes)).readUTF()
+    }
+
     internal companion object {
         const val MAX_ENTRIES = 64
+        private const val MAX_STOP_AUDIT_BYTES = 64
         private const val MAX_FILE_BYTES = 65_536L
         private const val MAGIC = 0x414a4446
-        private const val VERSION = 3
+        private const val VERSION = 4
         private val NONCE = Regex("[0-9a-f]{24}")
     }
 }

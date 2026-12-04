@@ -444,24 +444,27 @@ class ChrootInstanceInstaller internal constructor(
         return session
     }
 
-    fun prepareHome(instance: ChrootInstance): File {
+    fun prepareHome(instance: ChrootInstance, requireExisting: Boolean = false): File = synchronized(journalGate) {
         validateInstance(instance)
         if (appUid() < 10_000) throw IOException("Chroot home requires an application identity")
-        synchronized(journalGate) {
-            checkHealthy()
-            if (instance.id in _failedInstances.value) throw IOException("Instance requires explicit recovery")
-        }
+        checkHealthy()
+        if (instance.id in _failedInstances.value) throw IOException("Instance requires explicit recovery")
         requireDirectory(filesDir, filesDir, create = false)
-        val homeBase = requireDirectory(File(filesDir, "chroot-home"), filesDir)
-        val dnsBase = requireDirectory(File(filesDir, "chroot-dns"), filesDir)
+        val homeBase = requireDirectory(File(filesDir, "chroot-home"), filesDir, create = !requireExisting)
+        val dnsBase = requireDirectory(File(filesDir, "chroot-dns"), filesDir, create = !requireExisting)
         val marker = "${instance.id}\n${instance.device}\n${instance.inode}\n${instance.installGeneration}\n".toByteArray(Charsets.US_ASCII)
-        val home = instanceDirectory(homeBase, instance.id, marker)
-        val dns = instanceDirectory(dnsBase, instance.id, marker)
+        val home = instanceDirectory(homeBase, instance.id, marker, requireExisting)
+        val dns = instanceDirectory(dnsBase, instance.id, marker, requireExisting)
+        val resolver = File(dns, "resolv.conf")
+        if (requireExisting) {
+            if (!Files.exists(resolver.toPath(), NOFOLLOW_LINKS)) throw IOException("Existing App DNS file is missing")
+            prepareDns(resolver)
+        }
         requireDirectory(File(home, "workspace"), filesDir)
         val config = requireDirectory(File(home, ".aicode"), filesDir)
         CONFIG_DIRECTORIES.forEach { requireDirectory(File(config, it), filesDir) }
-        prepareDns(File(dns, "resolv.conf"))
-        return home
+        if (!requireExisting) prepareDns(resolver)
+        home
     }
 
     private suspend fun <T> transact(
@@ -843,13 +846,13 @@ class ChrootInstanceInstaller internal constructor(
         Files.move(temporary.toPath(), journalFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
-    private fun instanceDirectory(base: File, id: String, marker: ByteArray): File {
+    private fun instanceDirectory(base: File, id: String, marker: ByteArray, requireExisting: Boolean): File {
         val directory = File(base, id)
         val exists = Files.exists(directory.toPath(), NOFOLLOW_LINKS)
-        requireDirectory(directory, filesDir)
+        requireDirectory(directory, filesDir, create = !requireExisting)
         val identity = File(directory, ".instance")
-        if (exists && !Files.exists(identity.toPath(), NOFOLLOW_LINKS)) throw IOException("Existing instance home has no matching identity")
-        fixedFile(identity, marker)
+        if ((exists || requireExisting) && !Files.exists(identity.toPath(), NOFOLLOW_LINKS)) throw IOException("Existing instance home has no matching identity")
+        fixedFile(identity, marker, create = !requireExisting)
         return directory
     }
 
@@ -906,7 +909,7 @@ class ChrootInstanceInstaller internal constructor(
         }
     }
 
-    private fun fixedFile(file: File, bytes: ByteArray) {
+    private fun fixedFile(file: File, bytes: ByteArray, create: Boolean = true) {
         if (Files.exists(file.toPath(), NOFOLLOW_LINKS)) {
             val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             if (!attributes.isRegularFile || attributes.size() != bytes.size.toLong() ||
@@ -914,6 +917,7 @@ class ChrootInstanceInstaller internal constructor(
                 !Files.readAllBytes(file.toPath()).contentEquals(bytes)
             ) throw IOException("Existing App instance file differs; it was not replaced")
         } else {
+            if (!create) throw IOException("Existing App instance identity is missing")
             Files.newByteChannel(file.toPath(), setOf(CREATE_NEW, WRITE), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))).use {
                 val buffer = ByteBuffer.wrap(bytes)
                 while (buffer.hasRemaining()) if (it.write(buffer) <= 0) throw IOException("Incomplete App instance file write")
@@ -938,7 +942,7 @@ class ChrootInstanceInstaller internal constructor(
         val DNS_NAMESERVER = Regex("nameserver[ \\t]+([0-9A-Fa-f:.]+)[ \\t]*")
         val NONCE = Regex("[0-9a-f]{24}")
         val PROFILE_ID = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-        val CONFIG_DIRECTORIES = listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output")
+        val CONFIG_DIRECTORIES = listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output", "git-auth")
         val RESULT_KEYS = setOf("passed", "stage", "errno", "entries", "file_bytes", "cleanup_state", "device", "inode", "created_directory")
         val random = SecureRandom()
         fun randomId(): String = ByteArray(12).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }

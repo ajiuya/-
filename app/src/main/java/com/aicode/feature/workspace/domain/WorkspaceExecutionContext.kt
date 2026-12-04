@@ -67,6 +67,27 @@ class WorkspaceExecutionContext internal constructor(
 
     internal fun checkStableSource() = checkSource()
 
+    internal fun retainedForTerminal(): WorkspaceExecutionContext {
+        require(localRuntimeCapture != null && runtimeOwner == localRuntimeCapture.owner)
+        return WorkspaceExecutionContext(
+            mode = mode,
+            fileCacheIdentity = fileCacheIdentity,
+            fileAccess = fileAccess,
+            localMapping = localMapping,
+            remoteSource = remoteSource,
+            localFolderSnapshot = localFolderSnapshot,
+            runtimeOwner = runtimeOwner,
+            localRuntimeCapture = localRuntimeCapture,
+            profileSnapshot = profileSnapshot,
+            runtimeWorkspaceSource = runtimeWorkspaceSource,
+            cancellationJob = null,
+            workspaceRef = workspaceRef,
+            executionBackend = executionBackend,
+            workspacePath = workspacePath,
+            checkSource = this::checkStableSource
+        )
+    }
+
     internal fun checkWorkspaceSource() {
         cancellationJob?.takeIf { it.isCancelled }?.ensureActive()
         checkStableSource()

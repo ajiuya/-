@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.TestScope
@@ -43,12 +44,14 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChrootInstanceInstallerTest {
@@ -159,7 +162,8 @@ class ChrootInstanceInstallerTest {
         startBound: ((String, ChrootFileIdentity?, ChrootRuntimeSession) -> Process)? = null,
         checkRecoverySession: ((ChrootRuntimeSession) -> Unit)? = null,
         startRecoveryBound: ((String, ChrootFileIdentity, ChrootRuntimeSession, () -> Unit) -> Process)? = null,
-        recoveryTimeout: Long = timeout
+        recoveryTimeout: Long = timeout,
+        appUid: () -> Int = { 10445 }
     ): Fixture {
         val repository = RootAccessSettingsRepository(RootMemoryDataStore(), backgroundScope)
         val authority = RootAuthorityCoordinator(repository, backgroundScope)
@@ -174,7 +178,7 @@ class ChrootInstanceInstallerTest {
                 starts.incrementAndGet()
                 synchronized(calls) { calls.add(instance to remove) }
                 process
-            }, { inputs.incrementAndGet(); input() }, files, journal, scope, Dispatchers.IO, { 1234 }, { 10445 }, newId, timeout, rollback,
+            }, { inputs.incrementAndGet(); input() }, files, journal, scope, Dispatchers.IO, { 1234 }, appUid, newId, timeout, rollback,
             startBound = startBound,
             checkRecoverySession = checkRecoverySession,
             startRecoveryBound = startRecoveryBound,
@@ -235,6 +239,166 @@ class ChrootInstanceInstallerTest {
 
     private suspend fun eventually(predicate: () -> Boolean) = withContext(Dispatchers.IO) {
         withTimeout(3000) { while (!predicate()) delay(5) }
+    }
+
+    private data class PreviousHome(val home: File, val dns: File, val userFile: File) {
+        val gitTarget get() = File(home, ".aicode/git-auth")
+    }
+
+    private fun previousHome(files: File, missingBase: String? = null): PreviousHome {
+        val directoryMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+        val fileMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+        fun directory(path: String) = Files.createDirectories(File(files, path).toPath(), directoryMode).toFile()
+        fun file(path: String, content: String) = File(files, path).also {
+            Files.createFile(it.toPath(), fileMode)
+            it.writeText(content, Charsets.US_ASCII)
+        }
+        val home = File(files, "chroot-home/$id")
+        val dns = File(files, "chroot-dns/$id/resolv.conf")
+        val userFile = File(home, "user-data")
+        val marker = "${instance.id}\n${instance.device}\n${instance.inode}\n${instance.installGeneration}\n"
+        if (missingBase != "chroot-home") {
+            directory("chroot-home/$id/workspace")
+            file("chroot-home/$id/.instance", marker)
+            listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output")
+                .forEach { directory("chroot-home/$id/.aicode/$it") }
+            file("chroot-home/$id/user-data", "keep previous instance data\n")
+        }
+        if (missingBase != "chroot-dns") {
+            directory("chroot-dns/$id")
+            file("chroot-dns/$id/.instance", marker)
+            file("chroot-dns/$id/resolv.conf", "nameserver 192.0.2.53\nnameserver 2001:db8::53\n")
+        }
+        return PreviousHome(home, dns, userFile)
+    }
+
+    private fun fileIdentity(file: File): ChrootFileIdentity {
+        val attributes = Files.readAttributes(file.toPath(), "unix:dev,ino", NOFOLLOW_LINKS)
+        return ChrootFileIdentity((attributes["dev"] as Number).toLong(), (attributes["ino"] as Number).toLong())
+    }
+
+    @Test
+    fun prepareExistingHomeOnlyUpgradesMarkedPreviousLayoutsWithoutReplacingUserDataOrDns() = runTest {
+        fixture().use { f ->
+            val previous = previousHome(f.files)
+            val homeIdentity = fileIdentity(previous.home)
+            val userIdentity = fileIdentity(previous.userFile)
+            val dnsIdentity = fileIdentity(previous.dns)
+            val userData = previous.userFile.readBytes()
+            val dns = previous.dns.readBytes()
+            val homeMarker = File(previous.home, ".instance").readBytes()
+            val dnsMarker = File(previous.dns.parentFile, ".instance").readBytes()
+            assertTrue(runCatching { fileIdentity(previous.gitTarget) }.exceptionOrNull() is NoSuchFileException)
+
+            assertEquals(previous.home, f.installer.prepareHome(instance, requireExisting = true))
+
+            val targetIdentity = fileIdentity(previous.gitTarget)
+            assertTrue(Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            assertEquals(Files.getOwner(f.files.toPath(), NOFOLLOW_LINKS), Files.getOwner(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            repeat(2) {
+                assertEquals(previous.home, f.installer.prepareHome(instance, requireExisting = true))
+                assertEquals(homeIdentity, fileIdentity(previous.home))
+                assertEquals(targetIdentity, fileIdentity(previous.gitTarget))
+                assertEquals(userIdentity, fileIdentity(previous.userFile))
+                assertEquals(dnsIdentity, fileIdentity(previous.dns))
+                assertArrayEquals(userData, previous.userFile.readBytes())
+                assertArrayEquals(dns, previous.dns.readBytes())
+                assertArrayEquals(homeMarker, File(previous.home, ".instance").readBytes())
+                assertArrayEquals(dnsMarker, File(previous.dns.parentFile, ".instance").readBytes())
+            }
+            assertTrue(previous.gitTarget.listFiles()!!.isEmpty())
+            assertEquals(0, f.starts.get())
+            assertEquals(0, f.inputs.get())
+            assertFalse(f.journal.exists())
+        }
+        for (missingBase in listOf("chroot-home", "chroot-dns")) {
+            fixture().use { f ->
+                val previous = previousHome(f.files, missingBase)
+                assertTrue(fails { f.installer.prepareHome(instance, requireExisting = true) } is IOException)
+                assertFalse(File(f.files, missingBase).exists())
+                assertFalse(Files.exists(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                assertEquals(0, f.starts.get())
+                assertEquals(0, f.inputs.get())
+                assertFalse(f.journal.exists())
+            }
+        }
+        for (missingInstance in listOf("chroot-home", "chroot-dns")) {
+            fixture().use { f ->
+                val previous = previousHome(f.files)
+                val directory = File(f.files, "$missingInstance/$id")
+                val retained = File(directory.parentFile, "previous-$id")
+                Files.move(directory.toPath(), retained.toPath())
+                val retainedIdentity = fileIdentity(retained)
+                val retainedMarker = File(retained, ".instance").readBytes()
+                assertTrue(fails { f.installer.prepareHome(instance, requireExisting = true) } is IOException)
+                assertFalse(directory.exists())
+                assertFalse(Files.exists(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                assertEquals(retainedIdentity, fileIdentity(retained))
+                assertArrayEquals(retainedMarker, File(retained, ".instance").readBytes())
+                assertEquals(0, f.starts.get())
+                assertEquals(0, f.inputs.get())
+            }
+        }
+    }
+
+    @Test
+    fun parallelPrepareExistingHomeSerializesBeforeAppIdentityCheckAndBothCallsUpgradeTheSameTarget() = runTest {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val appUidCalls = AtomicInteger()
+        fixture(appUid = {
+            if (appUidCalls.incrementAndGet() == 1) {
+                entered.countDown()
+                if (!release.await(5, TimeUnit.SECONDS)) throw AssertionError("First home preparation was not released")
+            }
+            10445
+        }).use { f ->
+            val previous = previousHome(f.files)
+            val homeIdentity = fileIdentity(previous.home)
+            val dnsIdentity = fileIdentity(previous.dns)
+            val targetIdentity = AtomicReference<ChrootFileIdentity>()
+            val first = async(Dispatchers.IO) {
+                f.installer.prepareHome(instance, requireExisting = true).also {
+                    assertTrue(Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                    targetIdentity.compareAndSet(null, fileIdentity(previous.gitTarget))
+                }
+            }
+            val secondThread = AtomicReference<Thread>()
+            val secondStarted = CountDownLatch(1)
+            try {
+                withContext(Dispatchers.IO) { assertTrue(entered.await(5, TimeUnit.SECONDS)) }
+                val second = async(Dispatchers.IO) {
+                    secondThread.set(Thread.currentThread())
+                    secondStarted.countDown()
+                    f.installer.prepareHome(instance, requireExisting = true).also {
+                        assertTrue(Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                        targetIdentity.compareAndSet(null, fileIdentity(previous.gitTarget))
+                    }
+                }
+                withContext(Dispatchers.IO) { assertTrue(secondStarted.await(5, TimeUnit.SECONDS)) }
+                eventually { appUidCalls.get() > 1 || secondThread.get()?.state == Thread.State.BLOCKED || second.isCompleted }
+                assertEquals("The complete preparation must remain under one monitor", 1, appUidCalls.get())
+                assertEquals(Thread.State.BLOCKED, secondThread.get().state)
+                assertFalse(second.isCompleted)
+                assertTrue(runCatching { fileIdentity(previous.gitTarget) }.exceptionOrNull() is NoSuchFileException)
+                release.countDown()
+                val homes = withContext(Dispatchers.IO) { withTimeout(5_000) { listOf(first, second).awaitAll() } }
+                assertEquals(listOf(previous.home, previous.home), homes)
+                assertEquals(2, appUidCalls.get())
+                assertEquals(targetIdentity.get(), fileIdentity(previous.gitTarget))
+                assertEquals(homeIdentity, fileIdentity(previous.home))
+                assertEquals(dnsIdentity, fileIdentity(previous.dns))
+                assertEquals("keep previous instance data\n", previous.userFile.readText())
+                assertTrue(previous.gitTarget.listFiles()!!.isEmpty())
+                assertEquals(0, f.starts.get())
+                assertEquals(0, f.inputs.get())
+                assertFalse(f.journal.exists())
+            } finally {
+                release.countDown()
+                first.cancel()
+            }
+        }
     }
 
     @Test

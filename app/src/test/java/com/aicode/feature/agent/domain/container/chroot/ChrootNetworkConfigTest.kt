@@ -77,7 +77,7 @@ class ChrootNetworkConfigTest {
         val defaults = chrootEnvironment(emptyMap(), emptyMap(), emptyMap()).associate {
             it.substringBefore('=') to it.substringAfter('=')
         }
-        assertEquals("1", defaults["GIT_CONFIG_COUNT"])
+        assertEquals("2", defaults["GIT_CONFIG_COUNT"])
         assertEquals("safe.directory", defaults["GIT_CONFIG_KEY_0"])
         assertEquals("/root/workspace", defaults["GIT_CONFIG_VALUE_0"])
         assertTrue(defaults.values.none { it == "*" })
@@ -86,8 +86,38 @@ class ChrootNetworkConfigTest {
             mapOf("GIT_CONFIG_COUNT" to "0"),
             mapOf("GIT_CONFIG_GLOBAL" to "/root/user.gitconfig"), emptyMap()
         ).associate { it.substringBefore('=') to it.substringAfter('=') }
-        assertEquals("0", custom["GIT_CONFIG_COUNT"])
+        assertEquals("2", custom["GIT_CONFIG_COUNT"])
         assertEquals("/root/user.gitconfig", custom["GIT_CONFIG_GLOBAL"])
+        assertEquals("includeIf.gitdir:/root/workspace/.path", defaults["GIT_CONFIG_KEY_1"])
+        assertEquals("/root/.aicode/git-auth/gitconfig.credential", defaults["GIT_CONFIG_VALUE_1"])
+        assertEquals("0", defaults["GIT_TERMINAL_PROMPT"])
+        assertEquals("/bin/false", defaults["GIT_ASKPASS"])
+        assertEquals("/bin/false", defaults["SSH_ASKPASS"])
+        assertEquals("1", defaults["AICODE_CRED_NO_PROMPT"])
+    }
+
+    @Test
+    fun storedCredentialsAppendToExistingGitConfigurationAndCannotEnableInteractiveFallback() {
+        val result = chrootEnvironment(mapOf(
+            "GIT_CONFIG_COUNT" to "1", "GIT_CONFIG_KEY_0" to "user.name", "GIT_CONFIG_VALUE_0" to "Synthetic User",
+            "GIT_TERMINAL_PROMPT" to "1", "GIT_ASKPASS" to "/tmp/unsafe", "AICODE_CRED_NO_PROMPT" to ""
+        ), emptyMap(), emptyMap()).associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals("3", result["GIT_CONFIG_COUNT"])
+        assertEquals("user.name", result["GIT_CONFIG_KEY_0"])
+        assertEquals("Synthetic User", result["GIT_CONFIG_VALUE_0"])
+        assertEquals("safe.directory", result["GIT_CONFIG_KEY_1"])
+        assertEquals("includeIf.gitdir:/root/workspace/.path", result["GIT_CONFIG_KEY_2"])
+        assertEquals("0", result["GIT_TERMINAL_PROMPT"])
+        assertEquals("/bin/false", result["GIT_ASKPASS"])
+        assertEquals("1", result["AICODE_CRED_NO_PROMPT"])
+        for (invalid in listOf("-1", "33", "01", "1\n", "no")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                chrootEnvironment(mapOf("GIT_CONFIG_COUNT" to invalid), emptyMap(), emptyMap())
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            chrootEnvironment(mapOf("GIT_CONFIG_COUNT" to "1"), emptyMap(), emptyMap())
+        }
     }
 
     @Test

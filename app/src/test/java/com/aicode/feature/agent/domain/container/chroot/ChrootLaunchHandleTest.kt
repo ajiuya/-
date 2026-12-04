@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
@@ -206,6 +207,89 @@ class ChrootLaunchHandleTest {
         candidates.forEach { assertFalse(handle.recordNativeFailure(it)) }
         assertNull(handle.taskState.value)
         assertNull(handle.cleanupState.value)
+    }
+
+    @Test
+    fun firstStopReasonIsObservedBeforeTheStopRequestAndCannotBeReplaced() {
+        val observations = mutableListOf<LocalRuntimeStopReason>()
+        var requests = 0
+        val handle = ChrootLaunchHandle("instance", "launch", {}, {}, { _, _ -> true }, { true }, {
+            assertEquals(listOf(LocalRuntimeStopReason.CALLER_CANCELLED), observations)
+            requests++
+        }, observations::add)
+        handle.stop(LocalRuntimeStopReason.CALLER_CANCELLED)
+        handle.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
+        handle.destroy()
+        assertEquals(listOf(LocalRuntimeStopReason.CALLER_CANCELLED), observations)
+        assertEquals(1, requests)
+        assertNull(handle.taskState.value)
+        assertNull(handle.cleanupState.value)
+    }
+
+    @Test
+    fun publicReasonsMapWithoutCollapsingCallerTerminalStartupOrSourceStops() {
+        val expected = mapOf(
+            LocalRuntimeStopReason.REQUESTED to ChrootStopReason.REQUESTED,
+            LocalRuntimeStopReason.CALLER_CANCELLED to ChrootStopReason.CALLER_CANCELLED,
+            LocalRuntimeStopReason.TERMINAL_CLOSED to ChrootStopReason.TERMINAL_CLOSED,
+            LocalRuntimeStopReason.STARTUP_FAILED to ChrootStopReason.STARTUP_FAILED,
+            LocalRuntimeStopReason.SOURCE_REVOKED to ChrootStopReason.SOURCE_REVOKED
+        )
+        assertEquals(LocalRuntimeStopReason.entries.toSet(), expected.keys)
+        expected.forEach { (publicReason, auditReason) ->
+            val recorder = ChrootStopAuditRecorder { 37L }
+            recorder.recordReason(ChrootStopReason.from(publicReason))
+            recorder.recordReason(ChrootStopReason.NATURAL_EXIT)
+            assertEquals(auditReason, recorder.snapshot().firstReason)
+            assertEquals(37L, recorder.snapshot().firstAtMonotonicMs)
+        }
+    }
+
+    @Test
+    fun legacyTrailingLambdaConstructorRetainsItsStopRequest() {
+        var stopped = 0
+        val handle = ChrootLaunchHandle("instance", "launch", {}, {}, { _, _ -> true }, { true }) { stopped++ }
+        handle.stop()
+        handle.stop()
+        assertEquals(1, stopped)
+        assertNull(handle.cleanupState.value)
+    }
+
+    @Test
+    fun diagnosticCallbackFailureCannotSuppressTheSafetyStop() {
+        var callbacks = 0
+        var requests = 0
+        val handle = ChrootLaunchHandle("instance", "launch", {}, {}, { _, _ -> true }, { true }, { requests++ }, {
+            callbacks++
+            throw IOException("private_credential_marker")
+        })
+        handle.stop()
+        handle.stop(LocalRuntimeStopReason.CALLER_CANCELLED)
+        assertEquals(1, callbacks)
+        assertEquals(1, requests)
+        assertFalse(handle.resize(80, 24))
+        assertNull(handle.taskState.value)
+        assertNull(handle.cleanupState.value)
+    }
+
+    @Test
+    fun concurrentStopReasonsPublishOnlyTheWinningReasonBeforeTheSingleRequest() {
+        val release = CountDownLatch(1)
+        val observed = java.util.concurrent.atomic.AtomicReference<LocalRuntimeStopReason>()
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val callbacks = java.util.concurrent.atomic.AtomicInteger()
+        val handle = ChrootLaunchHandle("instance", "launch", {}, {}, { _, _ -> true }, { true }, {
+            assertTrue(observed.get() != null)
+            requests.incrementAndGet()
+        }, { observed.set(it); callbacks.incrementAndGet() })
+        val stops = listOf(LocalRuntimeStopReason.CALLER_CANCELLED, LocalRuntimeStopReason.TERMINAL_CLOSED).map { reason ->
+            CompletableFuture.runAsync { check(release.await(5, TimeUnit.SECONDS)); handle.stop(reason) }
+        }
+        release.countDown()
+        stops.forEach { it.get(5, TimeUnit.SECONDS) }
+        assertEquals(1, callbacks.get())
+        assertEquals(1, requests.get())
+        assertTrue(observed.get() in listOf(LocalRuntimeStopReason.CALLER_CANCELLED, LocalRuntimeStopReason.TERMINAL_CLOSED))
     }
 
     @Test

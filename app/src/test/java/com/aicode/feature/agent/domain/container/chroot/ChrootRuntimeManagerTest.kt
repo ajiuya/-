@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootAuthorityCoordinator
 import com.aicode.feature.agent.domain.root.RootMemoryDataStore
@@ -244,6 +245,8 @@ class ChrootRuntimeManagerTest {
         @Volatile var reject = false
         @Volatile var listenerFailure: IOException? = null
         @Volatile var handshakeFailure: IOException? = null
+        @Volatile var rejectType: ChrootFrameType? = null
+        @Volatile var throwType: ChrootFrameType? = null
         var onSend: (ChrootFrameType) -> Unit = {}
         override suspend fun awaitHelper() {
             awaiting.complete(Unit)
@@ -252,7 +255,8 @@ class ChrootRuntimeManagerTest {
             accepted.complete(Unit)
         }
         override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
-            if (closed.get() || reject) return false
+            if (throwType == type) throw IOException("private_credential_marker")
+            if (closed.get() || reject || rejectType == type) return false
             sent.add(type)
             onSend(type)
             return true
@@ -303,12 +307,16 @@ class ChrootRuntimeManagerTest {
         private val timers = mutableListOf<Timer>()
         val cleanupScheduled = CompletableDeferred<Long>()
         val timeoutScheduled = CompletableDeferred<Long>()
+        val fiveSecondSchedules = AtomicInteger()
         val cleanupSchedules = AtomicInteger()
         val now: Long get() = synchronized(gate) { time }
 
         override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
             val timer = schedule(timeMillis, Runnable { continuation.resume(Unit) })
             continuation.invokeOnCancellation { timer.dispose() }
+            if (timeMillis == 5_000L) {
+                fiveSecondSchedules.incrementAndGet()
+            }
             if (timeMillis == 4_000L || timeMillis == 10_000L) {
                 cleanupSchedules.incrementAndGet()
                 cleanupScheduled.complete(timeMillis)
@@ -320,6 +328,10 @@ class ChrootRuntimeManagerTest {
 
         private fun schedule(duration: Long, block: Runnable): Timer = synchronized(gate) {
             Timer(time + duration, block).also(timers::add)
+        }
+
+        fun hasPendingDelay(duration: Long): Boolean = synchronized(gate) {
+            timers.any { !it.cancelled.get() && it.at == time + duration }
         }
 
         fun advanceBy(duration: Long) {
@@ -628,6 +640,254 @@ class ChrootRuntimeManagerTest {
         factory.process.frame(ChrootFrameType.READY, launchSpec.token())
         control.authenticated.complete(Unit)
         eventually { control.sent.contains(ChrootFrameType.GO) }
+    }
+
+    @Test
+    fun firstExplicitStopReasonSurvivesLaterOwnerRevocationNativeCauseAndUnknownCleanup() = runTest {
+        fixture().use { fixture ->
+            val handle = fixture.start()
+            fixture.ready()
+            handle.stop(LocalRuntimeStopReason.CALLER_CANCELLED)
+            handle.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
+            fixture.manager.revokeOwner(owner)
+            eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+            fixture.factory.process.frame(ChrootFrameType.STOP_REASON,
+                ByteBuffer.allocate(16).putInt(1).putInt(0).putInt(0).putInt(0).array())
+            fixture.factory.process.exit(0)
+            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+            fixture.factory.process.finish()
+            assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+            eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.nativeStop != null }
+            val diagnostic = fixture.diagnostics.latestUnknown(instance)!!
+            assertEquals(ChrootStopReason.CALLER_CANCELLED, diagnostic.stopAudit!!.firstReason)
+            assertNotNull(diagnostic.stopAudit.firstAtMonotonicMs)
+            assertEquals(ChrootNativeStopReason.CONTROL_STOP, diagnostic.stopAudit.nativeStop!!.reason)
+            assertEquals(ChrootControlKind.STOP, diagnostic.stopAudit.lastControl!!.kind)
+            assertEquals(ChrootControlSendResult.SENT, diagnostic.stopAudit.lastControl.result)
+            assertEquals(1, fixture.control.sent.count { it == ChrootFrameType.STOP })
+            eventually { ChrootRuntimeDiagnostics(fixture.diagnosticFile).latestUnknown(instance)?.stopAudit == diagnostic.stopAudit }
+            assertTrue(fixture.manager.hasUnverifiedCleanup(instance))
+        }
+    }
+
+    @Test
+    fun ownerProfileLeaseInstanceAndRootRevocationsKeepDistinctFirstReasons() = runTest {
+        for (reason in listOf(ChrootStopReason.OWNER_REVOKED, ChrootStopReason.PROFILE_REVOKED,
+            ChrootStopReason.LEASE_REVOKED, ChrootStopReason.INSTANCE_STOP, ChrootStopReason.ROOT_AUTHORITY_REVOKED)) {
+            fixture().use { fixture ->
+                val lease = fixture.lease()
+                val permit = checkNotNull(fixture.manager.authorize(lease, spec(), 1L))
+                val handle = checkNotNull(fixture.manager.launch(lease, permit, spec()) {})
+                awaitSignal(fixture.control.awaiting)
+                fixture.ready()
+                val closing = if (reason == ChrootStopReason.ROOT_AUTHORITY_REVOKED) async(Dispatchers.IO) {
+                    fixture.authority.setEnabled(false)
+                } else null
+                when (reason) {
+                    ChrootStopReason.OWNER_REVOKED -> fixture.manager.revokeOwner(owner)
+                    ChrootStopReason.PROFILE_REVOKED -> fixture.manager.revokeProfile("profile")
+                    ChrootStopReason.LEASE_REVOKED -> fixture.manager.revokeLease(lease)
+                    ChrootStopReason.INSTANCE_STOP -> fixture.manager.stopInstance(instance)
+                    else -> Unit
+                }
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                handle.stop(LocalRuntimeStopReason.TERMINAL_CLOSED)
+                fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+                fixture.factory.process.finish()
+                assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+                closing?.await()
+                eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.firstReason == reason }
+                assertEquals(reason, fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!.firstReason)
+                assertFalse(fixture.manager.isLeaseCurrent(lease))
+                assertEquals(0, fixture.factory.process.destroys.get())
+            }
+        }
+    }
+
+    @Test
+    fun signalRequestRecordsActualRejectedAndThrownSendResultsBeforeStopCleanup() = runTest {
+        for (result in listOf(ChrootControlSendResult.SENT, ChrootControlSendResult.REJECTED, ChrootControlSendResult.ERROR)) {
+            fixture().use { fixture ->
+                val handle = fixture.start()
+                fixture.ready()
+                if (result == ChrootControlSendResult.REJECTED) fixture.control.rejectType = ChrootFrameType.SIGNAL
+                if (result == ChrootControlSendResult.ERROR) fixture.control.throwType = ChrootFrameType.SIGNAL
+                assertEquals(result == ChrootControlSendResult.SENT, handle.signal(2))
+                handle.stop()
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+                fixture.factory.process.finish()
+                assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+                eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.firstSignal != null }
+                val diagnostic = fixture.diagnostics.latestUnknown(instance)!!
+                assertEquals(ChrootStopReason.EXPLICIT_SIGNAL, diagnostic.stopAudit!!.firstReason)
+                assertEquals(2, diagnostic.stopAudit.firstSignal!!.signal)
+                assertEquals(result, diagnostic.stopAudit.firstSignal.result)
+                assertEquals(ChrootControlSendResult.SENT, diagnostic.stopAudit.lastControl!!.result)
+                assertEquals(ChrootControlKind.STOP, diagnostic.stopAudit.lastControl.kind)
+                assertFalse(diagnostic.summary().contains("private_credential_marker"))
+                assertNull(diagnostic.nativeFailure)
+            }
+        }
+    }
+
+    @Test
+    fun revokedSourceRecordsSignalAsNotAttemptedAndKeepsSourceAsTheFirstReason() = runTest {
+        fixture().use { fixture ->
+            val current = AtomicBoolean(true)
+            val lease = fixture.lease()
+            val permit = checkNotNull(fixture.manager.authorize(lease, spec(), 1L))
+            val handle = checkNotNull(fixture.manager.launch(lease, permit, spec()) { check(current.get()) })
+            awaitSignal(fixture.control.awaiting)
+            fixture.ready()
+            assertTrue(readyResult(handle))
+            current.set(false)
+            assertFalse(handle.signal(15))
+            eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+            fixture.factory.process.finish()
+            assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+            eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.firstSignal != null }
+            val audit = fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!
+            assertEquals(ChrootStopReason.SOURCE_REVOKED, audit.firstReason)
+            assertEquals(15, audit.firstSignal!!.signal)
+            assertEquals(ChrootControlSendResult.NOT_ATTEMPTED, audit.firstSignal.result)
+            assertFalse(fixture.control.sent.contains(ChrootFrameType.SIGNAL))
+        }
+    }
+
+    @Test
+    fun rejectedResizeAndHeartbeatHaveDifferentFirstReasonsAndActualControlEvidence() = runTest {
+        for (kind in listOf(ChrootFrameType.RESIZE, ChrootFrameType.HEARTBEAT)) {
+            fixture().use { fixture ->
+                val dispatcher = CleanupClockDispatcher()
+                val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
+                    dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
+                val lease = checkNotNull(manager.allowBinding(owner, "profile", 1L, instance, rootfs, fixture.root))
+                val permit = checkNotNull(manager.authorize(lease, spec(), 1L))
+                val handle = checkNotNull(manager.launch(lease, permit, spec()) {})
+                awaitSignal(fixture.control.awaiting)
+                fixture.ready()
+                assertTrue(readyResult(handle))
+                eventually { fixture.recovery.snapshot().single().phase == ChrootRecoveryPhase.RUNNING }
+                fixture.control.rejectType = kind
+                if (kind == ChrootFrameType.RESIZE) assertFalse(handle.resize(80, 24)) else {
+                    eventually { dispatcher.fiveSecondSchedules.get() >= 2 }
+                    dispatcher.advanceBy(5_000L)
+                }
+                assertEquals(ChrootRuntimeFailureStage.CONTROL_WRITE, awaitFailure(handle).stage)
+                eventually { fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId))?.stopAudit?.firstReason != null }
+                val audit = fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId))!!.stopAudit!!
+                assertEquals(if (kind == ChrootFrameType.HEARTBEAT) ChrootStopReason.HEARTBEAT_SEND_FAILED else ChrootStopReason.CONTROL_SEND_FAILED,
+                    audit.firstReason)
+                assertEquals(if (kind == ChrootFrameType.HEARTBEAT) ChrootControlKind.HEARTBEAT else ChrootControlKind.RESIZE,
+                    audit.lastControl!!.kind)
+                assertEquals(ChrootControlSendResult.REJECTED, audit.lastControl.result)
+                assertNull(audit.lastHeartbeatMonotonicMs)
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                eventually { dispatcher.hasPendingDelay(20L) }
+                fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+                fixture.factory.process.finish()
+                assertNull(handle.cleanupState.value)
+                dispatcher.advanceBy(20L)
+                assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+                assertEquals(ChrootCleanupResult.UNKNOWN, fixture.recovery.snapshot().single().cleanup)
+            }
+        }
+    }
+
+    @Test
+    fun successfulHeartbeatTimeSurvivesLaterFailedHeartbeatAndUnknownCleanup() = runTest {
+        fixture().use { fixture ->
+            val dispatcher = CleanupClockDispatcher()
+            val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
+                dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
+            val lease = checkNotNull(manager.allowBinding(owner, "profile", 1L, instance, rootfs, fixture.root))
+            val permit = checkNotNull(manager.authorize(lease, spec(), 1L))
+            val handle = checkNotNull(manager.launch(lease, permit, spec()) {})
+            awaitSignal(fixture.control.awaiting)
+            fixture.ready()
+            assertTrue(readyResult(handle))
+            eventually { dispatcher.fiveSecondSchedules.get() >= 2 }
+            dispatcher.advanceBy(5_000L)
+            eventually { fixture.control.sent.count { it == ChrootFrameType.HEARTBEAT } == 1 }
+            eventually { dispatcher.fiveSecondSchedules.get() >= 3 }
+            fixture.control.rejectType = ChrootFrameType.HEARTBEAT
+            dispatcher.advanceBy(5_000L)
+            assertEquals(ChrootRuntimeFailureStage.CONTROL_WRITE, awaitFailure(handle).stage)
+            eventually { dispatcher.hasPendingDelay(20L) }
+            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(1))
+            fixture.factory.process.finish()
+            assertNull(handle.cleanupState.value)
+            dispatcher.advanceBy(20L)
+            assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+            eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.lastHeartbeatMonotonicMs == 5_000L }
+            assertEquals(ChrootStopReason.HEARTBEAT_SEND_FAILED, fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!.firstReason)
+        }
+    }
+
+    @Test
+    fun nativeStopReasonPreservesExistingExitAndCleanupProofAndDoesNotInventSuccess() = runTest {
+        for (cleanup in listOf(ChrootCleanupResult.VERIFIED, ChrootCleanupResult.UNKNOWN)) {
+            fixture().use { fixture ->
+                val handle = fixture.start()
+                fixture.ready()
+                val consumed = CompletableDeferred<Unit>()
+                fixture.factory.process.frame(ChrootFrameType.STOP_REASON,
+                    ByteBuffer.allocate(16).putInt(3).putInt(0).putInt(0).putInt(0).array()) { consumed.complete(Unit) }
+                awaitSignal(consumed)
+                assertNull(handle.taskState.value)
+                assertNull(handle.cleanupState.value)
+                assertNull(handle.failure.value)
+                fixture.factory.process.exit(37)
+                fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(if (cleanup == ChrootCleanupResult.VERIFIED) 0 else 1))
+                fixture.factory.process.finish()
+                assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(37, null)), handle.awaitTaskExit())
+                assertEquals(cleanup, cleanupResult(handle))
+                if (cleanup == ChrootCleanupResult.UNKNOWN) {
+                    eventually { fixture.diagnostics.latestUnknown(instance)?.stopAudit?.nativeStop != null }
+                    val audit = fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!
+                    assertEquals(ChrootStopReason.NATIVE_STOP, audit.firstReason)
+                    assertEquals(ChrootNativeStopReason.LEASE_EXPIRED, audit.nativeStop!!.reason)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nativeStopBeforeReadyCannotGrantGoAndDuplicateOrMalformedReasonsRemainUnknown() = runTest {
+        for (mode in listOf("before-ready", "duplicate", "malformed")) {
+            fixture().use { fixture ->
+                val handle = fixture.start()
+                awaitSignal(fixture.control.awaiting)
+                if (mode != "before-ready") fixture.ready()
+                val valid = ByteBuffer.allocate(16).putInt(4).putInt(0).putInt(0).putInt(0).array()
+                val consumed = CompletableDeferred<Unit>()
+                fixture.factory.process.frame(ChrootFrameType.STOP_REASON,
+                    if (mode == "malformed") ByteBuffer.allocate(16).putInt(13).putInt(0).putInt(0).putInt(0).array() else valid) {
+                    consumed.complete(Unit)
+                }
+                if (mode == "malformed") assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle)) else {
+                    awaitSignal(consumed)
+                    if (mode == "before-ready") {
+                        fixture.factory.process.frame(ChrootFrameType.READY, spec().token())
+                        fixture.control.authenticated.complete(Unit)
+                    } else fixture.factory.process.frame(ChrootFrameType.STOP_REASON, valid)
+                    assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+                }
+                assertEquals(ChrootRuntimeFailureKind.PROTOCOL, handle.failure.value!!.kind)
+                if (mode == "before-ready") {
+                    assertFalse(fixture.control.sent.contains(ChrootFrameType.GO))
+                    assertFalse(readyResult(handle))
+                }
+                eventually { fixture.diagnostics.latestUnknown(instance) != null }
+                val audit = fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!
+                assertEquals(if (mode == "malformed") null else ChrootNativeStopReason.APP_EXITED, audit.nativeStop?.reason)
+                assertEquals(if (mode == "malformed") ChrootStopReason.PROTOCOL_FAILED else ChrootStopReason.NATIVE_STOP, audit.firstReason)
+                assertEquals(ChrootCleanupResult.UNKNOWN, fixture.recovery.snapshot().single().cleanup)
+                assertEquals(0, fixture.factory.process.destroys.get())
+            }
+        }
     }
 
     @Test
@@ -1878,6 +2138,9 @@ class ChrootRuntimeManagerTest {
                 assertTrue(foreground.snapshot().lost)
                 assertEquals(1, fixture.factory.captures.get())
                 assertEquals(if (step == "capture") 0 else 1, fixture.factory.starts.get())
+                if (step != "capture") {
+                    eventually { fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId))?.stopAudit?.firstReason == ChrootStopReason.SOURCE_REVOKED }
+                }
                 assertEquals(if (step == "heartbeat") 1 else 0, fixture.control.sent.count { it == ChrootFrameType.GO })
                 assertFalse(fixture.control.sent.contains(ChrootFrameType.HEARTBEAT))
                 assertEquals(0, fixture.factory.process.destroys.get())
@@ -2144,6 +2407,7 @@ class ChrootRuntimeManagerTest {
                 assertEquals(if (step in setOf("capture", "listener")) ChrootCleanupResult.VERIFIED else ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
                 assertEquals(failure, handle.failure.value)
                 assertEquals(0, fixture.factory.process.destroys.get())
+                eventually { fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId))?.stopAudit?.firstReason == ChrootStopReason.STARTUP_FAILED }
             }
         }
     }
@@ -2226,6 +2490,7 @@ class ChrootRuntimeManagerTest {
                 if (earlierNativeFailure) fixture.factory.process.frame(ChrootFrameType.ERROR, nativeBody)
                 else {
                     fixture.factory.process.exit(0)
+                    eventually { handle.taskState.value != null }
                     fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
                     fixture.factory.process.finish()
                 }
@@ -2245,6 +2510,8 @@ class ChrootRuntimeManagerTest {
                 assertEquals(if (earlierNativeFailure) ChrootRuntimeFailure.nativeError(nativeBody) else null, diagnostic.nativeFailure)
                 assertTrue(diagnostic.summary().contains(";journal=NO_SPACE;journalErrno=28"))
                 assertFalse(diagnostic.summary().contains("private_credential_marker"))
+                assertEquals(if (earlierNativeFailure) ChrootStopReason.NATIVE_FAILURE else ChrootStopReason.NATURAL_EXIT,
+                    diagnostic.stopAudit!!.firstReason)
                 eventually {
                     ChrootRuntimeDiagnostics(fixture.diagnosticFile).latestUnknown(instance)?.failure == diagnostic.failure
                 }
@@ -2343,6 +2610,8 @@ class ChrootRuntimeManagerTest {
                     "code=prepare_failed;stage=file_worker_resource;errno=13".toByteArray())
                 assertTrue(withContext(Dispatchers.IO) { writeEntered.await(5, TimeUnit.SECONDS) })
                 assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+                assertEquals(ChrootStopReason.NATIVE_FAILURE,
+                    diagnostics.latestForLaunches(instance, setOf(handle.launchId))!!.stopAudit!!.firstReason)
                 assertTrue(fixture.authority.withCurrent(fixture.root.authorityId, fixture.root.generation) { true } == true)
                 assertFalse(manager.instanceState(instance).blocked)
                 assertFalse(fixture.control.sent.contains(ChrootFrameType.GO))
@@ -2371,6 +2640,7 @@ class ChrootRuntimeManagerTest {
             val nextPermit = checkNotNull(fixture.manager.authorize(lease, nextSpec, 1L))
             File(journal.path + ".pending").writeBytes(byteArrayOf(1))
             fixture.factory.process.exit(0)
+            eventually { handle.taskState.value != null }
             fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
             fixture.factory.process.finish()
 
@@ -2383,6 +2653,10 @@ class ChrootRuntimeManagerTest {
             eventually {
                 fixture.manager.failureSummary(instance)?.contains("failure=CLEANUP/CLEANUP_JOURNAL") == true
             }
+            eventually {
+                fixture.diagnostics.latestUnknown(instance)?.stopAudit?.firstReason == ChrootStopReason.NATURAL_EXIT
+            }
+            assertEquals(ChrootStopReason.NATURAL_EXIT, fixture.diagnostics.latestUnknown(instance)!!.stopAudit!!.firstReason)
             assertTrue(fixture.manager.instanceState(instance).blocked)
             assertFalse(fixture.recovery.canStart(instance))
             assertFalse(fixture.manager.isLeaseCurrent(lease))

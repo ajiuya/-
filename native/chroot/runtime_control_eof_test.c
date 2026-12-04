@@ -10,6 +10,7 @@ struct control_case {
     struct ajiu_launch_session session;
     struct ajiu_frame_header header;
     unsigned char command[4];
+    struct shared shared;
     bool stopped;
     int64_t stop_at;
     int error;
@@ -41,12 +42,15 @@ static void accept_control(struct control_case *c, bool ready, uint16_t type,
     CHECK(ajiu_write_frame(c->sockets[1], type, body, length, FRAME_WAIT) == 0);
     errno = 0;
     CHECK(read_control(c->sockets[0], &c->session, ready, &c->header, c->command,
-        &c->stopped, 101, &c->stop_at, &c->error));
+        &c->stopped, 101, &c->stop_at, &c->error, &c->shared));
     CHECK(c->header.type == type && c->header.length == length);
     CHECK(!length || !memcmp(c->command, body, length));
     CHECK(!c->stopped && c->stop_at == -1 && c->error == saved_error);
     CHECK(c->session.phase == phase && c->session.launch_seen == 1 && !c->session.stdin_closed);
     CHECK(c->session.go_seen == (type == AJIU_GO ? 1 : go_seen));
+    CHECK(load(&c->shared.stop_state) == (type == AJIU_STOP ? STOP_PUBLISHED : STOP_UNOBSERVED));
+    if (type == AJIU_STOP) CHECK(c->shared.stop_reason.reason == AJIU_STOP_CONTROL_STOP &&
+        !c->shared.stop_reason.signal_number && !c->shared.stop_reason.error_number && !c->shared.stop_reason.sender_pid);
 }
 
 static void check_boundary_eof(unsigned int state, bool framed, int stale_errno, int saved_error)
@@ -62,9 +66,12 @@ static void check_boundary_eof(unsigned int state, bool framed, int stale_errno,
     c.header = (struct ajiu_frame_header){ .type = AJIU_GO };
     errno = stale_errno;
     CHECK(!read_control(c.sockets[0], &c.session, ready, &c.header, c.command,
-        &c.stopped, 102, &c.stop_at, &c.error));
+        &c.stopped, 102, &c.stop_at, &c.error, &c.shared));
     CHECK(c.stopped && c.stop_at == 102);
     CHECK(c.error == saved_error);
+    CHECK(load(&c.shared.stop_state) == STOP_PUBLISHED && c.shared.stop_reason.reason == AJIU_STOP_CONTROL_EOF);
+    CHECK(!c.shared.stop_reason.signal_number && !c.shared.stop_reason.error_number && !c.shared.stop_reason.sender_pid);
+    CHECK(!load(&c.shared.stop_attempted) && !load(&c.shared.unsafe));
     CHECK(c.session.phase == before.phase && c.session.go_seen == before.go_seen);
     CHECK(c.session.launch_seen == before.launch_seen && c.session.stdin_closed == before.stdin_closed);
     unsigned char byte;
@@ -78,9 +85,11 @@ static void reject_control(struct control_case *c, bool ready, int expected_erro
 {
     unsigned int go_seen = c->session.go_seen;
     CHECK(!read_control(c->sockets[0], &c->session, ready, &c->header, c->command,
-        &c->stopped, 103, &c->stop_at, &c->error));
+        &c->stopped, 103, &c->stop_at, &c->error, &c->shared));
     CHECK(c->stopped && c->stop_at == 103);
     CHECK(c->error == expected_error && c->error != 0);
+    CHECK(c->shared.stop_reason.reason == AJIU_STOP_SUPERVISION_ERROR &&
+        c->shared.stop_reason.error_number == (uint32_t)expected_error);
     CHECK(c->session.phase == phase && c->session.go_seen == go_seen && !c->session.stdin_closed);
     if (c->sockets[0] >= 0)
         CHECK(send(c->sockets[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);

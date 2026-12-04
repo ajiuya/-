@@ -115,8 +115,46 @@ static void check_supervision_errors(void)
     check_error_at(ESTALE, 4095, true, &shared, "runtime_failed", "supervision_member_cgroup");
 }
 
+static void check_stop_diagnostic(bool usable)
+{
+    int output[2], errors[2];
+    CHECK(pipe2(output, O_CLOEXEC | O_NONBLOCK) == 0);
+    CHECK(pipe2(errors, O_CLOEXEC | O_NONBLOCK) == 0);
+    diagnostic_stdout = output[1]; diagnostic_stderr = errors[1];
+    struct shared shared = {0};
+    remember_stop(&shared, AJIU_STOP_CONTROL_STOP, 0, 0, 0);
+    size_t before = diagnostic_writes;
+    errno = EACCES;
+    emit_stop_reason(&shared, &usable);
+    CHECK(errno == EACCES && load(&shared.stop_attempted) == (usable ? 2U : 3U));
+    emit_stop_reason(&shared, &usable);
+    CHECK(close(output[1]) == 0 && close(errors[1]) == 0);
+    struct ajiu_frame_header header;
+    unsigned char body[192];
+    int rc = ajiu_read_frame(output[0], &header, body, sizeof(body), 100);
+    if (usable) {
+        CHECK(rc == 1 && header.type == AJIU_STOP_REASON && header.length == 16);
+        struct ajiu_stop_reason decoded;
+        CHECK(ajiu_decode_stop_reason(body, header.length, &decoded) == 0 && decoded.reason == AJIU_STOP_CONTROL_STOP &&
+            !decoded.signal_number && !decoded.error_number && !decoded.sender_pid);
+        CHECK(ajiu_read_frame(output[0], &header, body, sizeof(body), 100) == 0);
+        CHECK(read(errors[0], body, sizeof(body)) == 0 && diagnostic_writes == before);
+    } else {
+        CHECK(rc == 0 && diagnostic_writes == before + 1);
+        const char expected[] = "ajiu_runtime: stop_reason=1;signal=0;errno=0;senderPid=0;delivery=not_delivered\n";
+        CHECK(read(errors[0], body, sizeof(body)) == (ssize_t)(sizeof(expected) - 1) &&
+            !memcmp(body, expected, sizeof(expected) - 1));
+        CHECK(read(errors[0], body, sizeof(body)) == 0);
+    }
+    CHECK(!load(&shared.unsafe) && !load(&shared.namespace_closed) && !load(&shared.first_error));
+    CHECK(close(output[0]) == 0 && close(errors[0]) == 0);
+    diagnostic_stdout = diagnostic_stderr = -1;
+}
+
 int main(void)
 {
+    check_stop_diagnostic(true);
+    check_stop_diagnostic(false);
     check_error(13, 13, true);
     check_error(4095, 4095, true);
     check_error(0, EIO, true);

@@ -61,7 +61,8 @@ internal class ChrootRuntimeManager internal constructor(
 
     private data class Permit(val lease: Lease, val digest: String, val revision: Long)
 
-    private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit) {
+    private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit, clock: () -> Long) {
+        val stopAudit = ChrootStopAuditRecorder(clock)
         lateinit var handle: ChrootLaunchHandle
         val prepared = CompletableDeferred<Unit>()
         val inputLock = ReentrantLock()
@@ -79,6 +80,7 @@ internal class ChrootRuntimeManager internal constructor(
         var birthAttempted = false
         var ready = false
         var controlAuthenticated = false
+        var nativeStopReceived = false
         var stopSent = false
         @Volatile var exitReceived = false
         var cleanupEvidence: ChrootCleanupResult? = null
@@ -144,7 +146,7 @@ internal class ChrootRuntimeManager internal constructor(
             leases.clear()
             permits.clear()
             active.values.toList().also { executions ->
-                executions.forEach { markStopOnlyLocked(it) }
+                executions.forEach { markStopOnlyLocked(it, ChrootStopReason.JOURNAL_MAINTENANCE) }
                 scope.launch(dispatcher) { executions.forEach { stopExecution(it) } }
                 changedLocked()
             }
@@ -170,7 +172,7 @@ internal class ChrootRuntimeManager internal constructor(
                 changedLocked()
                 if (activationEpoch == Long.MAX_VALUE) exhausted = true else activationEpoch++
                 val pending = active.values.toList()
-                pending.forEach { markStopOnlyLocked(it) }
+                pending.forEach { markStopOnlyLocked(it, ChrootStopReason.ROOT_AUTHORITY_REVOKED) }
                 revocationPending.addAll(pending)
                 scope.launch(dispatcher) { pending.forEach { stopExecution(it) } }
             },
@@ -212,7 +214,7 @@ internal class ChrootRuntimeManager internal constructor(
             val previous = configurations[profileId]
             if (previous != null && (configurationRevision < previous.revision ||
                     (configurationRevision == previous.revision && previous != next))) return@withCurrent null
-            if (previous != null && previous != next) revokeMatchingLocked { it.profile == profileId }
+            if (previous != null && previous != next) revokeMatchingLocked(ChrootStopReason.PROFILE_REVOKED) { it.profile == profileId }
             configurations[profileId] = next
             UUID.randomUUID().toString().also { id ->
                 leases[id] = Lease(id, ownerIdentity, profileId, next, expectedRootState, activationEpoch)
@@ -248,14 +250,15 @@ internal class ChrootRuntimeManager internal constructor(
                 !matches(lease, spec, permit.revision) || !availableLocked() ||
                 spec.launchId in active ||
                 !sourceValid(checkSource)) return@withLock null
-            Execution(lease, spec, checkSource).also { execution ->
+            Execution(lease, spec, checkSource, clock).also { execution ->
                 execution.handle = ChrootLaunchHandle(
                     spec.instanceId, spec.launchId,
                     { sendInput(execution, ChrootFrameType.STDIN, it) },
                     { requestInputEof(execution) },
                     { columns, rows -> sendControl(execution, ChrootFrameType.RESIZE, ChrootWireProtocol.resize(columns, rows)) },
                     { signal -> sendControl(execution, ChrootFrameType.SIGNAL, byteArrayOf(signal.toByte())) },
-                    { requestStop(execution) }
+                    { requestStop(execution, null) },
+                    { execution.stopAudit.recordReason(ChrootStopReason.from(it)) }
                 )
                 active[spec.launchId] = execution
                 changedLocked()
@@ -269,16 +272,16 @@ internal class ChrootRuntimeManager internal constructor(
         leases[leaseId]?.let { validLeaseLocked(it, current) && availableLocked() } == true
     }
 
-    fun revokeLease(leaseId: String) = authority.withLock { revokeMatchingLocked { it.id == leaseId } }
+    fun revokeLease(leaseId: String) = authority.withLock { revokeMatchingLocked(ChrootStopReason.LEASE_REVOKED) { it.id == leaseId } }
 
-    fun revokeOwner(ownerIdentity: String) = authority.withLock { revokeMatchingLocked { it.owner == ownerIdentity } }
+    fun revokeOwner(ownerIdentity: String) = authority.withLock { revokeMatchingLocked(ChrootStopReason.OWNER_REVOKED) { it.owner == ownerIdentity } }
 
-    fun revokeProfile(profileId: String) = authority.withLock { revokeMatchingLocked { it.profile == profileId } }
+    fun revokeProfile(profileId: String) = authority.withLock { revokeMatchingLocked(ChrootStopReason.PROFILE_REVOKED) { it.profile == profileId } }
 
     fun stopInstance(instanceId: String) = authority.withLock {
-        revokeMatchingLocked { it.configuration.instanceId == instanceId }
+        revokeMatchingLocked(ChrootStopReason.INSTANCE_STOP) { it.configuration.instanceId == instanceId }
         active.values.filter { it.spec.instanceId == instanceId }.forEach {
-            markStopOnlyLocked(it)
+            markStopOnlyLocked(it, ChrootStopReason.INSTANCE_STOP)
             scope.launch(dispatcher) { stopExecution(it) }
         }
         Unit
@@ -294,12 +297,12 @@ internal class ChrootRuntimeManager internal constructor(
         lease.owner == spec.ownerIdentity && lease.configuration.revision == revision &&
             lease.configuration.instanceId == spec.instanceId && lease.configuration.rootfs == spec.rootfsIdentity
 
-    private fun revokeMatchingLocked(predicate: (Lease) -> Boolean) {
+    private fun revokeMatchingLocked(reason: ChrootStopReason, predicate: (Lease) -> Boolean) {
         val revoked = leases.values.filter(predicate).mapTo(hashSetOf()) { it.id }
         revoked.forEach(leases::remove)
         permits.entries.removeAll { it.value.lease.id in revoked }
         active.values.filter { it.lease.id in revoked }.forEach {
-            markStopOnlyLocked(it)
+            markStopOnlyLocked(it, reason)
             scope.launch(dispatcher) { stopExecution(it) }
         }
         if (revoked.isNotEmpty()) changedLocked()
@@ -354,6 +357,7 @@ internal class ChrootRuntimeManager internal constructor(
                 while (process.isAlive && !execution.finished) delay(20L)
                 if (!process.isAlive) {
                     val wrapperStatus = runCatching { process.exitValue() }.getOrNull()
+                    execution.stopAudit.recordReason(if (wrapperStatus == 0) ChrootStopReason.HELPER_EXIT else ChrootStopReason.HELPER_EXIT_FAILED)
                     if (wrapperStatus != 0) {
                         recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.HELPER_EXIT_STATUS)
                     }
@@ -361,7 +365,7 @@ internal class ChrootRuntimeManager internal constructor(
                         execution.wrapperExited = true
                         execution.wrapperStatusVerified = wrapperStatus == 0
                     }
-                    if (wrapperStatus != 0) requestStop(execution)
+                    if (wrapperStatus != 0) requestStop(execution, ChrootStopReason.HELPER_EXIT_FAILED)
                     scheduleStopDeadline(execution, ChrootStopTrigger.HELPER_EXIT)
                     tryFinish(execution)
                 }
@@ -373,8 +377,9 @@ internal class ChrootRuntimeManager internal constructor(
                         !(execution.stopOnly && execution.controlAuthenticated && execution.ready && execution.stopSent)
                 }
                 if (startupIncomplete) {
+                    execution.stopAudit.recordReason(ChrootStopReason.STARTUP_FAILED)
                     recordFailure(execution, ChrootRuntimeFailureKind.TIMEOUT, execution.startupStage)
-                    failChannel(execution)
+                    failChannel(execution, ChrootStopReason.STARTUP_FAILED)
                 }
             }
             execution.startupStage = ChrootRuntimeFailureStage.LAUNCH_WRITE
@@ -399,7 +404,7 @@ internal class ChrootRuntimeManager internal constructor(
                 if (execution.stopOnly || execution.finished) false else {
                     goAttempted = true
                     if (!canRunLocked(execution) || !execution.ready) false
-                    else control.trySend(ChrootFrameType.GO).also { sent ->
+                    else attemptControl(execution, ChrootFrameType.GO).also { sent ->
                         if (sent) {
                             execution.go = true
                             // EXIT is consumed under the same authority gate. Publish successful
@@ -411,9 +416,10 @@ internal class ChrootRuntimeManager internal constructor(
             } == true
             if (!sent) {
                 if (goAttempted && !execution.finished) {
+                    execution.stopAudit.recordReason(ChrootStopReason.STARTUP_FAILED)
                     recordFailure(execution, ChrootRuntimeFailureKind.STARTUP, ChrootRuntimeFailureStage.GO)
                 }
-                requestStop(execution)
+                requestStop(execution, ChrootStopReason.STARTUP_FAILED)
                 return
             }
             flushInputEof(execution)
@@ -427,11 +433,13 @@ internal class ChrootRuntimeManager internal constructor(
                 }
             }
         } catch (_: TimeoutCancellationException) {
+            execution.stopAudit.recordReason(ChrootStopReason.STARTUP_FAILED)
             recordFailure(execution, ChrootRuntimeFailureKind.TIMEOUT, execution.startupStage)
-            if (execution.process == null) finishUnstarted(execution) else failChannel(execution)
+            if (execution.process == null) finishUnstarted(execution) else failChannel(execution, ChrootStopReason.STARTUP_FAILED)
         } catch (_: CancellationException) {
+            execution.stopAudit.recordReason(ChrootStopReason.CALLER_CANCELLED)
             recordFailure(execution, ChrootRuntimeFailureKind.CANCELLED, execution.startupStage)
-            if (execution.process == null) finishUnstarted(execution) else failChannel(execution)
+            if (execution.process == null) finishUnstarted(execution) else failChannel(execution, ChrootStopReason.CALLER_CANCELLED)
         } catch (failure: Exception) {
             val kind = if (execution.startupStage in setOf(ChrootRuntimeFailureStage.LAUNCH_WRITE,
                     ChrootRuntimeFailureStage.CONTROL_HANDSHAKE, ChrootRuntimeFailureStage.GO)) {
@@ -439,32 +447,71 @@ internal class ChrootRuntimeManager internal constructor(
             } else {
                 ChrootRuntimeFailureKind.STARTUP
             }
+            execution.stopAudit.recordReason(ChrootStopReason.STARTUP_FAILED)
             recordFailure(execution, ChrootRuntimeFailure.local(kind, execution.startupStage, failure as? ChrootJournalException))
-            if (execution.process == null) finishUnstarted(execution) else failChannel(execution)
+            if (execution.process == null) finishUnstarted(execution) else failChannel(execution, ChrootStopReason.STARTUP_FAILED)
         }
     }
 
     private fun canRunLocked(execution: Execution): Boolean {
-        val valid = !execution.stopOnly && !execution.finished && active[execution.spec.launchId] === execution &&
-            validLeaseLocked(execution.lease, authority.accessState.value) && recovery.isHealthy.value &&
-            sourceValid(execution.checkSource)
-        if (!valid && !execution.stopOnly && !execution.finished) {
-            markStopOnlyLocked(execution)
+        if (execution.stopOnly || execution.finished) return false
+        val current = authority.accessState.value
+        val reason = when {
+            !current.enabled || current.authorityId != execution.lease.root.authorityId ||
+                current.generation != execution.lease.root.generation -> ChrootStopReason.ROOT_AUTHORITY_REVOKED
+            active[execution.spec.launchId] !== execution || !validLeaseLocked(execution.lease, current) -> ChrootStopReason.LEASE_REVOKED
+            !recovery.isHealthy.value -> ChrootStopReason.JOURNAL_UNAVAILABLE
+            !sourceValid(execution.checkSource) -> ChrootStopReason.SOURCE_REVOKED
+            else -> null
+        }
+        if (reason != null) {
+            markStopOnlyLocked(execution, reason)
             scope.launch(dispatcher) { stopExecution(execution) }
         }
-        return valid
+        return reason == null
     }
 
     private fun sendControl(execution: Execution, type: ChrootFrameType, body: ByteArray = byteArrayOf()): Boolean {
+        val kind = controlKind(type)
+        val signal = if (type == ChrootFrameType.SIGNAL) body.single().toInt() else null
+        var attempted = false
         val sent = authority.withCurrent(execution.lease.root.authorityId, execution.lease.root.generation) {
-            if (!canRunLocked(execution) || !execution.go || execution.exitReceived) false
-            else execution.control?.trySend(type, body) == true
+            if (!canRunLocked(execution) || !execution.go || execution.exitReceived) false else {
+                signal?.let { execution.stopAudit.recordReason(ChrootStopReason.EXPLICIT_SIGNAL) }
+                attempted = true
+                attemptControl(execution, type, body)
+            }
         } == true
+        if (!attempted) execution.stopAudit.recordControl(kind, ChrootControlSendResult.NOT_ATTEMPTED, signal)
         if (!sent && !execution.finished) {
+            val reason = if (type == ChrootFrameType.HEARTBEAT) ChrootStopReason.HEARTBEAT_SEND_FAILED else ChrootStopReason.CONTROL_SEND_FAILED
+            execution.stopAudit.recordReason(reason)
             recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.CONTROL_WRITE)
-            requestStop(execution)
+            requestStop(execution, reason)
         }
         return sent
+    }
+
+    private fun attemptControl(execution: Execution, type: ChrootFrameType, body: ByteArray = byteArrayOf()): Boolean {
+        val result = try {
+            val transport = execution.control
+            if (transport == null) ChrootControlSendResult.NOT_ATTEMPTED
+            else if (transport.trySend(type, body)) ChrootControlSendResult.SENT else ChrootControlSendResult.REJECTED
+        } catch (_: Exception) {
+            ChrootControlSendResult.ERROR
+        }
+        execution.stopAudit.recordControl(controlKind(type), result,
+            if (type == ChrootFrameType.SIGNAL) body.single().toInt() else null)
+        return result == ChrootControlSendResult.SENT
+    }
+
+    private fun controlKind(type: ChrootFrameType): ChrootControlKind = when (type) {
+        ChrootFrameType.GO -> ChrootControlKind.GO
+        ChrootFrameType.SIGNAL -> ChrootControlKind.SIGNAL
+        ChrootFrameType.RESIZE -> ChrootControlKind.RESIZE
+        ChrootFrameType.HEARTBEAT -> ChrootControlKind.HEARTBEAT
+        ChrootFrameType.STOP -> ChrootControlKind.STOP
+        else -> throw IllegalArgumentException("Invalid runtime control type")
     }
 
     private fun requestInputEof(execution: Execution) {
@@ -496,8 +543,9 @@ internal class ChrootRuntimeManager internal constructor(
             ChrootWireProtocol.write(process.outputStream, ChrootFrameType.STDIN_EOF)
             execution.eofSent = true
         } catch (_: Exception) {
+            execution.stopAudit.recordReason(ChrootStopReason.INPUT_IO_FAILED)
             recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.INPUT_WRITE)
-            requestStop(execution)
+            requestStop(execution, ChrootStopReason.INPUT_IO_FAILED)
             throw IOException("Runtime input channel is unavailable")
         }
     }
@@ -512,8 +560,9 @@ internal class ChrootRuntimeManager internal constructor(
             val process = execution.process ?: throw IOException("Runtime input is unavailable")
             ChrootWireProtocol.write(process.outputStream, type, body)
         } catch (_: Exception) {
+            execution.stopAudit.recordReason(ChrootStopReason.INPUT_IO_FAILED)
             recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.INPUT_WRITE)
-            requestStop(execution)
+            requestStop(execution, ChrootStopReason.INPUT_IO_FAILED)
             throw IOException("Runtime input channel is unavailable")
         } finally {
             execution.inputLock.unlock()
@@ -532,14 +581,16 @@ internal class ChrootRuntimeManager internal constructor(
                         execution.cleanupEvidence != null && execution.ready
                     }
                     if (complete) tryFinish(execution) else {
+                        execution.stopAudit.recordReason(ChrootStopReason.OUTPUT_IO_FAILED)
                         recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.HELPER_STDOUT_EOF)
-                        failChannel(execution)
+                        failChannel(execution, ChrootStopReason.OUTPUT_IO_FAILED)
                     }
                     return
                 }
                 stage = ChrootRuntimeFailureStage.FRAME_SEQUENCE
                 if (frame.type == ChrootFrameType.ERROR) {
                     val failure = ChrootRuntimeFailure.nativeError(frame.body)
+                    execution.stopAudit.recordReason(if (failure.nativeFailureObserved) ChrootStopReason.NATIVE_FAILURE else ChrootStopReason.PROTOCOL_FAILED)
                     recordNativeFailure(execution, failure)
                     recordFailure(execution, failure)
                 }
@@ -548,7 +599,7 @@ internal class ChrootRuntimeManager internal constructor(
                     if (execution.finished || execution.cleanupEvidence != null) return@withLock false
                     when (frame.type) {
                         ChrootFrameType.READY -> {
-                            if (execution.ready) false else if (!MessageDigest.isEqual(frame.body, execution.spec.token())) {
+                            if (execution.ready || execution.nativeStopReceived) false else if (!MessageDigest.isEqual(frame.body, execution.spec.token())) {
                                 observedFailure = ChrootRuntimeFailure.local(ChrootRuntimeFailureKind.PROTOCOL, ChrootRuntimeFailureStage.READY_TOKEN)
                                 false
                             } else {
@@ -566,6 +617,7 @@ internal class ChrootRuntimeManager internal constructor(
                                 execution.ready && execution.stopSent && !execution.go
                             if (execution.exitReceived || (!execution.go && !cancelledBeforeGo)) false else {
                                 val result = ChrootWireProtocol.exit(frame.body)
+                                execution.stopAudit.recordReason(if (result.signal == null) ChrootStopReason.NATURAL_EXIT else ChrootStopReason.TASK_SIGNAL_EXIT)
                                 execution.exitReceived = true
                                 // The bootstrap can exit after STOP without ever executing the
                                 // requested command. Its exit is not a successful task execution.
@@ -580,8 +632,14 @@ internal class ChrootRuntimeManager internal constructor(
                                 if (execution.cleanupEvidence == ChrootCleanupResult.UNKNOWN) {
                                     observedFailure = ChrootRuntimeFailure.local(ChrootRuntimeFailureKind.CLEANUP, ChrootRuntimeFailureStage.CLEANUP_EVIDENCE)
                                 }
-                                markStopOnlyLocked(execution)
+                                markStopOnlyLocked(execution, ChrootStopReason.CLEANUP_RECEIVED)
                                 true
+                            }
+                        }
+                        ChrootFrameType.STOP_REASON -> execution.stopAudit.recordNativeStop(ChrootWireProtocol.stopReason(frame.body)).also {
+                            if (it) {
+                                execution.nativeStopReceived = true
+                                markStopOnlyLocked(execution, ChrootStopReason.NATIVE_STOP)
                             }
                         }
                         else -> false
@@ -589,10 +647,12 @@ internal class ChrootRuntimeManager internal constructor(
                 }
                 observedFailure?.let { recordFailure(execution, it) }
                 if (!accepted) {
+                    execution.stopAudit.recordReason(ChrootStopReason.PROTOCOL_FAILED)
                     recordFailure(execution, ChrootRuntimeFailureKind.PROTOCOL, ChrootRuntimeFailureStage.FRAME_SEQUENCE)
-                    failChannel(execution)
+                    failChannel(execution, ChrootStopReason.PROTOCOL_FAILED)
                     return
                 }
+                if (frame.type == ChrootFrameType.STOP_REASON) scope.launch(dispatcher) { stopExecution(execution) }
                 if (frame.type == ChrootFrameType.CLEANUP || frame.type == ChrootFrameType.EXIT) {
                     scheduleStopDeadline(execution,
                         if (frame.type == ChrootFrameType.EXIT) ChrootStopTrigger.TASK_EXIT else ChrootStopTrigger.CLEANUP)
@@ -601,8 +661,10 @@ internal class ChrootRuntimeManager internal constructor(
             }
         } catch (failure: Exception) {
             val kind = if (failure is ProtocolException) ChrootRuntimeFailureKind.PROTOCOL else ChrootRuntimeFailureKind.TRANSPORT
+            val reason = if (kind == ChrootRuntimeFailureKind.PROTOCOL) ChrootStopReason.PROTOCOL_FAILED else ChrootStopReason.OUTPUT_IO_FAILED
+            execution.stopAudit.recordReason(reason)
             recordFailure(execution, kind, stage)
-            failChannel(execution)
+            failChannel(execution, reason)
         }
     }
 
@@ -611,8 +673,9 @@ internal class ChrootRuntimeManager internal constructor(
             val input = process.errorStream
             val first = input.read()
             if (first >= 0) {
+                execution.stopAudit.recordReason(ChrootStopReason.OUTPUT_IO_FAILED)
                 recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.HELPER_STDERR)
-                requestStop(execution)
+                requestStop(execution, ChrootStopReason.OUTPUT_IO_FAILED)
                 try {
                     val available = input.available()
                     if (available in 0..254) {
@@ -631,18 +694,20 @@ internal class ChrootRuntimeManager internal constructor(
             }
         } catch (_: Exception) {
             if (!execution.finished) {
+                execution.stopAudit.recordReason(ChrootStopReason.OUTPUT_IO_FAILED)
                 recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.HELPER_STDERR_READ)
-                failChannel(execution)
+                failChannel(execution, ChrootStopReason.OUTPUT_IO_FAILED)
             }
         }
     }
 
-    private fun requestStop(execution: Execution) {
-        authority.withLock { markStopOnlyLocked(execution) }
+    private fun requestStop(execution: Execution, reason: ChrootStopReason?) {
+        authority.withLock { markStopOnlyLocked(execution, reason) }
         scope.launch(dispatcher) { stopExecution(execution) }
     }
 
-    private fun markStopOnlyLocked(execution: Execution) {
+    private fun markStopOnlyLocked(execution: Execution, reason: ChrootStopReason?) {
+        reason?.let { execution.stopAudit.recordReason(it) }
         execution.stopOnly = true
         (execution.process as? ChrootBrokerProcess)?.cancelPendingLaunch()
         execution.handle.markStopOnly()
@@ -662,7 +727,7 @@ internal class ChrootRuntimeManager internal constructor(
                 // reaches READY, without allowing GO. The original deadline still bounds this wait.
                 if (execution.controlAuthenticated && execution.ready && !execution.stopSent) {
                     val control = execution.control
-                    val sent = runCatching { control?.trySend(ChrootFrameType.STOP) == true }.getOrDefault(false)
+                    val sent = attemptControl(execution, ChrootFrameType.STOP)
                     execution.stopSent = sent
                     if (!sent) runCatching { control?.close() }
                 }
@@ -743,14 +808,15 @@ internal class ChrootRuntimeManager internal constructor(
         val nativeFailure = execution.handle.nativeFailure.value
         val cleanupEvidence = cleanup ?: execution.handle.cleanupState.value
         val completionEvidence = execution.completionEvidence
+        val stopAudit = execution.stopAudit.snapshot()
         // Never put diagnostic disk I/O inside the authority gate or delay STOP/UNKNOWN publication.
         scope.launch(dispatcher) {
-            store.record(execution.spec.instanceId, execution.spec.launchId, failure, nativeFailure, cleanupEvidence, completionEvidence)
+            store.record(execution.spec.instanceId, execution.spec.launchId, failure, nativeFailure, cleanupEvidence, completionEvidence, stopAudit)
         }
     }
 
-    private fun failChannel(execution: Execution) {
-        requestStop(execution)
+    private fun failChannel(execution: Execution, reason: ChrootStopReason) {
+        requestStop(execution, reason)
         // Only the broker's successful pending->cancelled CAS proves no START was committed.
         // A dead/failed process, missing descriptor reply or absent PID is not such proof.
         val undispatched = (execution.process as? ChrootBrokerProcess)?.wasCancelledBeforeDispatch == true
@@ -771,7 +837,7 @@ internal class ChrootRuntimeManager internal constructor(
 
     private fun finishUnstarted(execution: Execution) {
         if (execution.process != null || execution.birthAttempted) {
-            failChannel(execution)
+            failChannel(execution, ChrootStopReason.STARTUP_FAILED)
             return
         }
         completeFinal(execution, ChrootCleanupResult.VERIFIED)
@@ -780,7 +846,7 @@ internal class ChrootRuntimeManager internal constructor(
     private fun claimFinalLocked(execution: Execution, proposed: ChrootCleanupResult): Boolean {
         if (execution.finished) return false
         execution.finished = true
-        markStopOnlyLocked(execution)
+        markStopOnlyLocked(execution, null)
         if (proposed == ChrootCleanupResult.UNKNOWN) {
             uncertainInstances.add(execution.spec.instanceId)
             localBlocked.value = uncertainInstances.toSet()

@@ -58,6 +58,10 @@ esac
     native/chroot/runtime_supervision_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
     native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-supervision-test"
 "$output_dir/runtime-supervision-test"
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
+    native/chroot/runtime_stop_evidence_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
+    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-stop-evidence-test"
+"$output_dir/runtime-stop-evidence-test"
 for name in file_worker rootfs_install; do
     "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
         "native/chroot/${name}_test.c" -o "$output_dir/$name-test"

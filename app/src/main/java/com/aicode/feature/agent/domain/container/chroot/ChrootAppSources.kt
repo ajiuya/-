@@ -7,6 +7,7 @@ import android.system.Os
 import android.system.OsConstants
 import com.aicode.core.net.AppProxy
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ContainerInstaller
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
@@ -65,6 +66,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             mount(dnsFile, "/etc/resolv.conf", true, false, identity.uid)
         )
         prepareChrootToolOutputDirectory(filesDir, identity.uid)
+        ContainerInstaller.prepareGitAuthentication(appContext)
         CONFIG_DIRECTORIES.forEach { name ->
             val source = File(filesDir, "aicode/$name")
             if (name == "tool-output" || Files.exists(source.toPath(), NOFOLLOW_LINKS)) {
@@ -249,8 +251,8 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         val resolverLock = Any()
         val DNS_ADDRESS = Regex("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}|[0-9a-fA-F:]+")
         val random = SecureRandom()
-        val CONFIG_DIRECTORIES = listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output")
-        val READ_ONLY_CONFIG = setOf("skills", "agents", "docs", "bin", "lib", "prompts.custom")
+        val CONFIG_DIRECTORIES = listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output", "git-auth")
+        val READ_ONLY_CONFIG = setOf("skills", "agents", "docs", "bin", "lib", "prompts.custom", "git-auth")
     }
 }
 

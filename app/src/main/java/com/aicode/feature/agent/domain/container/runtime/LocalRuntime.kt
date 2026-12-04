@@ -8,6 +8,8 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import java.io.IOException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -50,6 +52,12 @@ abstract class LocalRuntimeProcess : Process(), AutoCloseable {
     abstract fun resize(columns: Int, rows: Int): Boolean
     abstract fun signal(signal: Int): Boolean
     abstract fun stop()
+    open fun stop(reason: LocalRuntimeStopReason) = stop()
+    open suspend fun retainForTerminal(checkCurrent: () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
+        currentCoroutineContext().ensureActive()
+    }
     final override fun close() = stop()
 }
 

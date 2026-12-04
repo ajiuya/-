@@ -7,6 +7,7 @@ import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeRemoval
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
@@ -16,19 +17,26 @@ import com.aicode.feature.agent.domain.root.RootMemoryDataStore
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.RootAccessSettingsRepository
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import io.mockk.every
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
@@ -57,8 +65,15 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.attribute.UserPrincipal
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -104,6 +119,7 @@ class ChrootRuntimeFacadeTest {
     private suspend fun TestScope.fixture(
         profile: ContainerProfile = this@ChrootRuntimeFacadeTest.profile,
         recoveryFile: File = File(temporary.newFolder(), "runtime.bin"),
+        installerFactory: ((RootAuthorityCoordinator, CoroutineScope) -> ChrootInstanceInstaller)? = null,
         controlFactory: (ChrootLaunch) -> ChrootControlTransport = { error("No background request may start a control channel") }
     ): Fixture {
         val rootRepository = RootAccessSettingsRepository(RootMemoryDataStore(), backgroundScope)
@@ -120,14 +136,19 @@ class ChrootRuntimeFacadeTest {
         val diagnostics = ChrootRuntimeDiagnostics(File(temporary.newFolder(), "failures.bin"))
         val manager = ChrootRuntimeManager(authority, factory, recovery, scope, Dispatchers.IO,
             controlFactory, { System.nanoTime() / 1_000_000 }, diagnostics)
-        val installer = mockk<ChrootInstanceInstaller>()
-        every { installer.isHealthy } returns MutableStateFlow(true)
+        val installer = installerFactory?.invoke(authority, scope) ?: mockk<ChrootInstanceInstaller>()
         val failedInstances = MutableStateFlow<Set<String>>(emptySet())
-        every { installer.failedInstances } returns failedInstances
         val unpublishedInstalls = MutableStateFlow<Set<String>>(emptySet())
-        every { installer.unpublishedInstalls } returns unpublishedInstalls
         val removalPending = MutableStateFlow<Set<String>>(emptySet())
-        every { installer.removalPending } returns removalPending
+        if (installerFactory == null) {
+            every { installer.isHealthy } returns MutableStateFlow(true)
+            every { installer.failedInstances } returns failedInstances
+            every { installer.unpublishedInstalls } returns unpublishedInstalls
+            every { installer.removalPending } returns removalPending
+            every { installer.prepareHome(any(), true) } answers {
+                File("/data/user/0/com.ajiu/files/chroot-home/${firstArg<ChrootInstance>().id}")
+            }
+        }
         val revision = MutableStateFlow(7L)
         val settings = mockk<ContainerSettingsRepository>()
         val storedProfiles = MutableStateFlow(listOf(profile))
@@ -184,6 +205,243 @@ class ChrootRuntimeFacadeTest {
             manager, authority, factory, sources, scope, revision, { configurationRevocation.get().invoke() },
             runtimeFactory, session, { session.value = null; sessionRevocation.get().invoke() },
             installer, failedInstances, settings, snapshot, unpublishedInstalls, recovery, diagnostics, removalPending, storedProfiles)
+    }
+
+    private data class PreviousHome(
+        val files: File,
+        val home: File,
+        val dns: File,
+        val gitSource: File,
+        val userFile: File
+    ) {
+        val gitTarget get() = File(home, ".aicode/git-auth")
+    }
+
+    private fun previousHome(): PreviousHome {
+        val files = temporary.newFolder()
+        val directoryMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+        val fileMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+        fun directory(path: String) = Files.createDirectories(File(files, path).toPath(), directoryMode).toFile()
+        fun file(path: String, content: String): File = File(files, path).also {
+            Files.createFile(it.toPath(), fileMode)
+            it.writeText(content, Charsets.US_ASCII)
+        }
+        val home = directory("chroot-home/${instance.id}")
+        val dnsDirectory = directory("chroot-dns/${instance.id}")
+        val marker = "${instance.id}\n${instance.device}\n${instance.inode}\n${instance.installGeneration}\n"
+        file("chroot-home/${instance.id}/.instance", marker)
+        file("chroot-dns/${instance.id}/.instance", marker)
+        directory("chroot-home/${instance.id}/workspace")
+        listOf("skills", "agents", "memory", "docs", "bin", "lib", "plugins", "scripts", "prompts.custom", "tool-output")
+            .forEach { directory("chroot-home/${instance.id}/.aicode/$it") }
+        val userFile = file("chroot-home/${instance.id}/user-data", "keep previous instance data\n")
+        val dns = file("${dnsDirectory.relativeTo(files).path}/resolv.conf", "nameserver 192.0.2.53\nnameserver 2001:db8::53\n")
+        val gitSource = directory("aicode/git-auth")
+        file("aicode/git-auth/fixture.conf", "synthetic authentication fixture\n")
+        return PreviousHome(files, home, dns, gitSource, userFile)
+    }
+
+    private fun PreviousHome.installer(authority: RootAuthorityCoordinator, scope: CoroutineScope): ChrootInstanceInstaller =
+        ChrootInstanceInstaller(authority, ChrootArchiveWriter(),
+            { _, _ -> throw AssertionError("Home preparation must not start an installer helper") },
+            { throw AssertionError("Home preparation must not open a rootfs archive") },
+            files, File(files, "installer.bin"), scope, Dispatchers.IO, { instance.installGeneration }, { 10445 })
+
+    private fun fileIdentity(file: File): ChrootFileIdentity {
+        val attributes = Files.readAttributes(file.toPath(), "unix:dev,ino", NOFOLLOW_LINKS)
+        return ChrootFileIdentity((attributes["dev"] as Number).toLong(), (attributes["ino"] as Number).toLong())
+    }
+
+    private fun Fixture.observePreviousHome(previous: PreviousHome): LinkedBlockingQueue<List<ChrootMount>> {
+        val reads = LinkedBlockingQueue<List<ChrootMount>>()
+        every { sources.capture(profile, workspace) } answers {
+            assertTrue("prepareHome must create the target before source capture", Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            val mounts = listOf(
+                ChrootMount(ChrootMountKind.DIRECTORY, false, previous.home.path, "/root", fileIdentity(previous.home)),
+                ChrootMount(ChrootMountKind.FILE, true, previous.dns.path, "/etc/resolv.conf", fileIdentity(previous.dns)),
+                ChrootMount(ChrootMountKind.DIRECTORY, true, previous.gitSource.path, "/root/.aicode/git-auth", fileIdentity(previous.gitSource))
+            )
+            reads.add(mounts)
+            ChrootAppSources(profile, workspace, previous.home.path, ChrootAppIdentity(10445, 10445, listOf(3003)),
+                mounts, previous.dns.readText(Charsets.US_ASCII))
+        }
+        return reads
+    }
+
+    @Test fun captureUpgradesPreviousHomeWithRealInstallerBeforeFreezingMountsAndPreservesRepeatedIdentities() = runTest {
+        val previous = previousHome()
+        val homeIdentity = fileIdentity(previous.home)
+        val dnsIdentity = fileIdentity(previous.dns)
+        val userIdentity = fileIdentity(previous.userFile)
+        val dns = previous.dns.readBytes()
+        val userData = previous.userFile.readBytes()
+        val homeMarker = File(previous.home, ".instance").readBytes()
+        val dnsMarker = File(previous.dns.parentFile, ".instance").readBytes()
+        assertTrue(runCatching { fileIdentity(previous.gitTarget) }.exceptionOrNull() is NoSuchFileException)
+        fixture(installerFactory = { authority, scope -> previous.installer(authority, scope) }).use { fixture ->
+            val reads = fixture.observePreviousHome(previous)
+
+            val first = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+
+            first.checkCurrent()
+            assertEquals(previous.home.path, first.homePath)
+            assertTrue(Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            val targetIdentity = fileIdentity(previous.gitTarget)
+            assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            assertEquals(Files.getOwner(previous.files.toPath(), NOFOLLOW_LINKS), Files.getOwner(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+            repeat(2) {
+                val repeated = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+                repeated.checkCurrent()
+                assertEquals(first.digest, repeated.digest)
+                assertSame(first.binding, repeated.binding)
+                assertEquals(homeIdentity, fileIdentity(previous.home))
+                assertEquals(targetIdentity, fileIdentity(previous.gitTarget))
+                assertEquals(userIdentity, fileIdentity(previous.userFile))
+                assertEquals(dnsIdentity, fileIdentity(previous.dns))
+                assertArrayEquals(userData, previous.userFile.readBytes())
+                assertArrayEquals(dns, previous.dns.readBytes())
+                assertArrayEquals(homeMarker, File(previous.home, ".instance").readBytes())
+                assertArrayEquals(dnsMarker, File(previous.dns.parentFile, ".instance").readBytes())
+            }
+            assertTrue(reads.isNotEmpty())
+            reads.forEach { mounts ->
+                val mount = mounts.single { it.target == "/root/.aicode/git-auth" }
+                assertTrue(mount.readOnly)
+                assertEquals(ChrootMountKind.DIRECTORY, mount.kind)
+                assertEquals(previous.gitSource.path, mount.source)
+                assertEquals(fileIdentity(previous.gitSource), mount.identity)
+                assertEquals(targetIdentity, fileIdentity(File(previous.home, mount.target.removePrefix("/root/"))))
+            }
+            assertEquals(1, fixture.manager.instanceState(instance.id).authorizedOwners)
+            assertFalse(File(previous.files, "installer.bin").exists())
+            verify(exactly = 0) { fixture.factory.captureHelper() }
+            verify(exactly = 0) { fixture.factory.start(any()) }
+            coVerify(exactly = 0) { fixture.runtimeFactory.ensureFromUser(any()) }
+        }
+    }
+
+    @Test fun concurrentCapturesUpgradeTheSamePreviousHomeWithRealInstallerAndBothBindingsRemainCurrent() = runTest {
+        val previous = previousHome()
+        val homeIdentity = fileIdentity(previous.home)
+        val dnsIdentity = fileIdentity(previous.dns)
+        val ready = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        fixture(installerFactory = { authority, scope -> previous.installer(authority, scope) }).use { fixture ->
+            fixture.session.value = ChrootRuntimeSession("concurrent-home-upgrade", fixture.authority.accessSnapshot())
+            val reads = fixture.observePreviousHome(previous)
+            val owners = listOf(owner, RuntimeOwner(RuntimeOwnerKind.PLUGIN, "concurrent-upgrade"))
+            val calls = owners.map { capturedOwner ->
+                async(Dispatchers.IO) {
+                    val entered = AtomicBoolean()
+                    fixture.facade.capture(profile, 7, workspace, capturedOwner, "source-1") {
+                        if (entered.compareAndSet(false, true)) {
+                            ready.countDown()
+                            if (!release.await(5, TimeUnit.SECONDS)) throw AssertionError("Concurrent captures were not released")
+                        }
+                    }
+                }
+            }
+            try {
+                awaitIo { assertTrue(ready.await(5, TimeUnit.SECONDS)) }
+                assertTrue(runCatching { fileIdentity(previous.gitTarget) }.exceptionOrNull() is NoSuchFileException)
+                release.countDown()
+                val captures = awaitIo { calls.awaitAll() }
+                assertEquals(owners, captures.map { it.owner })
+                captures.forEach { it.checkCurrent() }
+                assertNotEquals(captures[0].digest, captures[1].digest)
+                assertEquals(homeIdentity, fileIdentity(previous.home))
+                assertEquals(dnsIdentity, fileIdentity(previous.dns))
+                assertEquals("keep previous instance data\n", previous.userFile.readText())
+                assertTrue(Files.isDirectory(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                assertTrue(reads.size >= 2)
+                reads.forEach { mounts ->
+                    val mount = mounts.single { it.target == "/root/.aicode/git-auth" }
+                    assertTrue(mount.readOnly)
+                    assertTrue(Files.isDirectory(File(previous.home, mount.target.removePrefix("/root/")).toPath(), NOFOLLOW_LINKS))
+                }
+                assertEquals(2, fixture.manager.instanceState(instance.id).authorizedOwners)
+                assertFalse(File(previous.files, "installer.bin").exists())
+                verify(exactly = 0) { fixture.factory.captureHelper() }
+                verify(exactly = 0) { fixture.factory.start(any()) }
+            } finally {
+                release.countDown()
+                calls.forEach { it.cancel() }
+            }
+        }
+    }
+
+    @Test fun captureRejectsPreviousHomeMarkerSymlinkAndOwnerFailuresBeforeSourcesOrHelperStart() = runTest {
+        for (change in listOf("home-marker", "dns-marker", "symlink", "owner")) {
+            val previous = previousHome()
+            val outside = temporary.newFolder()
+            val sentinel = File(outside, "sentinel").apply { writeText("keep outside data") }
+            val homeMarker = File(previous.home, ".instance")
+            val dnsMarker = File(previous.dns.parentFile, ".instance")
+            when (change) {
+                "home-marker" -> homeMarker.writeText("mismatched instance\n")
+                "dns-marker" -> dnsMarker.writeText("mismatched instance\n")
+                "symlink" -> Files.createSymbolicLink(previous.gitTarget.toPath(), outside.toPath())
+            }
+            val homeBytes = homeMarker.readBytes()
+            val dnsBytes = dnsMarker.readBytes()
+            val dnsIdentity = fileIdentity(previous.dns)
+            val targetIdentity = if (change == "symlink") fileIdentity(previous.gitTarget) else null
+            fixture(installerFactory = { authority, scope -> previous.installer(authority, scope) }).use { fixture ->
+                val reads = fixture.observePreviousHome(previous)
+                try {
+                    if (change == "owner") {
+                        val otherOwner = UserPrincipal { "fixture-other-owner" }
+                        assertNotEquals(Files.getOwner(previous.files.toPath(), NOFOLLOW_LINKS), otherOwner)
+                        mockkStatic(Files::class)
+                        every { Files.getOwner(previous.home.toPath(), NOFOLLOW_LINKS) } returns otherOwner
+                    }
+                    val failure = runCatching {
+                        fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+                    }.exceptionOrNull()
+                    assertTrue("$change must fail home preparation: $failure", failure is IOException)
+                    assertTrue(reads.isEmpty())
+                    assertEquals(0, fixture.manager.instanceState(instance.id).authorizedOwners)
+                    assertArrayEquals(homeBytes, homeMarker.readBytes())
+                    assertArrayEquals(dnsBytes, dnsMarker.readBytes())
+                    assertEquals(dnsIdentity, fileIdentity(previous.dns))
+                    assertEquals("keep previous instance data\n", previous.userFile.readText())
+                    assertEquals("keep outside data", sentinel.readText())
+                    assertEquals(listOf("sentinel"), outside.list()!!.toList())
+                    if (change == "symlink") {
+                        assertTrue(Files.isSymbolicLink(previous.gitTarget.toPath()))
+                        assertEquals(outside.toPath(), Files.readSymbolicLink(previous.gitTarget.toPath()))
+                        assertEquals(targetIdentity, fileIdentity(previous.gitTarget))
+                    } else assertFalse(Files.exists(previous.gitTarget.toPath(), NOFOLLOW_LINKS))
+                    verify(exactly = 0) { fixture.sources.capture(profile, workspace) }
+                    verify(exactly = 0) { fixture.factory.captureHelper() }
+                    verify(exactly = 0) { fixture.factory.start(any()) }
+                    coVerify(exactly = 0) { fixture.runtimeFactory.ensureSession(any()) }
+                    coVerify(exactly = 0) { fixture.runtimeFactory.ensureFromUser(any()) }
+                } finally {
+                    if (change == "owner") unmockkStatic(Files::class)
+                }
+            }
+        }
+    }
+
+    @Test fun sourceAndRevisionGuardsRejectCaptureBeforePreparingHomeOrStartingHelpers() = runTest {
+        for (change in listOf("source", "revision")) {
+            fixture().use { fixture ->
+                val failure = runCatching {
+                    fixture.facade.capture(profile, 7, workspace, owner, "source-1") {
+                        if (change == "source") throw CancellationException("source changed before preparation")
+                        fixture.revision.value = 8
+                    }
+                }.exceptionOrNull()
+                assertTrue("$change must reject before preparing home", failure is CancellationException)
+                assertEquals(0, fixture.manager.instanceState(instance.id).authorizedOwners)
+                verify(exactly = 0) { fixture.installer.prepareHome(any(), any()) }
+                verify(exactly = 0) { fixture.sources.capture(profile, workspace) }
+                verify(exactly = 0) { fixture.factory.captureHelper() }
+                verify(exactly = 0) { fixture.factory.start(any()) }
+                coVerify(exactly = 0) { fixture.runtimeFactory.ensureSession(any()) }
+            }
+        }
     }
 
     @Test fun defaultAllowChrootFirstCaptureReturnsCurrentBindingWithoutPendingAuthorization() = runTest {
@@ -467,6 +725,161 @@ class ChrootRuntimeFacadeTest {
         }
     }
 
+    @Test fun callerCancellationStillStopsStdioAndFileWorkerWithoutTerminalHandoff() = runTest {
+        for (fileWorker in listOf(false, true)) {
+            val process = TaskProcess()
+            val launch = AtomicReference<ChrootLaunch>()
+            val stopped = CompletableDeferred<Unit>()
+            fixture(controlFactory = { spec ->
+                launch.set(spec)
+                object : ChrootControlTransport {
+                    override suspend fun awaitHelper() = Unit
+                    override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
+                        if (type == ChrootFrameType.STOP) stopped.complete(Unit)
+                        return true
+                    }
+                    override fun close() = Unit
+                }
+            }).use { fixture ->
+                every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+                every { fixture.factory.start(any()) } answers {
+                    process.frame(ChrootFrameType.READY, launch.get().token())
+                    process
+                }
+                val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+                val returned = CompletableDeferred<LocalRuntimeProcess>()
+                val caller = async {
+                    val task = if (fileWorker) fixture.facade.startFileWorker(capture)
+                    else fixture.facade.startStdio(capture, "/bin/sh", emptyList())
+                    returned.complete(task)
+                    awaitCancellation()
+                }
+                try {
+                    val task = awaitIo { returned.await() }
+                    assertFalse(stopped.isCompleted)
+                    assertTrue(runCatching { task.retainForTerminal(capture::checkCurrent) }.exceptionOrNull() is IllegalStateException)
+                    caller.cancel()
+                    awaitIo { stopped.await() }
+                    assertNull(task.taskState.value)
+                    assertNull(task.cleanupState.value)
+                    process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).putInt(0).putInt(15).array())
+                    process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                    process.finish()
+                    assertEquals(LocalRuntimeCleanup.VERIFIED, awaitIo { task.awaitCleanup() })
+                    capture.checkCurrent()
+                } finally {
+                    caller.cancel()
+                    process.finish()
+                }
+            }
+        }
+    }
+
+    @Test fun promptCancellationAtStartReturnStopsAndAwaitsCleanupBeforeCompletingTheCaller() = runTest {
+        val process = TaskProcess()
+        val launch = AtomicReference<ChrootLaunch>()
+        val readyToReturn = AtomicBoolean()
+        val cancelled = AtomicBoolean()
+        val stopped = CompletableDeferred<Unit>()
+        val startOwner = AtomicReference<Job>()
+        val execution = AtomicReference<WorkspaceExecutionContext>()
+        fixture(controlFactory = { spec ->
+            launch.set(spec)
+            object : ChrootControlTransport {
+                override suspend fun awaitHelper() = Unit
+                override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
+                    if (type == ChrootFrameType.GO) readyToReturn.set(true)
+                    if (type == ChrootFrameType.STOP) stopped.complete(Unit)
+                    return true
+                }
+                override fun close() = Unit
+            }
+        }).use { fixture ->
+            every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+            every { fixture.factory.start(any()) } answers {
+                process.frame(ChrootFrameType.READY, launch.get().token())
+                process
+            }
+            val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {
+                if (readyToReturn.get() && WorkspaceExecutionContext.current() === execution.get() && cancelled.compareAndSet(false, true)) {
+                    startOwner.get().cancel()
+                }
+            }
+            execution.set(WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "fixture", mockk(), null, null,
+                runtimeOwner = owner, localRuntimeCapture = capture) {})
+            val caller = async(requireNotNull(execution.get())) {
+                startOwner.set(requireNotNull(currentCoroutineContext()[Job]))
+                fixture.facade.startStdio(capture, "/bin/sh", emptyList())
+            }
+            try {
+                awaitIo { stopped.await() }
+                assertTrue(cancelled.get())
+                assertFalse(caller.isCompleted)
+                process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).putInt(0).putInt(15).array())
+                process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                process.finish()
+                assertTrue(runCatching { caller.await() }.exceptionOrNull() is CancellationException)
+                assertEquals(0, fixture.manager.instanceState(instance.id).activeLaunches)
+                assertEquals(ChrootRecoveryPhase.CLOSED, fixture.recovery.snapshot().single().phase)
+            } finally {
+                caller.cancel()
+                process.finish()
+            }
+        }
+    }
+
+    @Test fun terminalHandoffKeepsPtyAfterCallerCancellationButOwnerRevocationStillStopsIt() = runTest {
+        val process = TaskProcess()
+        val launch = AtomicReference<ChrootLaunch>()
+        val stopped = CompletableDeferred<Unit>()
+        fixture(controlFactory = { spec ->
+            launch.set(spec)
+            object : ChrootControlTransport {
+                override suspend fun awaitHelper() = Unit
+                override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
+                    if (type == ChrootFrameType.STOP) stopped.complete(Unit)
+                    return true
+                }
+                override fun close() = Unit
+            }
+        }).use { fixture ->
+            every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+            every { fixture.factory.start(any()) } answers {
+                process.frame(ChrootFrameType.READY, launch.get().token())
+                process
+            }
+            val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+            val returned = CompletableDeferred<LocalRuntimeProcess>()
+            val caller = async {
+                val task = fixture.facade.startPty(capture, listOf("/bin/sh", "-i"))
+                task.retainForTerminal(capture::checkCurrent)
+                returned.complete(task)
+                awaitCancellation()
+            }
+            try {
+                val task = awaitIo { returned.await() }
+                assertEquals(0, launch.get().commandTimeoutMs)
+                assertEquals(15_000, launch.get().leaseMs)
+                caller.cancel()
+                caller.join()
+                assertFalse(stopped.isCompleted)
+                assertTrue(task.isAlive)
+                assertTrue(task.signal(2))
+                fixture.facade.revokeOwner(owner)
+                awaitIo { stopped.await() }
+                assertNull(task.cleanupState.value)
+                process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).putInt(0).putInt(15).array())
+                process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                process.finish()
+                assertEquals(LocalRuntimeCleanup.VERIFIED, awaitIo { task.awaitCleanup() })
+                assertTrue(runCatching { capture.checkCurrent() }.exceptionOrNull() is CancellationException)
+            } finally {
+                caller.cancel()
+                process.finish()
+            }
+        }
+    }
+
     @Test fun defaultAllowChrootLegacyNativeFailureIsLocalizedOnlyAfterTheControlledLaunch() = runTest {
         val process = TaskProcess()
         fixture(controlFactory = {
@@ -694,7 +1107,8 @@ class ChrootRuntimeFacadeTest {
                 }
                 return MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
             }
-            assertEquals(expected("root-guest-rw-v1"), capture.digest)
+            assertEquals(expected("root-guest-rw-git-auth-v2"), capture.digest)
+            assertNotEquals(expected("root-guest-rw-v1"), capture.digest)
             assertNotEquals(expected(null), capture.digest)
         }
     }

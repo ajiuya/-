@@ -171,11 +171,26 @@ class ChrootLaunchTest {
                 rejects { freeze(mounts = listOf(mount(source, target))) }
             }
         }
-        for (name in listOf("skills", "agents", "docs", "bin", "lib", "prompts.custom")) {
+        for (name in listOf("skills", "agents", "docs", "bin", "lib", "prompts.custom", "git-auth")) {
             val binding = mount("/data/user/0/com.ajiu/files/aicode/$name", "/root/.aicode/$name")
             rejects { freeze(mounts = listOf(binding)) }
             assertEquals(listOf(binding.copy(readOnly = true)), freeze(mounts = listOf(binding.copy(readOnly = true))).mounts)
         }
+    }
+
+    @Test
+    fun gitAuthenticationAllowsOnlyItsExactReadOnlyApplicationDirectory() {
+        fun mount(source: String, target: String) = ChrootMount(ChrootMountKind.DIRECTORY, true,
+            source, target, ChrootFileIdentity(65098, 123))
+        val source = "/data/user/0/com.ajiu/files/aicode/git-auth"
+        val target = "/root/.aicode/git-auth"
+        val valid = mount(source, target)
+        assertEquals(listOf(valid), freeze(mounts = listOf(valid)).mounts)
+        rejects { freeze(mounts = listOf(valid.copy(readOnly = false))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu/files/aicode", target))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.other/files/aicode/git-auth", target))) }
+        rejects { freeze(mounts = listOf(mount(source, "$target/child"))) }
+        rejects { freeze(mounts = listOf(mount(source, "/root/.aicode/credentials"))) }
     }
 
     @Test
