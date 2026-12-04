@@ -120,10 +120,14 @@ private const val TAG = "BrowserScreen"
  * 界面触发的浏览器操作统一走此兜底：navigate/reload/newTab 等在加载失败时会抛出异常，
  * 未捕获会直接让 UI 协程崩溃。失败信息已由 BrowserManager 写入 tab.error 展示给用户，这里仅记录日志。
  */
-private fun CoroutineScope.launchBrowserOp(block: suspend () -> Unit) {
+private fun CoroutineScope.launchBrowserOp(
+    manager: com.aicode.feature.agent.domain.tool.browser.BrowserManager,
+    token: com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken?,
+    block: suspend () -> Unit
+) {
     launch {
         try {
-            block()
+            manager.withWorkspace(token) { block() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -185,7 +189,7 @@ fun BrowserScreen(
         BrowserJsDialog(
             dialog = dialog,
             onResolve = { accept, text ->
-                scope.launchBrowserOp { browserManager.resolveDialogFromUi(accept, text) }
+                scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.resolveDialogFromUi(accept, text) }
             }
         )
     }
@@ -203,10 +207,10 @@ fun BrowserScreen(
                 onEditingChange = { isEditingAddress = it },
                 embedded = embedded,
                 onNavigateBack = onNavigateBack,
-                onReload = { scope.launchBrowserOp { browserManager.reload() } },
+                onReload = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.reload() } },
                 onNavigate = { url ->
                     isEditingAddress = false
-                    scope.launchBrowserOp { browserManager.navigate(url) }
+                    scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.navigate(url) }
                 }
             )
         },
@@ -217,9 +221,9 @@ fun BrowserScreen(
                 tabsCount = state.tabs.size,
                 hasActiveSettings = state.nightMode || state.devToolsOpen || state.userAgentPreset != BrowserUserAgentPreset.DEFAULT,
                 embedded = embedded,
-                onGoBack = { scope.launchBrowserOp { browserManager.goBack() } },
-                onGoForward = { scope.launchBrowserOp { browserManager.goForward() } },
-                onNewTab = { scope.launchBrowserOp { browserManager.newTab() } },
+                onGoBack = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.goBack() } },
+                onGoForward = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.goForward() } },
+                onNewTab = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.newTab() } },
                 onOpenTabs = { showTabsSheet = true },
                 onOpenMenu = { showMenuSheet = true }
             )
@@ -272,7 +276,7 @@ fun BrowserScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Spacer(Modifier.height(Spacing.sm))
-                        IconButton(onClick = { scope.launchBrowserOp { browserManager.reload() } }) {
+                        IconButton(onClick = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.reload() } }) {
                             Icon(
                                 FeatherIcons.RefreshCw,
                                 contentDescription = stringResource(R.string.browser_reload),
@@ -342,7 +346,7 @@ fun BrowserScreen(
                     )
                     IconButton(
                         onClick = {
-                            scope.launchBrowserOp {
+                            scope.launchBrowserOp(browserManager, state.workspaceToken) {
                                 browserManager.newTab()
                                 showTabsSheet = false
                             }
@@ -363,13 +367,13 @@ fun BrowserScreen(
                             tab = tab,
                             selected = tab.id == state.activeTabId,
                             onClick = {
-                                scope.launchBrowserOp {
+                                scope.launchBrowserOp(browserManager, state.workspaceToken) {
                                     browserManager.selectTab(tab.id)
                                     showTabsSheet = false
                                 }
                             },
                             onClose = {
-                                scope.launchBrowserOp {
+                                scope.launchBrowserOp(browserManager, state.workspaceToken) {
                                     browserManager.closeTab(tab.id)
                                 }
                             }
@@ -398,7 +402,7 @@ fun BrowserScreen(
             },
             onToggleNightMode = { browserManager.toggleNightMode() },
             onToggleDevTools = {
-                scope.launchBrowserOp {
+                scope.launchBrowserOp(browserManager, state.workspaceToken) {
                     browserManager.toggleDevTools()
                 }
             },
@@ -407,7 +411,7 @@ fun BrowserScreen(
                     showMenuSheet = false
                     showCustomUaDialog = true
                 } else {
-                    scope.launchBrowserOp {
+                    scope.launchBrowserOp(browserManager, state.workspaceToken) {
                         browserManager.setUserAgent(preset, reloadCurrent = true)
                     }
                     showMenuSheet = false
@@ -441,7 +445,7 @@ fun BrowserScreen(
             onDismiss = { showCustomUaDialog = false },
             onConfirm = { customUa ->
                 showCustomUaDialog = false
-                scope.launchBrowserOp {
+                scope.launchBrowserOp(browserManager, state.workspaceToken) {
                     browserManager.setUserAgent(
                         preset = BrowserUserAgentPreset.CUSTOM,
                         customUa = customUa,

@@ -163,6 +163,7 @@ internal fun ChatInputBar(
     enterToSend: Boolean = false,
     onStop: () -> Unit,
     isBusy: Boolean,
+    isStopping: Boolean = false,
     workspaceViewModel: WorkspaceViewModel?,
     hasRunningSessions: () -> Boolean,
     onSwitchWorkspaceConfirmed: () -> Unit = {},
@@ -194,6 +195,7 @@ internal fun ChatInputBar(
     onInterjectQueued: (String) -> Unit = {},
     tokenProgress: Float = 0f,
     tokenEstimated: Boolean = false,
+    tokenEstimatePending: Boolean = false,
     dashboardState: ProviderDashboardState = ProviderDashboardState.Idle,
     onRefreshDashboard: () -> Unit = {},
     onRefreshDashboardByButton: () -> Unit = {},
@@ -448,6 +450,7 @@ internal fun ChatInputBar(
                     queuedRequests = queuedRequests,
                     sessionId = sessionId,
                     forceCollapse = forceCollapseDashboard,
+                    isStopping = isStopping,
                     onRemoveQueued = onRemoveQueued,
                     onMoveQueued = onMoveQueued,
                     onEditQueued = onEditQueued,
@@ -620,7 +623,7 @@ internal fun ChatInputBar(
                         contentDescription = stringResource(R.string.chat_add_attachment),
                         onClick = { showAttachmentSheet = true }
                     )
-                    SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, onSend = onSend, onStop = onStop)
+                    SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, tokenEstimatePending = tokenEstimatePending, onSend = onSend, onStop = onStop)
                 }
             }
         }
@@ -826,6 +829,7 @@ internal fun SendButton(
     isBusy: Boolean,
     tokenProgress: Float,
     tokenEstimated: Boolean,
+    tokenEstimatePending: Boolean = false,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -852,7 +856,14 @@ internal fun SendButton(
             .size(44.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (clampedProgress > 0f) {
+        if (tokenEstimatePending) {
+            val pendingLabel = stringResource(R.string.chat_context_usage_calculating)
+            androidx.compose.material3.CircularProgressIndicator(
+                modifier = Modifier.size(44.dp).semantics { contentDescription = pendingLabel },
+                color = arcColor,
+                strokeWidth = 3.dp
+            )
+        } else if (clampedProgress > 0f) {
             val usageLabel = stringResource(
                 if (tokenEstimated) R.string.chat_context_usage_estimated else R.string.chat_context_usage,
                 (clampedProgress * 100).toInt()

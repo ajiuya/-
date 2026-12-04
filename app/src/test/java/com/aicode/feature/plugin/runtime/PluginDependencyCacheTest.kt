@@ -1,11 +1,14 @@
 package com.aicode.feature.plugin.runtime
 
+import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.data.PluginRegistryStore
 import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginInstallOrigin
 import com.aicode.feature.plugin.domain.PluginInstallOriginKind
 import com.aicode.feature.plugin.domain.PluginOperationResult
@@ -18,6 +21,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -42,6 +47,22 @@ class PluginDependencyCacheTest {
     private fun answer(process: PluginFakeProcess, request: JsonObject) = process.send(buildJsonObject {
         put("jsonrpc", "2.0"); put("id", requireNotNull(request["id"])); put("result", "done")
     })
+    private fun binaryRuntime(pipe: PluginBinaryPipe, process: PluginFakeProcess) = PluginRuntimeManager(fixture.manager,
+        object : PluginRuntimeProcessFactory {
+            override suspend fun captureProfile() = fixture.localProfile
+            override suspend fun captureDependencyTarget(profile: ContainerProfile?, capture: LocalRuntimeCapture?) =
+                fixture.runtime.captureDependencyTarget().also {
+                    if (profile != null && profile != it.profile) throw PluginProcessException("PLUGIN_DEPENDENCY_TARGET_CHANGED", "profile changed")
+                    capture?.checkCurrent()
+                }
+            override fun containerPath(file: File) = file.path
+            override fun createIpcConfig() = pipe.config()
+            override suspend fun start(launch: PluginLocalLaunch): Process {
+                fixture.launches += launch
+                pipe.announce(process)
+                return process
+            }
+        }, Dispatchers.IO)
     private fun cacheRoot(capture: PluginCapture) = fixture.manager.dependencyCacheDirectory(capture)
     private fun completeFiles(root: File) = root.walkTopDown().filter { it.name == "generation-complete.json" }.toList()
     private fun failed(result: PluginDependencyResult, code: String) {
@@ -522,6 +543,146 @@ class PluginDependencyCacheTest {
             assertEquals(2, fixture.launches.size)
             assertFalse(process.isAlive)
         } finally { process.destroy() }
+    }
+
+    @Test(timeout = 20_000) fun cancellingPreparationWhileWaitingLeavesThePendingInvocationAlive() = runBlocking<Unit> {
+        val capture = fixture.install(tool = "pip")
+        assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
+        val target = fixture.runtime.captureDependencyTarget()
+        val preparationEntered = CompletableDeferred<Unit>()
+        val preparationRan = AtomicBoolean()
+        val checkedTarget = PluginDependencyTarget(target.profile, target.rootIdentity) {
+            target.checkCurrent()
+            preparationEntered.complete(Unit)
+        }
+        val process = PluginFakeProcess()
+        fixture.onStart = { process }
+        val invocation = async { invoke(capture) }
+        try {
+            val request = process.message()
+            withContext(Dispatchers.IO) {
+                val preparation = async(start = CoroutineStart.UNDISPATCHED) {
+                    fixture.runtime.withDependencyPreparation(capture, checkedTarget) { preparationRan.set(true) }
+                }
+                withTimeout(5_000) { preparationEntered.await() }
+                assertFalse(preparation.isCompleted)
+                assertFalse(preparationRan.get())
+                assertTrue(process.isAlive)
+                withTimeout(5_000) { preparation.cancelAndJoin() }
+                assertTrue(preparation.isCancelled)
+                assertFalse(preparationRan.get())
+                assertTrue(process.isAlive)
+            }
+            answer(process, request)
+            assertEquals(JsonPrimitive("done"), withTimeout(5_000) { invocation.await() })
+            assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
+            assertEquals(2, fixture.launches.size)
+            assertFalse(process.isAlive)
+        } finally { process.destroy() }
+    }
+
+    @Test(timeout = 20_000) fun preparationAllowsStreamControlsAndWaitsUntilEveryInvocationFinishes() = runBlocking<Unit> {
+        val capture = fixture.install(tool = "pip")
+        assertTrue(fixture.prepare(capture) is PluginDependencyResult.Ready)
+        val target = fixture.runtime.captureDependencyTarget()
+        val preparationEntered = CompletableDeferred<Unit>()
+        val preparationRan = AtomicBoolean()
+        val checkedTarget = PluginDependencyTarget(target.profile, target.rootIdentity) {
+            target.checkCurrent()
+            preparationEntered.complete(Unit)
+        }
+        val pipe = PluginBinaryPipe()
+        val process = PluginFakeProcess()
+        val runtime = binaryRuntime(pipe, process)
+        val source = context()
+        val runtimeSpec = requireNotNull(capture.content.runtime)
+        val empty = JsonObject(emptyMap())
+        try {
+            withContext(Dispatchers.IO) {
+                val stream = async { runtime.invokeStream(capture, runtimeSpec, "run", empty, source, { _, _ -> empty }, method = "tool.invoke").collect { } }
+                withTimeout(5_000) { pipe.authenticate() }
+                val long = withTimeout(5_000) { pipe.receive() }
+                assertEquals(BinaryFrameType.REQ, long.type)
+                val control = async { runtime.invoke(capture, runtimeSpec, "run", buildJsonObject { put("op", "status") }, source, { _, _ -> empty }) }
+                val short = withTimeout(5_000) { pipe.receive() }
+                assertEquals(BinaryFrameType.REQ, short.type)
+                assertNotEquals(long.streamId, short.streamId)
+                val preparation = async(start = CoroutineStart.UNDISPATCHED) {
+                    runtime.withDependencyPreparation(capture, checkedTarget) { preparationRan.set(true) }
+                }
+                withTimeout(5_000) { preparationEntered.await() }
+                assertFalse(preparation.isCompleted)
+                assertFalse(preparationRan.get())
+                assertTrue(process.isAlive)
+                val stop = async { runtime.invoke(capture, runtimeSpec, "run", buildJsonObject { put("op", "stop") }, source, { _, _ -> empty }) }
+                val stopping = withTimeout(5_000) { pipe.receive() }
+                assertEquals(BinaryFrameType.REQ, stopping.type)
+                assertNotEquals(long.streamId, stopping.streamId)
+                assertNotEquals(short.streamId, stopping.streamId)
+                val params = PluginBinaryCodec.decodeMeta(stopping.meta)["params"] as JsonObject
+                assertEquals(JsonPrimitive("stop"), (params["args"] as JsonObject)["op"])
+                pipe.send(BinaryFrameType.RESP, stopping.streamId, buildJsonObject { put("result", "stopped") })
+                assertEquals(JsonPrimitive("stopped"), withTimeout(5_000) { stop.await() })
+                pipe.send(BinaryFrameType.RESP, short.streamId, buildJsonObject { put("result", "running") })
+                assertEquals(JsonPrimitive("running"), withTimeout(5_000) { control.await() })
+                assertFalse(stream.isCompleted)
+                assertFalse(preparation.isCompleted)
+                assertFalse(preparationRan.get())
+                assertTrue(process.isAlive)
+                pipe.send(BinaryFrameType.STREAM_END, long.streamId)
+                withTimeout(5_000) { stream.await() }
+                withTimeout(5_000) { preparation.await() }
+                assertTrue(preparationRan.get())
+                assertEquals(2, fixture.launches.size)
+                assertFalse(process.isAlive)
+            }
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() }; pipe.close(); process.destroy() }
+    }
+
+    @Test(timeout = 20_000) fun preparationRejectsARunningCallbackAfterItsInvocationReturnsWithoutCancellingIt() = runBlocking<Unit> {
+        val manifest = PluginCoreFixtures.manifest(runtime = """{"type":"javascript","entry":"main.js","resident":true}""")
+        PluginCoreFixtures.install(fixture.manager, PluginCoreFixtures.archive(manifest, listOf("main.js" to "// fixture".toByteArray())))
+        val capture = PluginCoreFixtures.activate(fixture.manager)
+        val target = fixture.runtime.captureDependencyTarget()
+        val pipe = PluginBinaryPipe()
+        val process = PluginFakeProcess()
+        val runtime = binaryRuntime(pipe, process)
+        val entered = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val cancelled = AtomicBoolean()
+        val preparationRan = AtomicBoolean()
+        val empty = JsonObject(emptyMap())
+        try {
+            val invocation = async {
+                runtime.invoke(capture, requireNotNull(capture.content.runtime), "run", empty, context(), { _, _ ->
+                    entered.complete(Unit)
+                    try { finish.await(); JsonPrimitive("original-source") }
+                    finally { if (!finish.isCompleted) cancelled.set(true) }
+                })
+            }
+            withTimeout(5_000) { pipe.authenticate() }
+            val request = withTimeout(5_000) { pipe.receive() }
+            pipe.send(BinaryFrameType.REQ, 0x80000001u, buildJsonObject { put("method", "host.app.info") })
+            withTimeout(5_000) { entered.await() }
+            pipe.send(BinaryFrameType.RESP, request.streamId, buildJsonObject { put("result", "done") })
+            assertEquals(JsonPrimitive("done"), withTimeout(5_000) { invocation.await() })
+            val error = runCatching {
+                runtime.withDependencyPreparation(capture, target) { preparationRan.set(true) }
+            }.exceptionOrNull()
+            assertTrue(error is PluginProcessException)
+            assertEquals("PLUGIN_BUSY", (error as PluginProcessException).code)
+            assertFalse(preparationRan.get())
+            assertTrue(process.isAlive)
+            assertFalse(cancelled.get())
+            finish.complete(Unit)
+            val response = withTimeout(5_000) { pipe.receive() }
+            assertEquals(BinaryFrameType.RESP, response.type)
+            assertEquals(0x80000001u, response.streamId)
+            assertEquals(JsonPrimitive("original-source"), PluginBinaryCodec.decodeMeta(response.meta)["result"])
+            assertFalse(cancelled.get())
+            assertTrue(process.isAlive)
+            assertEquals(1, fixture.launches.size)
+        } finally { finish.complete(Unit); runtime.close(); withTimeout(5_000) { runtime.awaitClosed() }; pipe.close(); process.destroy() }
     }
 
     @Test fun invocationRechecksTheRootfsIdentityEvenWhenTheProfileIdIsUnchanged() = runBlocking<Unit> {

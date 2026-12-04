@@ -74,4 +74,5 @@ object PluginTags {
     const val INTEGRATION = "integration"
     const val OTHER = "other"
     val ALL = setOf(PROVIDER, TOOL, SKILL, AGENT, MCP, UI, INTEGRATION, OTHER)
+    fun normalize(tags: List<String>): List<String> = tags.map { it.takeIf(ALL::contains) ?: OTHER }.distinct()
 }

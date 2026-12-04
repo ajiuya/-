@@ -66,6 +66,10 @@ import io.mockk.verify
 import java.io.File
 import javax.inject.Provider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -164,6 +168,84 @@ class PluginWorkspaceRepositoryTest {
     @After
     fun tearDown() {
         contexts.forEach { it.close() }
+    }
+
+    @Test
+    fun samePublicationGatedPluginRefreshKeepsTheBrowserGenerationAndItsOperationUntilCommit() = runBlocking {
+        publish("scan")
+        coEvery { runtime.invoke(capture, pluginRuntime, "workspace.list", any(), any(), any(), "backend.invoke", any()) } returns
+            scanResult(item("one"))
+        repository.initialize()
+        val selection = repository.selection.value
+        val state = backends.browserWorkspaceState
+        val token = requireNotNull(repository.browserWorkspaceToken.value)
+        val entered = CompletableDeferred<Unit>()
+        val releaseRefresh = CompletableDeferred<Unit>()
+        val releaseOperation = CompletableDeferred<Unit>()
+        var cleared = 0
+        state.registerTabCleanup { cleared++ }
+        coEvery { runtime.invoke(capture, pluginRuntime, "workspace.list", any(), any(), any(), "backend.invoke", any()) } coAnswers {
+            entered.complete(Unit)
+            releaseRefresh.await()
+            scanResult(item("one"))
+        }
+        val operation = async(start = CoroutineStart.UNDISPATCHED) {
+            state.withOperation(token) { releaseOperation.await(); "kept" }
+        }
+        val refresh = async { repository.refreshAvailability() }
+        try {
+            withTimeout(5_000) { entered.await() }
+            assertTrue(repository.initializing.value)
+            assertTrue(repository.initialized.value)
+            assertSame(token, repository.browserWorkspaceToken.value)
+            assertTrue(state.isCurrent(token))
+            assertFalse(operation.isCompleted)
+            assertEquals(0, cleared)
+            assertEquals("usable", state.withOperation(token) { "usable" })
+            releaseRefresh.complete(Unit)
+            withTimeout(5_000) { refresh.await() }
+            assertSame(selection, repository.selection.value)
+            assertSame(token, repository.browserWorkspaceToken.value)
+            assertTrue(state.isCurrent(token))
+            assertEquals(0, cleared)
+            releaseOperation.complete(Unit)
+            assertEquals("kept", withTimeout(5_000) { operation.await() })
+        } finally {
+            releaseRefresh.complete(Unit)
+            releaseOperation.complete(Unit)
+            operation.cancelAndJoin()
+            refresh.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun pluginSelectionFailureRequiresReinitializationAndNeverRevivesTheOldBrowserToken() = runBlocking {
+        publish("register")
+        directories.set(directories.open(publication, "push") {}, listOf(workspace("one"), workspace("two")))
+        repository.initialize()
+        val selected = repository.selection.value
+        val old = requireNotNull(repository.browserWorkspaceToken.value)
+        coEvery { gateway.captureBackendContext(any(), any(), any(), any(), any()) } throws
+            PluginHostException("SELECTION_FAILED", "Selection preparation failed")
+        val failure = runCatching { repository.selectWorkspace(workspace("two")) }.exceptionOrNull()
+        assertTrue(failure is PluginHostException)
+        assertSame(selected, repository.selection.value)
+        assertFalse(repository.initialized.value)
+        assertNotNull(repository.initError.value)
+        assertNull(repository.browserWorkspaceToken.value)
+        assertFalse(backends.browserWorkspaceState.isCurrent(old))
+        coEvery { gateway.captureBackendContext(any(), any(), any(), any(), any()) } coAnswers {
+            invocation(secondArg(), thirdArg(), arg(4))
+        }
+        repository.initialize()
+        val fresh = requireNotNull(repository.browserWorkspaceToken.value)
+        assertSame(selected, repository.selection.value)
+        assertTrue(repository.initialized.value)
+        assertTrue(fresh !== old)
+        assertTrue(backends.browserWorkspaceState.isCurrent(fresh))
+        assertFalse(backends.browserWorkspaceState.isCurrent(old))
+        coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+        assertNoNativeIo()
     }
 
     @Test

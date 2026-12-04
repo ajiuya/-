@@ -148,6 +148,26 @@ class LocalizedTextTest {
         assertEquals("桌面寵物", text.resolve("  ZH_hAnT_hk  "))
     }
 
+    @Test fun primaryLanguagesResolveRegionalMetadataBeforeDefault() {
+        val text = LocalizedText(linkedMapOf("default" to "Fallback", "en-us" to "American English", "fr-ca" to "Français canadien"))
+        assertEquals("American English", text.resolve("en"))
+        assertEquals("American English", text.resolve("en-GB"))
+        assertEquals("Français canadien", text.resolve("fr"))
+        assertEquals("Français canadien", text.resolve("fr-FR"))
+        assertEquals("Fallback", text.resolve("de-DE"))
+    }
+
+    @Test fun exactAndBaseLanguagePrecedeOtherRegionalEntries() {
+        val text = LocalizedText(linkedMapOf(
+            "default" to "Fallback", "en-us" to "American English", "en-gb" to "British English", "en" to "English"
+        ))
+        assertEquals("English", text.resolve("en-AU"))
+        assertEquals("British English", text.resolve("en-GB"))
+        assertEquals("American English", LocalizedText(linkedMapOf(
+            "default" to "Fallback", "en-us" to "American English", "en-gb" to "British English"
+        )).resolve("en"))
+    }
+
     @Test fun unmatchedNonChineseLocalesPreferDefaultToEnglish() {
         val text = LocalizedText(linkedMapOf(
             "zh-cn" to "桌面宠物", "en" to "English pet", "default" to "Desktop Pet"

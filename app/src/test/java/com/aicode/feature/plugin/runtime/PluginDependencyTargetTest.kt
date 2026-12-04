@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -75,7 +76,7 @@ class PluginDependencyTargetTest {
         val engine = mockk<LinuxContainerEngine>()
         val settings = mockk<ContainerSettingsRepository>()
         val commands = mockk<LocalRuntimeCommands>()
-        val factory = LocalPluginProcessFactory(installer, engine, settings, commands)
+        val factory = LocalPluginProcessFactory(installer, engine, settings, commands, LocalServiceBackendFixture().registry)
         val profile = ContainerProfile.BUILTIN_ALPINE
         var sourceCurrent = true
         val launch = PluginLocalLaunch(profile, "/plugin/image", listOf("node", "main.js"), emptyMap()) {
@@ -99,7 +100,7 @@ class PluginDependencyTargetTest {
         val engine = mockk<LinuxContainerEngine>()
         val settings = mockk<ContainerSettingsRepository>()
         val commands = mockk<LocalRuntimeCommands>()
-        val factory = LocalPluginProcessFactory(installer, engine, settings, commands)
+        val factory = LocalPluginProcessFactory(installer, engine, settings, commands, LocalServiceBackendFixture().registry)
         val process = DependencyFakeProcess(initiallyAlive = true)
         val profile = ContainerProfile.BUILTIN_ALPINE
         var sourceCurrent = true
@@ -128,7 +129,7 @@ class PluginDependencyTargetTest {
         val engine = mockk<LinuxContainerEngine>()
         val settings = mockk<ContainerSettingsRepository>()
         val commands = mockk<LocalRuntimeCommands>()
-        val factory = LocalPluginProcessFactory(installer, engine, settings, commands)
+        val factory = LocalPluginProcessFactory(installer, engine, settings, commands, LocalServiceBackendFixture().registry)
         coEvery { installer.withInstalledRootfs(any(), any(), any()) } returns false
         try {
             factory.start(PluginLocalLaunch(ContainerProfile.BUILTIN_ALPINE, "/plugin/image", listOf("node", "main.js"), emptyMap()))

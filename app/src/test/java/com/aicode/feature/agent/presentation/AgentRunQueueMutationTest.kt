@@ -137,6 +137,12 @@ class AgentRunQueueMutationTest {
             configureBeforeStart = {
                 sessionRows[OTHER] = sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other")
                 sessionRows.values.forEach(ledger::putSession)
+                fun currentSession(id: String) = ledger.sessions[id]?.let { gate ->
+                    sessionRows[id]?.copy(executionGeneration = gate.executionGeneration,
+                        autoDispatchBlockedReason = gate.autoDispatchBlockedReason)
+                }
+                coEvery { chatSessions.getById(any()) } coAnswers { currentSession(firstArg()) }
+                coEvery { sessions.getSessionById(any()) } coAnswers { currentSession(firstArg()) }
                 coEvery { sessions.initColdStartCleanup() } coAnswers { repository.initialize() }
                 coEvery { sessions.deleteSession(any()) } coAnswers {
                     val id = firstArg<String>()

@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.container
 
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -9,7 +10,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 @Singleton
-class ExecutionBackendRegistry @Inject constructor() {
+class ExecutionBackendRegistry @Inject constructor(
+    internal val browserWorkspaceState: BrowserWorkspaceState
+) {
+    constructor() : this(BrowserWorkspaceState())
+
     inner class Publication internal constructor(
         val backend: ExecutionBackend,
         val owner: Any,
@@ -27,7 +32,7 @@ class ExecutionBackendRegistry @Inject constructor() {
         }
     }
 
-    private val lock = Any()
+    private val lock = browserWorkspaceState.lock
     private val registered = LinkedHashMap<String, Publication>()
     private val mutableBackends = MutableStateFlow<List<ExecutionBackend>>(emptyList())
     val backends: StateFlow<List<ExecutionBackend>> = mutableBackends.asStateFlow()
@@ -74,6 +79,7 @@ class ExecutionBackendRegistry @Inject constructor() {
         synchronized(lock) {
             target.checkCurrent()
             if (mutableActiveId.value != id || selectedPublication !== target) {
+                browserWorkspaceState.invalidate()
                 selectedPublication = target
                 mutableActiveId.value = id
                 mutableActive.value = target.backend
@@ -87,6 +93,7 @@ class ExecutionBackendRegistry @Inject constructor() {
         require(id == null || id.isNotBlank() && id.length <= 256 && id.none(Char::isISOControl))
         val next = id?.let { registered[it] }
         if (mutableActiveId.value != id || selectedPublication !== next) {
+            browserWorkspaceState.invalidate()
             selectedPublication = next
             mutableActiveId.value = id
             mutableActive.value = next?.backend
@@ -112,6 +119,7 @@ class ExecutionBackendRegistry @Inject constructor() {
         mutableBackends.value = java.util.Collections.unmodifiableList(registered.values.map { it.backend })
         val next = mutableActiveId.value?.let { registered[it] }
         if (next !== selectedPublication) {
+            browserWorkspaceState.invalidate()
             selectedPublication = next
             mutableActive.value = next?.backend
             mutableSelectionRevision.value++

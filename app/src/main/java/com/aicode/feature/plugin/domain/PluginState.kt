@@ -15,10 +15,12 @@ data class InstalledPlugin(
     val isActive: Boolean get() = status == PluginStatus.ENABLED && record.enabled &&
         record.trustHash == record.contentHash && manifest != null && errors.isEmpty()
 }
+enum class PluginLoadState { INITIAL, LOADED, FAILED }
 data class PluginSnapshot(
     val revision: Long = 0,
     val plugins: List<InstalledPlugin> = emptyList(),
-    val errors: List<PluginError> = emptyList()
+    val errors: List<PluginError> = emptyList(),
+    val loadState: PluginLoadState = PluginLoadState.INITIAL
 )
 class PluginCapture internal constructor(
     val record: PluginRecord,

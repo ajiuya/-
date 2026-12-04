@@ -368,6 +368,11 @@ class SubAgentViewModelQueueTest {
             assertTrue(auditStarted.isCompleted)
             assertFalse(oldJob.isActive)
             assertFalse(oldJob.isCompleted)
+            assertTrue(CHILD in fixture.manager.stoppingSessions.value)
+            assertTrue(vm.isStopping.value)
+            vm.stopAgentSession(CHILD)
+            runCurrent()
+            assertTrue(CHILD in fixture.manager.stoppingSessions.value)
             vm.enqueueAgentRequest("next run", targetSessionId = CHILD, subAgentInstructionId = "next")
             runCurrent()
             assertEquals("next", vm.queuedRequests.value.single().subAgentInstructionId)
@@ -383,7 +388,9 @@ class SubAgentViewModelQueueTest {
         assertNotSame(oldJob, nextJob)
         assertTrue(nextJob.isActive)
         assertFalse(CHILD in fixture.stopping)
+        assertFalse(vm.isStopping.value)
         assertTrue(vm.queuedRequests.value.isEmpty())
+        coVerify(exactly = 1) { fixture.journal.record(match { it.type == SubAgentEventType.STOPPED }, any()) }
         coVerify(exactly = 2) { fixture.persistence.buildHistory(CHILD, any()) }
         runCurrent()
         assertSame(nextJob, fixture.jobs[CHILD])

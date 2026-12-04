@@ -580,6 +580,64 @@ class LinuxContainerEngineInitializationTest {
         coVerify(exactly = 0) { installer.installRootfsIfNeed(any<ContainerProfile>(), any(), any()) }
     }
 
+    @Test fun unboundedPreservesUtf8LongLineMiddleCrLfNoLfAndNonzeroExit() = runBlocking {
+        val selected = profile("complete-output")
+        select(selected)
+        installed += selected
+        val expected = "首\r\n" + "甲😀乙".repeat(30_000) + "中段必须保留\r\n" + "尾".repeat(30_000)
+        process = { _, _ -> OutputProcess(expected, exitCode = 7) }
+        val result = engine.runCommandSyncUnbounded("fixture-output", null, 5_000)
+        assertEquals(expected, result.output)
+        assertEquals(7, result.exitCode)
+        assertFalse(result.outputTruncated)
+        assertTrue(allRequests.isEmpty())
+    }
+
+    @Test fun unboundedOverflowRetainsTheEngineLimitSignal() = runBlocking {
+        val selected = profile("output-limit")
+        select(selected)
+        installed += selected
+        process = { _, _ -> OutputProcess("x".repeat(MAX_UNBOUNDED_CHARS + 1)) }
+        val result = engine.runCommandSyncUnbounded("fixture-overflow", null, 5_000)
+        assertTrue(result.outputTruncated)
+        assertTrue(result.output.contains("输出过长"))
+    }
+
+    @Test fun cancellingUnboundedSilentReadClosesInputAndDoesNotStartAnotherProcess() = runBlocking {
+        val selected = profile("cancel-output")
+        select(selected)
+        installed += selected
+        val entered = CompletableDeferred<Unit>()
+        val released = java.util.concurrent.CountDownLatch(1)
+        val starts = AtomicInteger()
+        process = { _, _ ->
+            starts.incrementAndGet()
+            object : Process() {
+                private val input = object : InputStream() {
+                    override fun read(): Int {
+                        entered.complete(Unit)
+                        check(released.await(3, java.util.concurrent.TimeUnit.SECONDS)) { "input remained blocked" }
+                        return -1
+                    }
+                    override fun close() { released.countDown() }
+                }
+                override fun getInputStream(): InputStream = input
+                override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+                override fun getOutputStream() = ByteArrayOutputStream()
+                override fun waitFor(): Int = 0
+                override fun exitValue(): Int = 0
+                override fun isAlive(): Boolean = released.count != 0L
+                override fun destroy() { input.close() }
+            }
+        }
+        val call = async(Dispatchers.IO) { engine.runCommandSyncUnbounded("silent", null, 10_000) }
+        withTimeout(3_000) { entered.await() }
+        withTimeout(3_000) { call.cancelAndJoin() }
+        assertTrue(call.isCancelled)
+        assertEquals(0L, released.count)
+        assertEquals(1, starts.get())
+    }
+
     private suspend fun trackCollector() {
         var job = currentCoroutineContext().job
         while (job.parent != null) job = requireNotNull(job.parent)
@@ -620,7 +678,7 @@ class LinuxContainerEngineInitializationTest {
         val release = CompletableDeferred<Unit>()
     }
 
-    private class OutputProcess(text: String, gate: OutputGate? = null) : Process() {
+    private class OutputProcess(text: String, gate: OutputGate? = null, private val exitCode: Int = 0) : Process() {
         private val input = object : ByteArrayInputStream(text.toByteArray()) {
             override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
                 if (gate != null) {
@@ -633,8 +691,8 @@ class LinuxContainerEngineInitializationTest {
         override fun getInputStream(): InputStream = input
         override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
         override fun getOutputStream() = ByteArrayOutputStream()
-        override fun waitFor(): Int = 0
-        override fun exitValue(): Int = 0
+        override fun waitFor(): Int = exitCode
+        override fun exitValue(): Int = exitCode
         override fun isAlive(): Boolean = false
         override fun destroy() = Unit
     }

@@ -99,6 +99,7 @@ import com.aicode.core.ui.rememberSaveableListSelectionState
 import com.aicode.core.ui.SegmentedTabs
 import com.aicode.core.ui.rememberImeBottomInset
 import com.aicode.feature.settings.presentation.component.ModelSearchField
+import com.aicode.feature.settings.presentation.component.CollapsibleGroupHeader
 import com.aicode.feature.settings.presentation.component.SettingsDivider
 import com.aicode.feature.settings.presentation.component.SettingsGroup
 import com.aicode.feature.settings.presentation.component.SettingsGroupHeader
@@ -113,6 +114,9 @@ import com.aicode.feature.agent.presentation.FileBrowseState
 import com.aicode.feature.agent.presentation.FileTreeNode
 import com.aicode.feature.agent.presentation.FileTreeRoot
 import com.aicode.feature.workspace.domain.isValidFileEntryName
+import com.aicode.feature.plugin.domain.PluginUiSlots
+import com.aicode.feature.plugin.presentation.PluginProblems
+import com.aicode.feature.plugin.presentation.currentPluginSlotContent
 import com.aicode.core.ui.ChevronRotationStyle
 import com.aicode.core.ui.ExpandableChevronIcon
 import com.aicode.core.ui.containerOsLogo
@@ -240,6 +244,8 @@ fun ChatDrawerContent(
     var pendingDelete by remember { mutableStateOf<ChatSession?>(null) }
     var pendingRename by remember { mutableStateOf<ChatSession?>(null) }
     var menuSession by remember { mutableStateOf<ChatSession?>(null) }
+    var pluginsExpanded by rememberSaveable { mutableStateOf(false) }
+    val pluginContent = currentPluginSlotContent(PluginUiSlots.DRAWER_FOOTER)
     val listState = rememberLazyListState()
 
     val allSessionIds = remember(sessions, subSessionsByParent) {
@@ -364,7 +370,21 @@ fun ChatDrawerContent(
             }
         }
 
-        com.aicode.feature.plugin.presentation.PluginSlotContent(com.aicode.feature.plugin.domain.PluginUiSlots.DRAWER_FOOTER)
+        if (pluginContent.entryCount > 0) {
+            CollapsibleGroupHeader(
+                text = stringResource(R.string.plugins_drawer_group_count, pluginContent.entryCount),
+                expanded = pluginsExpanded,
+                onToggle = { pluginsExpanded = !pluginsExpanded }
+            )
+            if (pluginsExpanded) {
+                SettingsGroup {
+                    Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                        pluginContent.rows()
+                    }
+                }
+            }
+        }
+        PluginProblems(pluginContent.problems, Modifier.padding(horizontal = Spacing.lg))
         SettingsGroup {
             if (onNavigateToPlayer != null) {
                 SettingsRow(

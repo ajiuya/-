@@ -24,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -477,6 +478,102 @@ class ChatBottomFollowTest {
             settle()
             assertEquals(recent.size + 2, info.totalItemsCount)
             assertEquals("recent-2", info.visibleItemsInfo.single { it.index == position.first }.key)
+        }
+    }
+
+    @Test
+    fun changingTailKindAndSameKindGenerationRemeasuresOnlyStatusAndKeepsPlaybackAndFooterMounted() {
+        var kind by mutableStateOf(TailKind.THINKING)
+        var generation by mutableIntStateOf(1)
+        var statusHeight by mutableIntStateOf(24)
+        var playbackMounts = 0
+        var playbackDisposals = 0
+        val mounted = mutableListOf<Pair<TailKind, Int>>()
+        val disposed = mutableListOf<Pair<TailKind, Int>>()
+        withList(rows = {
+            items(12, key = { "history-$it" }) { PixelRow(40) }
+            item(key = CHAT_ACTIVE_TAIL_KEY, contentType = "tail") {
+                Column {
+                    key("reasoning-playback") {
+                        DisposableEffect(Unit) { playbackMounts++; onDispose { playbackDisposals++ } }
+                        PixelRow(60)
+                    }
+                    ChatTailStatus(kind, generation) {
+                        val identity = kind to generation
+                        DisposableEffect(Unit) { mounted += identity; onDispose { disposed += identity } }
+                        PixelRow(statusHeight)
+                    }
+                }
+            }
+            item(key = "navigation-footer") { PixelRow(20) }
+        }) {
+            state.scrollToItem(13)
+            settle()
+            assertAtBottom("navigation-footer")
+            val initialPlaybackMounts = playbackMounts
+            val initialPlaybackDisposals = playbackDisposals
+            kind = TailKind.COMPACTING
+            statusHeight = 72
+            settle()
+            follow()
+            assertAtBottom("navigation-footer")
+            assertEquals(14, info.totalItemsCount)
+            assertEquals(132, info.visibleItemsInfo.single { it.key == CHAT_ACTIVE_TAIL_KEY }.size)
+            assertTrue(TailKind.THINKING to 1 in disposed)
+            assertTrue(TailKind.COMPACTING to 1 in mounted)
+            generation++
+            statusHeight = 32
+            settle()
+            follow()
+            assertAtBottom("navigation-footer")
+            assertTrue(TailKind.COMPACTING to 1 in disposed)
+            assertTrue(TailKind.COMPACTING to 2 in mounted)
+            assertEquals(92, info.visibleItemsInfo.single { it.key == CHAT_ACTIVE_TAIL_KEY }.size)
+            assertEquals(initialPlaybackMounts, playbackMounts)
+            assertEquals(initialPlaybackDisposals, playbackDisposals)
+        }
+    }
+
+    @Test
+    fun playbackPersistenceKeepsThePermanentTailAndHistoryAnchorBeforeFollowingNavigationFooter() {
+        val initial = List(24) { AgentUIMessage("history-$it", MessageRole.USER, "history", timestamp = it.toLong()) }
+        var messages by mutableStateOf(initial)
+        var playback by mutableStateOf(reconcileChatTypewriters(
+            ChatTypewriterState(initialized = true, seenMessageIds = initial.mapTo(hashSetOf()) { it.id }),
+            initial, "answer", "reasoning"
+        ))
+        var kind by mutableStateOf(TailKind.STREAMING)
+        withList(rows = {
+            items(messages, key = { it.id }) { PixelRow(if (it.id == "persisted") 80 else 40) }
+            item(key = CHAT_ACTIVE_TAIL_KEY, contentType = "tail") {
+                Column {
+                    playback.entries.filterNot { chatPlaybackHandedOff(it, messages.mapTo(hashSetOf()) { row -> row.id }) }
+                        .forEach { entry -> key(entry.key) { PixelRow(80) } }
+                    ChatTailStatus(kind, playback.nextKey) { PixelRow(if (kind == TailKind.COMPACTING) 60 else 0) }
+                }
+            }
+            item(key = "navigation-footer") { PixelRow(20) }
+        }) {
+            state.scrollToItem(4, 9)
+            settle()
+            val anchor = position
+            val oldKey = playback.entries.single().key
+            val saved = AgentUIMessage("persisted", MessageRole.ASSISTANT, "answer", timestamp = 25L, reasoning = "reasoning")
+            messages = initial + saved
+            playback = reconcileChatTypewriters(playback, messages, null, null)
+            kind = TailKind.COMPACTING
+            settle()
+            assertEquals(anchor, position)
+            assertEquals(oldKey, playback.entries.single().key)
+            assertEquals("persisted", playback.entries.single().messageId)
+            assertEquals(messages.size + 2, info.totalItemsCount)
+            state.scrollToItem(info.totalItemsCount - 1)
+            settle()
+            follow()
+            assertAtBottom("navigation-footer")
+            assertEquals(CHAT_ACTIVE_TAIL_KEY, info.visibleItemsInfo[info.visibleItemsInfo.lastIndex - 1].key)
+            assertEquals(60, info.visibleItemsInfo.single { it.key == CHAT_ACTIVE_TAIL_KEY }.size)
+            assertTrue(info.visibleItemsInfo.any { it.key == "persisted" })
         }
     }
 

@@ -17,6 +17,14 @@ import com.aicode.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +34,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
+import java.io.IOException
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -106,6 +115,7 @@ class ShizukuManager @Inject constructor(
     private val gate = Any()
     private val bindMutex = Mutex()
     private val permits = mutableMapOf<String, CommandPermit>()
+    private val pluginCancellations = mutableSetOf<() -> Unit>()
     private var shizukuBinder: IBinder? = null
     private var shellService: IShizukuShellService? = null
     private var shellServiceBinder: IBinder? = null
@@ -232,6 +242,8 @@ class ShizukuManager @Inject constructor(
     }
 
     private fun invalidateIdentityLocked() {
+        pluginCancellations.toList().forEach { cancel -> runCatching { cancel() } }
+        pluginCancellations.clear()
         mainHandler.removeCallbacks(releaseIdleService)
         shellServiceDeathRecipient?.let { recipient ->
             runCatching { shellServiceBinder?.unlinkToDeath(recipient, 0) }
@@ -356,6 +368,100 @@ class ShizukuManager @Inject constructor(
         return executeCommand(command, timeoutMs, expectedIdentity)
     }
 
+    @OptIn(InternalCoroutinesApi::class)
+    internal suspend fun runPluginCommandUnbounded(
+        command: String,
+        timeoutMs: Long,
+        expectedIdentity: ShizukuIdentity
+    ): ShizukuCommandResult {
+        synchronized(gate) {
+            if (expectedIdentity.uid != 2000) throw approvalRequired()
+            requireIdentityLocked(expectedIdentity)
+        }
+        val service = ensureBound(expectedIdentity)
+        val timeout = timeoutMs.coerceIn(1_000L, MAX_TIMEOUT_MS).toInt()
+        fun checkLive() = synchronized(gate) {
+            requireIdentityLocked(expectedIdentity)
+            if (shellService !== service || shellServiceIdentity != expectedIdentity) throw identityChanged()
+        }
+        synchronized(gate) {
+            checkLive()
+            activeExecCount++
+            mainHandler.removeCallbacks(releaseIdleService)
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+                val pipes = ShizukuPluginPipes()
+                val abort: () -> Unit = pipes::close
+                try {
+                    synchronized(gate) {
+                        checkLive()
+                        pluginCancellations.add(abort)
+                    }
+                    coroutineScope {
+                        val cancellation = currentCoroutineContext()[Job]!!.invokeOnCompletion(
+                            onCancelling = true, invokeImmediately = true
+                        ) { if (it != null) pipes.close() }
+                        val started = CompletableDeferred<Unit>()
+                        val reading = async(Dispatchers.IO) {
+                            val readingContext = currentCoroutineContext()
+                            started.complete(Unit)
+                            pipes.readOutput { readingContext.ensureActive() }
+                        }
+                        val live = launch {
+                            while (true) {
+                                delay(100)
+                                checkLive()
+                            }
+                        }
+                        try {
+                            started.await()
+                            currentCoroutineContext().ensureActive()
+                            checkLive()
+                            val bundle = try {
+                                service.execPlugin(command, timeout, expectedIdentity.uid, pipes.outputWrite, pipes.cancellationRead)
+                            } catch (_: RemoteException) {
+                                invalidateService(service)
+                                throw identityChanged()
+                            } finally {
+                                pipes.releaseLocalServiceEnds()
+                            }
+                            currentCoroutineContext().ensureActive()
+                            checkLive()
+                            val code = bundle.getInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_FAILURE)
+                            if (code == ShizukuShellService.EXIT_SHELL_REQUIRED) {
+                                invalidateService(service)
+                                throw identityChanged()
+                            }
+                            if (!bundle.getBoolean(ShizukuShellService.KEY_DRAIN_COMPLETE, false) || code < 0) {
+                                throw IOException(if (code == ShizukuShellService.EXIT_TIMEOUT) {
+                                    "Shizuku command timed out; output is incomplete"
+                                } else "Shizuku command output did not complete (exit $code)")
+                            }
+                            ShizukuCommandResult(reading.await(), code).also { checkLive() }
+                        } finally {
+                            live.cancel()
+                            pipes.close()
+                            cancellation.dispose()
+                        }
+                    }
+                } finally {
+                    synchronized(gate) { pluginCancellations.remove(abort) }
+                    pipes.close()
+                }
+            }
+        } finally {
+            synchronized(gate) {
+                if (shellService === service && shellServiceIdentity == expectedIdentity && _identity.value == expectedIdentity) {
+                    activeExecCount = (activeExecCount - 1).coerceAtLeast(0)
+                    if (activeExecCount == 0) {
+                        mainHandler.postDelayed(releaseIdleService, USER_SERVICE_IDLE_RELEASE_MS)
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun executeCommand(
         command: String,
         timeoutMs: Long,
@@ -389,9 +495,11 @@ class ShizukuManager @Inject constructor(
             }
         } finally {
             synchronized(gate) {
-                activeExecCount = (activeExecCount - 1).coerceAtLeast(0)
-                if (activeExecCount == 0 && shellService === service) {
-                    mainHandler.postDelayed(releaseIdleService, USER_SERVICE_IDLE_RELEASE_MS)
+                if (shellService === service && shellServiceIdentity == expectedIdentity && _identity.value == expectedIdentity) {
+                    activeExecCount = (activeExecCount - 1).coerceAtLeast(0)
+                    if (activeExecCount == 0) {
+                        mainHandler.postDelayed(releaseIdleService, USER_SERVICE_IDLE_RELEASE_MS)
+                    }
                 }
             }
         }

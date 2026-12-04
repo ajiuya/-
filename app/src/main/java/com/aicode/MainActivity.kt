@@ -200,6 +200,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var pluginSlotHost: com.aicode.feature.plugin.presentation.PluginSlotHost
 
+    @Inject
+    lateinit var pluginProjectToolsRepository: com.aicode.feature.plugin.presentation.PluginProjectToolsRepository
+
     private var browserHiddenHost: android.view.ViewGroup? = null
     private var lastStoppedElapsedMs = 0L
 

@@ -18,7 +18,7 @@ import com.aicode.MainActivity
 import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.shizuku.ShizukuManager
-import com.aicode.feature.agent.domain.shizuku.ShizukuState
+import com.aicode.feature.agent.domain.shizuku.ShizukuOutputTooLargeException
 import com.aicode.feature.agent.domain.permission.ShellCommandParser
 import com.aicode.feature.plugin.domain.PluginCapability
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -154,14 +154,19 @@ class PluginSystemHostApi @Inject constructor(
                 if (ShellCommandParser.requiresRootApproval(command)) throw PluginHostException("SYSTEM_PROTECTED", "Use the native Root tool for host root operations")
                 val timeout = (params["timeout"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it in 1..1800 }
                     ?: if ("timeout" in params) invalid() else 120L
+                val identity = shizuku.accessSnapshot()?.takeIf { it.uid == 2000 }
+                    ?: throw PluginHostException("SHIZUKU_NOT_READY", "A shell-UID Shizuku connection is required")
                 gateway.get().authorize(context, "Shizuku", buildJsonObject { put("command", command); put("timeout", timeout) },
                     PluginApprovalOperation.EXECUTE_COMMAND, command)
                 gateway.get().requireCapability(context, PluginCapability.SHIZUKU)
-                if (shizuku.state.value != ShizukuState.READY) throw PluginHostException("SHIZUKU_NOT_READY", "A shell-UID Shizuku connection is required")
-                val result = shizuku.runCommand(command, timeout * 1000)
                 context.checkIntegrity()
-                val bounded = com.aicode.feature.agent.domain.container.BoundedOutput().apply { append(result.output) }
-                buildJsonObject { put("output", bounded.build()); put("exitCode", result.exitCode); put("truncated", bounded.truncated) }
+                val result = try {
+                    shizuku.runPluginCommandUnbounded(command, timeout * 1000, identity)
+                } catch (_: ShizukuOutputTooLargeException) {
+                    throw PluginHostException("OUTPUT_TOO_LARGE", "Shizuku output exceeds its limit")
+                }
+                context.checkIntegrity()
+                buildJsonObject { put("output", result.output); put("exitCode", result.exitCode); put("truncated", false) }
             }
             "secrets.get", "secrets.set", "secrets.delete", "secrets.list" -> {
                 val operation = method.substringAfter('.')

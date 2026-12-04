@@ -112,6 +112,7 @@ class RecoverySlashCommandOriginTest {
         persistence = spyk(MessagePersistenceUseCase(database.agentMessageDao(), database, repository))
         val workspaces = mockk<WorkspaceRepository>()
         every { workspaces.selection } returns selection
+        every { workspaces.browserWorkspaceToken } returns MutableStateFlow(null)
         every { workspaces.currentWorkspaceRef() } answers { selection.value.workspace?.ref }
         every { handler.name } returns "usage"
         every { handler.descriptionRes } returns R.string.slash_command_usage_desc

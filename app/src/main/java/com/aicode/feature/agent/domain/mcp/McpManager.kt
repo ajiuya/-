@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.mcp
 
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
@@ -27,13 +28,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,7 +64,8 @@ class McpManager @Inject constructor(
     private val containerSettingsRepository: ContainerSettingsRepository,
     private val oauthManager: McpOAuthManager,
     private val pluginManager: PluginManager,
-    private val runtimeCommands: LocalRuntimeCommands
+    private val runtimeCommands: LocalRuntimeCommands,
+    private val executionBackends: ExecutionBackendRegistry
 ) {
     private companion object {
         const val TAG = "McpManager"
@@ -96,7 +99,7 @@ class McpManager @Inject constructor(
     private val sourceChanges by lazy {
         merge(workspaceRepository.selection.map { Unit }, containerSettingsRepository.activeProfileSelectionRevisions.map { Unit },
             containerSettingsRepository.profileConfigurationRevisions.map { Unit }, configRepository.effectiveEntriesFlow.map { Unit },
-            pluginManager.snapshot.map { Unit })
+            pluginManager.snapshot.map { Unit }, executionBackends.selectionRevisions.map { Unit })
     }
 
     private suspend fun stdioTransport(cfg: McpServerConfig, entry: McpServerEntry? = null,
@@ -108,19 +111,21 @@ class McpManager @Inject constructor(
         }
         val sourceWorkspace = (if (entry == null) selection.workspace?.takeIf { it.available }?.path else entry.workspacePath)
             ?: throw IllegalStateException("MCP stdio requires an available workspace")
-        val snapshot = containerSettingsRepository.captureProfileSnapshot()
-        val active = snapshot.activeProfile
-        val profile = if (active.mode == ExecutionMode.REMOTE_SSH) snapshot.profiles.firstOrNull {
-            it.id == snapshot.defaultContainerId && it.mode == ExecutionMode.LOCAL_PROOT
-        } ?: ContainerProfile.BUILTIN_ALPINE else active
+        val runtimeSnapshot = containerSettingsRepository.captureRuntimeProfileSnapshot(executionBackends)
+        val snapshot = runtimeSnapshot.containerSnapshot
+        val profile = runtimeSnapshot.profile
         val pluginSource = pluginCapture?.let { listOf(it.id, it.installRevision, it.contentHash, it.activationEpoch).joinToString("|") }
         val key = PluginFiles.sha256(listOf(entry?.scope, entry?.sourceIdentity, entry?.configurationRevision,
             entry?.overlaySourceIdentity, entry?.overlayRevision,
             pluginSource, configRepository.serialize(listOf(cfg)), profile, snapshot.selectionRevision,
-            snapshot.configurationRevision, snapshot.defaultContainerId, active, sourceWorkspace).joinToString("\u0000").toByteArray(Charsets.UTF_8))
+            snapshot.configurationRevision, snapshot.defaultContainerId, snapshot.selectedProfileId,
+            runtimeSnapshot.backend.id, runtimeSnapshot.backend.instanceId, runtimeSnapshot.backendSelectionRevision,
+            runtimeSnapshot.useDefault, sourceWorkspace).joinToString("\u0000").toByteArray(Charsets.UTF_8))
         if (workspaceRepository.selection.value !== selection) throw CancellationException("MCP workspace selection changed")
         entry?.let(configRepository::checkEntryCurrent)
-        val workspace = if (active.mode == ExecutionMode.REMOTE_SSH && profile.isChroot) {
+        runtimeSnapshot.checkCurrent()
+        val remoteSource = runtimeSnapshot.useDefault || snapshot.activeProfile.mode == ExecutionMode.REMOTE_SSH
+        val workspace = if (remoteSource && profile.isChroot) {
             workspaceRepository.localMcpWorkspace(key)
         } else sourceWorkspace
         if (workspaceRepository.selection.value !== selection) throw CancellationException("MCP workspace selection changed")
@@ -134,7 +139,7 @@ class McpManager @Inject constructor(
                 StdioSource(key, selection, RuntimeOwner(RuntimeOwnerKind.MCP, fingerprint), workspace, profile,
                     snapshot.configurationRevision, fingerprint) {
                     if (workspaceRepository.selection.value !== selection) throw CancellationException("MCP workspace selection changed")
-                    containerSettingsRepository.checkProfileSnapshot(snapshot)
+                    runtimeSnapshot.checkCurrent()
                     entry?.let(configRepository::checkEntryCurrent)
                     pluginCapture?.checkActive()
                 }.also { stdioSources[cfg.name] = it }
@@ -210,11 +215,12 @@ class McpManager @Inject constructor(
         scope.launch {
             containerSettingsRepository.profileConfigurationRevisions.drop(1).collect { reloadStdioServers() }
         }
-        // 默认容器变化：远程模式下 stdio server 运行在默认容器上，同样需要重建。
         scope.launch {
-            containerSettingsRepository.defaultContainerIdFlow.drop(1).collect {
-                if (currentActiveProfile().mode == ExecutionMode.REMOTE_SSH) {
+            executionBackends.selectionRevisions.drop(1).collectLatest {
+                try {
                     reloadStdioServers()
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
                 }
             }
         }
@@ -376,27 +382,6 @@ class McpManager @Inject constructor(
         }
         val result = withContext(Dispatchers.IO) { connectOne(entry) }
         _statuses.value = _statuses.value.map { if (it.name == cfg.name) result else it }
-    }
-
-    /** 解析 stdio server 的运行时容器：本地模式用当前 profile，远程 SSH 模式用默认容器。 */
-    private suspend fun resolveMcpRuntimeProfile(): ContainerProfile {
-        val active = currentActiveProfile()
-        return if (active.mode == ExecutionMode.REMOTE_SSH) resolveDefaultContainerProfile() else active
-    }
-
-    /** 当前激活 profile：按 id 从配置列表解析，找不到回退内置 Alpine。 */
-    private suspend fun currentActiveProfile(): ContainerProfile {
-        val id = containerSettingsRepository.activeProfileIdFlow.first()
-        val profiles = containerSettingsRepository.customProfilesFlow.first()
-        return profiles.firstOrNull { it.id == id } ?: ContainerProfile.BUILTIN_ALPINE
-    }
-
-    /** 默认容器：设置的 id 且为本地 PRoot 模式；找不到/被删/是远程则回退内置 Alpine。 */
-    private suspend fun resolveDefaultContainerProfile(): ContainerProfile {
-        val id = containerSettingsRepository.defaultContainerIdFlow.first()
-        val profiles = containerSettingsRepository.customProfilesFlow.first()
-        return profiles.firstOrNull { it.id == id && it.mode == ExecutionMode.LOCAL_PROOT }
-            ?: ContainerProfile.BUILTIN_ALPINE
     }
 
     /**

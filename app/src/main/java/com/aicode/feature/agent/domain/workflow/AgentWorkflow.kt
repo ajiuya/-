@@ -120,6 +120,8 @@ sealed class AgentEvent {
     object Completed : AgentEvent()
 }
 
+data class ContextUsageEstimate(val providerId: String, val model: String, val usage: AgentEvent.ContextUsage)
+
 interface AgentWorkflow {
     /**
      * 运行 Agent 循环并以事件流的形式分步推送进度：
@@ -130,6 +132,8 @@ interface AgentWorkflow {
         context: AgentContext,
         tools: List<AgentTool>
     ): Flow<AgentEvent>
+
+    suspend fun estimateContextUsage(context: AgentContext, tools: List<AgentTool>): ContextUsageEstimate? = null
 
     fun discardCompactionCheckpoint(sessionId: String) {}
 

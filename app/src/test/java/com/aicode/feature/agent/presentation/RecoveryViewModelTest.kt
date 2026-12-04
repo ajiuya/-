@@ -1712,6 +1712,7 @@ class RecoveryViewModelTest {
         remoteTransport.value = null
         val workspaces = mockk<WorkspaceRepository>()
         every { workspaces.selection } returns workspaceSelection
+        every { workspaces.browserWorkspaceToken } returns MutableStateFlow(null)
         every { workspaces.currentWorkspaceRef() } answers { workspaceSelection.value.workspace?.ref }
         val connection = mockk<RemoteSshConnection>()
         every { connection.identityState } returns remoteTransport

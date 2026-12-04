@@ -28,6 +28,9 @@ import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.plugin.runtime.PluginExecutionBackendAdapter
 import com.aicode.feature.plugin.runtime.PluginHostGateway
 import com.aicode.feature.plugin.runtime.PluginWorkspaceRegistry
@@ -37,6 +40,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -205,12 +209,52 @@ class WorkspaceRepository @Inject constructor(
     private val _selection = MutableStateFlow(Selection(null))
     internal val selection: StateFlow<Selection> = _selection.asStateFlow()
 
-    @Synchronized
-    private fun publishCurrent(workspace: Workspace?, forceSelection: Boolean = false) {
+    private val browserWorkspace by lazy { backendRegistry?.get()?.browserWorkspaceState ?: BrowserWorkspaceState() }
+    private val currentTransition = Mutex()
+    private val selectionRequests = java.util.concurrent.atomic.AtomicLong()
+    val browserWorkspaceToken: StateFlow<BrowserWorkspaceToken?> get() = browserWorkspace.token
+
+    fun bindBrowserWorkspace(execution: WorkspaceExecutionContext): BrowserWorkspaceToken? = browserWorkspace.bind(execution)
+
+    private suspend fun invalidateBrowserWorkspace() {
+        browserWorkspace.invalidate()
+        browserWorkspace.drainAndClear()
+    }
+
+    private suspend fun publishCurrent(
+        workspace: Workspace?, forceSelection: Boolean = false, checkCurrent: () -> Unit = {}
+    ) {
+        checkCurrent()
         if (!forceSelection && _current.value == workspace) return
-        // A → B → A must not restore authority to an operation captured on the first A.
-        _selection.value = Selection(workspace)
-        _current.value = workspace
+        invalidateBrowserWorkspace()
+        synchronized(browserWorkspace.lock) {
+            checkCurrent()
+            _selection.value = Selection(workspace)
+            _current.value = workspace
+        }
+    }
+
+    private fun activateBrowserWorkspace() = synchronized(browserWorkspace.lock) {
+        val selected = _selection.value
+        val target = selected.workspace?.takeIf { it.available && _initialized.value } ?: return@synchronized
+        val registry = backendRegistry?.get()
+        val revision = registry?.selectionRevision
+        val backend = registry?.activeBackend?.value
+        val publication = backend?.let { registry?.publication(it.id) }
+        if (registry != null && (publication == null || target.ref?.backendInstanceId != backend?.instanceId)) return@synchronized
+        val native = readySource
+        val plugin = pluginReadyPublication
+        if (target.type == WorkspaceType.PLUGIN && plugin !== publication) return@synchronized
+        val verify: () -> Unit = {
+            if (_selection.value !== selected || !_initialized.value || registry?.selectionRevision != revision ||
+                registry?.activeBackend?.value !== backend || pluginReadyPublication !== plugin ||
+                (native == null && readySource != null || native != null && readySource?.sameSource(native) != true)) {
+                throw CancellationException("Browser workspace source changed")
+            }
+            publication?.checkCurrent()
+            native?.let(::checkInitializationSource)
+        }
+        browserWorkspace.activate(target.ref, selected, revision, publication, verify)
     }
 
     private class InitializationSource(
@@ -218,12 +262,15 @@ class WorkspaceRepository @Inject constructor(
         val modeRevision: Long,
         val profile: ContainerProfileSnapshot,
         val remoteConfig: RemoteConnectionConfig?,
-        val remoteIdentity: RemoteConnectionIdentity?
+        val remoteIdentity: RemoteConnectionIdentity?,
+        val backendRevision: Long?,
+        val publication: ExecutionBackendRegistry.Publication?
     ) {
         fun sameSource(other: InitializationSource): Boolean = mode == other.mode && modeRevision == other.modeRevision &&
             profile.selectionRevision == other.profile.selectionRevision &&
             profile.configurationRevision == other.profile.configurationRevision && profile.activeProfile == other.profile.activeProfile &&
-            remoteConfig == other.remoteConfig && remoteIdentity === other.remoteIdentity
+            remoteConfig == other.remoteConfig && remoteIdentity === other.remoteIdentity &&
+            backendRevision == other.backendRevision && publication === other.publication
     }
 
     private class InitializationSelectionChanged : CancellationException("Workspace selection changed during initialization")
@@ -270,20 +317,37 @@ class WorkspaceRepository @Inject constructor(
     private suspend fun initialize(forceRefresh: Boolean) = withContext(Dispatchers.IO) {
         val registry = backendRegistry?.get()
         val selectedBackend = registry?.activeBackendId?.value
+        val backendRevision = registry?.selectionRevision
+        val publication = selectedBackend?.let { registry?.publication(it) }
+        fun checkBackendSelection() {
+            if (registry?.selectionRevision != backendRevision || registry?.activeBackendId?.value != selectedBackend) {
+                throw CancellationException("Workspace initialization backend changed")
+            }
+            publication?.checkCurrent()
+        }
         if (selectedBackend != null && selectedBackend !in setOf(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID, ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID)) {
-            initializePluginWorkspace(registry, selectedBackend, forceRefresh)
+            currentTransition.withLock {
+                currentCoroutineContext().ensureActive()
+                checkBackendSelection()
+                browserWorkspace.drainAndClear()
+                checkBackendSelection()
+                initializePluginWorkspace(registry, selectedBackend, forceRefresh)
+                browserWorkspace.drainAndClear()
+                activateBrowserWorkspace()
+            }
             return@withContext
         }
-        pluginReadyPublication = null
-        pluginReadyRevision = -1L
         val mode = executionModeHolder.currentMode()
         val modeRevision = executionModeHolder.modeSelectionRevision
         val profileRevision = containerSettingsRepository.activeProfileSelectionRevision
         val configurationRevision = containerSettingsRepository.profileConfigurationRevision
         val remoteConfig = if (mode == ExecutionMode.REMOTE_SSH) remoteSshConnection.config else null
+        checkBackendSelection()
         val remoteIdentity = if (mode == ExecutionMode.REMOTE_SSH) remoteSshConnection.identityState.value else null
-        initializationMutex.withLock {
+        currentTransition.withLock {
+        initializationMutex.withLock initialization@ {
             currentCoroutineContext().ensureActive()
+            checkBackendSelection()
             if (executionModeHolder.currentMode() != mode || executionModeHolder.modeSelectionRevision != modeRevision ||
                 containerSettingsRepository.activeProfileSelectionRevision != profileRevision ||
                 containerSettingsRepository.profileConfigurationRevision != configurationRevision) {
@@ -295,10 +359,16 @@ class WorkspaceRepository @Inject constructor(
                 }
                 remoteIdentity?.let(remoteSshConnection::checkIdentity)
             }
+            browserWorkspace.drainAndClear()
+            currentCoroutineContext().ensureActive()
+            checkBackendSelection()
+            pluginReadyPublication = null
+            pluginReadyRevision = -1L
             val ready = readySource
             var ownsAttempt = forceRefresh || ready == null || ready.mode != mode || ready.modeRevision != modeRevision ||
                 ready.profile.selectionRevision != profileRevision || ready.profile.configurationRevision != configurationRevision ||
-                ready.remoteConfig != remoteConfig || ready.remoteIdentity !== remoteIdentity
+                ready.remoteConfig != remoteConfig || ready.remoteIdentity !== remoteIdentity ||
+                ready.backendRevision != backendRevision || ready.publication !== publication
             if (ownsAttempt) _initializing.value = true
             try {
                 val profile = containerSettingsRepository.captureProfileSnapshot()
@@ -306,17 +376,21 @@ class WorkspaceRepository @Inject constructor(
                 val connectedIdentity = if (mode == ExecutionMode.REMOTE_SSH && remoteIdentity == null &&
                     remoteSshConnection.connectionState.value == ConnectionState.CONNECTED) remoteSshConnection.captureIdentity() else remoteIdentity
                 var source = InitializationSource(mode, modeRevision, profile,
-                    remoteConfig ?: if (mode == ExecutionMode.REMOTE_SSH) remoteSshConnection.config else null, connectedIdentity)
+                    remoteConfig ?: if (mode == ExecutionMode.REMOTE_SSH) remoteSshConnection.config else null, connectedIdentity,
+                    backendRevision, publication)
                 if (source.profile.selectionRevision != profileRevision || source.profile.configurationRevision != configurationRevision) {
                     throw CancellationException("Workspace initialization profile changed")
                 }
                 checkInitializationSource(source)
                 val sameReadySource = readySource?.sameSource(source) == true
-                if (!forceRefresh && sameReadySource) return@withLock
+                if (!forceRefresh && sameReadySource) return@initialization
                 ownsAttempt = true
                 _initializing.value = true
-                _initialized.value = false
-                readySource = null
+                if (!sameReadySource) {
+                    _initialized.value = false
+                    readySource = null
+                    invalidateBrowserWorkspace()
+                }
                 if (initializationSource?.sameSource(source) != true) {
                     initializationSource = source
                     publishCurrent(null, forceSelection = true)
@@ -327,7 +401,7 @@ class WorkspaceRepository @Inject constructor(
                     waitForConnection(source)
                     source = InitializationSource(mode, modeRevision, source.profile,
                         remoteSshConnection.config ?: throw IOException(context.getString(R.string.workspace_initialization_failed)),
-                        source.remoteIdentity ?: remoteSshConnection.captureIdentity())
+                        source.remoteIdentity ?: remoteSshConnection.captureIdentity(), source.backendRevision, source.publication)
                     checkInitializationSource(source)
                     initializationSource = source
                     if (!ensureRemoteWorkspaceRoot(source)) {
@@ -375,6 +449,8 @@ class WorkspaceRepository @Inject constructor(
                         }
                         try {
                             checkSelection()
+                            if (previous?.ref != target.ref || previous?.path != target.path || needsPreparation) invalidateBrowserWorkspace()
+                            checkSelection()
                             if (mode == ExecutionMode.REMOTE_SSH && (needsPreparation || previous?.path != target.path)) {
                                 remoteSshConnection.updateWorkspaceSymlink(target.path, requireNotNull(source.remoteIdentity), checkSelection)
                                 checkSelection()
@@ -409,12 +485,14 @@ class WorkspaceRepository @Inject constructor(
                 if (ownsAttempt) {
                     _initialized.value = false
                     readySource = null
+                    invalidateBrowserWorkspace()
                 }
                 throw cancelled
             } catch (failure: Exception) {
                 if (ownsAttempt) {
                     _initialized.value = false
                     readySource = null
+                    invalidateBrowserWorkspace()
                     _initError.value = failure.message ?: context.getString(R.string.workspace_initialization_failed)
                 }
                 FileLogger.w(TAG, "工作区初始化失败", failure)
@@ -423,9 +501,18 @@ class WorkspaceRepository @Inject constructor(
                 if (ownsAttempt) _initializing.value = false
             }
         }
+        browserWorkspace.drainAndClear()
+        activateBrowserWorkspace()
+        }
     }
 
     private fun checkInitializationSource(source: InitializationSource) {
+        val registry = backendRegistry?.get()
+        if (registry?.selectionRevision != source.backendRevision || source.publication != null &&
+            registry?.activeBackend?.value !== source.publication.backend) {
+            throw CancellationException("Workspace initialization backend changed")
+        }
+        source.publication?.checkCurrent()
         if (executionModeHolder.currentMode() != source.mode || executionModeHolder.modeSelectionRevision != source.modeRevision) {
             throw CancellationException("Workspace initialization mode changed")
         }
@@ -443,8 +530,7 @@ class WorkspaceRepository @Inject constructor(
         if (_selection.value !== expectedSelection) throw InitializationSelectionChanged()
     }
 
-    @Synchronized
-    private fun completeInitialization(
+    private suspend fun completeInitialization(
         source: InitializationSource, workspaces: List<Workspace>, expectedSelection: Selection,
         target: Workspace, unavailable: Workspace?
     ) {
@@ -454,7 +540,7 @@ class WorkspaceRepository @Inject constructor(
         if (unavailable != null) {
             _initError.value = context.getString(R.string.workspace_unavailable_fallback, unavailable.name, target.name)
         }
-        publishCurrent(target)
+        publishCurrent(target) { checkInitializationSelection(source, expectedSelection) }
         markInitialized(source)
     }
 
@@ -503,7 +589,8 @@ class WorkspaceRepository @Inject constructor(
                 _initError.value = "BACKEND_UNAVAILABLE"
                 return@withLock
             }
-            if (!forceRefresh && _initialized.value && pluginReadyPublication === publication && pluginReadyRevision == revision) {
+            val sameReadySource = _initialized.value && pluginReadyPublication === publication && pluginReadyRevision == revision
+            if (!forceRefresh && sameReadySource) {
                 val metadata = requireNotNull(pluginWorkspaces).get().workspacesFor(backendId)
                 _workspaces.value = metadata
                 val selected = _current.value
@@ -527,8 +614,11 @@ class WorkspaceRepository @Inject constructor(
                 containerSettingsRepository.checkProfileSnapshot(profile)
             }
             _initializing.value = true
-            _initialized.value = false
-            readySource = null
+            if (!sameReadySource) {
+                _initialized.value = false
+                readySource = null
+                invalidateBrowserWorkspace()
+            }
             _initError.value = null
             try {
                 checkDiscovery()
@@ -550,13 +640,22 @@ class WorkspaceRepository @Inject constructor(
                     ?: workspaces.firstOrNull { it.available }
                 if (_selection.value !== expectedSelection) throw InitializationSelectionChanged()
                 _workspaces.value = workspaces
-                publishCurrent(target, forceSelection = pluginReadyPublication !== publication)
+                publishCurrent(target, forceSelection = pluginReadyPublication !== publication) {
+                    checkDiscovery()
+                    if (_selection.value !== expectedSelection) throw InitializationSelectionChanged()
+                }
                 pluginReadyPublication = publication
                 pluginReadyRevision = revision
                 _initialized.value = true
             } catch (cancelled: CancellationException) {
+                _initialized.value = false
+                readySource = null
+                invalidateBrowserWorkspace()
                 throw cancelled
             } catch (failure: Exception) {
+                _initialized.value = false
+                readySource = null
+                invalidateBrowserWorkspace()
                 _initError.value = (failure as? com.aicode.feature.plugin.runtime.PluginHostException)?.code
                     ?: (failure as? com.aicode.feature.plugin.runtime.PluginProcessException)?.code ?: "WORKSPACE_DISCOVERY_FAILED"
                 publishCurrent(expectedSelection.workspace?.copy(available = false), forceSelection = true)
@@ -577,7 +676,7 @@ class WorkspaceRepository @Inject constructor(
         currentCoroutineContext().ensureActive()
         source?.let(::checkInitializationSource)
         checkSelection?.invoke()
-        if (source == null) remoteSshConnection.uploadGitCredentialConfig(credentials, workspacePath)
+        val uploaded = if (source == null) remoteSshConnection.uploadGitCredentialConfig(credentials, workspacePath)
         else {
             val initializationContext = currentCoroutineContext()
             remoteSshConnection.uploadGitCredentialConfig(credentials, workspacePath, requireNotNull(source.remoteIdentity)) {
@@ -586,6 +685,7 @@ class WorkspaceRepository @Inject constructor(
                 checkSelection?.invoke()
             }
         }
+        check(uploaded) { "Workspace credential preparation failed" }
     }
 
     private fun requireNativeWorkspaceBackend() {
@@ -630,9 +730,16 @@ class WorkspaceRepository @Inject constructor(
     suspend fun refreshAvailability() = initialize(forceRefresh = true)
 
     /** 重新读取工作区目录列表。本地扫 projectsRoot + 外部本地工作区，远程 exec ls remoteWorkspacePath。 */
-    private suspend fun refreshWorkspaces() {
-        _workspaces.value = if (isLocal()) refreshLocalWorkspaces() else refreshRemoteWorkspaces()
+    private suspend fun refreshWorkspaces() = currentTransition.withLock {
+        val source = readySource ?: throw IllegalStateException("Workspace is not ready")
+        val selected = _selection.value
+        checkInitializationSelection(source, selected)
+        val refreshed = if (source.mode == ExecutionMode.REMOTE_SSH) refreshRemoteWorkspaces(source) else refreshLocalWorkspaces()
+        checkInitializationSelection(source, selected)
+        _workspaces.value = refreshed
         ensureCurrentReachable()
+        browserWorkspace.drainAndClear()
+        activateBrowserWorkspace()
     }
 
     /**
@@ -647,11 +754,22 @@ class WorkspaceRepository @Inject constructor(
         if (fallback == null && isLocal()) {
             fallback = createLocalFallbackWorkspace()
         }
-        publishCurrent(fallback)
+        val source = readySource ?: throw IllegalStateException("Workspace is not ready")
+        val previous = _selection.value
+        val checkSelection = { checkInitializationSelection(source, previous) }
+        checkSelection()
+        invalidateBrowserWorkspace()
+        checkSelection()
+        if (source.mode == ExecutionMode.REMOTE_SSH && fallback != null) {
+            remoteSshConnection.updateWorkspaceSymlink(fallback.path, requireNotNull(source.remoteIdentity), checkSelection)
+            syncRemoteCredentials(fallback.path, source, checkSelection)
+        }
         context.workspaceDataStore.edit { prefs ->
-            val key = currentNameKeyForMode()
+            checkSelection()
+            val key = currentNameKeyForSource(source)
             if (fallback != null) prefs[key] = fallback.name else prefs.remove(key)
         }
+        publishCurrent(fallback, checkCurrent = checkSelection)
         if (fallback != null && fallback.name != current.name) {
             _initError.value = context.getString(R.string.workspace_unavailable_fallback, current.name, fallback.name)
         }
@@ -824,19 +942,42 @@ class WorkspaceRepository @Inject constructor(
         target: Workspace,
         expectedSelectionId: String,
         checkCurrent: () -> Unit = {}
-    ): Selection =
-        withContext(Dispatchers.IO) {
-            if (target.type == WorkspaceType.PLUGIN) {
-                val previous = _selection.value
-                if (previous.id != expectedSelectionId) throw InitializationSelectionChanged()
-                val verify = pluginManagementCheck(target, previous, checkCurrent)
-                selectPluginWorkspace(target, verify)
-                return@withContext _selection.value
+    ): Selection {
+        val request = selectionRequests.incrementAndGet()
+        return currentTransition.withLock {
+            selectManagedWorkspaceNow(target, expectedSelectionId) {
+                if (selectionRequests.get() != request) throw InitializationSelectionChanged()
+                checkCurrent()
             }
-            val source = readySource ?: throw IllegalStateException("Workspace is not ready")
+        }
+    }
+
+    private suspend fun selectManagedWorkspaceNow(
+        target: Workspace, expectedSelectionId: String, checkCurrent: () -> Unit = {}
+    ): Selection = withContext(Dispatchers.IO) {
+        if (target.type == WorkspaceType.PLUGIN) {
             val previous = _selection.value
             if (previous.id != expectedSelectionId) throw InitializationSelectionChanged()
-            val checkTarget = managementTargetCheck(target, source, previous, checkCurrent)
+            val verify = pluginManagementCheck(target, previous, checkCurrent)
+            try {
+                invalidateBrowserWorkspace()
+                verify()
+                selectPluginWorkspace(target, verify)
+                activateBrowserWorkspace()
+                _initError.value = null
+                return@withContext _selection.value
+            } catch (failure: Exception) {
+                markSelectionUnavailable()
+                throw failure
+            }
+        }
+        val source = readySource ?: throw IllegalStateException("Workspace is not ready")
+        val previous = _selection.value
+        if (previous.id != expectedSelectionId) throw InitializationSelectionChanged()
+        val checkTarget = managementTargetCheck(target, source, previous, checkCurrent)
+        checkTarget()
+        try {
+            invalidateBrowserWorkspace()
             checkTarget()
             if (source.mode == ExecutionMode.REMOTE_SSH) {
                 remoteSshConnection.updateWorkspaceSymlink(target.path, requireNotNull(source.remoteIdentity), checkTarget)
@@ -849,22 +990,61 @@ class WorkspaceRepository @Inject constructor(
                 it[currentNameKeyForSource(source)] = target.name
             }
             currentCoroutineContext().ensureActive()
-            synchronized(this@WorkspaceRepository) {
-                checkTarget()
-                publishCurrent(target)
-                _selection.value
-            }
+            checkTarget()
+            publishCurrent(target, checkCurrent = checkTarget)
+            activateBrowserWorkspace()
+            _initError.value = null
+            _selection.value
+        } catch (failure: Exception) {
+            recoverNativeSelection(source, previous)
+            throw failure
         }
+    }
 
-    suspend fun selectWorkspace(target: Workspace) = withContext(Dispatchers.IO) {
-        val actual = _workspaces.value.firstOrNull { candidate ->
-            candidate.available && if (target.ref != null) candidate.ref == target.ref
-                else candidate.name == target.name && candidate.path == target.path && candidate.type == target.type
-        } ?: throw IllegalStateException("Workspace selection is unavailable")
-        if (actual.type == WorkspaceType.PLUGIN) {
-            selectPluginWorkspace(actual, pluginManagementCheck(actual, _selection.value))
-        } else {
-            selectWorkspace(actual.name)
+    private suspend fun markSelectionUnavailable() = withContext(NonCancellable) {
+        _initialized.value = false
+        readySource = null
+        _initError.value = context.getString(R.string.workspace_initialization_failed)
+        invalidateBrowserWorkspace()
+    }
+
+    private suspend fun recoverNativeSelection(source: InitializationSource, previous: Selection) = withContext(NonCancellable) {
+        try {
+            val checkPrevious = { checkInitializationSelection(source, previous) }
+            checkPrevious()
+            check(_initialized.value && readySource?.sameSource(source) == true)
+            val target = previous.workspace?.takeIf { old ->
+                old.available && _workspaces.value.any { it == old && it.available }
+            } ?: throw InitializationSelectionChanged()
+            if (source.mode == ExecutionMode.REMOTE_SSH) {
+                remoteSshConnection.updateWorkspaceSymlink(target.path, requireNotNull(source.remoteIdentity), checkPrevious)
+                syncRemoteCredentials(target.path, source, checkPrevious)
+            }
+            context.workspaceDataStore.edit {
+                checkPrevious()
+                it[currentNameKeyForSource(source)] = target.name
+            }
+            checkPrevious()
+            browserWorkspace.drainAndClear()
+            activateBrowserWorkspace()
+        } catch (recoveryFailure: Exception) {
+            markSelectionUnavailable()
+            FileLogger.w(TAG, "Workspace selection recovery is unavailable", recoveryFailure)
+        }
+    }
+
+    suspend fun selectWorkspace(target: Workspace) {
+        val request = selectionRequests.incrementAndGet()
+        currentTransition.withLock {
+            withContext(Dispatchers.IO) {
+                val actual = _workspaces.value.firstOrNull { candidate ->
+                    candidate.available && if (target.ref != null) candidate.ref == target.ref
+                        else candidate.name == target.name && candidate.path == target.path && candidate.type == target.type
+                } ?: throw IllegalStateException("Workspace selection is unavailable")
+                selectManagedWorkspaceNow(actual, _selection.value.id) {
+                    if (selectionRequests.get() != request) throw InitializationSelectionChanged()
+                }
+            }
         }
     }
 
@@ -878,29 +1058,30 @@ class WorkspaceRepository @Inject constructor(
         val invocation = factory.captureBackendContext(adapter.capture, ref, target.path, checkCurrent = checkCurrent)
         try {
             val bound = adapter.bind(invocation, ref) as PluginExecutionBackendAdapter.Bound
-            bound.selectWorkspace()
+            check(bound.selectWorkspace()) { "Plugin workspace selection was not acknowledged" }
             currentCoroutineContext().ensureActive()
             checkCurrent()
             context.workspaceDataStore.edit { prefs -> checkCurrent(); prefs[selectedPluginWorkspaceKey] = ref.stableKey }
             checkCurrent()
-            publishCurrent(target)
+            publishCurrent(target, checkCurrent = checkCurrent)
         } finally { invocation.close() }
     }
 
     /** 切换当前工作区并持久化。 */
-    suspend fun selectWorkspace(name: String) = withContext(Dispatchers.IO) {
-        if (_current.value?.type == WorkspaceType.PLUGIN || pluginReadyPublication != null) {
-            throw IllegalArgumentException("Plugin workspaces require an exact workspace reference")
-        }
-        val matches = _workspaces.value.filter { it.name == name && it.available && it.type != WorkspaceType.PLUGIN }
-        val target = matches.singleOrNull() ?: return@withContext
-        publishCurrent(target)
-        context.workspaceDataStore.edit { it[currentNameKeyForMode()] = name }
-        FileLogger.i(TAG, "切换工作区: $name")
-        // 远程模式：切换后更新符号链接指向新工作区
-        if (!isLocal()) {
-            remoteSshConnection.updateWorkspaceSymlink(target.path)
-            syncRemoteCredentials(target.path)
+    suspend fun selectWorkspace(name: String) {
+        val request = selectionRequests.incrementAndGet()
+        currentTransition.withLock {
+            withContext(Dispatchers.IO) {
+                if (_current.value?.type == WorkspaceType.PLUGIN || pluginReadyPublication != null) {
+                    throw IllegalArgumentException("Plugin workspaces require an exact workspace reference")
+                }
+                val matches = _workspaces.value.filter { it.name == name && it.available && it.type != WorkspaceType.PLUGIN }
+                val target = matches.singleOrNull() ?: return@withContext
+                selectManagedWorkspaceNow(target, _selection.value.id) {
+                    if (selectionRequests.get() != request) throw InitializationSelectionChanged()
+                }
+                FileLogger.i(TAG, "切换工作区: $name")
+            }
         }
     }
 

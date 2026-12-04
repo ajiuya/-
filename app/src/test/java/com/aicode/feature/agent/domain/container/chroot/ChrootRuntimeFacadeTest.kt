@@ -725,6 +725,45 @@ class ChrootRuntimeFacadeTest {
         }
     }
 
+    @Test fun unboundedExecPreservesLargeUtf8LongLineMiddleCrLfNoLfAndNonzeroExit() = runTest {
+        val expected = "首\r\n" + "字😀".repeat(24_000) + "中段原样\r\n" + "尾".repeat(30_000)
+        val process = TaskProcess()
+        val launch = AtomicReference<ChrootLaunch>()
+        val went = AtomicBoolean()
+        fixture(controlFactory = { spec ->
+            launch.set(spec)
+            object : ChrootControlTransport {
+                override suspend fun awaitHelper() = Unit
+                override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
+                    if (type == ChrootFrameType.GO && went.compareAndSet(false, true)) {
+                        expected.toByteArray(Charsets.UTF_8).asList().chunked(4093).forEach {
+                            process.frame(ChrootFrameType.STDOUT, it.toByteArray())
+                        }
+                        process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).putInt(0).putInt(7).array())
+                        process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                        process.finish()
+                    }
+                    return true
+                }
+                override fun close() = Unit
+            }
+        }).use { fixture ->
+            every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+            every { fixture.factory.start(any()) } answers {
+                process.frame(ChrootFrameType.READY, launch.get().token())
+                process
+            }
+            try {
+                val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+                val result = awaitIo { fixture.facade.exec(capture, "fixture-output", null, 10_000, unbounded = true) }
+                assertEquals(expected, result.output)
+                assertEquals(7, result.exitCode)
+                assertFalse(result.outputTruncated)
+                verify(exactly = 1) { fixture.factory.start(any()) }
+            } finally { process.finish() }
+        }
+    }
+
     @Test fun callerCancellationStillStopsStdioAndFileWorkerWithoutTerminalHandoff() = runTest {
         for (fileWorker in listOf(false, true)) {
             val process = TaskProcess()

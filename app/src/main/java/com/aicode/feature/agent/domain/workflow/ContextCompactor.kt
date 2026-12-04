@@ -81,6 +81,7 @@ class ContextCompactor @Inject constructor(
         val summaryTimestamp: Long?,
         val expectedSource: Map<String, String>?,
         val expectedGeneration: Long?,
+        val expectedHistory: List<AgentMessageEntity>?,
     )
 
     private data class SummaryBlock(
@@ -212,19 +213,22 @@ class ContextCompactor @Inject constructor(
                 val persistedHead = head.filterNot { it is AgentMessage.UserMessage && it.isTransient }
                 val headIds = persistedHead.map { it.id }.filter { it.isNotBlank() }.distinct()
                 var expectedSource: Map<String, String>? = null
+                var expectedHistory: List<AgentMessageEntity>? = null
                 val expectedGeneration = sessionId?.let { agentMessageDao.compactionGeneration(it) }
                 if (sessionId != null) {
                     check(headIds.isNotEmpty() && persistedHead.all { it.id.isNotBlank() }) { "History has no stable persistence IDs" }
                     val entities = agentMessageDao.getMessagesBySessionOnce(sessionId).filter { it.sessionId == sessionId }
+                    expectedHistory = entities.filter { !it.isCompacted && !it.isContextExcluded }
+                        .sortedWith(compareBy<AgentMessageEntity> { it.timestamp }.thenBy { it.id })
                     val persistedIds = entities.mapTo(HashSet()) { it.id }
                     check(headIds.all { it in persistedIds }) { "History persistence is not complete yet" }
                     val tailIds = tail.filterNot { it is AgentMessage.UserMessage && it.isTransient }
                         .map { it.id }.filter { it.isNotBlank() }.toSet()
                     check(entities.any { it.id in tailIds }) { "Retained history has no persisted timestamp anchor" }
-                    val sourceHead = head.filterNot {
+                    val sourceHistory = messages.filterNot {
                         it is AgentMessage.UserMessage && it.isTransient && it.modelInputOwnerId == null
                     }
-                    if (!messagePersistenceUseCase.matchesCompactionSource(sourceHead, entities)) {
+                    if (!messagePersistenceUseCase.matchesCompactionSource(sourceHistory, entities)) {
                         throw CancellationException("Compaction source changed")
                     }
                     val headSet = headIds.toHashSet()
@@ -270,6 +274,7 @@ class ContextCompactor @Inject constructor(
                     templates.forEach { fingerprint.add(it) }
                     messages.forEach { fingerprint.add(it.id).add(CompactionText.project(it)) }
                     expectedSource?.toSortedMap()?.forEach { (id, hash) -> fingerprint.add(id).add(hash) }
+                    expectedHistory?.forEach { fingerprint.add(it.id).add(CompactionSourceFingerprint.of(it)) }
                     val work = checkpoints.open(sessionId, fingerprint.finish())
                     streamSession.restore(work) { checkpoints.updated(sessionId, work) }
                 }
@@ -413,7 +418,7 @@ class ContextCompactor @Inject constructor(
                     }
                     summary = requireNotNull(rollingSummary)
                 }
-                PreparedSummary(summary, tail, headIds, block, markerTimestamp, summaryTimestamp, expectedSource, expectedGeneration)
+                PreparedSummary(summary, tail, headIds, block, markerTimestamp, summaryTimestamp, expectedSource, expectedGeneration, expectedHistory)
             }
             streamOwners.finishCancelable(sessionId, currentCoroutineContext().job)
             currentCoroutineContext().ensureActive()
@@ -453,7 +458,8 @@ class ContextCompactor @Inject constructor(
                         ),
                         summaryId = summaryId,
                         expectedSource = prepared.expectedSource,
-                        expectedGeneration = prepared.expectedGeneration
+                        expectedGeneration = prepared.expectedGeneration,
+                        expectedHistory = prepared.expectedHistory
                     )
                     savedResult = readyResult
                     discardCheckpoint(sessionId)

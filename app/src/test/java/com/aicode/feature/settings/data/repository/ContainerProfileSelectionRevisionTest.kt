@@ -216,7 +216,8 @@ class ContainerProfileSelectionRevisionTest {
         assertConfigurationRevision(settings, 4L)
         assertEquals(ContainerProfile.BUILTIN_ALPINE, settings.activeProfileFlow.first())
         assertTrue(settings.customProfilesFlow.first().isEmpty())
-        assertEquals(selectionRevision, settings.activeProfileSelectionRevision)
+        assertEquals(ContainerProfile.BUILTIN_ID, settings.activeProfileIdFlow.first())
+        assertEquals(selectionRevision + 1, settings.activeProfileSelectionRevision)
     }
 
     @Test fun listReorderingAndDisplayOrderMigrationDoNotChangeConfigurationRevision() = runBlocking {
@@ -226,6 +227,7 @@ class ContainerProfileSelectionRevisionTest {
         val third = profile("c").copy(createdAt = 3L)
         listOf(first, second, third).forEach { settings.upsertCustomProfile(it) }
         settings.setActiveProfile(first.id)
+        settings.setDefaultContainerId(first.id)
         val revision = settings.profileConfigurationRevision
         val contents = settings.customProfilesFlow.first().associateBy { it.id }
 

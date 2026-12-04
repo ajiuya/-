@@ -4,6 +4,29 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.test.core.app.ApplicationProvider
+import android.content.MutableContextWrapper
+import android.os.Looper
+import android.view.ContextThemeWrapper
+import android.webkit.WebView
+import com.aicode.feature.agent.domain.container.BackendCapabilities
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.NativeExecutionBackend
+import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserDocumentLifetime
+import com.aicode.feature.agent.domain.tool.browser.BrowserConsoleEntry
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.FileAccessProvider
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import javax.inject.Provider
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.test.resetMain
+import org.robolectric.Shadows.shadowOf
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ConnectionState
 import com.aicode.feature.agent.domain.container.ContainerProfile
@@ -152,6 +175,110 @@ class WorkspaceManagedSelectionTest {
             if (::settingsOwner.isInitialized) settingsOwner.cancelAndJoin()
         } finally {
             unmockkObject(FileLogger, UriPathResolver)
+        }
+    }
+
+    @Test
+    fun sameSourceGatedRefreshPreservesTokenTabAndJavascriptCallbackUntilCommit() = runBlocking<Unit> {
+        assertBrowserDuringNativeRefresh("success")
+    }
+
+    @Test
+    fun sameSourceGatedRefreshFailureRevokesBrowserAndLeavesInitializationRetryable() = runBlocking<Unit> {
+        assertBrowserDuringNativeRefresh("failure")
+    }
+
+    @Test
+    fun realBackendRevocationDuringGatedRefreshStillRevokesTheOldBrowserImmediately() = runBlocking<Unit> {
+        assertBrowserDuringNativeRefresh("revoked")
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun CoroutineScope.assertBrowserDuringNativeRefresh(outcome: String) {
+        val registry = ExecutionBackendRegistry()
+        val ref = WorkspaceRef.nativeSsh(remoteConfig.host, remoteConfig.port, remoteConfig.username, "/remote/alpha")
+        val backend = NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID, ref.backendInstanceId,
+            "Remote", BackendCapabilities(), mockk(), mockk(), null)
+        val publication = registry.publish(backend, Any()) {}
+        registry.setActiveBackend(backend.id)
+        repository = newRepository(registry)
+        initializeRemote()
+        val selection = repository.selection.value
+        val token = requireNotNull(repository.browserWorkspaceToken.value)
+        val state = registry.browserWorkspaceState
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val browser = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), mockk<FileAccessProvider>(),
+            PathHomeResolver(mode, connection), state)
+        val view = mockk<WebView>(relaxed = true)
+        val type = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
+        val holder = type.declaredConstructors.single { it.parameterCount == 16 }.apply { isAccessible = true }
+            .newInstance("kept-tab", view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), token,
+                "https://kept.invalid", "Kept", false, null, false, ArrayDeque<BrowserConsoleEntry>(), null, null, null,
+                ConcurrentHashMap<String, CompletableDeferred<String>>(), null)
+        @Suppress("UNCHECKED_CAST")
+        val tabs = BrowserManager::class.java.getDeclaredField("tabs").apply { isAccessible = true }.get(browser) as MutableList<Any>
+        tabs += holder
+        BrowserManager::class.java.getDeclaredField("activeTabId").apply { isAccessible = true }.set(browser, "kept-tab")
+        BrowserManager::class.java.getDeclaredMethod("publishState").apply { isAccessible = true }.invoke(browser)
+        val lifetime = type.getDeclaredField("lifetime").apply { isAccessible = true }.get(holder) as BrowserDocumentLifetime
+        val bridge = browser.BrowserJsBridge("kept-tab")
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        every { connection.startExecSession(match { it.startsWith("cd ") }, any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
+            command(listing).also { query ->
+                every { query.inputStream } answers {
+                    entered.complete(Unit)
+                    check(release.await(5, TimeUnit.SECONDS))
+                    if (outcome == "failure") throw IOException("listing failed")
+                    ByteArrayInputStream(listing.toByteArray())
+                }
+            }
+        }
+        val javascript = async(start = CoroutineStart.UNDISPATCHED) {
+            browser.withWorkspace(token) { browser.evaluateJavaScript("new Promise(function(){})", "kept-tab") }
+        }
+        val refresh = async(Dispatchers.IO) { runCatching { repository.refreshAvailability() } }
+        try {
+            withTimeout(5_000) { entered.await() }
+            assertTrue(repository.initializing.value)
+            assertTrue(repository.initialized.value)
+            assertTrue(state.isCurrent(token))
+            assertFalse(javascript.isCompleted)
+            assertEquals("kept-tab", browser.withWorkspace(token) { browser.getActiveTabId() })
+            assertEquals(listOf("kept-tab"), browser.state.value.tabs.map { it.id })
+            bridge.resolve(lifetime.pendingJsCalls.keys.single(), "still-current")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("still-current", withTimeout(5_000) { javascript.await() })
+            verify(exactly = 0) { view.destroy() }
+            if (outcome == "revoked") {
+                registry.revoke(publication)
+                assertFalse(state.isCurrent(token))
+                assertNull(repository.browserWorkspaceToken.value)
+            }
+            release.countDown()
+            val result = withTimeout(5_000) { refresh.await() }
+            assertSame(selection, repository.selection.value)
+            if (outcome == "success") {
+                result.getOrThrow()
+                assertSame(token, repository.browserWorkspaceToken.value)
+                assertTrue(state.isCurrent(token))
+                assertEquals(listOf("kept-tab"), browser.state.value.tabs.map { it.id })
+                verify(exactly = 0) { view.destroy() }
+            } else {
+                assertTrue(result.isFailure)
+                assertFalse(repository.initialized.value)
+                assertNull(repository.browserWorkspaceToken.value)
+                assertFalse(state.isCurrent(token))
+                verify(exactly = 1) { view.destroy() }
+            }
+        } finally {
+            release.countDown()
+            javascript.cancelAndJoin()
+            refresh.cancelAndJoin()
+            browser.destroy()
+            shadowOf(Looper.getMainLooper()).idle()
+            Dispatchers.resetMain()
         }
     }
 
@@ -389,6 +516,7 @@ class WorkspaceManagedSelectionTest {
     fun navigationGuardIsCheckedAgainAfterRemotePreparationBeforeSavingTheTarget() = runBlocking<Unit> {
         initializeRemote()
         val before = repository.selection.value
+        val oldToken = requireNotNull(repository.browserWorkspaceToken.value)
         var pageCurrent = true
         val pending = pendingSelection {
             if (!pageCurrent) throw CancellationException("page closed")
@@ -398,6 +526,11 @@ class WorkspaceManagedSelectionTest {
             pending.gate.release.complete(Unit)
             assertTrue(withTimeout(5_000) { pending.result.await() }.exceptionOrNull() is CancellationException)
             assertSame(before, repository.selection.value)
+            val restored = requireNotNull(repository.browserWorkspaceToken.value)
+            assertNotSame(oldToken, restored)
+            val execution = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "restored", mockk(), null, null,
+                workspaceRef = requireNotNull(before.workspace).ref) {}
+            assertSame(restored.generation, requireNotNull(repository.bindBrowserWorkspace(execution)).generation)
             assertEquals("alpha", reopened().current.value?.name)
             coVerify(exactly = 0) { connection.uploadGitCredentialConfig(any(), "/remote/beta", any(), any()) }
         } finally {
@@ -411,9 +544,11 @@ class WorkspaceManagedSelectionTest {
         initializeRemote()
         val pending = pendingSelection()
         try {
-            repository.selectWorkspace("gamma")
-            val userSelection = repository.selection.value
+            val selection = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { repository.selectWorkspace("gamma") }
+            assertFalse(selection.isCompleted)
             pending.gate.release.complete(Unit)
+            withTimeout(5_000) { selection.await() }
+            val userSelection = repository.selection.value
             assertTrue(withTimeout(5_000) { pending.result.await() }.exceptionOrNull() is CancellationException)
             assertSame(userSelection, repository.selection.value)
             assertEquals("gamma", reopened().current.value?.name)
@@ -522,8 +657,9 @@ class WorkspaceManagedSelectionTest {
         return PendingSelection(gate, result)
     }
 
-    private fun newRepository() = WorkspaceRepository(
-        context, mode, connection, PathHomeResolver(mode, connection), sessions, general, credentialSettings, credentials, settings
+    private fun newRepository(registry: ExecutionBackendRegistry? = null) = WorkspaceRepository(
+        context, mode, connection, PathHomeResolver(mode, connection), sessions, general, credentialSettings, credentials, settings,
+        registry?.let { Provider { it } }
     )
 
     private suspend fun reopened() = newRepository().also { it.initialize() }

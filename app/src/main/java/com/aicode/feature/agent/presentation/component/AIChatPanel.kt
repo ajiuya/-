@@ -160,7 +160,12 @@ import kotlinx.coroutines.launch
  * 缓存 content 子组合——流式期间 targetState 一直不变，文本增长时不会重新调用 content，
  * 导致 [StreamingBubble] 收不到后续文本、停在首句。故改用枚举 + 直接 [when] 分发。
  */
-private enum class TailKind { THINKING, STREAMING, COMPACTING, REQUEST_QUEUED, RETRYING, KEY_SWITCHED, NONE }
+internal enum class TailKind { THINKING, STREAMING, COMPACTING, REQUEST_QUEUED, RETRYING, KEY_SWITCHED, NONE }
+
+@Composable
+internal fun ChatTailStatus(kind: TailKind, generation: Any?, content: @Composable () -> Unit) {
+    key(kind, generation) { Column { content() } }
+}
 
 internal fun selectedWorkflowDescriptor(workflowId: String?, choices: List<WorkflowDescriptor>): WorkflowDescriptor? =
     choices.firstOrNull { it.id == (workflowId ?: AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID) }
@@ -1091,6 +1096,10 @@ fun AIChatPanel(
     val sessionOutputTokens = currentSession?.totalOutputTokens ?: 0
     val sessionLastInputTokens = currentSession?.lastInputTokens ?: 0
     val contextUsages by viewModel.contextUsages.collectAsStateWithLifecycle()
+    val rewindContextUsages by viewModel.rewindContextUsages.collectAsStateWithLifecycle()
+    val rewindContextUsage = rewindContextUsages[currentSessionId]
+    val statusGenerations by viewModel.statusGenerations.collectAsStateWithLifecycle()
+    val isStopping by viewModel.isStopping.collectAsStateWithLifecycle()
     val generationSpeed by viewModel.generationSpeed.collectAsStateWithLifecycle()
     val speedTier by viewModel.speedTier.collectAsStateWithLifecycle()
     val recoverySnapshot by viewModel.recoveryBubble.collectAsStateWithLifecycle()
@@ -1227,6 +1236,12 @@ fun AIChatPanel(
     }
 
     val isBusy = agentState is AgentUIState.Loading || agentState is AgentUIState.Streaming
+    val rewindUsage = (rewindContextUsage as? com.aicode.feature.agent.presentation.runtime.RewindContextUsage.Ready)?.takeIf {
+        it.workspaceRef == currentSession?.workspaceRef && it.workspacePath == currentSession?.workspacePath &&
+            it.executionGeneration == currentSession?.executionGeneration && it.estimate.providerId == activeProvider?.id &&
+            it.estimate.model == activeProvider?.effectiveModel
+    }?.estimate?.usage
+    val contextUsage = rewindUsage ?: contextUsages[currentSessionId]?.takeIf { sessionLastInputTokens > 0 || isBusy }
     val turnKeyHistory = remember(currentSessionId) {
         currentSessionId?.let { viewModel.turnMessageKeys.getOrPut(it) { mutableMapOf() } }
             ?: mutableMapOf()
@@ -2334,6 +2349,9 @@ fun AIChatPanel(
                                         }
                                     }
                                 }
+                                ChatTailStatus(tailKind, listOf(currentSessionId, currentSession?.executionGeneration,
+                                    statusGenerations[currentSessionId], playbackState.streamKey, playbackState.nextKey,
+                                    messages.lastOrNull()?.id)) {
                                 when (tailKind) {
                                     TailKind.THINKING -> ThinkingBubble(label = thinkingLabel)
                                     TailKind.STREAMING -> Unit
@@ -2354,6 +2372,7 @@ fun AIChatPanel(
                                 // 工具参数仍在生成时，保留的思考或正文不能遮掉进度反馈。
                                 if (showToolPreparation && (tailKind == TailKind.NONE || tailKind == TailKind.STREAMING)) {
                                     ThinkingBubble(label = thinkingLabel)
+                                }
                                 }
                             }
                         }
@@ -2574,6 +2593,7 @@ fun AIChatPanel(
                     viewModel.stopAgent()
                 },
                 isBusy = isBusy || isCompacting,
+                isStopping = isStopping,
                 workspaceViewModel = workspaceViewModel,
                 hasRunningSessions = { viewModel.hasRunningSessionsInCurrentWorkspace() },
                 onSwitchWorkspaceConfirmed = { viewModel.stopAllAndCloseTerminal() },
@@ -2632,14 +2652,14 @@ fun AIChatPanel(
                         settingsViewModel?.refreshProviderDashboard(it, context = context, force = true)
                     }
                 },
-                tokenEstimated = contextUsages[currentSessionId]?.estimated ?: (sessionLastInputTokens <= 0 && currentSessionId != null),
+                tokenEstimatePending = rewindContextUsage is com.aicode.feature.agent.presentation.runtime.RewindContextUsage.Calculating,
+                tokenEstimated = contextUsage?.estimated ?: (sessionLastInputTokens <= 0 && currentSessionId != null),
                 tokenProgress = run {
-                    val contextLimit = activeModelMetadata?.let {
+                    val contextLimit = contextUsage?.inputBudget?.takeIf { it > 0 } ?: activeModelMetadata?.let {
                         com.aicode.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it)
                     } ?: 0
-                    val usage = contextUsages[currentSessionId]?.takeIf { sessionLastInputTokens > 0 || isBusy }
                     if (contextLimit > 0) {
-                        (usage?.inputTokens ?: sessionLastInputTokens).toFloat() / contextLimit
+                        (contextUsage?.inputTokens ?: sessionLastInputTokens).toFloat() / contextLimit
                     } else 0f
                 },
                 isScrolling = userScrollGesture,

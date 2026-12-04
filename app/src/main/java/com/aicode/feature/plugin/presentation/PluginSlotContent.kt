@@ -27,6 +27,7 @@ import com.aicode.feature.plugin.domain.PluginContribution
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.domain.PluginUiEntry
 import com.aicode.feature.plugin.domain.PluginUiEntryKind
+import com.aicode.feature.plugin.domain.PluginUiSlots
 import com.aicode.feature.plugin.runtime.PluginActions
 import com.aicode.feature.plugin.runtime.PluginHostGateway
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
@@ -91,9 +92,29 @@ internal class PluginSlotViewModel(private val manager: PluginManager, private v
     internal suspend fun call(context: PluginInvocationContext, method: String, params: JsonObject): JsonElement = actions.call(context, method, params)
 }
 
+internal class PluginSlotContentState(
+    val entryCount: Int,
+    val problems: List<PluginProblem>,
+    val rows: @Composable () -> Unit
+)
+
 @Composable
 fun PluginSlotContent(slot: String, args: JsonObject = JsonObject(emptyMap()), modifier: Modifier = Modifier, enabled: Boolean = true) {
-    val host = LocalPluginSlotHost.current ?: return
+    if (LocalPluginSlotHost.current == null) return
+    val content = currentPluginSlotContent(slot, args, enabled)
+    Column(modifier) {
+        content.rows()
+        PluginProblems(content.problems, Modifier.padding(horizontal = Spacing.lg))
+    }
+}
+
+@Composable
+internal fun currentPluginSlotContent(
+    slot: String,
+    args: JsonObject = JsonObject(emptyMap()),
+    enabled: Boolean = true
+): PluginSlotContentState {
+    val host = LocalPluginSlotHost.current ?: return remember { PluginSlotContentState(0, emptyList()) {} }
     val instanceId = rememberSaveable(slot) { java.util.UUID.randomUUID().toString() }
     val factory = remember(host) {
         object : ViewModelProvider.Factory {
@@ -110,14 +131,6 @@ fun PluginSlotContent(slot: String, args: JsonObject = JsonObject(emptyMap()), m
     val entries = remember(snapshot, slot) { snapshot.plugins.filter { it.isActive }.flatMap { installed ->
         installed.content.uiEntries.filter { it.slot == slot && it.kind != PluginUiEntryKind.DATA }.map { installed.record.id to it }
     } }
-    Column(modifier) {
-        entries.forEach { (id, entry) ->
-            SettingsRow(title = entry.title.resolve(language), subtitle = id, enabled = enabled, onClick = {
-                viewModel.openCurrent(id, entry, args)
-            })
-        }
-        PluginProblems(listOfNotNull(problem), Modifier.padding(horizontal = Spacing.lg))
-    }
     selection?.let { selected ->
         val entry = selected.contribution.value
         val page = entry.page
@@ -125,4 +138,14 @@ fun PluginSlotContent(slot: String, args: JsonObject = JsonObject(emptyMap()), m
         else PluginActionDialog(entry, language, false, { viewModel.run(selected, it) }, viewModel::close)
     }
     result?.let { text -> AlertDialog(onDismissRequest = viewModel::close, title = { Text(stringResource(R.string.plugin_action_result)) }, text = { Text(text) }, confirmButton = { TextButton(onClick = viewModel::close) { Text(stringResource(R.string.plugin_close)) } }) }
+    return PluginSlotContentState(entries.size, listOfNotNull(problem)) {
+        entries.forEach { (id, entry) ->
+            SettingsRow(
+                title = entry.title.resolve(language),
+                subtitle = if (slot == PluginUiSlots.DRAWER_FOOTER || slot.startsWith("settings.")) null else id,
+                enabled = enabled,
+                onClick = { viewModel.openCurrent(id, entry, args) }
+            )
+        }
+    }
 }

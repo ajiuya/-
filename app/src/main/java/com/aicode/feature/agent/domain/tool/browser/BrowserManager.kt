@@ -31,8 +31,13 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -41,6 +46,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -133,7 +139,8 @@ data class BrowserState(
     val customUserAgent: String = "",
     val currentUserAgent: String = "",
     /** 面板可见时等待用户处理的网页对话框（alert/confirm/prompt）。 */
-    val pendingDialog: BrowserDialog? = null
+    val pendingDialog: BrowserDialog? = null,
+    val workspaceToken: BrowserWorkspaceToken? = null
 ) {
     val activeTab: BrowserTabState? get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
     val url: String get() = activeTab?.url.orEmpty()
@@ -162,7 +169,8 @@ internal class BrowserRenderProcessGoneException(message: String) : RuntimeExcep
 class BrowserManager @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
     private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver
+    private val pathHomeResolver: PathHomeResolver,
+    private val workspace: BrowserWorkspaceState = BrowserWorkspaceState()
 ) {
 
     companion object {
@@ -206,6 +214,7 @@ class BrowserManager @Inject constructor(
         /** WebView context 的基座：有 Activity 时切为 Activity context，
          *  `<select>` 下拉、JS 对话框等依赖 Activity 窗口的能力才不会失效。 */
         val contextWrapper: MutableContextWrapper,
+        val workspaceToken: BrowserWorkspaceToken,
         var url: String = "",
         var title: String = "",
         var loading: Boolean = false,
@@ -236,7 +245,11 @@ class BrowserManager @Inject constructor(
         )
     }
 
-    private class AutomationLease : AbstractCoroutineContextElement(Key) {
+    private class BrowserCall(val token: BrowserWorkspaceToken) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<BrowserCall>
+    }
+
+    private class AutomationLease(val token: BrowserWorkspaceToken) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<AutomationLease>
         val targets = mutableSetOf<TabHolder>()
         var released = false
@@ -283,6 +296,37 @@ class BrowserManager @Inject constructor(
                 currentUserAgent = resolveCurrentUserAgent()
             )
         }
+        workspace.registerTabCleanup { old -> withContext(Dispatchers.Main.immediate) { clearWorkspaceTabs(old) } }
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch(start = CoroutineStart.UNDISPATCHED) {
+            workspace.token.collect { token ->
+                try {
+                    if (token != null && workspace.isCurrent(token) && tabs.isEmpty() && containerView != null) ensureActiveTab(token)
+                } catch (_: StaleBrowserWorkspaceException) {
+                }
+                publishState()
+            }
+        }
+    }
+
+    fun requireWorkspace(token: BrowserWorkspaceToken) = workspace.requireCurrent(token)
+
+    suspend fun <T> withWorkspace(token: BrowserWorkspaceToken?, block: suspend () -> T): T =
+        workspace.withOperation(token) {
+            val source = requireNotNull(token)
+            val callContext = BrowserCall(source).let { call -> source.execution?.let { it + call } ?: call }
+            withContext(callContext) { block() }
+        }
+
+    fun bindWorkspace(token: BrowserWorkspaceToken): BrowserWorkspaceToken {
+        workspace.requireCurrent(token)
+        val execution = token.execution ?: WorkspaceExecutionContext.current() ?: throw StaleBrowserWorkspaceException()
+        return workspace.bind(token, execution)
+    }
+
+    private suspend fun requireCallWorkspace(): BrowserWorkspaceToken {
+        val token = currentCoroutineContext()[BrowserCall]?.token ?: workspace.token.value
+        workspace.requireCurrent(token)
+        return requireNotNull(token)
     }
 
     /** 选择器辅助函数，prepend 到所有需要选择器的 JS 中。支持 ref= / text= / text*= / role= / xpath= / CSS。 */
@@ -344,35 +388,38 @@ class BrowserManager @Inject constructor(
     """.trimIndent()
 
     inner class BrowserJsBridge(private val tabId: String) {
-        private val lifetime = findTab(tabId)?.lifetime
+        private val holder = findTab(tabId)
+        private val lifetime = holder?.lifetime
 
         @JavascriptInterface
         fun resolve(callId: String, result: String) {
             mainHandler.post {
-                if (lifetime?.destroyed == false) lifetime.pendingJsCalls.remove(callId)?.complete(result)
+                if (lifetime?.destroyed == false && workspace.isCurrent(holder?.workspaceToken)) lifetime.pendingJsCalls.remove(callId)?.complete(result)
             }
         }
 
         @JavascriptInterface
         fun reject(callId: String, error: String) {
             mainHandler.post {
-                if (lifetime?.destroyed == false) lifetime.pendingJsCalls.remove(callId)?.completeExceptionally(RuntimeException(error))
+                if (lifetime?.destroyed == false && workspace.isCurrent(holder?.workspaceToken)) lifetime.pendingJsCalls.remove(callId)?.completeExceptionally(RuntimeException(error))
             }
         }
     }
 
     private fun findTab(tabId: String): TabHolder? = tabs.firstOrNull { it.id == tabId }
 
-    private fun ensureActiveTab(): TabHolder {
-        if (tabs.isEmpty()) {
-            return createTabInternal("tab-${tabSeq++}", null)
-        }
-        return findTab(activeTabId) ?: tabs.first().also { activeTabId = it.id }
+    private fun ensureActiveTab(token: BrowserWorkspaceToken? = workspace.token.value): TabHolder {
+        workspace.requireCurrent(token)
+        val currentTabs = tabs.filter { it.workspaceToken.generation === token?.generation }
+        if (currentTabs.isEmpty()) return createTabInternal("tab-${tabSeq++}", null, requireNotNull(token))
+        return currentTabs.firstOrNull { it.id == activeTabId } ?: currentTabs.first().also { activeTabId = it.id }
     }
 
     private suspend fun resolveTab(tabId: String?): TabHolder {
-        val tab = if (tabId.isNullOrBlank()) ensureActiveTab()
+        val token = requireCallWorkspace()
+        val tab = if (tabId.isNullOrBlank()) ensureActiveTab(token)
         else findTab(tabId) ?: throw IllegalArgumentException("标签页不存在: $tabId")
+        if (tab.workspaceToken.generation !== token.generation) throw StaleBrowserWorkspaceException()
         val lease = currentCoroutineContext()[AutomationLease]
         if (lease != null) {
             check(!lease.released) { "Browser automation already released" }
@@ -385,32 +432,37 @@ class BrowserManager @Inject constructor(
         return tab
     }
 
-    suspend fun <T> withAutomation(block: suspend () -> T): T = withContext(AutomationLease()) {
-        val lease = currentCoroutineContext()[AutomationLease]!!
-        var acquired = false
-        try {
-            withContext(Dispatchers.Main.immediate) {
-                check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
-                cancelScheduledOffscreenPause()
-                activeAutomationCount++
-                acquired = true
-                updateContainerView()
-            }
-            val result = block()
-            withContext(Dispatchers.Main.immediate) {
-                lease.targets.forEach { it.lifetime.checkOpen() }
-                check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
-            }
-            result
-        } finally {
-            if (acquired) withContext(NonCancellable + Dispatchers.Main.immediate) {
-                lease.released = true
-                lease.targets.forEach { tab ->
-                    val remaining = (automationTabs[tab] ?: 1) - 1
-                    if (remaining == 0) automationTabs.remove(tab) else automationTabs[tab] = remaining
+    suspend fun <T> withAutomation(block: suspend () -> T): T = withAutomation(workspace.token.value, block)
+
+    suspend fun <T> withAutomation(token: BrowserWorkspaceToken?, block: suspend () -> T): T = withWorkspace(token) {
+        withContext(AutomationLease(requireNotNull(token))) {
+            val lease = currentCoroutineContext()[AutomationLease]!!
+            var acquired = false
+            try {
+                withContext(Dispatchers.Main.immediate) {
+                    check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
+                    cancelScheduledOffscreenPause()
+                    activeAutomationCount++
+                    acquired = true
+                    updateContainerView()
                 }
-                activeAutomationCount--
-                if (appForeground) updateContainerView() else if (activeAutomationCount == 0) scheduleOffscreenPause()
+                val result = block()
+                withContext(Dispatchers.Main.immediate) {
+                    workspace.requireCurrent(lease.token)
+                    lease.targets.forEach { it.lifetime.checkOpen() }
+                    check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
+                }
+                result
+            } finally {
+                if (acquired) withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    lease.released = true
+                    lease.targets.forEach { tab ->
+                        val remaining = (automationTabs[tab] ?: 1) - 1
+                        if (remaining == 0) automationTabs.remove(tab) else automationTabs[tab] = remaining
+                    }
+                    activeAutomationCount--
+                    if (appForeground) updateContainerView() else if (activeAutomationCount == 0) scheduleOffscreenPause()
+                }
             }
         }
     }
@@ -497,7 +549,7 @@ class BrowserManager @Inject constructor(
     private fun configureWebView(tab: TabHolder) {
         val wv = tab.webView
         val tabId = tab.id
-        val tabHolderRef = { findTab(tabId)?.takeIf { it === tab && !it.lifetime.destroyed } }
+        val tabHolderRef = { findTab(tabId)?.takeIf { it === tab && !it.lifetime.destroyed && workspace.isCurrent(it.workspaceToken) } }
 
         wv.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -663,7 +715,8 @@ class BrowserManager @Inject constructor(
         val message = appContext.getString(R.string.browser_render_process_gone)
         val restoreUrl = tab.requestedUrl ?: tab.url
         disposeTab(tab, BrowserRenderProcessGoneException(message))
-        val replacement = newTabHolder(tab.id).apply {
+        if (!workspace.isCurrent(tab.workspaceToken)) return
+        val replacement = newTabHolder(tab.id, tab.workspaceToken).apply {
             url = restoreUrl
             title = tab.title
             error = message
@@ -691,7 +744,8 @@ class BrowserManager @Inject constructor(
         publishState()
     }
 
-    private fun newTabHolder(id: String): TabHolder {
+    private fun newTabHolder(id: String, token: BrowserWorkspaceToken): TabHolder {
+        workspace.requireCurrent(token)
         // WebView 依据其上下文主题的 isLightTheme 向网页报告 prefers-color-scheme，必须用专用主题构建；
         // context 基座用 MutableContextWrapper：只有面板可见（用户正在看浏览器）时才挂 Activity context，
         // 让 `<select>` 下拉等依赖 Activity 窗口的能力可用；离屏时退回 Application context，
@@ -699,13 +753,31 @@ class BrowserManager @Inject constructor(
         val contextWrapper = MutableContextWrapper(containerView?.context ?: appContext)
         val themedContext = ContextThemeWrapper(contextWrapper, webViewThemeRes(nightMode))
         val wv = WebView(themedContext)
-        return TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper)
+        val tab = TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper, workspaceToken = token)
+        try {
+            workspace.requireCurrent(token)
+        } catch (stale: StaleBrowserWorkspaceException) {
+            runCatching { disposeTab(tab) }.exceptionOrNull()?.let(stale::addSuppressed)
+            throw stale
+        }
+        return tab
     }
 
-    private fun createTabInternal(id: String, initialUrl: String?): TabHolder {
-        val tab = newTabHolder(id)
-        tabs.add(tab)
-        configureWebView(tab)
+    private fun createTabInternal(id: String, initialUrl: String?, token: BrowserWorkspaceToken): TabHolder {
+        workspace.requireCurrent(token)
+        val tab = newTabHolder(id, token)
+        try {
+            synchronized(workspace.lock) {
+                workspace.requireCurrent(token)
+                tabs.add(tab)
+            }
+            configureWebView(tab)
+            workspace.requireCurrent(token)
+        } catch (stale: StaleBrowserWorkspaceException) {
+            tabs.remove(tab)
+            runCatching { disposeTab(tab) }.exceptionOrNull()?.let(stale::addSuppressed)
+            throw stale
+        }
         activeTabId = id
 
         updateContainerView()
@@ -715,19 +787,22 @@ class BrowserManager @Inject constructor(
     }
 
     private fun publishState() {
-        val active = findTab(activeTabId)
+        val token = workspace.token.value?.takeIf(workspace::isCurrent)
+        val visibleTabs = tabs.filter { token != null && it.workspaceToken.generation === token.generation }
+        val active = visibleTabs.firstOrNull { it.id == activeTabId }
         // 只有面板可见且确实存在未处理的对话框时才交给界面展示；离屏时由 AI 的 dialog action 兜底
         val uiDialog = if (containerView != null && active?.pendingDialogResult != null) active.pendingDialog else null
         _state.update {
             it.copy(
-                tabs = tabs.map { t -> t.toState() },
-                activeTabId = activeTabId,
+                tabs = visibleTabs.map { t -> t.toState() },
+                activeTabId = active?.id.orEmpty(),
                 attached = containerView != null,
                 nightMode = nightMode,
                 userAgentPreset = currentUaPreset,
                 customUserAgent = currentCustomUa,
                 currentUserAgent = resolveCurrentUserAgent(),
-                pendingDialog = uiDialog
+                pendingDialog = uiDialog,
+                workspaceToken = token
             )
         }
     }
@@ -754,6 +829,7 @@ class BrowserManager @Inject constructor(
         customUa: String? = null,
         reloadCurrent: Boolean = true
     ) = withContext(Dispatchers.Main) {
+        requireCallWorkspace()
         currentUaPreset = preset
         if (customUa != null) {
             currentCustomUa = customUa.trim()
@@ -942,6 +1018,7 @@ class BrowserManager @Inject constructor(
     }
 
     suspend fun toggleDevTools(tabId: String? = null): Boolean = withContext(Dispatchers.Main) {
+        requireCallWorkspace()
         val targetId = tabId ?: activeTabId
         val tab = findTab(targetId) ?: return@withContext false
         val next = !tab.devToolsOpen
@@ -975,7 +1052,7 @@ class BrowserManager @Inject constructor(
 
     private fun updateContainerView() {
         val container = containerView
-        val active = findTab(activeTabId)
+        val active = findTab(activeTabId)?.takeIf { workspace.isCurrent(it.workspaceToken) }
         val running = appForeground || activeAutomationCount > 0
         if (container != null && active != null) {
             if (active.webView.parent !== container) {
@@ -988,6 +1065,7 @@ class BrowserManager @Inject constructor(
             if (running) resumeTab(active)
         }
         tabs.forEach { tab ->
+            if (!workspace.isCurrent(tab.workspaceToken)) return@forEach
             if (container != null && tab === active) return@forEach
             val needed = (tab === active && running) || (automationTabs[tab] ?: 0) > 0
             if (needed) {
@@ -1033,7 +1111,10 @@ class BrowserManager @Inject constructor(
         containerView = container
         // 面板可见时才挂 Activity context，`<select>` 下拉等依赖 Activity 窗口的能力才能生效
         tabs.forEach { it.contextWrapper.baseContext = container.context }
-        ensureActiveTab()
+        try {
+            workspace.token.value?.takeIf(workspace::isCurrent)?.let { ensureActiveTab(it) }
+        } catch (_: StaleBrowserWorkspaceException) {
+        }
         updateContainerView()
         publishState()
         if (!appForeground && activeAutomationCount == 0) scheduleOffscreenPause()
@@ -1108,6 +1189,15 @@ class BrowserManager @Inject constructor(
         tab.consoleLogs.clear()
     }
 
+    private fun clearWorkspaceTabs(old: BrowserWorkspaceToken) {
+        val obsolete = tabs.filter { it.workspaceToken.generation === old.generation }
+        obsolete.forEach { disposeTab(it) }
+        tabs.removeAll(obsolete.toSet())
+        if (obsolete.any { it.id == activeTabId }) activeTabId = ""
+        updateContainerView()
+        publishState()
+    }
+
     fun destroy() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { destroy() }
@@ -1132,11 +1222,12 @@ class BrowserManager @Inject constructor(
     // ================= 多标签页管理 API =================
 
     suspend fun newTab(url: String? = null): String = withContext(Dispatchers.Main) {
+        val token = requireCallWorkspace()
         if (tabs.size >= MAX_TABS) {
             throw IllegalStateException("已达到最大标签页数量限制 ($MAX_TABS)")
         }
         val id = "tab-${tabSeq++}"
-        val tab = createTabInternal(id, url)
+        val tab = createTabInternal(id, url, token)
         if (!url.isNullOrBlank()) {
             navigate(url, id)
         }
@@ -1144,14 +1235,16 @@ class BrowserManager @Inject constructor(
     }
 
     suspend fun closeTab(tabId: String): Boolean = withContext(Dispatchers.Main) {
+        val token = requireCallWorkspace()
         val tab = findTab(tabId) ?: return@withContext false
+        if (tab.workspaceToken.generation !== token.generation) throw StaleBrowserWorkspaceException()
         val index = tabs.indexOf(tab)
         disposeTab(tab)
         tabs.remove(tab)
 
         if (tabs.isEmpty()) {
             // 所有标签都被关闭，自动重置为一个新的空白标签页
-            createTabInternal("tab-${tabSeq++}", null)
+            createTabInternal("tab-${tabSeq++}", null, token)
         } else if (activeTabId == tabId) {
             val newIndex = (index - 1).coerceAtLeast(0)
             activeTabId = tabs[newIndex].id
@@ -1163,7 +1256,9 @@ class BrowserManager @Inject constructor(
     }
 
     suspend fun selectTab(tabId: String): Boolean = withContext(Dispatchers.Main) {
-        if (findTab(tabId) == null) return@withContext false
+        val token = requireCallWorkspace()
+        val tab = findTab(tabId) ?: return@withContext false
+        if (tab.workspaceToken.generation !== token.generation) throw StaleBrowserWorkspaceException()
         activeTabId = tabId
         updateContainerView()
         publishState()
@@ -1173,13 +1268,14 @@ class BrowserManager @Inject constructor(
     fun listTabs(): List<BrowserTabState> = _state.value.tabs
 
     suspend fun getActiveTabId(): String = withContext(Dispatchers.Main) {
-        ensureActiveTab()
+        ensureActiveTab(requireCallWorkspace())
         activeTabId
     }
 
     // ================= 浏览器操作 API =================
 
     suspend fun navigate(url: String, tabId: String? = null): String {
+        requireCallWorkspace()
         val target = url.trim()
         val resolved: String? = when {
             target.startsWith("http://") || target.startsWith("https://") -> target
@@ -1242,6 +1338,11 @@ class BrowserManager @Inject constructor(
     private fun resolveLocalFileUrl(input: String): String {
         val rawPath = if (input.startsWith("file://")) Uri.decode(input.removePrefix("file://")) else input
         if (rawPath.isBlank()) return input
+        val captured = WorkspaceExecutionContext.current()
+        if (captured != null) {
+            captured.checkCurrent()
+            return Uri.fromFile(captured.fileAccess.copyToLocal(rawPath).also { captured.checkCurrent() }).toString()
+        }
         val expanded = pathHomeResolver.expandHome(rawPath)
         if (expanded.startsWith("/")) {
             val direct = File(expanded)
@@ -1263,6 +1364,8 @@ class BrowserManager @Inject constructor(
         action: (WebView) -> Unit,
         block: suspend (CompletableDeferred<Result<String>>) -> T
     ): T {
+        requireCallWorkspace()
+        workspace.requireCurrent(tab.workspaceToken)
         tab.lifetime.checkOpen()
         tab.navigationVersion++
         invalidateDocument(tab)
@@ -1272,7 +1375,7 @@ class BrowserManager @Inject constructor(
         tab.awaitingPageStart = true
         try {
             action(tab.webView)
-            return block(deferred)
+            return block(deferred).also { requireCallWorkspace() }
         } finally {
             if (tab.loadDeferred === deferred) {
                 tab.loadDeferred = null
@@ -1293,7 +1396,7 @@ class BrowserManager @Inject constructor(
     private suspend fun <T> withDocument(tabId: String?, block: suspend (TabHolder) -> T): T =
         withContext(Dispatchers.Main) {
             val tab = resolveTab(tabId)
-            tab.lifetime.operation { block(tab) }
+            tab.lifetime.operation { block(tab).also { requireCallWorkspace() } }
         }
 
     suspend fun evaluateJavaScript(script: String, tabId: String? = null): String? = withDocument(tabId) { tab ->
@@ -1566,6 +1669,7 @@ class BrowserManager @Inject constructor(
         doResolveDialog(accept, text, null)
 
     private suspend fun doResolveDialog(accept: Boolean, text: String?, tabId: String?): String = withContext(Dispatchers.Main) {
+        requireCallWorkspace()
         val tab = if (currentCoroutineContext()[AutomationLease] != null) resolveTab(tabId)
         else findTab(tabId ?: activeTabId)
         val result = tab?.pendingDialogResult
@@ -1952,7 +2056,7 @@ class BrowserManager @Inject constructor(
             val result = withContext(Dispatchers.Main.immediate) {
                 currentCoroutineContext().ensureActive()
                 val tab = findTab(tabId.takeIf { it.isNotBlank() } ?: return@withContext null)
-                    ?.takeUnless { it.lifetime.destroyed } ?: return@withContext null
+                    ?.takeUnless { it.lifetime.destroyed || !workspace.isCurrent(it.workspaceToken) } ?: return@withContext null
                 tab.lifetime.capture { generation ->
                     val wv = tab.webView
                     if (tab.loading || tab.loadDeferred != null || wv.progress < 100 || wv.width <= 0 || wv.height <= 0) {
@@ -1978,7 +2082,7 @@ class BrowserManager @Inject constructor(
                         if (!tab.lifetime.destroyed) wv.setLayerType(layer, null)
                     }
                     tab.lifetime.check(generation)
-                    if (findTab(tabId) !== tab || tab.loading || tab.loadDeferred != null || wv.progress < 100 ||
+                    if (!workspace.isCurrent(tab.workspaceToken) || findTab(tabId) !== tab || tab.loading || tab.loadDeferred != null || wv.progress < 100 ||
                         wv.url != url || tab.url != tabUrl) null else bitmap
                 }
             }

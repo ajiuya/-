@@ -1326,6 +1326,11 @@ class AIAgentViewModel @Inject constructor(
         id to (progress[id] ?: 0)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null to 0)
     val contextUsages: StateFlow<Map<String, AgentEvent.ContextUsage>> = agentRunManager.contextUsages
+    val rewindContextUsages = agentRunManager.rewindContextUsages
+    val statusGenerations = agentRunManager.statusGenerations
+    val isStopping: StateFlow<Boolean> = combine(_currentSessionId, agentRunManager.stoppingSessions) { id, stopping ->
+        id != null && id in stopping
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val speedTier = generalSettingsRepository.speedTierFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, com.aicode.feature.agent.domain.model.SpeedTier.STANDARD)
 
@@ -2049,6 +2054,7 @@ class AIAgentViewModel @Inject constructor(
     fun setSessionProviderModel(providerId: String, model: String) {
         val sid = _currentSessionId.value ?: return
         val running = agentRunManager.isSessionRunning(sid)
+        agentRunManager.clearContextUsage(sid)
         viewModelScope.launch {
             val updated = sessionUseCase.updateProviderModelWithDirectChildren(sid, providerId, model)
             if (updated.isEmpty()) return@launch

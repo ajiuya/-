@@ -17,6 +17,7 @@ import com.aicode.feature.plugin.domain.PluginContent
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
@@ -59,11 +60,13 @@ class PluginLaunchCaptureTest {
         var configurationRevision = 2L
         var installed = true
         var snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), selectionRevision, configurationRevision, identity)
-        val factory = PluginLaunchCaptureFactory(settings, repository, installer, runtime)
+        val backends = LocalServiceBackendFixture()
+        val factory = PluginLaunchCaptureFactory(settings, repository, installer, runtime, backends.registry)
 
         init {
             every { repository.pluginLaunchRoot() } returns root.canonicalPath
             coEvery { settings.captureProfileSnapshot() } answers { snapshot }
+            coEvery { settings.captureRuntimeProfileSnapshot(any()) } coAnswers { callOriginal() }
             every { settings.checkProfileSnapshot(any()) } answers {
                 val value = firstArg<ContainerProfileSnapshot>()
                 if (value.selectionRevision != selectionRevision || value.configurationRevision != configurationRevision) {
@@ -80,6 +83,7 @@ class PluginLaunchCaptureTest {
         val fixture = Fixture()
         val ssh = fixture.profile.copy(id = "ssh", mode = ExecutionMode.REMOTE_SSH)
         fixture.snapshot = ContainerProfileSnapshot(ssh.id, fixture.profile.id, listOf(ssh, fixture.profile), 1L, 2L, fixture.identity)
+        fixture.backends.select(fixture.backends.ssh)
         val capture = plugin("workflow.alpha")
         val launch = fixture.factory.capture(capture, "plugin-target:backendB:/virtual/root") {}
         assertEquals(fixture.root.canonicalPath, launch.nativeLaunchRoot)
@@ -90,11 +94,12 @@ class PluginLaunchCaptureTest {
         coVerify(exactly = 0) { fixture.runtime.capture(any(), any(), any(), any(), any(), any()) }
     }
 
-    @Test fun missingOrUninstalledLocalProfileFailsBeforeAnyRuntimeCapture() = runBlocking {
+    @Test fun aMissingLocalProfileFallsBackToTheBuiltinButStillRequiresAnInstalledRuntime() = runBlocking {
         val fixture = Fixture()
         val ssh = fixture.profile.copy(id = "ssh", mode = ExecutionMode.REMOTE_SSH)
         fixture.snapshot = ContainerProfileSnapshot(ssh.id, "missing-local", listOf(ssh), 1L, 2L, fixture.identity)
-        assertTrue(runCatching { fixture.factory.capture(plugin("workflow.alpha"), "target") {} }.exceptionOrNull() is PluginHostException)
+        fixture.installed = false
+        assertTrue(runCatching { fixture.factory.capture(plugin("workflow.alpha"), "target") {} }.exceptionOrNull() is ContainerNotInitializedException)
         fixture.snapshot = ContainerProfileSnapshot(fixture.profile.id, fixture.profile.id, listOf(fixture.profile), 1L, 2L, fixture.identity)
         fixture.installed = false
         assertTrue(runCatching { fixture.factory.capture(plugin("workflow.alpha"), "target") {} }.exceptionOrNull() is ContainerNotInitializedException)
@@ -137,6 +142,70 @@ class PluginLaunchCaptureTest {
         assertEquals(RuntimeOwnerKind.PLUGIN, capturedOwner!!.kind)
         assertSame(launch.runtimeOwner, launch.localRuntimeCapture!!.owner)
         verify(exactly = 0) { fixture.installer.isInstalledFor(chroot); fixture.repository.currentPath() }
+    }
+
+    @Test fun localAndRemotePluginCapabilitiesChooseTheCurrentOrDefaultPhoneProfile() = runBlocking {
+        val fixture = Fixture()
+        val selected = fixture.profile.copy(id = "phone-selected")
+        fixture.snapshot = ContainerProfileSnapshot(selected.id, fixture.profile.id, listOf(selected, fixture.profile), 1L, 2L, fixture.identity)
+        val capture = plugin("workflow.alpha")
+        fixture.backends.select(fixture.backends.plugin(remote = false, localId = "device"))
+        val local = fixture.factory.capture(capture, "target") {}
+        assertEquals(selected, local.profile)
+        val remoteBackend = fixture.backends.plugin(remote = true)
+        fixture.backends.select(remoteBackend)
+        assertThrows(CancellationException::class.java) { local.checkCurrent() }
+        val remote = fixture.factory.capture(capture, "target") {}
+        assertEquals(fixture.profile, remote.profile)
+        assertEquals(fixture.root.canonicalPath, remote.nativeLaunchRoot)
+        assertNotEquals(local.sourceFingerprint, remote.sourceFingerprint)
+        fixture.backends.select(fixture.backends.local)
+        fixture.backends.select(remoteBackend)
+        assertThrows(CancellationException::class.java) { remote.checkCurrent() }
+        val afterRoundTrip = fixture.factory.capture(capture, "target") {}
+        assertEquals(remote.profile, afterRoundTrip.profile)
+        assertNotEquals(remote.sourceFingerprint, afterRoundTrip.sourceFingerprint)
+    }
+
+    @Test fun deletedDefaultsAndAnEmptyListNeverRecreateProfilesOrInitializeAContainer() = runBlocking {
+        val fixture = Fixture()
+        val selected = fixture.profile.copy(id = "ssh", mode = ExecutionMode.REMOTE_SSH)
+        val first = fixture.profile.copy(id = "first-native")
+        fixture.snapshot = ContainerProfileSnapshot(selected.id, "deleted", listOf(selected, first), 1L, 2L, fixture.identity)
+        val capture = plugin("workflow.alpha")
+        val fallback = fixture.factory.capture(capture, "target") {}
+        assertEquals(first, fallback.profile)
+        fixture.snapshot = ContainerProfileSnapshot("deleted", "deleted", emptyList(), 1L, 2L, fixture.identity)
+        assertEquals(ContainerProfile.BUILTIN_ALPINE, fixture.factory.capture(capture, "target") {}.profile)
+        assertTrue(fixture.snapshot.profiles.isEmpty())
+        coVerify(exactly = 0) { fixture.settings.ensureBuiltinDefault() }
+        coVerify(exactly = 0) { fixture.settings.upsertCustomProfile(any(), any()) }
+        coVerify(exactly = 0) { fixture.runtime.capture(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun aSameIdConfigurationEditInvalidatesTheIndependentLaunchSource() = runBlocking {
+        val fixture = Fixture()
+        val capture = plugin("workflow.alpha")
+        val launch = fixture.factory.capture(capture, "target") {}
+        fixture.configurationRevision++
+        val edited = fixture.profile.copy(env = mapOf("EDITOR" to "vi"))
+        fixture.snapshot = ContainerProfileSnapshot(edited.id, edited.id, listOf(edited), 1L, fixture.configurationRevision, fixture.identity)
+        assertThrows(CancellationException::class.java) { launch.checkCurrent() }
+        val changed = fixture.factory.capture(capture, "target") {}
+        assertEquals(edited, changed.profile)
+        assertNotEquals(launch.sourceFingerprint, changed.sourceFingerprint)
+    }
+
+    @Test fun aChrootCaptureForAnotherInstanceCannotBeUsedAsTheNativePluginLaunch() = runBlocking {
+        val fixture = Fixture()
+        val instance = ChrootInstance("instance", 1L, 2L, 3L)
+        val chroot = fixture.profile.copy(id = "phone", localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
+        fixture.snapshot = ContainerProfileSnapshot(chroot.id, chroot.id, listOf(chroot), 1L, 2L, fixture.identity)
+        coEvery { fixture.runtime.capture(chroot, 2L, any(), any(), any(), any()) } answers {
+            LocalRuntimeCapture(arg(3), chroot.id, 2L, instance.copy(installGeneration = 4L), arg(2), "/root", "digest", Any(), arg(5))
+        }
+        assertTrue(runCatching { fixture.factory.capture(plugin("workflow.alpha"), "target") {} }.exceptionOrNull() is IllegalArgumentException)
+        coVerify(exactly = 0) { fixture.runtime.startStdio(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test fun workflowAndBackendHaveSeparateCapturesAndRetainedContextsKeepBothSources() {

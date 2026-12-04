@@ -203,9 +203,10 @@ class RemoteSshEngine @Inject constructor(
             onCancelling = true, invokeImmediately = true
         ) { cause -> if (cause != null) resources.close() }
         try {
-            drainSshOutput(resources).collect { line ->
+            val chunks = if (unbounded) drainSshOutputUnbounded(resources) else drainSshOutput(resources)
+            chunks.collect { text ->
                 execution?.checkCurrent()
-                output.append(line + "\n")
+                output.append(if (unbounded) text else text + "\n")
             }
             session.join()
             currentCoroutineContext().ensureActive()

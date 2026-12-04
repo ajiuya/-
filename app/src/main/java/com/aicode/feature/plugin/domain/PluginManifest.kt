@@ -19,6 +19,8 @@ class LocalizedText(values: Map<String, String>) {
             val candidates = if (traditional) listOf("zh-hant", "zh-tw", "zh-hk", "zh-mo")
                 else listOf("zh-hans", "zh-cn", "zh-sg")
             candidates.firstNotNullOfOrNull(values::get)?.let { return it }
+        } else {
+            values.entries.firstOrNull { normalize(it.key).substringBefore('-') == language }?.value?.let { return it }
         }
         return values[DEFAULT_KEY] ?: values["en"] ?: values.values.first()
     }

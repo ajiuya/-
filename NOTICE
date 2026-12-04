@@ -34,6 +34,17 @@ accordance with the respective license terms.
    Terminal Emulator for Android code (jackpal/Android-Terminal-Emulator)
    is released under the Apache License 2.0.
 
+   The arm64-v8a and x86_64 libtermux.so JNI libraries are from
+   jieapi/aicode-native-runtime release native-runtime-85579f3, whose
+   PINS identifies termux-app v0.118.0 at commit
+   6e2689f55295fa444be8ac8592c527c2c5ef3253. The actual upstream
+   LICENSE.md and full Apache License 2.0 are bundled in the APK at
+   assets/licenses/NativeRuntime-Termux-LICENSE.md and
+   assets/licenses/NativeRuntime-Apache-2.0.txt. The complete original
+   source archive and build scripts accompany them as described in
+   assets/licenses/NativeRuntime-SOURCES.txt. The Apache exception
+   applies to these terminal modules, not the entire termux-app repo.
+
 ========================================================================
 3. desugar_jdk_libs
 ------------------------------------------------------------------------
@@ -137,3 +148,61 @@ accordance with the respective license terms.
 
    - JUnit 4 (junit:junit) — Eclipse Public License 2.0
    - AndroidX Test (androidx.test.*) — Apache License 2.0
+
+========================================================================
+11. PRoot native executables, paired loaders and static dependencies
+------------------------------------------------------------------------
+   Binary publisher: https://github.com/jieapi/aicode-native-runtime
+   Release: native-runtime-85579f3
+   Build-source commit: 85579f31d9557fc011f8795c033de85962cdd263
+
+   The six PRoot/loader files and the two Termux JNI libraries match
+   this release's native-runtime-jniLibs.zip and SHA256SUMS. They are
+   imported without local binary modification. The build scripts and
+   source inputs were acquired and hashed; no local native rebuild or
+   independent verification of byte-identical reproducibility was run.
+
+   PRoot and loaders:
+   Project: https://github.com/termux/proot
+   Commit: 52d65a4dc140ca554d241a1438ddd4f6b00c9813
+   Copyright holder: STMicroelectronics
+   Original author and maintainer: Cédric VINCENT
+   License: GPL-2.0-or-later, as stated in the source-file notices.
+   The combined PRoot executable with LGPLv3 talloc is conveyed under
+   GPLv3, using PRoot's later-version option. The unchanged upstream
+   COPYING, contributor attributions and GPLv2 text are bundled at
+   assets/licenses/NativeRuntime-PRoot-COPYING.txt.
+
+   Samba talloc 2.5.0, statically linked into PRoot:
+   Source: https://www.samba.org/ftp/talloc/talloc-2.5.0.tar.gz
+   Copyright (C) Andrew Tridgell 2004-2005
+   Copyright (C) Stefan Metzmacher 2006
+   License: LGPL-3.0-or-later
+   The actual talloc LICENSE is bundled at
+   assets/licenses/NativeRuntime-talloc-LGPL-3.0.txt, with the full GPLv3
+   text at assets/licenses/NativeRuntime-GPL-3.0.txt. The original
+   library source, other included copyright notices, and corresponding
+   PRoot source/build scripts for modification and relinking accompany
+   the executable in the source-materials archive below.
+
+   Termux libandroid-shmem, statically linked into PRoot:
+   Project: https://github.com/termux/libandroid-shmem
+   Commit: 7f0bd7e25dbdd146265aff7c6a890029e374622d
+   Copyright (c) 2013, Sergii Pylypenko
+   Copyright (c) 2017, Fredrik Fornwall
+   All rights reserved.
+   License: BSD-3-Clause
+   Its complete original copyright, conditions and disclaimer are at
+   assets/licenses/NativeRuntime-libandroid-shmem-BSD-3-Clause.txt.
+
+   The APK includes assets/licenses/NativeRuntime-source-materials.tar,
+   the unpacked form of the repository's NativeRuntime-source-materials.tar.gz,
+   with the five original source/build archives, release PINS and
+   BUILD-INFO.txt, full license materials, and file/member SHA-256
+   inventories. Exact source versions, verified public download URLs,
+   source access and modification/relinking instructions are at
+   assets/licenses/NativeRuntime-SOURCES.txt; archive checksums are at
+   assets/licenses/NativeRuntime-source-materials.json. These separate
+   third-party terms and source obligations remain applicable; the
+   application's root GPLv3 license does not replace them. The CHROOT
+   runtime and rootfs images are outside this native-runtime import.

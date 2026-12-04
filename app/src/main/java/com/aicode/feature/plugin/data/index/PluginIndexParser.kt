@@ -31,12 +31,12 @@ internal object PluginIndexParser {
             if (PluginRepositoryAddress.parse(plugin.repository) == null) throw PluginIndexException("invalid repository")
             plugin.version?.let { if (it.startsWith('v') || SemVer.parse(it) == null) throw PluginIndexException("invalid version") }
             plugin.minAppVersion?.let { if (SemVer.parse(it) == null) throw PluginIndexException("invalid minimum version") }
-            if (plugin.tags.size > 4 || plugin.tags.distinct().size != plugin.tags.size || plugin.tags.any { it !in PluginTags.ALL }) throw PluginIndexException("invalid tags")
+            if (plugin.tags.size > 4 || plugin.tags.distinct().size != plugin.tags.size) throw PluginIndexException("invalid tags")
             plugin.logo?.let(::requireHttps)
             plugin.homepage?.let(::requireHttps)
             if ((plugin.license?.length ?: 0) > 200) throw PluginIndexException("license limit")
         }
-        return index
+        return index.copy(plugins = index.plugins.map { it.copy(tags = PluginTags.normalize(it.tags)) })
     }
 
     private fun validateLocalized(text: LocalizedText, max: Int, newlines: Boolean) {

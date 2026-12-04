@@ -8,6 +8,7 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -120,7 +121,7 @@ class PluginRuntimeOwnerContractTest {
     @Test fun localChrootFactoryConsumesOnlyTheExplicitPluginCapture() = runTest {
         val commands = mockk<LocalRuntimeCommands>()
         val engine = mockk<LinuxContainerEngine>()
-        val factory = LocalPluginProcessFactory(mockk(), engine, mockk(), commands)
+        val factory = LocalPluginProcessFactory(mockk(), engine, mockk(), commands, LocalServiceBackendFixture().registry)
         val capture = capture()
         val launch = PluginLocalLaunch(profile, "/root/.aicode/plugins/sample", listOf("node", "main.js"),
             mapOf("AICODE_PLUGIN_ID" to "sample"), owner, capture)
@@ -135,7 +136,7 @@ class PluginRuntimeOwnerContractTest {
     @Test fun absentOrChatOwnedCaptureCannotFallBackToTheEngine() = runTest {
         val commands = mockk<LocalRuntimeCommands>()
         val engine = mockk<LinuxContainerEngine>()
-        val factory = LocalPluginProcessFactory(mockk(), engine, mockk(), commands)
+        val factory = LocalPluginProcessFactory(mockk(), engine, mockk(), commands, LocalServiceBackendFixture().registry)
         val missing = PluginLocalLaunch(profile, "/root/.aicode/plugins/sample", listOf("node"), emptyMap(), owner)
         try { factory.start(missing); fail("Expected missing plugin capture") }
         catch (failure: PluginProcessException) { assertEquals("PLUGIN_CONTEXT_REQUIRED", failure.code) }

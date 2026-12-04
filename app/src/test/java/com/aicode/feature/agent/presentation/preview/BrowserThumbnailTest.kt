@@ -10,6 +10,7 @@ import android.view.ContextThemeWrapper
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.PathHomeResolver
 import io.mockk.every
@@ -44,6 +45,7 @@ import org.robolectric.annotation.GraphicsMode
 class BrowserThumbnailTest {
     private val dispatcher = StandardTestDispatcher()
     private lateinit var manager: BrowserManager
+    private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var files: FileAccessProvider
 
     @Before
@@ -51,7 +53,7 @@ class BrowserThumbnailTest {
         Dispatchers.setMain(dispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
         files = mockk(relaxed = true)
-        manager = BrowserManager(context, files, mockk<PathHomeResolver>(relaxed = true))
+        manager = BrowserManager(context, files, mockk<PathHomeResolver>(relaxed = true), workspace)
     }
 
     @After
@@ -151,9 +153,9 @@ class BrowserThumbnailTest {
 
     private fun addTab(id: String, view: WebView): Any {
         val holderType = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
-        val constructor = holderType.declaredConstructors.single { it.parameterCount == 15 }
+        val constructor = holderType.declaredConstructors.single { it.parameterCount == 16 }
         constructor.isAccessible = true
-        val holder = constructor.newInstance(id, view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), "about:blank", "", false, null, false,
+        val holder = constructor.newInstance(id, view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), requireNotNull(workspace.token.value), "about:blank", "", false, null, false,
             ArrayDeque<Any>(), null, null, null, java.util.concurrent.ConcurrentHashMap<String, Any>(), null)
         tabs().add(holder)
         return holder

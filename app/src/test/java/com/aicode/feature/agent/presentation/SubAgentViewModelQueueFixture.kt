@@ -34,6 +34,7 @@ import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionSelectionStore
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.session.WORKSPACE_MOVE_PENDING
 import com.aicode.feature.agent.domain.subagent.AgentDefinitionRepository
 import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
@@ -207,18 +208,28 @@ internal class SubAgentViewModelQueueFixture(
                 val environment = thirdArg<String>()
                 val requestId = arg<String>(3)
                 val inputId = arg<String>(4)
+                val session = checkNotNull(sessionRows[sessionId]) { "Target session deleted" }
+                check(session.autoDispatchBlockedReason != WORKSPACE_MOVE_PENDING)
                 payloads[requestId] = payload
                 requests.getOrPut(requestId) {
-                    RecoveryRequest(requestId, sessionId, 0, environment, inputId, requests.size.toLong(),
-                        RecoveryStatus.QUEUED, null, 0, 0, 0, 1, 1)
+                    RecoveryRequest(requestId, sessionId, session.executionGeneration, environment, inputId, requests.size.toLong(),
+                        if (session.autoDispatchBlockedReason == null) RecoveryStatus.QUEUED else RecoveryStatus.AWAITING_CONFIRMATION,
+                        null, 0, 0, 0, 1, 1)
                 }
             }
             coEvery { recoveryRepository.claim(any(), any(), any()) } answers {
-                val request = requests.getValue(firstArg<String>())
-                val runId = "run-${request.id}"
-                runs.getOrPut(runId) {
-                    RecoveryRun(runId, request.id, request.sessionId, request.generation, "fixture-owner",
-                        RecoveryStatus.RUNNING, 0, 0, 0, 1, 1, null)
+                val request = requests[firstArg<String>()]
+                val session = request?.let { sessionRows[it.sessionId] }
+                if (request == null || session == null || request.generation != session.executionGeneration ||
+                    session.autoDispatchBlockedReason != null || request.environment != secondArg<String>() ||
+                    request.status != RecoveryStatus.QUEUED && (!thirdArg<Boolean>() ||
+                        request.status !in listOf(RecoveryStatus.AWAITING_CONFIRMATION, RecoveryStatus.INTERRUPTED, RecoveryStatus.FAILED))) null
+                else {
+                    val runId = "run-${request.id}"
+                    runs.getOrPut(runId) {
+                        RecoveryRun(runId, request.id, request.sessionId, request.generation, "fixture-owner",
+                            RecoveryStatus.RUNNING, 0, 0, 0, 1, 1, null)
+                    }.also { requests[request.id] = request.copy(status = RecoveryStatus.RUNNING, activeRunId = it.id) }
                 }
             }
             coEvery { recoveryRepository.request(any()) } answers { requests[firstArg<String>()] }
@@ -228,13 +239,52 @@ internal class SubAgentViewModelQueueFixture(
                 val requestId = firstArg<String>()
                 runs.values.firstOrNull { it.requestId == requestId }
             }
-            coEvery { recoveryRepository.isCurrent(any()) } returns true
-            coEvery { recoveryRepository.canDispatch(any()) } returns true
+            coEvery { recoveryRepository.isCurrent(any()) } answers {
+                runs[firstArg<String>()]?.let { run ->
+                    val request = requests[run.requestId]
+                    val session = sessionRows[run.sessionId]
+                    request != null && session != null && run.status == RecoveryStatus.RUNNING &&
+                        request.status == RecoveryStatus.RUNNING && request.activeRunId == run.id &&
+                        request.sessionId == run.sessionId && request.generation == run.generation &&
+                        session.executionGeneration == run.generation && session.autoDispatchBlockedReason == null
+                } == true
+            }
+            coEvery { recoveryRepository.canDispatch(any()) } answers {
+                sessionRows[firstArg<String>()]?.let { it.autoDispatchBlockedReason == null } == true
+            }
+            coEvery { recoveryRepository.invalidateSession(any(), any(), any()) } answers {
+                val sessionId = firstArg<String>()
+                val reason = secondArg<String>()
+                require(reason.isNotBlank())
+                val session = sessionRows[sessionId]
+                val now = System.currentTimeMillis()
+                requests.values.filter { it.sessionId == sessionId &&
+                    it.status !in listOf(RecoveryStatus.COMPLETED, RecoveryStatus.ABANDONED) }.forEach { request ->
+                    requests[request.id] = request.copy(status = RecoveryStatus.ABANDONED, updatedAt = now)
+                    runs.values.filter { it.requestId == request.id && it.status == RecoveryStatus.RUNNING }.forEach { run ->
+                        runs[run.id] = run.copy(status = RecoveryStatus.ABANDONED, updatedAt = now, endedAt = now)
+                    }
+                }
+                if (session != null && session.autoDispatchBlockedReason != WORKSPACE_MOVE_PENDING) {
+                    sessionRows[sessionId] = session.copy(
+                        executionGeneration = session.executionGeneration + if (thirdArg<Boolean>()) 1 else 0,
+                        autoDispatchBlockedReason = reason
+                    )
+                }
+                session != null
+            }
             coEvery { recoveryRepository.beginStep(any()) } returns RecoveryStep(1, 0)
             coEvery { recoveryRepository.restartStream(any(), any()) } answers { secondArg<RecoveryStep>() }
             coEvery { recoveryRepository.saveDraft(any(), any(), any(), any()) } returns true
             coEvery { recoveryRepository.finish(any(), any(), any()) } returns true
-            coEvery { recoveryRepository.clearExplicitHold(any()) } returns true
+            coEvery { recoveryRepository.clearExplicitHold(any()) } answers {
+                val sessionId = firstArg<String>()
+                val session = sessionRows[sessionId]
+                if (session == null || session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) false else {
+                    sessionRows[sessionId] = session.copy(autoDispatchBlockedReason = null)
+                    true
+                }
+            }
             coEvery { recoveryRepository.holdSession(any(), any()) } returns true
             coEvery { recoveryRepository.updateQueued(any(), any()) } returns true
             coEvery { recoveryRepository.reorderQueued(any(), any()) } returns true
@@ -447,7 +497,21 @@ internal class SubAgentViewModelQueueFixture(
     }
 
     val jobs: MutableMap<String, Job> get() = state("sessionJobs")
-    val stopping: MutableSet<String> get() = state("stoppingSessions")
+    val stopping: MutableSet<String> = object : AbstractMutableSet<String>() {
+        private val flow get() = state<MutableStateFlow<Set<String>>>("_stoppingSessions")
+        override val size: Int get() = flow.value.size
+        override fun add(element: String): Boolean {
+            val before = flow.value
+            flow.value = before + element
+            return element !in before
+        }
+        override fun remove(element: String): Boolean {
+            val before = flow.value
+            flow.value = before - element
+            return element in before
+        }
+        override fun iterator(): MutableIterator<String> = flow.value.toMutableSet().iterator()
+    }
     val liveNotifications: com.aicode.feature.agent.presentation.notification.AgentLiveNotificationManager
         get() = dependencies.agentLiveNotificationManager
     val agentStates: MutableStateFlow<Map<String, AgentUIState>> get() = state("_agentStates")

@@ -2,6 +2,8 @@ package com.aicode.feature.agent.domain.tool.browser
 
 import android.content.Context
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.R
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import io.mockk.coEvery
@@ -26,6 +28,8 @@ class BrowserToolTest {
 
     private lateinit var browserManager: BrowserManager
     private lateinit var tool: BrowserTool
+    private val token = mockk<BrowserWorkspaceToken>()
+    private val agentContext = AgentContext(null, null, "/work", null, browserWorkspaceToken = token)
 
     private val args = mapOf(
         "action" to JsonPrimitive("evaluate"),
@@ -38,17 +42,27 @@ class BrowserToolTest {
         every { FileLogger.i(any(), any()) } returns Unit
         every { FileLogger.e(any(), any(), any()) } returns Unit
         browserManager = mockk()
-        coEvery { browserManager.withAutomation<ToolResult>(any()) } coAnswers {
-            firstArg<suspend () -> ToolResult>().invoke()
+        every { browserManager.bindWorkspace(token) } returns token
+        coEvery { browserManager.withAutomation<ToolResult>(any(), any()) } coAnswers {
+            secondArg<suspend () -> ToolResult>().invoke()
         }
         val fileAccess: FileAccessProvider = mockk()
         val context: Context = mockk()
+        every { context.getString(R.string.tool_browser_workspace_changed) } returns "Workspace changed"
         tool = BrowserTool(browserManager, fileAccess, context)
     }
 
     @After
     fun tearDown() {
         unmockkObject(FileLogger)
+    }
+
+    @Test
+    fun contextFreeOrMissingTokenCallsCannotCaptureFreshAuthority() = runTest {
+        val stale = ToolResult.Error("Workspace changed", "BROWSER_WORKSPACE_CHANGED")
+        assertEquals(stale, tool.execute(args))
+        assertEquals(stale, tool.executeWithContext(args, AgentContext(null, null, "/work", null)))
+        coVerify(exactly = 0) { browserManager.withAutomation<ToolResult>(any(), any()) }
     }
 
     @Test
@@ -71,7 +85,7 @@ class BrowserToolTest {
             withTimeout(1L) { awaitCancellation() }
         }
 
-        val result = tool.execute(args)
+        val result = tool.executeWithContext(args, agentContext)
 
         assertEquals(ToolResult.Error("操作超时：evaluate", "TIMEOUT"), result)
     }
@@ -82,7 +96,7 @@ class BrowserToolTest {
         coEvery { browserManager.evaluateJavaScript("1 + 1", null) } throws cancellation
 
         try {
-            tool.execute(args)
+            tool.executeWithContext(args, agentContext)
             fail("CancellationException should propagate")
         } catch (e: CancellationException) {
             assertSame(cancellation, e)
@@ -94,7 +108,7 @@ class BrowserToolTest {
         coEvery { browserManager.evaluateJavaScript("1 + 1", null) } throws
             IllegalStateException("Browser not initialized")
 
-        val result = tool.execute(args)
+        val result = tool.executeWithContext(args, agentContext)
 
         assertEquals(ToolResult.Error("Browser not initialized", "BROWSER_NOT_READY"), result)
     }
@@ -104,7 +118,7 @@ class BrowserToolTest {
         coEvery { browserManager.evaluateJavaScript("1 + 1", null) } throws
             IllegalArgumentException("Invalid script")
 
-        val result = tool.execute(args)
+        val result = tool.executeWithContext(args, agentContext)
 
         assertEquals(ToolResult.Error("Invalid script", "INVALID_ARGUMENT"), result)
     }
@@ -116,20 +130,20 @@ class BrowserToolTest {
 
         assertEquals(
             ToolResult.Error("synthetic renderer exit", "BROWSER_RENDER_PROCESS_GONE"),
-            tool.execute(args)
+            tool.executeWithContext(args, agentContext)
         )
-        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any()) }
+        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any(), any()) }
     }
 
     @Test
     fun actionValidationRunsInsideAutomationButMissingActionDoesNotAcquireIt() = runTest {
-        assertEquals(ToolResult.Error("缺少必需参数：action", "MISSING_ACTION"), tool.execute(emptyMap()))
-        coVerify(exactly = 0) { browserManager.withAutomation<ToolResult>(any()) }
+        assertEquals(ToolResult.Error("缺少必需参数：action", "MISSING_ACTION"), tool.executeWithContext(emptyMap(), agentContext))
+        coVerify(exactly = 0) { browserManager.withAutomation<ToolResult>(any(), any()) }
         assertEquals(
             ToolResult.Error("click 缺少必需参数：selector", "MISSING_SELECTOR"),
-            tool.execute(mapOf("action" to JsonPrimitive("click")))
+            tool.executeWithContext(mapOf("action" to JsonPrimitive("click")), agentContext)
         )
-        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any()) }
+        coVerify(exactly = 1) { browserManager.withAutomation<ToolResult>(any(), any()) }
     }
 
     @Test
@@ -137,7 +151,7 @@ class BrowserToolTest {
         coEvery { browserManager.evaluateJavaScript("1 + 1", null) } throws
             Exception("Script failed")
 
-        val result = tool.execute(args)
+        val result = tool.executeWithContext(args, agentContext)
 
         assertEquals(ToolResult.Error("操作失败：Script failed", "BROWSER_ERROR"), result)
     }

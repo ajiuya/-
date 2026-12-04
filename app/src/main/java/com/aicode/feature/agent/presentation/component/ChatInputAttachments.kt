@@ -94,6 +94,7 @@ internal fun QueuedRequestPanel(
     queuedRequests: List<QueuedRequest>,
     sessionId: String,
     forceCollapse: Boolean = false,
+    isStopping: Boolean = false,
     onRemoveQueued: (String) -> Unit,
     onMoveQueued: (Int, Int) -> Unit,
     onEditQueued: (QueuedRequest) -> Unit,
@@ -133,7 +134,8 @@ internal fun QueuedRequestPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = stringResource(R.string.chat_queue_title, queuedRequests.size),
+                    text = if (isStopping) stringResource(R.string.chat_queue_stopping)
+                        else stringResource(R.string.chat_queue_title, queuedRequests.size),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -228,7 +230,7 @@ internal fun QueuedRequestPanel(
                             )
                             IconButton(
                                 onClick = { onInterjectQueued(req.id) },
-                                enabled = req.subAgentInstructionId == null,
+                                enabled = !isStopping && req.subAgentInstructionId == null,
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(

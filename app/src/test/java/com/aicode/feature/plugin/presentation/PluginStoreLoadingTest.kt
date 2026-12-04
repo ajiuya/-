@@ -7,6 +7,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.data.PluginStoreSettingsRepository
 import com.aicode.feature.plugin.data.index.DownloadedPluginPackage
+import com.aicode.feature.plugin.data.index.NoMatchingReleaseException
 import com.aicode.feature.plugin.data.index.PluginIndexClient
 import com.aicode.feature.plugin.data.index.PluginIndexDocument
 import com.aicode.feature.plugin.data.index.PluginIndexPlugin
@@ -33,6 +34,7 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
@@ -408,6 +410,44 @@ class PluginStoreLoadingTest {
             coVerify(exactly = 1) { manager.discardPreview(first.token) }
             coVerify(exactly = 0) { manager.discardPreview(second.token) }
             coVerify(exactly = 0) { manager.enable(any(), any()) }
+        }
+    }
+
+    @Test fun missingReleaseLogsItsResolutionExceptionWithoutStartingADownload(): Unit = runTest {
+        withStore {
+            val failure = NoMatchingReleaseException("matching HTTPS release asset not found")
+            coEvery { client.resolveRelease(any()) } throws failure
+            ready()
+            val item = viewModel.state.value.items.single()
+
+            viewModel.download(item)
+
+            val failed = viewModel.state.awaitValue { it.downloading == null && item.key in it.itemProblems }
+            assertEquals("RELEASE_NOT_FOUND", failed.itemProblems[item.key]?.code)
+            assertEquals("", failed.itemProblems[item.key]?.detail)
+            verify(exactly = 1) { FileLogger.w("PluginStore", match { it.contains(item.plugin.id) && it.contains("Release resolution") }, match { it === failure }) }
+            coVerify(exactly = 0) { client.download(any(), any()) }
+            coVerify(exactly = 0) { manager.preview(any(), any(), any()) }
+        }
+    }
+
+    @Test fun networkDownloadFailureDoesNotLogPrivateExceptionTextOrThrowable(): Unit = runTest {
+        withStore {
+            val failure = IOException("https://synthetic:private-value@example.invalid/file?token=synthetic-token")
+            val messages = mutableListOf<String>()
+            every { FileLogger.w(any(), any(), any()) } answers { messages += secondArg<String>(); Unit }
+            coEvery { client.resolveRelease(any()) } throws failure
+            ready()
+            val item = viewModel.state.value.items.single()
+
+            viewModel.download(item)
+
+            val failed = viewModel.state.awaitValue { it.downloading == null && item.key in it.itemProblems }
+            assertEquals("DOWNLOAD_FAILED", failed.itemProblems[item.key]?.code)
+            assertTrue(messages.any { it.contains(item.plugin.id) && it.contains("IOException") })
+            assertFalse(messages.any { it.contains("private-value") || it.contains("synthetic-token") || it.contains("example.invalid/file") })
+            verify(exactly = 0) { FileLogger.w(any(), any(), match { it === failure }) }
+            coVerify(exactly = 0) { client.download(any(), any()) }
         }
     }
 

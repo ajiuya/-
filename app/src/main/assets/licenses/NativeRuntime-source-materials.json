@@ -1,0 +1,141 @@
+{
+  "recorded": "2026-12-04",
+  "runtime_release": "https://github.com/jieapi/aicode-native-runtime/releases/tag/native-runtime-85579f3",
+  "runtime_commit": "85579f31d9557fc011f8795c033de85962cdd263",
+  "source_archives": [
+    {
+      "file": "runtime-source.tar.gz",
+      "requested_url": "https://api.github.com/repos/jieapi/aicode-native-runtime/tarball/native-runtime-85579f3",
+      "sha256": "faea4f3923bdde48313462cb8f9fb832f79b6009759c886e35b6db9574769ddd",
+      "size": 15302
+    },
+    {
+      "file": "proot-source.tar.gz",
+      "requested_url": "https://api.github.com/repos/termux/proot/tarball/52d65a4dc140ca554d241a1438ddd4f6b00c9813",
+      "sha256": "f013696ddc2cbae1bfdef0d49b6bbde5353905d6de5998549867a708f679ed36",
+      "size": 375402
+    },
+    {
+      "file": "shmem-source.tar.gz",
+      "requested_url": "https://api.github.com/repos/termux/libandroid-shmem/tarball/7f0bd7e25dbdd146265aff7c6a890029e374622d",
+      "sha256": "75cf6632b055ff895aa8d15bb4bd5622beac52bda4025118189fab3ea7562e19",
+      "size": 8891
+    },
+    {
+      "file": "termux-source.tar.gz",
+      "requested_url": "https://api.github.com/repos/termux/termux-app/tarball/6e2689f55295fa444be8ac8592c527c2c5ef3253",
+      "sha256": "96d510a49f6569e5e435d6f068a6285ea3474b7b5649641f0a4a2e91cf6cd98e",
+      "size": 857471
+    },
+    {
+      "file": "talloc-source.tar.gz",
+      "requested_url": "https://www.samba.org/ftp/talloc/talloc-2.5.0.tar.gz",
+      "sha256": "912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007",
+      "size": 690172
+    }
+  ],
+  "apache_license": {
+    "requested_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "size": 11358
+  },
+  "bundle": {
+    "file": "NativeRuntime-source-materials.tar.gz",
+    "sha256": "73a76689396e22ae8e5d37f00535c6e108a17aef1d97c30d56b0b533a7187f9d",
+    "size": 2029935,
+    "apk_member": {
+      "path": "assets/licenses/NativeRuntime-source-materials.tar",
+      "transformation": "gzip_decompressed_payload",
+      "sha256": "369d7bffa436f26660c6514807e7f2222aca274fd1a12c8d28a62b07bc0b0489",
+      "size": 2314240
+    },
+    "members": [
+      {
+        "path": "SHA256SUMS",
+        "sha256": "aed19dd7ecaec20bce4b6e64767a5a9e072344527c390fe84c4b7b93272baed1",
+        "size": 1476
+      },
+      {
+        "path": "SOURCE-MEMBERS.json",
+        "sha256": "423dbc807217cdb82893969b5afd28748e7edefff55ea3ba1304f0d69de6d62c",
+        "size": 263837
+      },
+      {
+        "path": "SOURCE-NOTICES.txt",
+        "sha256": "551d0f11e4e4894a7f059e17b6c482255ef8b4e70347aae0ed90579c9bef54c9",
+        "size": 7067
+      },
+      {
+        "path": "licenses/Apache-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      },
+      {
+        "path": "licenses/LICENSE",
+        "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "size": 35149
+      },
+      {
+        "path": "licenses/LICENSE.libandroid-shmem.BSD-3-Clause",
+        "sha256": "0dd43abe17196b0224cb0b159819af798cd508a82a21e5870126fff4e899a7eb",
+        "size": 1529
+      },
+      {
+        "path": "licenses/LICENSE.proot.GPL-2.0",
+        "sha256": "0ffa6454acbe7e410ac6f0007df83b9b3161fe55484c1f4b87487c0f2d228a6d",
+        "size": 19106
+      },
+      {
+        "path": "licenses/LICENSE.talloc",
+        "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+        "size": 7651
+      },
+      {
+        "path": "licenses/LICENSE.termux-app.Apache-2.0",
+        "sha256": "a8992ad867b1b4ea442693acb2e1ee829a814758e79a099bd8243a04ae383304",
+        "size": 533
+      },
+      {
+        "path": "release/BUILD-INFO.txt",
+        "sha256": "95176d7e7ee383afe85b605ca85333a68ae028b1cea806d96cab05f015c31154",
+        "size": 416
+      },
+      {
+        "path": "release/PINS",
+        "sha256": "6a2791b576931547762fcffd9fb7c08e61566772bf6dd43d7a85e924f549a0ae",
+        "size": 776
+      },
+      {
+        "path": "release/SHA256SUMS",
+        "sha256": "0b58367e2d76fe66d363fde3b3d5c3612b8c8e15f28e7828b03600212a78e0e7",
+        "size": 1078
+      },
+      {
+        "path": "sources/proot-source.tar.gz",
+        "sha256": "f013696ddc2cbae1bfdef0d49b6bbde5353905d6de5998549867a708f679ed36",
+        "size": 375402
+      },
+      {
+        "path": "sources/runtime-source.tar.gz",
+        "sha256": "faea4f3923bdde48313462cb8f9fb832f79b6009759c886e35b6db9574769ddd",
+        "size": 15302
+      },
+      {
+        "path": "sources/shmem-source.tar.gz",
+        "sha256": "75cf6632b055ff895aa8d15bb4bd5622beac52bda4025118189fab3ea7562e19",
+        "size": 8891
+      },
+      {
+        "path": "sources/talloc-source.tar.gz",
+        "sha256": "912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007",
+        "size": 690172
+      },
+      {
+        "path": "sources/termux-source.tar.gz",
+        "sha256": "96d510a49f6569e5e435d6f068a6285ea3474b7b5649641f0a4a2e91cf6cd98e",
+        "size": 857471
+      }
+    ]
+  },
+  "verification_limits": "Release blob equality and source acquisition/inventories checked. No local native rebuild, byte-identical reproducibility proof, or comprehensive legal compliance opinion."
+}

@@ -27,8 +27,9 @@ class AgentMessageCompactionDaoTest {
             messages: List<AgentMessageEntity>,
             summaryId: String,
             expectedSource: Map<String, String>?,
-            expectedGeneration: Long?
-        ) = super<AgentMessageDao>.commitCompaction(sessionId, headIds, messages, summaryId, expectedSource, expectedGeneration)
+            expectedGeneration: Long?,
+            expectedHistory: List<AgentMessageEntity>?
+        ) = super<AgentMessageDao>.commitCompaction(sessionId, headIds, messages, summaryId, expectedSource, expectedGeneration, expectedHistory)
 
         override suspend fun rewindConversation(sessionId: String, cutoff: Long) =
             super<AgentMessageDao>.rewindConversation(sessionId, cutoff)
@@ -43,6 +44,9 @@ class AgentMessageCompactionDaoTest {
             sessionId in sessions && (expected == null || generations[sessionId] == expected)
         }
         coEvery { queries.getMessageById(any()) } answers { rows[firstArg<String>()] }
+        coEvery { queries.getMessagesBySessionOnce(any()) } answers {
+            rows.values.filter { it.sessionId == firstArg<String>() }.sortedWith(compareBy<AgentMessageEntity> { it.timestamp }.thenBy { it.id })
+        }
         coEvery { queries.countActiveCompactionMessages(any(), any()) } answers {
             val sessionId = firstArg<String>()
             val ids = secondArg<List<String>>().toSet()
@@ -88,6 +92,47 @@ class AgentMessageCompactionDaoTest {
             rows.entries.removeAll { it.value.sessionId == sessionId && it.value.timestamp >= cutoff }
             Unit
         }
+    }
+
+    @Test
+    fun participatingTailEditsDeletionExclusionAndAppendRejectWithoutTouchingTheHeadOrUsage() = runTest {
+        val head = row("head").copy(timestamp = 1L)
+        val tail = row("tail").copy(timestamp = 2L)
+        val expected = listOf(head, tail)
+        val mutations: List<() -> Unit> = listOf(
+            { rows[tail.id] = tail.copy(content = "edited retained history") },
+            { rows.remove(tail.id); Unit },
+            { rows[tail.id] = tail.copy(isContextExcluded = true) },
+            { rows["appended"] = row("appended").copy(timestamp = 3L) }
+        )
+        for (mutate in mutations) {
+            rows.clear()
+            expected.forEach { rows[it.id] = it }
+            mutate()
+            val changed = rows.toMap()
+            val failure = runCatching {
+                dao.commitCompaction("session", listOf(head.id), compactionRows(), "summary",
+                    mapOf(head.id to CompactionSourceFingerprint.of(head)), 3L, expected)
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(changed, rows)
+            assertFalse(requireNotNull(rows[head.id]).isCompacted)
+            assertEquals(1_000, inputTokens["session"])
+        }
+        assertNoWrites()
+    }
+
+    @Test
+    fun unchangedParticipatingHistoryCommitsWithTheExistingFingerprintAndGenerationChecks() = runTest {
+        val head = row("head").copy(timestamp = 1L)
+        val tail = row("tail").copy(timestamp = 2L)
+        rows[head.id] = head
+        rows[tail.id] = tail
+        dao.commitCompaction("session", listOf(head.id), compactionRows(), "summary",
+            mapOf(head.id to CompactionSourceFingerprint.of(head)), 3L, listOf(head, tail))
+        assertTrue(requireNotNull(rows[head.id]).isCompacted)
+        assertEquals(tail, rows[tail.id])
+        assertEquals(0, inputTokens["session"])
     }
 
     @Test

@@ -71,3 +71,22 @@ internal fun drainSshOutput(resources: SshCommandResources): Flow<String> = chan
         }
     }
 }.buffer(16)
+
+@OptIn(InternalCoroutinesApi::class)
+internal fun drainSshOutputUnbounded(resources: SshCommandResources): Flow<String> = channelFlow {
+    val hook = coroutineContext[Job]!!.invokeOnCompletion(onCancelling = true, invokeImmediately = true) {
+        if (it != null) resources.close()
+    }
+    try {
+        resources.streams.map { stream ->
+            launch(Dispatchers.IO) {
+                readCommandOutputChunks(stream) { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    send(chunk)
+                }
+            }
+        }.joinAll()
+    } finally {
+        hook.dispose()
+    }
+}.buffer(16)

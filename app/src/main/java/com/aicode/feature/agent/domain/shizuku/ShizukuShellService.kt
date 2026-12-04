@@ -1,6 +1,10 @@
 package com.aicode.feature.agent.domain.shizuku
 
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.os.Process as AndroidProcess
 import com.aicode.feature.agent.domain.container.BoundedOutput
 import java.util.concurrent.TimeUnit
@@ -61,9 +65,50 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         return result
     }
 
+    override fun execPlugin(
+        command: String,
+        timeoutMs: Int,
+        expectedUid: Int,
+        outputFd: ParcelFileDescriptor,
+        cancelFd: ParcelFileDescriptor
+    ): Bundle {
+        val result = Bundle()
+        try {
+            if (AndroidProcess.myUid() != 2000 || expectedUid != 2000) {
+                result.putInt(KEY_EXIT_CODE, EXIT_SHELL_REQUIRED)
+                result.putBoolean(KEY_DRAIN_COMPLETE, false)
+                return result
+            }
+            val cancellation = StructPollfd().apply {
+                fd = cancelFd.fileDescriptor
+                events = OsConstants.POLLIN.toShort()
+            }
+            val outcome = ShizukuPluginCommand(
+                start = { ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start() },
+                output = ParcelFileDescriptor.AutoCloseOutputStream(outputFd),
+                cancellation = cancelFd,
+                isCancelled = { waitMs ->
+                    Os.poll(arrayOf(cancellation), waitMs)
+                    cancellation.revents.toInt() and
+                        (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR or OsConstants.POLLNVAL) != 0
+                }
+            ).execute(timeoutMs)
+            result.putInt(KEY_EXIT_CODE, outcome.exitCode)
+            result.putBoolean(KEY_DRAIN_COMPLETE, outcome.drainComplete)
+        } catch (_: Exception) {
+            result.putInt(KEY_EXIT_CODE, EXIT_FAILURE)
+            result.putBoolean(KEY_DRAIN_COMPLETE, false)
+        } finally {
+            runCatching { outputFd.close() }
+            runCatching { cancelFd.close() }
+        }
+        return result
+    }
+
     companion object {
         const val KEY_OUTPUT = "output"
         const val KEY_EXIT_CODE = "exitCode"
+        const val KEY_DRAIN_COMPLETE = "drainComplete"
 
         /** 命令超时（进程被强杀）时的退出码。 */
         const val EXIT_TIMEOUT = -1000

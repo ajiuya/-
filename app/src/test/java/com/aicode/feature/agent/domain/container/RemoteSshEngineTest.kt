@@ -260,6 +260,65 @@ class RemoteSshEngineTest {
         verify(exactly = 0) { connection.startExecSession(any()) }
     }
 
+    @Test
+    fun unboundedPreservesUtf8LongLineMiddleCrLfAndMissingFinalNewline() = runBlocking {
+        val expected = "首\r\n" + "甲😀乙".repeat(40_000) + "完整中段\r\n" + "尾".repeat(30_000)
+        every { command.inputStream } returns object : ByteArrayInputStream(expected.toByteArray(Charsets.UTF_8)) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int = super.read(bytes, offset, minOf(length, 11))
+        }
+        val result = engine.runCommandSyncUnbounded("fake", null, 5_000)
+        assertEquals(expected, result.output)
+        assertEquals(7, result.exitCode)
+        assertFalse(result.outputTruncated)
+        verify(exactly = 1) { command.join() }
+        verify(exactly = 1) { command.close() }
+    }
+
+    @Test
+    fun unboundedStillDrainsStderrConcurrentlyAndPreservesItsNoLfTail() = runBlocking {
+        val errors = "错😀\r\n".repeat(20_000) + "stderr-no-lf"
+        val drained = CountDownLatch(1)
+        every { command.inputStream } returns object : InputStream() {
+            override fun read(): Int {
+                check(drained.await(3, TimeUnit.SECONDS)) { "stderr was not pumped" }
+                return -1
+            }
+        }
+        every { command.errorStream } returns object : ByteArrayInputStream(errors.toByteArray()) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                super.read(bytes, offset, length).also { if (it < 0) drained.countDown() }
+        }
+        val result = engine.runCommandSyncUnbounded("fake", null, 5_000)
+        assertEquals(errors, result.output)
+        assertEquals(7, result.exitCode)
+        assertFalse(result.outputTruncated)
+    }
+
+    @Test
+    fun unboundedOverflowCannotClaimThatOutputIsComplete() = runBlocking {
+        every { command.inputStream } returns ByteArrayInputStream(ByteArray(MAX_UNBOUNDED_CHARS + 1) { 'a'.code.toByte() })
+        val result = engine.runCommandSyncUnbounded("fake", null, 5_000)
+        assertTrue(result.outputTruncated)
+        assertTrue(result.output.contains("输出过长"))
+        assertEquals(7, result.exitCode)
+    }
+
+    @Test
+    fun cancellingUnboundedClosesBothPumpsWithoutRetryingTheCommand() = runBlocking {
+        val stdout = BlockingInput()
+        val stderr = BlockingInput()
+        every { command.inputStream } returns stdout
+        every { command.errorStream } returns stderr
+        val job = launch(Dispatchers.IO) { engine.runCommandSyncUnbounded("fake", null, 10_000) }
+        assertTrue(withContext(Dispatchers.IO) { stdout.entered.await(3, TimeUnit.SECONDS) })
+        assertTrue(withContext(Dispatchers.IO) { stderr.entered.await(3, TimeUnit.SECONDS) })
+        withTimeout(3_000) { job.cancelAndJoin() }
+        assertEquals(0L, stdout.closed.count)
+        assertEquals(0L, stderr.closed.count)
+        verify(exactly = 1) { connection.startExecSession("fake") }
+        verify(exactly = 1) { command.close() }
+    }
+
     private class BlockingInput : InputStream() {
         val entered = CountDownLatch(1)
         val closed = CountDownLatch(1)

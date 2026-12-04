@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.tool.browser
 import android.content.Context
 import com.aicode.R
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.model.AgentContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ParameterType
@@ -12,6 +13,8 @@ import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -100,15 +103,21 @@ class BrowserTool @Inject constructor(
         else setOf(ToolCapability.NETWORK_READ, ToolCapability.NETWORK_WRITE)
     }
 
-    override suspend fun execute(args: Map<String, JsonElement>): ToolResult {
+    override suspend fun execute(args: Map<String, JsonElement>): ToolResult = staleWorkspace()
+
+    override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
+        val captured = context.browserWorkspaceToken ?: return staleWorkspace()
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()
             ?: return ToolResult.Error("缺少必需参数：action", "MISSING_ACTION")
         val tabId = args["tabId"]?.jsonPrimitive?.contentOrNull?.trim()
 
         return try {
-            browserManager.withAutomation {
-                executeAction(action, tabId, args)
+            val token = browserManager.bindWorkspace(captured)
+            browserManager.withAutomation(token) {
+                executeAction(action, tabId, args, token)
             }
+        } catch (_: StaleBrowserWorkspaceException) {
+            staleWorkspace()
         } catch (e: TimeoutCancellationException) {
             ToolResult.Error("操作超时：$action", "TIMEOUT")
         } catch (e: CancellationException) {
@@ -126,7 +135,13 @@ class BrowserTool @Inject constructor(
         }
     }
 
-    private suspend fun executeAction(action: String, tabId: String?, args: Map<String, JsonElement>): ToolResult {
+    private fun staleWorkspace() = ToolResult.Error(
+        appContext.getString(R.string.tool_browser_workspace_changed), "BROWSER_WORKSPACE_CHANGED"
+    )
+
+    private suspend fun executeAction(
+        action: String, tabId: String?, args: Map<String, JsonElement>, token: BrowserWorkspaceToken
+    ): ToolResult {
         return when (action) {
             "newTab" -> {
                 val url = args["url"]?.jsonPrimitive?.contentOrNull
@@ -278,8 +293,13 @@ class BrowserTool @Inject constructor(
                     val savePath = if (!customPath.isNullOrEmpty()) customPath else "$DEFAULT_SCREENSHOT_DIR/screenshot_${timestamp}_$resolvedTabId.jpg"
 
                     try {
-                        val bytes = Base64.decode(image.base64Data, Base64.DEFAULT)
-                        fileAccess.writeBytes(savePath, bytes, overwrite = true)
+                        withContext(Dispatchers.IO) {
+                            browserManager.requireWorkspace(token)
+                            val bytes = Base64.decode(image.base64Data, Base64.DEFAULT)
+                            val destination = requireNotNull(token.execution).fileAccess
+                            destination.writeBytes(savePath, bytes, overwrite = true)
+                            browserManager.requireWorkspace(token)
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

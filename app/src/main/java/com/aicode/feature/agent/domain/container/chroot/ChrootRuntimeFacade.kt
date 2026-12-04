@@ -11,6 +11,7 @@ import com.aicode.feature.agent.domain.container.CommandEvent
 import com.aicode.feature.agent.domain.container.CommandResult
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.MAX_UNBOUNDED_CHARS
+import com.aicode.feature.agent.domain.container.readCommandOutputChunks
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
@@ -570,6 +571,7 @@ internal class ChrootRuntimeFacade internal constructor(
         }
     }
 
+    @OptIn(InternalCoroutinesApi::class)
     override suspend fun exec(
         capture: LocalRuntimeCapture,
         command: String,
@@ -585,10 +587,17 @@ internal class ChrootRuntimeFacade internal constructor(
         val cancellation = cancellationHook(process)
         try {
             coroutineScope {
-                val stdout = async(Dispatchers.IO) { readOutput(process.inputStream, output) }
-                val stderr = async(Dispatchers.IO) { readOutput(process.errorStream, output) }
-                stdout.await()
-                stderr.await()
+                val drainCancellation = if (unbounded) currentCoroutineContext()[Job]?.invokeOnCompletion(
+                    onCancelling = true, invokeImmediately = true
+                ) { if (it != null) process.stop() } else null
+                try {
+                    val stdout = async(Dispatchers.IO) { readOutput(process.inputStream, output, unbounded) }
+                    val stderr = async(Dispatchers.IO) { readOutput(process.errorStream, output, unbounded) }
+                    stdout.await()
+                    stderr.await()
+                } finally {
+                    drainCancellation?.dispose()
+                }
             }
             val task = process.awaitTaskExit()
             val cleanup = process.awaitCleanup()
@@ -662,7 +671,15 @@ internal class ChrootRuntimeFacade internal constructor(
     private suspend fun cancellationHook(process: LocalRuntimeProcess) = currentCoroutineContext()[Job]
         ?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { if (it != null) process.stop(LocalRuntimeStopReason.CALLER_CANCELLED) }
 
-    private fun readOutput(input: java.io.InputStream, output: BoundedOutput) {
+    private suspend fun readOutput(input: java.io.InputStream, output: BoundedOutput, unbounded: Boolean) {
+        if (unbounded) {
+            val readingContext = currentCoroutineContext()
+            readCommandOutputChunks(input) { chunk ->
+                readingContext.ensureActive()
+                output.append(chunk)
+            }
+            return
+        }
         BoundedLineReader(InputStreamReader(input)).use { reader ->
             while (true) {
                 val line = reader.readLine() ?: break

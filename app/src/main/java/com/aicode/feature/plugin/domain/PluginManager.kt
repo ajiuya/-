@@ -51,6 +51,7 @@ class PluginManager internal constructor(
     val events: SharedFlow<PluginLifecycleEvent> = mutableEvents.asSharedFlow()
     @Volatile private var lifecycleSink: (suspend (PluginLifecycleEvent) -> Unit)? = null
     private val revocationListeners = CopyOnWriteArrayList<(String) -> Unit>()
+    private val snapshotListeners = CopyOnWriteArrayList<(PluginSnapshot) -> Unit>()
     private val runtimeQuiescence = CopyOnWriteArrayList<suspend (String) -> Boolean>()
 
     internal fun registerRuntimeQuiescence(check: suspend (String) -> Boolean): AutoCloseable {
@@ -65,6 +66,11 @@ class PluginManager internal constructor(
     internal fun registerRevocationListener(listener: (String) -> Unit): AutoCloseable {
         revocationListeners += listener
         return AutoCloseable { revocationListeners.remove(listener) }
+    }
+    internal fun registerSnapshotListener(listener: (PluginSnapshot) -> Unit): AutoCloseable = synchronized(stateLock) {
+        snapshotListeners += listener
+        runCatching { listener(snapshot.value) }
+        AutoCloseable { snapshotListeners.remove(listener) }
     }
     private val operationMutex = Mutex()
     private val stateLock = Any()
@@ -632,14 +638,19 @@ class PluginManager internal constructor(
     private fun sameIdentity(a: PluginRecord, b: PluginRecord): Boolean = a.id == b.id && a.installRevision == b.installRevision &&
         a.contentHash == b.contentHash && a.activationEpoch == b.activationEpoch
     private fun nextEpochLocked(): Long { check(epoch < Long.MAX_VALUE); return ++epoch }
-    private fun publishLocked(list: List<InstalledPlugin>, errors: List<PluginError> = snapshot.value.errors) {
-        mutableSnapshot.value = PluginSnapshot(snapshot.value.revision + 1,
+    private fun publishLocked(
+        list: List<InstalledPlugin>,
+        errors: List<PluginError> = snapshot.value.errors,
+        loadState: PluginLoadState = snapshot.value.loadState
+    ) {
+        val published = PluginSnapshot(snapshot.value.revision + 1,
             java.util.Collections.unmodifiableList(list.sortedBy { it.record.id }),
-            java.util.Collections.unmodifiableList(errors.toList()))
+            java.util.Collections.unmodifiableList(errors.toList()), loadState)
+        mutableSnapshot.value = published
+        snapshotListeners.forEach { listener -> runCatching { listener(published) } }
     }
     private fun loadLocked() {
         if (loaded) return
-        loaded = true
         try {
             PluginFiles.ensureDirectory(root)
             PluginFiles.ensureDirectory(File(root, "installed"))
@@ -659,12 +670,15 @@ class PluginManager internal constructor(
                 publishLocked(plugins.map { plugin ->
                     if (plugin.record.id in revoked) plugin.copy(record = plugin.record.copy(enabled = false, trustHash = null),
                         status = if (plugin.errors.isEmpty()) PluginStatus.DISABLED else PluginStatus.INVALID) else plugin
-                })
+                }, loadState = PluginLoadState.LOADED)
             }
         } catch (e: Exception) {
             storageBlocked = true
-            synchronized(stateLock) { publishLocked(emptyList(), listOf(PluginError(PluginErrorCode.REGISTRY_CORRUPT, e.javaClass.simpleName))) }
+            synchronized(stateLock) {
+                publishLocked(emptyList(), listOf(PluginError(PluginErrorCode.REGISTRY_CORRUPT, e.javaClass.simpleName)), PluginLoadState.FAILED)
+            }
         }
+        loaded = true
     }
     private fun recoverTransaction(records: List<PluginRecord>) {
         val journal = registry.loadInstallTransaction() ?: return

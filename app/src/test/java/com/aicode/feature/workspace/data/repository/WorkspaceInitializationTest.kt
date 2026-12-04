@@ -231,9 +231,11 @@ class WorkspaceInitializationTest {
         val refresh = async(Dispatchers.Default) { repository.refreshAvailability() }
         try {
             withTimeout(3_000) { entered.await() }
-            repository.selectWorkspace("beta")
-            val userSelection = repository.selection.value
+            val selection = async(start = CoroutineStart.UNDISPATCHED) { repository.selectWorkspace("beta") }
+            assertFalse(selection.isCompleted)
             release.complete(Unit)
+            withTimeout(3_000) { selection.await() }
+            val userSelection = repository.selection.value
             withTimeout(3_000) { refresh.await() }
             assertSame(userSelection, repository.selection.value)
             assertEquals("beta", repository.current.value?.name)
@@ -279,10 +281,12 @@ class WorkspaceInitializationTest {
         val refresh = async(Dispatchers.Default) { repository.refreshAvailability() }
         try {
             withTimeout(3_000) { entered.await() }
-            repository.selectWorkspace("beta")
+            val selection = async(start = CoroutineStart.UNDISPATCHED) { repository.selectWorkspace("beta") }
+            assertFalse(selection.isCompleted)
+            release.complete(Unit)
+            withTimeout(3_000) { selection.await() }
             val userSelection = repository.selection.value
             assertEquals("/remote/beta", linked.get())
-            release.complete(Unit)
             withTimeout(3_000) { refresh.await() }
             assertEquals("/remote/beta", linked.get())
             assertSame(userSelection, repository.selection.value)
@@ -344,12 +348,14 @@ class WorkspaceInitializationTest {
         settings.reorderCustomProfiles(listOf("a", "b", "c"))
         settings.setActiveProfile("a")
         settings.deleteCustomProfile("a")
+        settings.setActiveProfile("missing")
         assertEquals("b", settings.captureProfileSnapshot().activeProfile.id)
         repository.initialize()
         val selected = repository.selection.value
         val revision = settings.profileConfigurationRevision
         val selectionRevision = settings.activeProfileSelectionRevision
         val originalSnapshot = settings.captureProfileSnapshot()
+        assertEquals("missing", originalSnapshot.selectedProfileId)
         settings.reorderCustomProfiles(listOf("c", "b"))
         assertEquals("c", settings.captureProfileSnapshot().activeProfile.id)
         assertEquals(revision + 1, settings.profileConfigurationRevision)
@@ -445,6 +451,9 @@ class WorkspaceInitializationTest {
             val firstReadyIndex = observed.indexOfFirst { it != null }
             assertTrue(observed.drop(firstReadyIndex).none { it == null })
             assertSame(selections.single(), repository.selection.value)
+            val token = requireNotNull(repository.browserWorkspaceToken.value)
+            repository.initialize()
+            assertSame(token, repository.browserWorkspaceToken.value)
             coVerify(exactly = 1) { connection.updateWorkspaceSymlink(any(), any(), any()) }
         } finally {
             connectionState.value = ConnectionState.FAILED
@@ -506,10 +515,12 @@ class WorkspaceInitializationTest {
             reconnect()
             repository.initialize()
             val newSelection = repository.selection.value
+            val newBrowserToken = requireNotNull(repository.browserWorkspaceToken.value)
             assertTrue(repository.initialized.value)
             release.countDown()
             assertTrue(withTimeout(3_000) { old.await() } is CancellationException)
             assertSame(newSelection, repository.selection.value)
+            assertSame(newBrowserToken, repository.browserWorkspaceToken.value)
             assertTrue(repository.initialized.value)
             assertFalse(repository.initializing.value)
             assertNull(repository.initError.value)

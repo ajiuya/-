@@ -10,6 +10,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.aicode.core.datastore.preferencesCorruptionHandler
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ChrootInstance
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.versionFromDownloadFileName
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
@@ -60,6 +63,20 @@ data class DownloadedImageRecord(
 fun DownloadedImageRecord.effectiveVersion(): String =
     version.takeIf { it.isNotBlank() } ?: versionFromDownloadFileName(entryId, fileUri)
 
+private val ContainerProfile.isNativeLocal: Boolean
+    get() = mode == ExecutionMode.LOCAL_PROOT && rootfsSource !is RootfsSource.RemoteSsh
+
+private fun ContainerProfile.frozenProfile(): ContainerProfile = copy(
+    extraBindings = Collections.unmodifiableList(extraBindings.toList()),
+    extraArgs = Collections.unmodifiableList(extraArgs.toList()),
+    env = Collections.unmodifiableMap(env.toMap())
+)
+
+private fun List<ContainerProfile>.defaultRuntimeProfile(defaultId: String): ContainerProfile =
+    firstOrNull { it.id == defaultId && it.isNativeLocal }
+        ?: firstOrNull { it.isNativeLocal }
+        ?: ContainerProfile.BUILTIN_ALPINE.frozenProfile()
+
 class ContainerProfileSnapshot internal constructor(
     val selectedProfileId: String,
     val defaultContainerId: String,
@@ -68,16 +85,26 @@ class ContainerProfileSnapshot internal constructor(
     val configurationRevision: Long,
     internal val repositoryIdentity: Any
 ) {
-    val profiles: List<ContainerProfile> = Collections.unmodifiableList(profiles.map { profile ->
-        profile.copy(
-            extraBindings = Collections.unmodifiableList(profile.extraBindings.toList()),
-            extraArgs = Collections.unmodifiableList(profile.extraArgs.toList()),
-            env = Collections.unmodifiableMap(profile.env.toMap())
-        )
-    })
+    val profiles: List<ContainerProfile> = Collections.unmodifiableList(profiles.map { it.frozenProfile() })
     val activeProfile: ContainerProfile = this.profiles.firstOrNull { it.id == selectedProfileId }
         ?: this.profiles.firstOrNull()
         ?: ContainerProfile.BUILTIN_ALPINE
+
+    fun resolveRuntimeProfile(useDefault: Boolean): ContainerProfile =
+        profiles.firstOrNull { !useDefault && it.id == selectedProfileId && it.isNativeLocal }
+            ?: profiles.defaultRuntimeProfile(defaultContainerId)
+}
+
+class ContainerRuntimeProfileSnapshot internal constructor(
+    val containerSnapshot: ContainerProfileSnapshot,
+    val backend: ExecutionBackend,
+    val backendSelectionRevision: Long,
+    val useDefault: Boolean,
+    private val checkSource: () -> Unit
+) {
+    val profile: ContainerProfile = containerSnapshot.resolveRuntimeProfile(useDefault)
+
+    fun checkCurrent() = checkSource()
 }
 
 /**
@@ -156,6 +183,32 @@ class ContainerSettingsRepository internal constructor(
             profileConfigurationRevision,
             snapshotIdentity
         )
+    }
+
+    suspend fun captureRuntimeProfileSnapshot(backends: ExecutionBackendRegistry): ContainerRuntimeProfileSnapshot {
+        val backendRevision = backends.selectionRevision
+        val backend = backends.currentBackend()
+        val backendId = backend.id
+        val backendInstanceId = backend.instanceId
+        val capabilities = backend.capabilities
+        val publication = backends.publication(backendId)
+            ?: throw CancellationException("Local service execution backend is unavailable")
+        fun checkBackend() {
+            publication.checkCurrent()
+            if (publication.backend !== backend || backends.selectionRevision != backendRevision ||
+                backends.activeBackend.value !== backend || backend.id != backendId ||
+                backend.instanceId != backendInstanceId || backend.capabilities != capabilities) {
+                throw CancellationException("Local service execution backend changed")
+            }
+        }
+        checkBackend()
+        val snapshot = captureProfileSnapshot()
+        val useDefault = backendId == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID || capabilities.isRemoteEnvironment
+        return ContainerRuntimeProfileSnapshot(snapshot, backend, backendRevision, useDefault) {
+            checkBackend()
+            checkProfileSnapshot(snapshot)
+            checkBackend()
+        }.also { it.checkCurrent() }
     }
 
     fun checkProfileSnapshot(snapshot: ContainerProfileSnapshot) {
@@ -266,7 +319,8 @@ class ContainerSettingsRepository internal constructor(
             val selectedId = prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
             val previous = current.firstOrNull { it.id == selectedId } ?: current.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
             val next = ordered.firstOrNull { it.id == selectedId } ?: ordered.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
-            sourceChanged = previous != next
+            val defaultId = prefs[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+            sourceChanged = previous != next || current.defaultRuntimeProfile(defaultId) != ordered.defaultRuntimeProfile(defaultId)
             if (sourceChanged) profileChangePending.set(true)
             prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, ordered)
         }
@@ -289,7 +343,8 @@ class ContainerSettingsRepository internal constructor(
             val previous = current.firstOrNull { it.id == selectedId } ?: current.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
             val next = ordered.firstOrNull { it.id == selectedId } ?: ordered.firstOrNull() ?: ContainerProfile.BUILTIN_ALPINE
             // 选中项已删除时，首项回退也是实际执行来源。
-            sourceChanged = previous != next
+            val defaultId = prefs[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+            sourceChanged = previous != next || current.defaultRuntimeProfile(defaultId) != ordered.defaultRuntimeProfile(defaultId)
             if (sourceChanged) profileChangePending.set(true)
             prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, ordered)
         }
@@ -410,7 +465,9 @@ class ContainerSettingsRepository internal constructor(
                     prefs[ACTIVE_PROFILE_ID_KEY] = fallback
                     selectionChanged = true
                 }
-                if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) prefs[DEFAULT_CONTAINER_ID_KEY] = fallback
+                if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) {
+                    prefs[DEFAULT_CONTAINER_ID_KEY] = next.defaultRuntimeProfile(profile.id).id
+                }
             }
         }
         if (selectionChanged) {
@@ -445,7 +502,9 @@ class ContainerSettingsRepository internal constructor(
                 prefs[ACTIVE_PROFILE_ID_KEY] = fallback
                 selectionChanged = true
             }
-            if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) prefs[DEFAULT_CONTAINER_ID_KEY] = fallback
+            if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) {
+                prefs[DEFAULT_CONTAINER_ID_KEY] = next.defaultRuntimeProfile(profile.id).id
+            }
         }
         if (selectionChanged) {
             val revision = profileSelectionRevision.incrementAndGet()
@@ -456,6 +515,7 @@ class ContainerSettingsRepository internal constructor(
 
     suspend fun deleteCustomProfile(id: String): Unit = mutateProfiles {
         var changed = false
+        var selectionChanged = false
         dataStore.edit { prefs ->
             val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
@@ -464,8 +524,22 @@ class ContainerSettingsRepository internal constructor(
             if (current != remaining) {
                 profileChangePending.set(true)
                 prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, remaining)
+                val selectedId = prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+                if (selectedId == id) {
+                    val fallback = remaining.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID
+                    prefs[ACTIVE_PROFILE_ID_KEY] = fallback
+                    selectionChanged = fallback != selectedId
+                }
+                val defaultId = prefs[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+                if (defaultId == id) {
+                    prefs[DEFAULT_CONTAINER_ID_KEY] = remaining.defaultRuntimeProfile(id).id
+                }
                 changed = true
             }
+        }
+        if (selectionChanged) {
+            val revision = profileSelectionRevision.incrementAndGet()
+            _profileSelectionRevisions.update { maxOf(it, revision) }
         }
         if (changed) publishProfileConfigurationChange()
     }

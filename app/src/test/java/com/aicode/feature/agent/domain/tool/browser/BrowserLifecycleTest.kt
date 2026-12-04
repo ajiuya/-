@@ -53,8 +53,13 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadows.ShadowWebView
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -64,6 +69,7 @@ import java.util.concurrent.TimeUnit
 @LooperMode(LooperMode.Mode.PAUSED)
 class BrowserLifecycleTest {
     private lateinit var manager: BrowserManager
+    private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var context: Context
     private lateinit var files: FileAccessProvider
     private lateinit var scope: CoroutineScope
@@ -81,7 +87,7 @@ class BrowserLifecycleTest {
         every { WebViewFeature.isFeatureSupported(any()) } returns false
         context = ApplicationProvider.getApplicationContext()
         files = mockk(relaxed = true)
-        manager = BrowserManager(context, files, mockk<PathHomeResolver>())
+        manager = BrowserManager(context, files, mockk<PathHomeResolver>(), workspace)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
 
@@ -93,6 +99,90 @@ class BrowserLifecycleTest {
         main.idle()
         unmockkStatic(WebViewFeature::class)
         unmockkObject(FileLogger)
+    }
+
+    @Test
+    @Config(shadows = [ConstructionRaceWebView::class])
+    fun revocationInsideWebViewConstructionDisposesTheUnpublishedViewWithoutBreakingPanelAttach() {
+        assertConstructionRace(attachBeforeActivation = false)
+    }
+
+    @Test
+    @Config(shadows = [ConstructionRaceWebView::class])
+    fun revocationInsideAutomaticBlankTabConstructionKeepsTheTokenObserverAliveForTheNextGeneration() {
+        assertConstructionRace(attachBeforeActivation = true)
+    }
+
+    private fun assertConstructionRace(attachBeforeActivation: Boolean) {
+        val container = FrameLayout(context)
+        if (attachBeforeActivation) {
+            workspace.invalidate()
+            scope.async { workspace.drainAndClear() }
+            main.idle()
+            manager.attachContainerView(container)
+        }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val created = mutableListOf<WebView>()
+        ConstructionRaceWebView.onConstruct = { view ->
+            created += view
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }
+        val revocation = Thread {
+            try {
+                check(entered.await(5, TimeUnit.SECONDS))
+                workspace.invalidate()
+            } finally { release.countDown() }
+        }.apply { start() }
+        try {
+            if (attachBeforeActivation) {
+                val activation = Thread { workspace.activate(null, Any()) }.apply { start() }
+                activation.join(5_000)
+                assertFalse(activation.isAlive)
+                main.idle()
+            } else {
+                manager.attachContainerView(container)
+            }
+            revocation.join(5_000)
+            assertFalse(revocation.isAlive)
+            main.idle()
+            assertEquals(1, created.size)
+            assertTrue(shadowOf(created.single()).wasDestroyCalled())
+            assertSame(container, field("containerView"))
+            assertTrue(holders().isEmpty())
+            assertTrue(manager.state.value.tabs.isEmpty())
+            val next = scope.async {
+                workspace.drainAndClear()
+                workspace.activate(null, Any())
+            }
+            main.idle()
+            assertTrue(next.isCompleted)
+            assertEquals(1, manager.state.value.tabs.size)
+            assertEquals(1, container.childCount)
+            assertFalse(shadowOf(container.getChildAt(0) as WebView).wasDestroyCalled())
+        } finally {
+            ConstructionRaceWebView.onConstruct = null
+            release.countDown()
+            revocation.join(5_000)
+        }
+    }
+
+    @Implements(WebView::class)
+    class ConstructionRaceWebView : ShadowWebView() {
+        @RealObject lateinit var view: WebView
+
+        @Implementation
+        override fun ensureProviderCreated() {
+            super.ensureProviderCreated()
+            val callback = onConstruct
+            onConstruct = null
+            callback?.invoke(view)
+        }
+
+        companion object {
+            var onConstruct: ((WebView) -> Unit)? = null
+        }
     }
 
     @Test
@@ -281,7 +371,11 @@ class BrowserLifecycleTest {
     @Test
     fun formalToolWithoutAHostIsNotReadyAndDoesNotCreateATabOrReportSuccess() {
         val tool = BrowserTool(manager, files, context)
-        val result = scope.async { tool.execute(mapOf("action" to JsonPrimitive("listTabs"))) }
+        val execution = com.aicode.feature.workspace.domain.WorkspaceExecutionContext(
+            com.aicode.feature.settings.data.repository.ExecutionMode.LOCAL_PROOT, "lifecycle", files, null, null) {}
+        val token = workspace.bind(execution)
+        val result = scope.async { tool.executeWithContext(mapOf("action" to JsonPrimitive("listTabs")),
+            com.aicode.feature.agent.domain.model.AgentContext(null, null, "/work", null, browserWorkspaceToken = token)) }
         main.idle()
         assertEquals(ToolResult.Error("Browser host is not ready", "BROWSER_NOT_READY"), result.getCompleted())
         assertEquals(0, field("activeAutomationCount"))
@@ -491,8 +585,8 @@ class BrowserLifecycleTest {
         every { view.onResume() } answers { assertSame(Looper.getMainLooper(), Looper.myLooper()) }
         every { view.onPause() } answers { assertSame(Looper.getMainLooper(), Looper.myLooper()) }
         val type = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
-        val holder = type.declaredConstructors.single { it.parameterCount == 15 }.apply { isAccessible = true }
-            .newInstance(id, view, mockk<ContextThemeWrapper>(relaxed = true), mockk<MutableContextWrapper>(relaxed = true),
+        val holder = type.declaredConstructors.single { it.parameterCount == 16 }.apply { isAccessible = true }
+            .newInstance(id, view, mockk<ContextThemeWrapper>(relaxed = true), mockk<MutableContextWrapper>(relaxed = true), requireNotNull(workspace.token.value),
                 "about:blank", "", false, null, false, ArrayDeque<BrowserConsoleEntry>(), null, null, null,
                 ConcurrentHashMap<String, CompletableDeferred<String>>(), null)
         holders().add(holder)

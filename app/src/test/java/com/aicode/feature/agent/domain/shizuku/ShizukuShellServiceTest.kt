@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.shizuku
 
 import android.os.Bundle
 import android.os.Process
+import android.os.ParcelFileDescriptor
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
@@ -23,6 +24,7 @@ class ShizukuShellServiceTest {
         mockkConstructor(Bundle::class)
         every { anyConstructed<Bundle>().putString(any(), any()) } just Runs
         every { anyConstructed<Bundle>().putInt(any(), any()) } just Runs
+        every { anyConstructed<Bundle>().putBoolean(any(), any()) } just Runs
         mockkConstructor(ProcessBuilder::class)
         every { anyConstructed<ProcessBuilder>().redirectErrorStream(true) } answers { self as ProcessBuilder }
         every { anyConstructed<ProcessBuilder>().start() } throws AssertionError("Real processes are forbidden in tests")
@@ -128,6 +130,24 @@ class ShizukuShellServiceTest {
         verify(exactly = 1) { anyConstructed<Bundle>().putInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_TIMEOUT) }
         verify(exactly = 0) { process.exitValue() }
         verify(exactly = 1) { process.destroy() }
+    }
+
+    @Test
+    fun pluginUidDenialClosesBothBinderOwnedFdsWithoutCreatingAProcess() {
+        val service = ShizukuShellService()
+        val output = mockk<ParcelFileDescriptor>(relaxed = true)
+        val cancellation = mockk<ParcelFileDescriptor>(relaxed = true)
+        for ((uid, expected) in listOf(0 to 0, 0 to 2000, 2000 to 0, -1 to 2000, 10000 to 2000)) {
+            every { Process.myUid() } returns uid
+            service.execPlugin("never-execute", 1_000, expected, output, cancellation)
+        }
+        verify(exactly = 5) { output.close() }
+        verify(exactly = 5) { cancellation.close() }
+        verify(exactly = 5) { anyConstructed<Bundle>().putBoolean(ShizukuShellService.KEY_DRAIN_COMPLETE, false) }
+        verify(exactly = 5) {
+            anyConstructed<Bundle>().putInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_SHELL_REQUIRED)
+        }
+        verify(exactly = 0) { anyConstructed<ProcessBuilder>().start() }
     }
 
     private fun fakeProcess(finished: Boolean = true): java.lang.Process {

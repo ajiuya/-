@@ -2787,10 +2787,13 @@ class SettingsViewModel @Inject constructor(
             if (current.isChroot || current != profile) return@launch
             containerSettingsRepository.deleteCustomProfile(profile.id)
             cleanRootfsWithProgress(profile)
-            if (_activeProfileId.value == profile.id) {
-                // 删除的是当前激活项：切到剩余第一个；列表空则回退内置 id（引擎 Alpine 兜底）
-                val remaining = _customProfiles.value.filterNot { it.id == profile.id }
-                applyProfile(remaining.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID)
+            val remaining = containerSettingsRepository.captureProfileSnapshot()
+            if (snapshot.selectedProfileId == profile.id &&
+                remaining.selectionRevision == snapshot.selectionRevision + 1) {
+                containerSettingsRepository.checkProfileSnapshot(remaining)
+                executionModeRepository.setExecutionMode(remaining.activeProfile.mode)
+                containerSettingsRepository.checkProfileSnapshot(remaining)
+                executionModeHolder.setMode(remaining.activeProfile.mode)
             }
         }
     }

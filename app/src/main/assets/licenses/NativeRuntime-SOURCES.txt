@@ -1,0 +1,128 @@
+Native runtime source and license materials
+Recorded: 2026-12-04
+
+Scope
+-----
+The PRoot executables, their paired loaders and the two libtermux.so JNI
+libraries for arm64-v8a and x86_64 come from jieapi/aicode-native-runtime,
+release native-runtime-85579f3, commit:
+85579f31d9557fc011f8795c033de85962cdd263
+
+Release and build-source entry points verified when preparing these materials:
+https://github.com/jieapi/aicode-native-runtime
+https://github.com/jieapi/aicode-native-runtime/releases/tag/native-runtime-85579f3
+https://api.github.com/repos/jieapi/aicode-native-runtime/tarball/native-runtime-85579f3
+
+The eight executable/JNI files match that release's native-runtime-jniLibs.zip
+and SHA256SUMS byte for byte. They were imported through AiCode commit
+8f50c502e32dc4fca9680b35da58a8b33e25746f without modifying their bytes here.
+This identifies the published artifacts and their declared source inputs. No
+local native rebuild or independent reproducibility verification was performed.
+
+Source versions declared by the release PINS
+-------------------------------------------
+PRoot:
+  Repository: https://github.com/termux/proot
+  Commit: 52d65a4dc140ca554d241a1438ddd4f6b00c9813
+  Source archive, downloaded and checked against the commit API:
+  https://api.github.com/repos/termux/proot/tarball/52d65a4dc140ca554d241a1438ddd4f6b00c9813
+  Copyright holder for PRoot and CARE: STMicroelectronics.
+  Original author and maintainer: Cedric Vincent (Cédric VINCENT).
+  PRoot source files, including src/cli/proot.c and src/loader/loader.c,
+  permit GPL version 2 or, at the recipient's option, any later version.
+  NativeRuntime-PRoot-COPYING.txt preserves the upstream COPYRIGHT/COPYING
+  statement, contributor names and complete GPL version 2 text.
+
+Samba talloc (statically linked into PRoot):
+  Version: 2.5.0
+  Official source archive:
+  https://www.samba.org/ftp/talloc/talloc-2.5.0.tar.gz
+  SHA-256, as pinned upstream and independently checked for this download:
+  912afa237510ae542a7733998eb18a12bcda35ab6729c8e2ddb43e8d0ebab007
+  talloc.c: Copyright (C) Andrew Tridgell 2004
+            Copyright (C) Stefan Metzmacher 2006
+  talloc.h: Copyright (C) Andrew Tridgell 2004-2005
+            Copyright (C) Stefan Metzmacher 2006
+  These files grant LGPL version 3 or, at the recipient's option, any later
+  version. NativeRuntime-talloc-LGPL-3.0.txt contains the library's full
+  LICENSE, accompanied by NativeRuntime-GPL-3.0.txt as required by LGPLv3.
+  All additional notices, including lib/replace notices, remain in the
+  unmodified source archive. Static linking is not an exemption from the
+  library's license or from supplying material for modification and relinking.
+
+Termux libandroid-shmem (statically linked into PRoot):
+  Repository: https://github.com/termux/libandroid-shmem
+  Commit: 7f0bd7e25dbdd146265aff7c6a890029e374622d
+  Source archive, downloaded and checked against the commit API:
+  https://api.github.com/repos/termux/libandroid-shmem/tarball/7f0bd7e25dbdd146265aff7c6a890029e374622d
+  Copyright (c) 2013, Sergii Pylypenko
+  Copyright (c) 2017, Fredrik Fornwall
+  All rights reserved.
+  NativeRuntime-libandroid-shmem-BSD-3-Clause.txt preserves the full upstream
+  copyright notice, three redistribution conditions and warranty disclaimer.
+
+Termux terminal JNI:
+  Repository: https://github.com/termux/termux-app
+  Tag: v0.118.0
+  Commit: 6e2689f55295fa444be8ac8592c527c2c5ef3253
+  Source archive, downloaded and checked against the commit API:
+  https://api.github.com/repos/termux/termux-app/tarball/6e2689f55295fa444be8ac8592c527c2c5ef3253
+  Build input: terminal-emulator/src/main/jni/termux.c.
+  The upstream LICENSE.md explicitly identifies terminal-emulator and
+  terminal-view as Apache-2.0 exceptions to the termux-app GPLv3-only license.
+  NativeRuntime-Termux-LICENSE.md preserves that original statement, and
+  NativeRuntime-Apache-2.0.txt supplies the complete Apache License 2.0 from:
+  https://www.apache.org/licenses/LICENSE-2.0.txt
+  Source-file copyright and attribution notices are preserved in the complete
+  original termux-app archive, including notices for its other components.
+  This does not relicense the entire termux-app repository as Apache-2.0.
+
+Bundled source access and modification/relinking
+-----------------------------------------------
+The APK contains assets/licenses/NativeRuntime-source-materials.tar. Extract
+it with a standard tar reader. Android asset packaging inflates the repository's
+NativeRuntime-source-materials.tar.gz; the packaged tar is byte-identical to
+that gzip archive's uncompressed payload. The source-materials.json bundle
+entry records both forms, their sizes and SHA-256 values. The archive contains
+the complete original source archives listed above, the native-runtime
+build-source archive at the release tag, the release PINS and BUILD-INFO.txt,
+original license materials, and SHA256SUMS files for the enclosed files and
+each original archive's members. Its SOURCE-NOTICES.txt preserves the original
+source-material notice; this external file gives the packaged access path.
+NativeRuntime-source-materials.json gives the original download URLs and
+SHA-256 values. No password, account or private repository is required.
+
+The build-source archive contains build-proot.sh, build-talloc.sh,
+build-libandroid-shmem.sh and build-termux-jni.sh. These preserve the release's
+source transformations and build flags: the PRoot loader alignment and
+configuration header changes, a missing string.h include, the libandroid-shmem
+PROOT_TMP_DIR patch, and the Termux JNI build definitions. Its PINS fixes
+Android API 26, NDK r28c (28.2.13676358) and the two supported ABIs for these
+components. Refer to those scripts for exact commands, generated headers,
+configure answers and link inputs. No build scripts were run when preparing
+this source package.
+
+For a modified talloc build, retain or modify the bundled talloc source and
+build it with the corresponding PRoot source and build scripts. PRoot's
+GPL-2.0-or-later grant permits using GPLv3 with LGPLv3 talloc; the combined
+PRoot executable is conveyed under GPLv3, while the constituent library keeps
+its LGPL-3.0-or-later grant. The Corresponding Application Code and library
+source needed to recombine them are supplied in the archives. The upstream
+scripts use Linux x86_64 build tools and Android NDK r28c; those general-purpose
+tools and Android system libraries are not included. This records the actual
+available source and build material without claiming a successful local
+rebuild or a guarantee of byte-identical results.
+
+To install a modified native runtime in your own APK, replace the matching ABI
+files under app/src/_armJniLibs/arm64-v8a and app/src/_x86JniLibs/x86_64, and
+libtermux.so under terminal-emulator/src/main/jniLibs/<abi>. Keep each PRoot
+and its two loaders paired. Build and sign your own APK with your own key;
+Android requires an uninstall or a different application ID if its signing
+key differs from an installed copy. The app extracts the executable files to
+nativeLibraryDir through jniLibs useLegacyPackaging. No vendor signing key or
+runtime integrity check is required to run a user-built copy. Refer to the
+application's build configuration for its current build prerequisites.
+
+The separately maintained CHROOT runtime and rootfs images are outside this
+native-runtime import. Their binaries, metadata and notices are not replaced
+or relicensed by these materials.

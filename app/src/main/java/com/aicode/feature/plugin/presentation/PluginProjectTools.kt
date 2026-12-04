@@ -43,7 +43,9 @@ import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.ui.AppSwitch
+import com.aicode.feature.plugin.domain.PluginLoadState
 import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.plugin.domain.PluginSnapshot
 import com.aicode.feature.plugin.domain.PluginPage
 import com.aicode.feature.plugin.domain.PluginWorkspaceTool
 import com.aicode.feature.plugin.runtime.PluginActions
@@ -55,22 +57,68 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 @Singleton
-class PluginProjectToolsRepository @Inject constructor(@param:ApplicationContext context: Context) {
+class PluginProjectToolsRepository internal constructor(context: Context) {
+    @Inject constructor(
+        @ApplicationContext context: Context,
+        manager: PluginManager,
+        workspaces: WorkspaceRepository
+    ) : this(context, manager, workspaces, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+
+    internal constructor(context: Context, manager: PluginManager, workspaces: WorkspaceRepository, scope: CoroutineScope) : this(context) {
+        val publications = manager.registerSnapshotListener { snapshot ->
+            reconcile(workspaces.selection.value.workspace?.path.orEmpty()) { snapshot }
+        }
+        val observer = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            combine(manager.snapshot, workspaces.selection, changes) { _, selection, _ ->
+                selection.workspace?.path.orEmpty()
+            }.collect { path -> reconcile(path) { manager.snapshot.value } }
+        }
+        observer.invokeOnCompletion {
+            synchronized(this) {
+                observationClosed = true
+                publications.close()
+            }
+        }
+        scope.launch { manager.ensureLoaded() }
+    }
+
     private val preferences = context.getSharedPreferences("plugin_project_tools", Context.MODE_PRIVATE)
     private val revision = MutableStateFlow(0L)
+    private var observationClosed = false
     val changes = revision
+    @Synchronized
     fun selected(workspace: String): Set<String> = preferences.getStringSet(workspace, emptySet()).orEmpty().toSet()
+    @Synchronized
     fun set(workspace: String, key: String, selected: Boolean) {
         if (workspace.isBlank()) return
-        val next = selected(workspace).toMutableSet().apply { if (selected) add(key) else remove(key) }
-        preferences.edit().putStringSet(workspace, next).apply()
+        val current = selected(workspace)
+        val next = current.toMutableSet().apply { if (selected) add(key) else remove(key) }
+        if (next != current) write(workspace, next)
+    }
+    @Synchronized
+    internal fun reconcile(workspace: String, currentSnapshot: () -> PluginSnapshot): Set<String> {
+        val current = selected(workspace)
+        val snapshot = currentSnapshot()
+        if (observationClosed || workspace.isBlank() || snapshot.loadState != PluginLoadState.LOADED || snapshot.errors.isNotEmpty()) return current
+        val activeKeys = snapshot.plugins.filter { it.isActive }.flatMap { it.content.workspaceTools }.mapTo(HashSet()) { it.key }
+        val next = current.intersect(activeKeys)
+        if (next != current) write(workspace, next)
+        return next
+    }
+    private fun write(workspace: String, keys: Set<String>) {
+        preferences.edit().putStringSet(workspace, keys).apply()
         revision.value++
     }
 }
@@ -86,9 +134,13 @@ class PluginProjectToolsViewModel @Inject constructor(
     internal val state = combine(manager.snapshot, workspaces.selection, repository.changes) { snapshot, selection, _ ->
         val path = selection.workspace?.path.orEmpty()
         Triple(path, snapshot.plugins.filter { it.isActive }.flatMap { it.content.workspaceTools }, repository.selected(path))
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Triple("", emptyList<PluginWorkspaceTool>(), emptySet()))
-    init { viewModelScope.launch { manager.ensureLoaded() } }
-    internal fun pin(key: String, selected: Boolean) { repository.set(state.value.first, key, selected) }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, Triple("", emptyList<PluginWorkspaceTool>(), emptySet()))
+    internal fun pin(key: String, selected: Boolean) {
+        val current = state.value
+        if (current.first != workspaces.selection.value.workspace?.path) return
+        if (selected && manager.snapshot.value.plugins.none { it.isActive && it.content.workspaceTools.any { tool -> tool.key == key } }) return
+        repository.set(current.first, key, selected)
+    }
     internal fun capture(id: String) = manager.capture(id)
 }
 

@@ -3,6 +3,7 @@
 package com.aicode.feature.agent.domain.shizuku;
 
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 
 interface IShizukuShellService {
     // Shizuku 保留的销毁入口：事务号固定（aidl 写 16777114，服务端实际按 16777115 调用），
@@ -10,4 +11,7 @@ interface IShizukuShellService {
     void destroy() = 16777114;
 
     Bundle exec(String command, int timeoutMs, int expectedUid) = 1;
+
+    Bundle execPlugin(String command, int timeoutMs, int expectedUid,
+        in ParcelFileDescriptor outputFd, in ParcelFileDescriptor cancelFd) = 2;
 }

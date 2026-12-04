@@ -15,11 +15,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -397,6 +399,7 @@ class LinuxContainerEngine @Inject constructor(
      * [timeoutMs] 为命令最长执行时间（毫秒），钳到 [MAX_TIMEOUT_MS]。超时则强杀进程，
      * 返回已收集的部分输出并在末尾追加超时提示，[ExecResult.exitCode] 记为 null。
      */
+    @OptIn(InternalCoroutinesApi::class)
     private suspend fun execCaptured(
         command: String,
         projectPath: String?,
@@ -409,11 +412,14 @@ class LinuxContainerEngine @Inject constructor(
             FileLogger.d(TAG, "执行命令(同步) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
             val process = startContainerProcess(command, projectPath, profile ?: executionProfile())
             val timedOut = AtomicBoolean(false)
-            val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause is CancellationException && process.isAlive) {
+            val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion(
+                onCancelling = unbounded, invokeImmediately = true
+            ) { cause ->
+                if (cause is CancellationException && (unbounded || process.isAlive)) {
                     FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
                     runCatching { process.destroy() }
                     runCatching { process.destroyForcibly() }
+                    if (unbounded) runCatching { process.inputStream.close() }
                 }
             }
 
@@ -426,17 +432,25 @@ class LinuxContainerEngine @Inject constructor(
             try {
                 coroutineScope {
                     val watchdog = launchKillWatchdog(this, process, effectiveTimeout, timedOut, command)
-                    val reader = BoundedLineReader(InputStreamReader(process.inputStream))
+                    val reader = if (unbounded) null else BoundedLineReader(InputStreamReader(process.inputStream))
                     try {
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
-                            output.append("\n")
+                        if (unbounded) {
+                            val readingContext = currentCoroutineContext()
+                            readCommandOutputChunks(process.inputStream) { chunk ->
+                                readingContext.ensureActive()
+                                output.append(chunk)
+                            }
+                        } else {
+                            while (true) {
+                                val line = reader?.readLine() ?: break
+                                output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
+                                output.append("\n")
+                            }
                         }
                         exitCode = process.waitFor()
                     } finally {
                         watchdog.cancel()
-                        runCatching { reader.close() }
+                        runCatching { reader?.close() }
                     }
                 }
             } finally {
@@ -943,9 +957,7 @@ class LinuxContainerEngine @Inject constructor(
             // Termux proot 的 loader 分离，必须用 PROOT_LOADER/_32 指向，否则无法注入子进程而起不来。
             "PROOT_LOADER" to containerInstaller.prootLoader.absolutePath,
             "PROOT_LOADER_32" to containerInstaller.prootLoader32.absolutePath,
-            // Termux proot 动态链接 libtalloc.so / libandroid-shmem.so（与 proot 同居 nativeLibraryDir），
-            // 需让 linker64 能找到它们；libc.so/liblog.so 走系统默认路径(/system/lib64)。
-            "LD_LIBRARY_PATH" to "${containerInstaller.prootLibDir.absolutePath}:/system/lib64:/system/lib",
+            "LD_LIBRARY_PATH" to "/system/lib64:/system/lib",
             // 说明（statx / seccomp）：旧 proot 5.1.0 的 seccomp 过滤表没有 statx，Node 用 statx 解析
             // 模块路径会拿到未翻译的 ~/workspace/xxx → ENOENT「Cannot find module」。Termux proot
             // (5.1.107.x) 的 seccomp 过滤表已包含 statx，默认 seccomp 模式即可正确翻译，故此处

@@ -5,18 +5,27 @@ import android.content.ServiceConnection
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import com.aicode.R
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import io.mockk.mockkConstructor
 import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import io.mockk.verifyOrder
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.runTest
@@ -30,6 +39,10 @@ import org.junit.Before
 import org.junit.Test
 import rikka.shizuku.Shizuku
 import java.util.UUID
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertTrue
 
 class ShizukuManagerTest {
     private var uid = 2000
@@ -1096,6 +1109,325 @@ class ShizukuManagerTest {
             }
             verify(exactly = 0) { service.exec(any(), any(), any()) }
         }
+    }
+
+    @Test
+    fun pluginUnboundedCannotUseRootIdentityOrConsumeItsChatPermit() = runTest {
+        uid = 0
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        val root = requireNotNull(manager.identity.value)
+        val permit = requireNotNull(manager.authorize("session", "approved-command", root))
+        expectFailure("Shizuku approval required") {
+            manager.runPluginCommandUnbounded("approved-command", 1_000, root)
+        }
+        verify(exactly = 0) { service.execPlugin(any(), any(), any(), any(), any()) }
+        assertEquals(0, manager.runApprovedCommand("approved-command", 1_000, "session", permit).exitCode)
+        verify(exactly = 1) { service.exec("approved-command", 1_000, 0) }
+    }
+
+    @Test
+    fun pluginUnboundedRejectsConnectionChangedAfterApprovalBeforeAllocatingPipes() = runTest {
+        val manager = ShizukuManager(context)
+        val expected = requireNotNull(manager.identity.value)
+        activeBinder = mockk(relaxed = true)
+        val current = requireNotNull(manager.accessSnapshot())
+        assertNotEquals(expected.connectionId, current.connectionId)
+        val service = fakeService()
+        cacheService(manager, service, current)
+        expectFailure("Shizuku identity changed") {
+            manager.runPluginCommandUnbounded("never-execute", 1_000, expected)
+        }
+        verify(exactly = 0) { service.execPlugin(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
+    fun pluginUnboundedRechecksUidBeforeCachedServiceCanReceiveFds() = runTest {
+        val manager = ShizukuManager(context)
+        val expected = requireNotNull(manager.identity.value)
+        val service = fakeService()
+        cacheService(manager, service)
+        var checks = 0
+        every { remoteService.getUid() } answers { if (++checks == 1) 2000 else 0 }
+        expectFailure("Shizuku identity changed") {
+            manager.runPluginCommandUnbounded("never-execute", 1_000, expected)
+        }
+        assertEquals(ShizukuState.READY_ROOT, manager.state.value)
+        verify(exactly = 0) { service.execPlugin(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
+    fun pluginStartsReadingBeforeSynchronousBinderAndClosesEveryLocalFd() = runBlocking {
+        val expected = "首\r\n" + "甲😀".repeat(30_000) + "完整中段" + "尾".repeat(30_000)
+        val fds = fakePluginPipes()
+        val reading = CountDownLatch(1)
+        every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } answers {
+            firstArg<() -> Unit>()()
+            reading.countDown()
+            expected
+        }
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        every { service.execPlugin(any(), any(), any(), any(), any()) } answers {
+            check(reading.await(3, TimeUnit.SECONDS)) { "Reader did not start before Binder" }
+            pluginReply(7, true)
+        }
+        val result = manager.runPluginCommandUnbounded("plugin-command", 1, requireNotNull(manager.identity.value))
+        assertEquals(ShizukuCommandResult(expected, 7), result)
+        verify(exactly = 1) { service.execPlugin("plugin-command", 1_000, 2000, fds[1], fds[2]) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+        fds.forEach { fd -> verify(exactly = 1) { fd.close() } }
+    }
+
+    @Test
+    fun pluginIncompleteOrTimeoutReplyNeverReturnsPartialOutputAndClosesFds() = runBlocking {
+        for ((code, complete) in listOf(0 to false, ShizukuShellService.EXIT_TIMEOUT to false)) {
+            val fds = fakePluginPipes()
+            every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } returns "partial"
+            val manager = ShizukuManager(context)
+            val service = fakeService()
+            cacheService(manager, service)
+            every { service.execPlugin(any(), any(), any(), any(), any()) } returns pluginReply(code, complete)
+            val failure = runCatching {
+                manager.runPluginCommandUnbounded("plugin-command", 1_000, requireNotNull(manager.identity.value))
+            }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            verify(exactly = 1) { service.execPlugin(any(), any(), any(), any(), any()) }
+            verify(exactly = 0) { service.exec(any(), any(), any()) }
+            fds.forEach { fd -> verify(exactly = 1) { fd.close() } }
+        }
+    }
+
+    @Test
+    fun pluginCancellationClosesCancelFdWhileSilentBinderIsBlockedWithoutRetry() = runBlocking {
+        val fds = fakePluginPipes()
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val readClosed = CountDownLatch(1)
+        every { fds[0].close() } answers { readClosed.countDown() }
+        every { fds[3].close() } answers { cancelled.countDown() }
+        every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } answers {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            val checkActive = firstArg<() -> Unit>()
+            check(readClosed.await(3, TimeUnit.SECONDS)) { "Reader FD was not closed" }
+            while (System.nanoTime() < deadline) {
+                checkActive()
+                Thread.yield()
+            }
+            throw AssertionError("Reader did not observe cancellation within 3 seconds")
+        }
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        every { service.execPlugin(any(), any(), any(), any(), any()) } answers {
+            entered.countDown()
+            check(cancelled.await(3, TimeUnit.SECONDS)) { "Cancellation FD stayed open" }
+            pluginReply(ShizukuPluginCommand.EXIT_CANCELLED, false)
+        }
+        val identity = requireNotNull(manager.identity.value)
+        val call = launch(Dispatchers.IO) { manager.runPluginCommandUnbounded("silent-command", 10_000, identity) }
+        assertTrue(withContext(Dispatchers.IO) { entered.await(3, TimeUnit.SECONDS) })
+        withTimeout(3_000) { call.cancelAndJoin() }
+        assertTrue(call.isCancelled)
+        assertEquals(0L, cancelled.count)
+        fds.forEach { fd -> verify(exactly = 1) { fd.close() } }
+        verify(exactly = 1) { service.execPlugin(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+    }
+
+    @Test
+    fun pluginReaderFailureCancelsSilentBinderInsteadOfReturningACompleteResult() = runBlocking {
+        val fds = fakePluginPipes()
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val readFailure = IOException("synthetic output read failure")
+        every { fds[3].close() } answers { cancelled.countDown() }
+        every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } answers {
+            check(entered.await(3, TimeUnit.SECONDS))
+            throw readFailure
+        }
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        every { service.execPlugin(any(), any(), any(), any(), any()) } answers {
+            entered.countDown()
+            check(cancelled.await(3, TimeUnit.SECONDS)) { "Read failure did not cancel Binder" }
+            pluginReply(0, true)
+        }
+        val failure = runCatching {
+            manager.runPluginCommandUnbounded("silent-command", 10_000, requireNotNull(manager.identity.value))
+        }.exceptionOrNull()
+        assertEquals(readFailure.javaClass, failure?.javaClass)
+        assertEquals(readFailure.message, failure?.message)
+        var original = requireNotNull(failure)
+        val seen = mutableSetOf<Throwable>()
+        while (original !== readFailure && seen.add(original)) {
+            assertEquals(readFailure.javaClass, original.javaClass)
+            assertEquals(readFailure.message, original.message)
+            original = requireNotNull(original.cause)
+        }
+        assertSame(readFailure, original)
+        assertEquals(0L, cancelled.count)
+        fds.forEach { fd -> verify(exactly = 1) { fd.close() } }
+        verify(exactly = 1) { service.execPlugin(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+    }
+
+    @Test
+    fun pluginUidChangeDuringSilentBinderClosesCancellationAndDoesNotReexecute() = runBlocking {
+        val fds = fakePluginPipes()
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val readerClosed = CountDownLatch(1)
+        every { fds[0].close() } answers { readerClosed.countDown() }
+        every { fds[3].close() } answers { cancelled.countDown() }
+        every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } answers {
+            check(readerClosed.await(3, TimeUnit.SECONDS))
+            throw IOException("identity revoked")
+        }
+        val manager = ShizukuManager(context)
+        val service = fakeService()
+        cacheService(manager, service)
+        every { service.execPlugin(any(), any(), any(), any(), any()) } answers {
+            entered.countDown()
+            check(cancelled.await(3, TimeUnit.SECONDS))
+            pluginReply(ShizukuPluginCommand.EXIT_CANCELLED, false)
+        }
+        val expected = requireNotNull(manager.identity.value)
+        val call = async(Dispatchers.IO) { runCatching { manager.runPluginCommandUnbounded("silent", 10_000, expected) } }
+        assertTrue(withContext(Dispatchers.IO) { entered.await(3, TimeUnit.SECONDS) })
+        uid = 0
+        manager.refreshState()
+        assertTrue(withTimeout(3_000) { call.await() }.isFailure)
+        assertEquals(0L, cancelled.count)
+        assertEquals(ShizukuState.READY_ROOT, manager.state.value)
+        verify(exactly = 1) { service.execPlugin("silent", 10_000, 2000, fds[1], fds[2]) }
+        verify(exactly = 0) { service.exec(any(), any(), any()) }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
+    fun latePluginCompletionCannotDecrementReboundConnectionOrReleaseItsLongCommand() =
+        assertLateCompletionKeepsCurrentExecutions(oldPlugin = true)
+
+    @Test
+    fun lateApprovedCompletionCannotDecrementReplacementServiceOrReleaseItsLongCommand() =
+        assertLateCompletionKeepsCurrentExecutions(oldPlugin = false)
+
+    private fun assertLateCompletionKeepsCurrentExecutions(oldPlugin: Boolean) = runBlocking {
+        if (oldPlugin) {
+            fakePluginPipes()
+            every { anyConstructed<ShizukuPluginPipes>().readOutput(any()) } returns "old output"
+        }
+        val manager = ShizukuManager(context)
+        val handler = mockk<Handler>(relaxed = true)
+        setField(manager, "mainHandler", handler)
+        val oldService = fakeService()
+        cacheService(manager, oldService)
+        val oldIdentity = requireNotNull(manager.identity.value)
+        val ordinaryReply = mockk<Bundle>()
+        every { ordinaryReply.getInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_FAILURE) } returns 0
+        every { ordinaryReply.getString(ShizukuShellService.KEY_OUTPUT) } returns "fake output"
+        val enteredA = CountDownLatch(1)
+        val enteredB = CountDownLatch(1)
+        val enteredC = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        val releaseC = CountDownLatch(1)
+        if (oldPlugin) {
+            every { oldService.execPlugin("old-a", 10_000, 2000, any(), any()) } answers {
+                enteredA.countDown()
+                check(releaseA.await(3, TimeUnit.SECONDS))
+                pluginReply(0, true)
+            }
+        } else {
+            every { oldService.exec("old-a", 10_000, 2000) } answers {
+                enteredA.countDown()
+                check(releaseA.await(3, TimeUnit.SECONDS))
+                ordinaryReply
+            }
+        }
+        val oldPermit = if (oldPlugin) null else requireNotNull(manager.authorize("old-session", "old-a", oldIdentity))
+        val taskA = async(Dispatchers.IO) {
+            runCatching {
+                if (oldPlugin) manager.runPluginCommandUnbounded("old-a", 10_000, oldIdentity)
+                else manager.runApprovedCommand("old-a", 10_000, "old-session", oldPermit)
+            }
+        }
+        val gate = requireNotNull(field(manager, "gate"))
+        fun activeCount(): Int = synchronized(gate) { field(manager, "activeExecCount") as Int }
+        try {
+            assertTrue(withContext(Dispatchers.IO) { enteredA.await(3, TimeUnit.SECONDS) })
+            assertEquals(1, activeCount())
+            activeBinder = mockk(relaxed = true)
+            val currentIdentity = requireNotNull(manager.accessSnapshot())
+            assertNotEquals(oldIdentity.connectionId, currentIdentity.connectionId)
+            assertEquals(0, activeCount())
+            val currentService = if (oldPlugin) oldService else fakeService()
+            val currentConnection = connectService(manager, currentService)
+            every { currentService.exec("new-b", 10_000, 2000) } answers {
+                enteredB.countDown()
+                check(releaseB.await(3, TimeUnit.SECONDS))
+                ordinaryReply
+            }
+            every { currentService.exec("new-c", 10_000, 2000) } answers {
+                enteredC.countDown()
+                check(releaseC.await(3, TimeUnit.SECONDS))
+                ordinaryReply
+            }
+            val permitB = requireNotNull(manager.authorize("new-session", "new-b", currentIdentity))
+            val permitC = requireNotNull(manager.authorize("new-session", "new-c", currentIdentity))
+            val spare = requireNotNull(manager.authorize("new-session", "spare", currentIdentity))
+            val taskB = async(Dispatchers.IO) { manager.runApprovedCommand("new-b", 10_000, "new-session", permitB) }
+            val taskC = async(Dispatchers.IO) { manager.runApprovedCommand("new-c", 10_000, "new-session", permitC) }
+            assertTrue(withContext(Dispatchers.IO) { enteredB.await(3, TimeUnit.SECONDS) })
+            assertTrue(withContext(Dispatchers.IO) { enteredC.await(3, TimeUnit.SECONDS) })
+            assertEquals(2, activeCount())
+            releaseA.countDown()
+            withTimeout(3_000) { taskA.await() }
+            assertEquals(2, activeCount())
+            assertEquals(currentIdentity, manager.identity.value)
+            assertTrue((field(manager, "permits") as Map<*, *>).containsKey(spare))
+            verify(exactly = 0) { handler.postDelayed(any<Runnable>(), any<Long>()) }
+            releaseB.countDown()
+            assertEquals(0, withTimeout(3_000) { taskB.await() }.exitCode)
+            assertEquals(1, activeCount())
+            verify(exactly = 0) { handler.postDelayed(any<Runnable>(), any<Long>()) }
+            val idleRelease = field(manager, "releaseIdleService") as Runnable
+            idleRelease.run()
+            assertSame(currentService, field(manager, "shellService"))
+            assertSame(currentConnection, field(manager, "serviceConnection"))
+            assertTrue((field(manager, "permits") as Map<*, *>).containsKey(spare))
+            releaseC.countDown()
+            assertEquals(0, withTimeout(3_000) { taskC.await() }.exitCode)
+            assertEquals(0, activeCount())
+            verify(exactly = 1) { handler.postDelayed(idleRelease, 15_000L) }
+            verify(exactly = 1) { currentService.exec("new-b", 10_000, 2000) }
+            verify(exactly = 1) { currentService.exec("new-c", 10_000, 2000) }
+        } finally {
+            releaseA.countDown()
+            releaseB.countDown()
+            releaseC.countDown()
+        }
+    }
+
+    private fun fakePluginPipes(): List<ParcelFileDescriptor> {
+        mockkStatic(ParcelFileDescriptor::class)
+        mockkConstructor(ShizukuPluginPipes::class)
+        val fds = List(4) { mockk<ParcelFileDescriptor>(relaxed = true) }
+        every { ParcelFileDescriptor.createPipe() } returnsMany listOf(arrayOf(fds[0], fds[1]), arrayOf(fds[2], fds[3]))
+        return fds
+    }
+
+    private fun pluginReply(code: Int, complete: Boolean): Bundle = mockk<Bundle>().also { reply ->
+        every { reply.getInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_FAILURE) } returns code
+        every { reply.getBoolean(ShizukuShellService.KEY_DRAIN_COMPLETE, false) } returns complete
     }
 
     private fun fakeService(exitCode: Int = 0): IShizukuShellService {

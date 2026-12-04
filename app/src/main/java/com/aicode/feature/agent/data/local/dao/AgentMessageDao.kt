@@ -221,7 +221,8 @@ interface AgentMessageDao {
         messages: List<AgentMessageEntity>,
         summaryId: String,
         expectedSource: Map<String, String>? = null,
-        expectedGeneration: Long? = null
+        expectedGeneration: Long? = null,
+        expectedHistory: List<AgentMessageEntity>? = null
     ) {
         if (!sessionExists(sessionId)) throw CancellationException("Target session deleted")
         if (expectedGeneration != null && !sessionGenerationMatches(sessionId, expectedGeneration)) {
@@ -232,6 +233,12 @@ interface AgentMessageDao {
         }
         require(messages.any { it.id == summaryId && it.role == "ASSISTANT" && it.isContextSummary }) {
             "Compaction summary is missing"
+        }
+        if (expectedHistory != null) {
+            val currentHistory = getMessagesBySessionOnce(sessionId)
+                .filter { !it.isCompacted && !it.isContextExcluded }
+                .sortedWith(compareBy<AgentMessageEntity> { it.timestamp }.thenBy { it.id })
+            if (currentHistory != expectedHistory) throw CancellationException("Compaction participating history changed")
         }
         val distinctHeadIds = headIds.distinct()
         if (expectedSource != null && expectedSource.keys != distinctHeadIds.toSet()) {

@@ -12,6 +12,8 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken
 import com.aicode.feature.agent.domain.permission.PermissionChoice
 import com.aicode.feature.agent.domain.permission.PermissionDecision
 import com.aicode.feature.agent.domain.permission.PermissionRule
@@ -97,6 +99,7 @@ class PluginHostIntegrationTest {
     private var execution = WorkspaceExecutionContext(modes.currentMode(), "work", mockk(),
         WorkspacePathMapper.ExecutionMapping(ContainerProfile.BUILTIN_ALPINE, File("/work"), File("/fixture/rootfs"), File("/fixture/global"), "/root"), null) {}
     private val commands = mockk<CommandEngine>()
+    private val workspaces = mockk<WorkspaceRepository>()
     private val registry = ToolRegistry()
     private val approvals = PluginApprovalCoordinator()
     private val rules = AtomicReference(emptyList<PermissionRule>())
@@ -122,7 +125,6 @@ class PluginHostIntegrationTest {
         PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest, listOf("module.py" to byteArrayOf(), "tool.json" to
             """{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}""".toByteArray())))
         capture = PluginCoreFixtures.activate(manager)
-        val workspaces = mockk<WorkspaceRepository>()
         every { workspaces.selection } returns selection
         val contexts = mockk<WorkspaceExecutionContextFactory>()
         coEvery { contexts.freeze(any(), any(), any()) } answers {
@@ -154,7 +156,7 @@ class PluginHostIntegrationTest {
         runtime = PluginRuntimeManager(manager, factory)
         publication = PluginToolPublication(app, manager, registry, gateway, runtime)
         every { commands.notReadyHint() } returns null
-        coEvery { commands.runCommandSyncWithExit("pwd", "/work", 3_000) } coAnswers {
+        coEvery { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) } coAnswers {
             assertSame(execution, WorkspaceExecutionContext.current())
             CommandResult("/work", 0)
         }
@@ -292,7 +294,7 @@ class PluginHostIntegrationTest {
         rules.set(listOf(PermissionRule.fromCompact("Bash(pwd)", PermissionDecision.DENY)))
         assertEquals("SYSTEM_DENIED", error { gateway.call(gateway.captureContext(capture), "host.bash", shellArgs) })
         assertNull(approvals.pending.value)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
     @Test fun commandRequiresNativeOnceDespitePolicyAllowAndUsesFrozenBackend() = runBlocking<Unit> {
@@ -302,12 +304,38 @@ class PluginHostIntegrationTest {
         assertEquals(capture.id, request.pluginId)
         assertTrue(request.details.contains("/work")); assertTrue(request.details.contains("pwd"))
         approvals.resolve("wrong-ticket", true)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         approvals.resolve(request.id, true)
         val value = result.await().jsonObject
         assertEquals(JsonPrimitive(0), value["exitCode"])
         assertEquals(JsonPrimitive("/work"), value["output"])
-        coVerify(exactly = 1) { commands.runCommandSyncWithExit("pwd", "/work", 3000) }
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+    }
+
+    @Test fun commandReturnsCompleteLongUtf8TextAndItsNonzeroExitAfterApproval() = runBlocking<Unit> {
+        val output = "前".repeat(70_000) + "middle-marker\r\n" + "尾".repeat(30_000) + "without-final-newline"
+        coEvery { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) } returns CommandResult(output, 7)
+        val source = gateway.captureContext(capture)
+        val call = async { gateway.call(source, "host.bash", shellArgs) }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+
+        val value = call.await().jsonObject
+
+        assertEquals(JsonPrimitive(output), value["output"])
+        assertEquals(JsonPrimitive(7), value["exitCode"])
+        assertEquals(JsonPrimitive(false), value["truncated"])
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) }
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+    }
+
+    @Test fun commandHardLimitRejectsPartialOutputWithoutRetryingAnotherEnginePath() = runBlocking<Unit> {
+        coEvery { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) } returns CommandResult("partial", 0, outputTruncated = true)
+        val call = async { error { gateway.call(gateway.captureContext(capture), "host.bash", shellArgs) } }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+
+        assertEquals("OUTPUT_TOO_LARGE", call.await())
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) }
+        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
     }
 
     @Test fun uninitializedProotBashFailsBeforeExecutingOrInstallingAnything() = runBlocking<Unit> {
@@ -319,12 +347,12 @@ class PluginHostIntegrationTest {
         val failure = call.await() as PluginHostException
         assertEquals("CONTAINER_NOT_INITIALIZED", failure.code)
         assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), failure.message)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
 
     @Test fun missingRootfsDuringExecutionAlsoKeepsItsTypedHostCode() = runBlocking<Unit> {
-        coEvery { commands.runCommandSyncWithExit(any(), any(), any()) } throws ContainerNotInitializedException()
+        coEvery { commands.runCommandSyncUnbounded(any(), any(), any()) } throws ContainerNotInitializedException()
         val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
         assertEquals("CONTAINER_NOT_INITIALIZED", call.await())
@@ -337,7 +365,7 @@ class PluginHostIntegrationTest {
         val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
         assertEquals("RUNTIME_UNAVAILABLE", call.await())
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
 
@@ -359,13 +387,13 @@ class PluginHostIntegrationTest {
             assertEquals("RUNTIME_UNAVAILABLE", call.await())
         }
         io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
 
     @Test fun commandCancellationAndNetworkFailureRemainDistinctFromInitialization() = runBlocking<Unit> {
         for (failure in listOf(CancellationException("Source changed or Root closed"), java.io.IOException("SSH disconnected"))) {
-            coEvery { commands.runCommandSyncWithExit(any(), any(), any()) } throws failure
+            coEvery { commands.runCommandSyncUnbounded(any(), any(), any()) } throws failure
             val call = async { runCatching { gateway.call(gateway.captureContext(capture), "bash", shellArgs) }.exceptionOrNull() }
             approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
             val actual = requireNotNull(call.await())
@@ -385,7 +413,7 @@ class PluginHostIntegrationTest {
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
         assertTrue(call.await() is CancellationException)
         io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
     @Test fun missingContainerCodeSurvivesGatewayReverseHostAndPluginToolResult() = runBlocking<Unit> {
@@ -403,7 +431,7 @@ class PluginHostIntegrationTest {
         val result = call.await() as ToolResult.Error
         assertEquals("CONTAINER_NOT_INITIALIZED", result.code)
         assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), result.message)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
 
@@ -528,7 +556,7 @@ class PluginHostIntegrationTest {
         val other = async { error { gateway.call(gateway.captureContext(capture, "chat-B"), "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", other.await())
-        coVerify(exactly = 2) { commands.runCommandSyncWithExit("pwd", "/work", 3000) }
+        coVerify(exactly = 2) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
     @Test fun nativeRunChoiceIsSharedByChildrenButNotByAnotherInvocation() = runBlocking<Unit> {
@@ -544,7 +572,7 @@ class PluginHostIntegrationTest {
         val nextRun = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", nextRun.await())
-        coVerify(exactly = 2) { commands.runCommandSyncWithExit("pwd", "/work", 3000) }
+        coVerify(exactly = 2) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
     @Test fun rememberedPluginSessionStillChecksDenyAndChangedSource() = runBlocking<Unit> {
@@ -560,7 +588,7 @@ class PluginHostIntegrationTest {
         val changed = async { error { gateway.call(gateway.captureContext(capture, "chat-A"), "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", changed.await())
-        coVerify(exactly = 1) { commands.runCommandSyncWithExit("pwd", "/work", 3000) }
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
     @Test fun denyArrivingBeforeSessionChoicePreventsRememberingIt() = runBlocking<Unit> {
@@ -574,7 +602,7 @@ class PluginHostIntegrationTest {
         val retry = async { error { gateway.call(source, "bash", shellArgs) } }
         approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", retry.await())
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
     @Test fun nativePermissionApiHasSessionChoiceWithoutResolvingQuestionsOrPlans() = runBlocking<Unit> {
@@ -607,7 +635,7 @@ class PluginHostIntegrationTest {
         rules.set(listOf(PermissionRule.fromCompact("Bash", PermissionDecision.DENY)))
         approvals.resolve(request.id, true)
         assertEquals("SYSTEM_DENIED", result.await())
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
     @Test fun workspaceRoundTripRevokesQueuedApprovalAndCannotReuseIt() = runBlocking<Unit> {
@@ -619,7 +647,63 @@ class PluginHostIntegrationTest {
         approvals.resolve(request.id, true)
         assertTrue(withTimeout(5000) { result.await() })
         assertNull(approvals.pending.value)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun browserWorkspaceIsFrozenBeforeNativeApprovalAndTheSameTokenReachesTheTool() = runBlocking<Unit> {
+        val state = BrowserWorkspaceState()
+        val current = selection.value
+        state.activate(null, current) { if (selection.value !== current) throw CancellationException("workspace changed") }
+        var captured: BrowserWorkspaceToken? = null
+        every { workspaces.bindBrowserWorkspace(any()) } answers { state.bind(firstArg()).also { captured = it } }
+        var received: BrowserWorkspaceToken? = null
+        val browser = object : AgentTool() {
+            override val name = "browser"
+            override val description = "Browser"
+            override val parameters = emptyMap<String, ToolParameter>()
+            override suspend fun execute(args: Map<String, JsonElement>): ToolResult = error("Context is required")
+            override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
+                state.requireCurrent(context.browserWorkspaceToken)
+                received = context.browserWorkspaceToken
+                return ToolResult.Success(empty)
+            }
+        }
+        registry.register("browser", browser)
+        val source = gateway.captureContext(capture)
+        val call = async { gateway.call(source, "tools.execute", buildJsonObject { put("name", "browser") }) }
+        val request = visibleApproval()
+        assertNotNull(captured)
+        assertNull(received)
+        io.mockk.verify(exactly = 1) { workspaces.bindBrowserWorkspace(any()) }
+
+        approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+        assertEquals(JsonPrimitive("success"), call.await().jsonObject["status"])
+        assertSame(captured, received)
+        io.mockk.verify(exactly = 1) { workspaces.bindBrowserWorkspace(any()) }
+    }
+
+    @Test fun workspaceChangeDuringBrowserApprovalNeverRecapturesOrExecutesTheOldTool() = runBlocking<Unit> {
+        val state = BrowserWorkspaceState()
+        val current = selection.value
+        state.activate(null, current) { if (selection.value !== current) throw CancellationException("workspace changed") }
+        every { workspaces.bindBrowserWorkspace(any()) } answers { state.bind(firstArg()) }
+        var executed = 0
+        registry.register("browser", object : AgentTool() {
+            override val name = "browser"
+            override val description = "Browser"
+            override val parameters = emptyMap<String, ToolParameter>()
+            override suspend fun execute(args: Map<String, JsonElement>): ToolResult { executed++; return ToolResult.Success(empty) }
+        })
+        val source = gateway.captureContext(capture)
+        val call = async { runCatching { gateway.call(source, "tools.execute", buildJsonObject { put("name", "browser") }) }.exceptionOrNull() }
+        val request = visibleApproval()
+        io.mockk.verify(exactly = 1) { workspaces.bindBrowserWorkspace(any()) }
+        selection.value = WorkspaceRepository.Selection(Workspace("another", "/another", WorkspaceType.INTERNAL))
+        approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+
+        assertTrue(call.await() is CancellationException)
+        assertEquals(0, executed)
+        io.mockk.verify(exactly = 1) { workspaces.bindBrowserWorkspace(any()) }
     }
 
     @Test fun onlyExplicitBridgeToolsListedAndWebToolRejectExecutesNothing() = runBlocking<Unit> {
@@ -676,7 +760,7 @@ class PluginHostIntegrationTest {
         assertEquals(JsonPrimitive("USER_REJECTED"), process.message().getValue("error").jsonObject["code"])
         process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", rpc.getValue("id")); put("result", "ok") })
         assertEquals(JsonPrimitive("ok"), (call.await() as ToolResult.Success).data)
-        coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
     @Test fun pageCanOnlyDispatchActionsDeclaredByItsOwnInstallation() = runBlocking<Unit> {
@@ -754,7 +838,7 @@ class PluginHostIntegrationTest {
                 assertEquals(tool, "TOOL_NOT_ALLOWED", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("name", tool) }) })
             }
             assertNull(approvals.pending.value)
-            coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
+            coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         } finally { source.close() }
     }
 

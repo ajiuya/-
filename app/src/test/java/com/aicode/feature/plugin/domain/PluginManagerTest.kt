@@ -34,6 +34,89 @@ class PluginManagerTest {
     private fun operationError(result: PluginOperationResult) = (result as PluginOperationResult.Failure).errors.first().code
     private fun installedPath(revision: String, id: String = "sample.plugin") = File(root(), "installed/$id/$revision")
 
+    @Test fun snapshotListenerSeesInitialLoadedDisabledAndActivePublicationsWithoutAFlowCollector() = runBlocking<Unit> {
+        PluginCoreFixtures.install(manager())
+        val manager = manager()
+        val observed = java.util.concurrent.CopyOnWriteArrayList<PluginSnapshot>()
+        val registration = manager.registerSnapshotListener { published ->
+            assertSame(published, manager.snapshot.value)
+            observed += published
+        }
+        try {
+            assertEquals(listOf(manager.snapshot.value), observed.toList())
+            assertEquals(PluginLoadState.INITIAL, observed.single().loadState)
+            manager.ensureLoaded()
+            assertEquals(PluginLoadState.LOADED, observed.last().loadState)
+            assertEquals(PluginStatus.DISABLED, observed.last().plugins.single().status)
+            PluginCoreFixtures.activate(manager)
+            assertTrue(observed.last().plugins.single().isActive)
+            assertTrue(observed.zipWithNext().all { (before, after) -> before.revision < after.revision })
+            val publications = observed.size
+            registration.close()
+            manager.disable("sample.plugin")
+            assertEquals(publications, observed.size)
+        } finally { registration.close() }
+    }
+    @Test fun snapshotListenerFailureCannotTurnASuccessfulRegistryLoadIntoFailure() = runBlocking<Unit> {
+        val manager = manager()
+        val registration = manager.registerSnapshotListener { error("observer unavailable") }
+        try {
+            manager.ensureLoaded()
+            assertEquals(PluginLoadState.LOADED, manager.snapshot.value.loadState)
+            assertTrue(manager.snapshot.value.errors.isEmpty())
+            assertTrue(manager.plugins.value.isEmpty())
+        } finally { registration.close() }
+    }
+
+    @Test fun successfulLoadMarksTheSameSnapshotThatContainsValidatedRecords() = runBlocking<Unit> {
+        val manager = manager()
+        assertEquals(PluginLoadState.INITIAL, manager.snapshot.value.loadState)
+        PluginCoreFixtures.install(manager)
+        PluginCoreFixtures.activate(manager)
+        val restored = manager()
+        assertEquals(PluginLoadState.INITIAL, restored.snapshot.value.loadState)
+        assertTrue(restored.snapshot.value.plugins.isEmpty())
+        restored.ensureLoaded()
+        val loaded = restored.snapshot.value
+        assertEquals(PluginLoadState.LOADED, loaded.loadState)
+        assertTrue(loaded.plugins.single().isActive)
+        assertTrue(loaded.errors.isEmpty())
+        restored.refresh()
+        assertEquals(PluginLoadState.LOADED, restored.snapshot.value.loadState)
+        restored.disable("sample.plugin")
+        assertEquals(PluginLoadState.LOADED, restored.snapshot.value.loadState)
+        assertFalse(restored.snapshot.value.plugins.single().isActive)
+    }
+    @Test fun revocationBeforeInitialLoadCanPublishARevisionWithoutMarkingItLoaded() = runBlocking<Unit> {
+        val manager = manager()
+        val observed = java.util.concurrent.CopyOnWriteArrayList<PluginSnapshot>()
+        val registration = manager.registerRevocationListener { observed += manager.snapshot.value }
+        try {
+            assertEquals(PluginErrorCode.NOT_INSTALLED, operationError(manager.disable("sample.plugin")))
+            assertTrue(observed.first().revision > 0)
+            assertEquals(PluginLoadState.INITIAL, observed.first().loadState)
+            assertEquals(PluginLoadState.LOADED, manager.snapshot.value.loadState)
+            assertTrue(manager.snapshot.value.plugins.isEmpty())
+        } finally { registration.close() }
+    }
+    @Test fun registryFailureAndLaterRevocationKeepTheSnapshotFailed() = runBlocking<Unit> {
+        registry().apply { parentFile.mkdirs(); writeText("{broken registry") }
+        val manager = manager()
+        manager.ensureLoaded()
+        val failed = manager.snapshot.value
+        assertEquals(PluginLoadState.FAILED, failed.loadState)
+        assertTrue(failed.revision > 0)
+        assertEquals(PluginErrorCode.REGISTRY_CORRUPT, failed.errors.single().code)
+        assertEquals(PluginErrorCode.REGISTRY_CORRUPT, operationError(manager.disable("sample.plugin")))
+        val republished = manager.snapshot.value
+        assertTrue(republished.revision > failed.revision)
+        assertEquals(PluginLoadState.FAILED, republished.loadState)
+        assertEquals(failed.errors, republished.errors)
+        manager.ensureLoaded()
+        assertSame(republished, manager.snapshot.value)
+        assertEquals("{broken registry", registry().readText())
+    }
+
     @Test fun installStartsDisabledAndPreviewNeverExecutesContent() = runBlocking<Unit> {
         val manager = manager()
         val installed = PluginCoreFixtures.install(manager)

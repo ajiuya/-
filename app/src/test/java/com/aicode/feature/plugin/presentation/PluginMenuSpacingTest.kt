@@ -14,6 +14,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.InternalComposeUiApi
@@ -40,6 +43,9 @@ import androidx.compose.ui.unit.dp
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.feature.agent.domain.model.SpeedTier
+import com.aicode.feature.agent.presentation.ChatSearchState
+import com.aicode.feature.agent.presentation.FileBrowseState
+import com.aicode.feature.agent.presentation.component.ChatDrawerContent
 import com.aicode.feature.agent.presentation.component.ChatHeader
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.domain.InstalledPlugin
@@ -55,6 +61,7 @@ import com.aicode.feature.plugin.domain.PluginUiSlots
 import com.aicode.feature.plugin.domain.SemVer
 import com.aicode.feature.plugin.runtime.PluginActions
 import com.aicode.feature.plugin.runtime.PluginHostGateway
+import com.aicode.feature.plugin.runtime.PluginHostException
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -181,6 +188,183 @@ class PluginMenuSpacingTest {
             assertTrue(hasText(JsonPrimitive("Finished").toString()))
             coVerify(exactly = 1) { fixture.actions.invoke(fixture.capture, "action.run", any(), invocation) }
         } finally { invocation.close() }
+    }
+
+    @Test(timeout = 30_000)
+    fun actualDrawerDefaultsToCollapsedCountsOnlyActiveEntriesAndScrollsWithin240dp(): Unit = render {
+        val fixture = DrawerFixture(24)
+        val active = fixture.snapshot.value.plugins.single()
+        fixture.snapshot.value = fixture.snapshot.value.copy(plugins = listOf(active,
+            active.copy(record = active.record.copy(id = "disabled.sample", enabled = false), status = PluginStatus.DISABLED),
+            active.copy(record = active.record.copy(id = "untrusted.sample", trustHash = null))))
+        screen = { fixture.Drawer() }
+        settle()
+        val header = label(R.string.plugins_drawer_group_count, 24)
+        assertTrue(hasText(header))
+        assertFalse(hasText("Drawer entry 0"))
+        assertFalse(hasText("Drawer entry 23"))
+        assertFalse(hasText("Other slot"))
+        coVerify(exactly = 0) { fixture.gateway.captureContext(any(), any(), any(), any()) }
+        clickText(header)
+        assertTrue(hasText("Drawer entry 0"))
+        assertFalse(hasText(fixture.id))
+        val list = nodes().single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && it.size.height == 240 }
+        val range = list.config[SemanticsProperties.VerticalScrollAxisRange]
+        assertTrue(range.maxValue() > 0f)
+        val before = range.value()
+        val headerBefore = text(header).bounds()
+        assertTrue(requireNotNull(list.config[SemanticsActions.ScrollBy].action).invoke(0f, 400f))
+        settle()
+        assertTrue(range.value() > before)
+        assertEquals(headerBefore, text(header).bounds())
+        clickText(header)
+        assertFalse(hasText("Drawer entry 0"))
+        assertFalse(hasText("Drawer entry 23"))
+    }
+
+    @Test(timeout = 30_000)
+    fun drawerExpansionRestoresFromSavedStateAndTracksNewCountsWithoutReopeningAllRows(): Unit = render {
+        val fixture = DrawerFixture(2)
+        var registry = SaveableStateRegistry(null) { true }
+        val content: @Composable () -> Unit = {
+            CompositionLocalProvider(LocalSaveableStateRegistry provides registry) { fixture.Drawer() }
+        }
+        screen = content
+        settle()
+        clickText(label(R.string.plugins_drawer_group_count, 2))
+        assertTrue(hasText("Drawer entry 1"))
+        val saved = registry.performSave()
+        screen = {}
+        settle()
+        registry = SaveableStateRegistry(saved) { true }
+        screen = content
+        settle()
+        assertTrue(hasText("Drawer entry 1"))
+        val previous = fixture.snapshot.value
+        fixture.snapshot.value = PluginSnapshot()
+        settle()
+        assertFalse(hasText(label(R.string.plugins_drawer_group_count, 2)))
+        assertFalse(hasText("Drawer entry 1"))
+        val plugin = previous.plugins.single()
+        fixture.snapshot.value = previous.copy(plugins = listOf(plugin.copy(content = plugin.content.copy(
+            uiEntries = plugin.content.uiEntries.filterNot { it.localId == "entry-1" }
+        ))))
+        settle()
+        assertTrue(hasText(label(R.string.plugins_drawer_group_count, 1)))
+        assertTrue(hasText("Drawer entry 0"))
+        clickText(label(R.string.plugins_drawer_group_count, 1))
+        assertFalse(hasText("Drawer entry 0"))
+    }
+
+    @Test(timeout = 30_000)
+    fun drawerContextPermissionIsCheckedOnlyAtClickAndItsFailureSurvivesRemovedEntries(): Unit = render {
+        val fixture = DrawerFixture(1)
+        coEvery { fixture.gateway.captureContext(fixture.capture, null, null, null) } throws PluginHostException("CAPABILITY_DENIED", "Permission denied")
+        screen = { fixture.Drawer() }
+        settle()
+        clickText(label(R.string.plugins_drawer_group_count, 1))
+        coVerify(exactly = 0) { fixture.gateway.captureContext(any(), any(), any(), any()) }
+        clickText("Drawer entry 0")
+        assertTrue(hasText(label(R.string.plugin_error_context)))
+        fixture.snapshot.value = PluginSnapshot()
+        settle()
+        assertFalse(hasText("Drawer entry 0"))
+        assertTrue(hasText(label(R.string.plugin_error_context)))
+        coVerify(exactly = 1) { fixture.gateway.captureContext(fixture.capture, null, null, null) }
+        coVerify(exactly = 0) { fixture.actions.invoke(any(), any(), any(), any()) }
+    }
+
+    @Test(timeout = 30_000)
+    fun aDrawerRowCannotOpenAnEntryMissingFromTheCurrentCapture(): Unit = render {
+        val fixture = DrawerFixture(1)
+        val replacement = PluginCapture(fixture.capture.record.copy(activationEpoch = 2), fixture.capture.manifest,
+            PluginContent(), temporaryFolder.newFolder("replacement"), {}, {})
+        every { fixture.manager.capture(fixture.id) } returns replacement
+        screen = { fixture.Drawer() }
+        settle()
+        clickText(label(R.string.plugins_drawer_group_count, 1))
+        clickText("Drawer entry 0")
+        assertFalse(hasText(label(R.string.plugin_action_arguments)))
+        coVerify(exactly = 0) { fixture.gateway.captureContext(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { fixture.actions.invoke(any(), any(), any(), any()) }
+    }
+
+    @Test(timeout = 30_000)
+    fun drawerActionKeepsTheClickSourceAndRechecksItBeforePermissionDispatch(): Unit = render {
+        val fixture = DrawerFixture(1)
+        var sourceCurrent = true
+        val invocation = PluginInvocationContext(fixture.capture, null, "/click-workspace", null,
+            temporaryFolder.newFolder("drawer-data"), emptyFlow(), sourceIdentity = "click-source") { check(sourceCurrent) }
+        coEvery { fixture.gateway.captureContext(fixture.capture, null, null, null) } returns invocation
+        try {
+            screen = { fixture.Drawer() }
+            settle()
+            clickText(label(R.string.plugins_drawer_group_count, 1))
+            clickText("Drawer entry 0")
+            assertTrue(hasText(label(R.string.plugin_action_arguments)))
+            sourceCurrent = false
+            clickText(label(R.string.plugin_run_action))
+            assertTrue(hasText(label(R.string.plugin_error_runtime)))
+            coVerify(exactly = 1) { fixture.gateway.captureContext(fixture.capture, null, null, null) }
+            coVerify(exactly = 0) { fixture.actions.invoke(any(), any(), any(), any()) }
+        } finally { invocation.close() }
+    }
+
+    @Test(timeout = 30_000)
+    fun settingsSlotHidesOnlyTheSourceSubtitleAndStillHonorsDisabledClicks(): Unit = render {
+        val fixture = DrawerFixture(1)
+        screen = { CompositionLocalProvider(LocalPluginSlotHost provides fixture.host) {
+            PluginSlotContent(PluginUiSlots.SETTINGS_HELP, enabled = false)
+        } }
+        settle()
+        assertTrue(hasText("Other slot"))
+        assertFalse(hasText(fixture.id))
+        assertFalse(generateSequence(text("Other slot")) { it.parent }.any { it.config.contains(SemanticsActions.OnClick) })
+        coVerify(exactly = 0) { fixture.gateway.captureContext(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { fixture.actions.invoke(any(), any(), any(), any()) }
+    }
+
+    private class DrawerFixture(count: Int) {
+        val id = "drawer.sample"
+        private val hash = "a".repeat(64)
+        private val record = PluginRecord(id, "1.0.0", true, 1, archiveSha256 = hash, manifestSha256 = hash,
+            installRevision = "drawer-revision", contentHash = hash, fileHashes = emptyMap(), trustHash = hash)
+        private val manifest = PluginManifest(1, id, LocalizedText.single("Drawer sample"), SemVer(1, 0, 0), "Sample publisher",
+            "https://example.invalid/repository", LocalizedText.single("Drawer fixture"), "MIT", "1.0.0")
+        private val entries = (0 until count).map { index ->
+            PluginUiEntry(id, "entry-$index", LocalizedText.single("Drawer entry $index"), PluginUiSlots.DRAWER_FOOTER, "settings", handler = "action.run")
+        } + PluginUiEntry(id, "other-slot", LocalizedText.single("Other slot"), PluginUiSlots.SETTINGS_HELP, "settings", handler = "action.other")
+        private val content = PluginContent(uiEntries = entries)
+        val snapshot = MutableStateFlow(PluginSnapshot(plugins = listOf(InstalledPlugin(record, PluginStatus.ENABLED, manifest, content))))
+        val capture = PluginCapture(record, manifest, content, File("/workspace/plugin"), {}, {})
+        val manager = mockk<PluginManager>()
+        val gateway = mockk<PluginHostGateway>()
+        val actions = mockk<PluginActions>()
+        val host: PluginSlotHost
+        init {
+            every { manager.snapshot } returns snapshot
+            every { manager.capture(id) } returns capture
+            coEvery { manager.ensureLoaded() } returns Unit
+            host = PluginSlotHost(manager, gateway, actions)
+        }
+
+        @Composable fun Drawer() {
+            val browse = remember { MutableStateFlow<FileBrowseState>(FileBrowseState.Loading) }
+            CompositionLocalProvider(LocalPluginSlotHost provides host) {
+                ChatDrawerContent(
+                    sessions = emptyList(), currentSessionId = null, agentStates = emptyMap(),
+                    onSelect = {}, onDelete = {}, onRename = { _, _ -> }, onTogglePin = {}, onExport = {},
+                    browseStateFlow = browse, sidebarVisible = true, expandedPaths = emptySet(),
+                    onToggleExpand = {}, onOpenFile = {}, onRefreshBrowse = {},
+                    onCreateFile = { _, _ -> }, onCreateFolder = { _, _ -> }, onRenameEntry = { _, _ -> },
+                    onDeleteEntry = {}, onCopyEntry = { _, _ -> }, onCutEntry = { _, _ -> },
+                    onPasteEntry = { _, _ -> }, onPasteOverwrite = {}, onCancelPasteOverwrite = {}, onClearClipboard = {},
+                    onAddLocalFolder = {}, onRemoveLocalFolder = {}, onUploadFiles = {}, onUploadDirectory = {}, onCancelTransfer = {},
+                    onNavigateToSettings = {}, searchQuery = "", searchState = ChatSearchState(),
+                    onSearchQueryChange = {}, onClearSearch = {}, onOpenSearchHit = {}
+                )
+            }
+        }
     }
 
     private class SlotFixture {

@@ -15,6 +15,11 @@ class DelegatingAgentWorkflow(
         emitAll(registry.resolve(context.turn?.workflowId, builtin).executeEvents(userRequest, context, tools))
     }
 
+    override suspend fun estimateContextUsage(context: AgentContext, tools: List<AgentTool>): ContextUsageEstimate? {
+        context.turn?.requireCurrent()
+        return registry.resolve(context.turn?.workflowId, builtin).estimateContextUsage(context, tools)
+    }
+
     override fun discardCompactionCheckpoint(sessionId: String) = builtin.discardCompactionCheckpoint(sessionId)
 
     override suspend fun compactSession(sessionId: String, context: AgentContext, tools: List<AgentTool>, onEvent: suspend (AgentEvent) -> Unit): Boolean {

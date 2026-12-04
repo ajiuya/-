@@ -5,6 +5,7 @@ import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.mcp.auth.McpOAuthManager
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -58,7 +59,7 @@ class PluginMcpContributionTest {
         every { oauth.cancel(any()) } returns Unit
         val workspaces = mockk<com.aicode.feature.workspace.data.repository.WorkspaceRepository>()
         every { workspaces.selection } returns MutableStateFlow(selected)
-        manager = McpManager(config, tools, mockk(), mockk(), workspaces, mockk(), oauth, plugins, mockk())
+        manager = McpManager(config, tools, mockk(), mockk(), workspaces, mockk(), oauth, plugins, mockk(), LocalServiceBackendFixture().registry)
     }
 
     @After fun cleanup() { unmockkConstructor(McpClient::class) }

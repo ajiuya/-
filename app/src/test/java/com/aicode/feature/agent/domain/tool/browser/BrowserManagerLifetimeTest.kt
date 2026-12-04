@@ -67,6 +67,7 @@ import java.util.concurrent.TimeUnit
 class BrowserManagerLifetimeTest {
     private val dispatcher = StandardTestDispatcher()
     private lateinit var manager: BrowserManager
+    private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var files: FileAccessProvider
     private lateinit var tab: FakeTab
     private val allocations = mutableListOf<Bitmap>()
@@ -87,7 +88,7 @@ class BrowserManagerLifetimeTest {
             callOriginal().also { allocations += it }
         }
         files = mockk(relaxed = true)
-        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>())
+        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>(), workspace)
         tab = addTab("existing")
     }
 
@@ -102,6 +103,50 @@ class BrowserManagerLifetimeTest {
             unmockkStatic(WebViewFeature::class)
             unmockkObject(FileLogger)
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun workspaceSwitchCancelsNavigationJsWaitAndScreenshotBeforeLateCallbacksCanTouchFreshTabs() = runTest(dispatcher) {
+        for (action in listOf("navigation", "js", "wait", "screenshot")) {
+            val old = tab
+            val token = requireNotNull(workspace.token.value)
+            val operation = async {
+                manager.withWorkspace(token) {
+                    when (action) {
+                        "navigation" -> manager.navigate("https://example.invalid", old.id)
+                        "js" -> manager.evaluateJavaScript("new Promise(function(){})", old.id)
+                        "wait" -> manager.wait("domStable", 10_000, old.id)
+                        else -> manager.screenshot(old.id)
+                    }
+                }
+            }
+            runCurrent()
+            if (action == "screenshot") {
+                advanceTimeBy(251)
+                runCurrent()
+                assertTrue(old.visualCallbacks.isNotEmpty())
+            }
+            assertFalse(operation.isCompleted)
+            val pendingIds = old.lifetime.pendingJsCalls.keys.toList()
+            workspace.invalidate()
+            val cleanup = async { workspace.drainAndClear() }
+            runCurrent()
+            cleanup.await()
+            assertTrue(operation.isCancelled)
+            assertTrue(old.lifetime.destroyed)
+            workspace.activate(null, Any())
+            tab = addTab("fresh-$action")
+            pendingIds.forEach { old.bridge.resolve(it, "old source result") }
+            old.callbacks.forEach { it.onReceiveValue("old title") }
+            old.visualCallbacks.forEachIndexed { index, callback -> callback.onComplete(old.visualRequestIds[index]) }
+            old.client.onPageStarted(old.view, "https://old.invalid/late", null)
+            shadowOf(Looper.getMainLooper()).idle()
+            runCurrent()
+            assertFalse(tab.lifetime.destroyed)
+            assertEquals(tab.id, manager.getActiveTabId())
+            assertTrue(tab.lifetime.pendingJsCalls.isEmpty())
+            verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
         }
     }
 
@@ -933,8 +978,8 @@ class BrowserManagerLifetimeTest {
             }
         }
         val type = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
-        val holder = type.declaredConstructors.single { it.parameterCount == 15 }.apply { isAccessible = true }
-            .newInstance(id, view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), "about:blank", "", false, null, false,
+        val holder = type.declaredConstructors.single { it.parameterCount == 16 }.apply { isAccessible = true }
+            .newInstance(id, view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), requireNotNull(workspace.token.value), "about:blank", "", false, null, false,
                 ArrayDeque<BrowserConsoleEntry>(), null, null, null, ConcurrentHashMap<String, CompletableDeferred<String>>(), null)
         @Suppress("UNCHECKED_CAST")
         val tabs = BrowserManager::class.java.getDeclaredField("tabs").apply { isAccessible = true }

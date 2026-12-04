@@ -3,13 +3,13 @@ package com.aicode.feature.plugin.runtime
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.domain.PluginCapture
-import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
@@ -48,7 +48,8 @@ class PluginLaunchCaptureFactory @Inject constructor(
     private val settings: ContainerSettingsRepository,
     private val workspaces: WorkspaceRepository,
     private val installer: ContainerInstaller,
-    private val runtimeCommands: LocalRuntimeCommands
+    private val runtimeCommands: LocalRuntimeCommands,
+    private val executionBackends: ExecutionBackendRegistry
 ) {
     suspend fun capture(
         capture: PluginCapture,
@@ -57,10 +58,10 @@ class PluginLaunchCaptureFactory @Inject constructor(
     ): PluginLaunchCapture {
         capture.checkCurrent()
         checkSource()
-        val snapshot = settings.captureProfileSnapshot()
-        settings.checkProfileSnapshot(snapshot)
+        val runtimeSnapshot = settings.captureRuntimeProfileSnapshot(executionBackends)
+        val snapshot = runtimeSnapshot.containerSnapshot
         checkSource()
-        val profile = localProfile(snapshot)
+        val profile = runtimeSnapshot.profile
         val rawRoot = workspaces.pluginLaunchRoot()
         val root = File(rawRoot).canonicalFile
         if (rawRoot != root.path || !root.isDirectory) {
@@ -79,13 +80,15 @@ class PluginLaunchCaptureFactory @Inject constructor(
             capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch.toString(),
             sourceFingerprint, snapshot.selectedProfileId, snapshot.defaultContainerId,
             snapshot.selectionRevision.toString(), snapshot.configurationRevision.toString(),
-            profile.toString(), root.path, rootIdentity, pluginRoot.path, pluginRootIdentity, installedIdentity.orEmpty()
+            runtimeSnapshot.backend.id, runtimeSnapshot.backend.instanceId, runtimeSnapshot.backendSelectionRevision.toString(),
+            runtimeSnapshot.useDefault.toString(), profile.toString(), root.path, rootIdentity,
+            pluginRoot.path, pluginRootIdentity, installedIdentity.orEmpty()
         ).joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8))
         val owner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, fingerprint)
         fun verifySource() {
             capture.checkActive()
             checkSource()
-            settings.checkProfileSnapshot(snapshot)
+            runtimeSnapshot.checkCurrent()
             if (workspaces.pluginLaunchRoot() != rawRoot || PluginDependencyTarget.directoryIdentity(root) != rootIdentity ||
                 installer.aicodeDir.canonicalFile != pluginRoot || PluginDependencyTarget.directoryIdentity(pluginRoot) != pluginRootIdentity) {
                 throw CancellationException("Plugin native launch source changed")
@@ -107,19 +110,5 @@ class PluginLaunchCaptureFactory @Inject constructor(
         ) else null
         verifySource()
         return PluginLaunchCapture(profile, root.path, owner, runtime, fingerprint, ::verifySource).also { it.checkCurrent() }
-    }
-
-    private fun localProfile(snapshot: ContainerProfileSnapshot): ContainerProfile {
-        val selected = snapshot.activeProfile
-        val local = if (selected.mode == ExecutionMode.LOCAL_PROOT) {
-            selected.takeIf { it.id == snapshot.selectedProfileId }
-        } else {
-            snapshot.profiles.firstOrNull { it.id == snapshot.defaultContainerId && it.mode == ExecutionMode.LOCAL_PROOT }
-                ?: ContainerProfile.BUILTIN_ALPINE.takeIf { snapshot.defaultContainerId == ContainerProfile.BUILTIN_ID }
-        } ?: throw PluginHostException("PLUGIN_RUNTIME_UNAVAILABLE", "An installed local plugin runtime must be selected")
-        if (local.mode != ExecutionMode.LOCAL_PROOT) {
-            throw PluginHostException("PLUGIN_RUNTIME_UNAVAILABLE", "A local plugin runtime is required")
-        }
-        return local.copy(extraBindings = local.extraBindings.toList(), extraArgs = local.extraArgs.toList(), env = local.env.toMap())
     }
 }

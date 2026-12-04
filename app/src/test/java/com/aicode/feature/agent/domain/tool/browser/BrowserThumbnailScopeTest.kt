@@ -41,13 +41,14 @@ class BrowserThumbnailScopeTest {
     private val dispatcher = StandardTestDispatcher()
     private val files = mockk<FileAccessProvider>(relaxed = true)
     private lateinit var manager: BrowserManager
+    private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var view: WebView
     private lateinit var holder: Any
 
     @Before
     fun prepare() {
         Dispatchers.setMain(dispatcher)
-        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>())
+        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>(), workspace)
         view = mockk(relaxed = true) {
             every { width } returns 1200
             every { height } returns 2400
@@ -56,8 +57,8 @@ class BrowserThumbnailScopeTest {
             every { layerType } returns View.LAYER_TYPE_HARDWARE
         }
         val type = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
-        holder = type.declaredConstructors.single { it.parameterCount == 15 }.apply { isAccessible = true }
-            .newInstance("existing", view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), "about:blank", "", false, null, false,
+        holder = type.declaredConstructors.single { it.parameterCount == 16 }.apply { isAccessible = true }
+            .newInstance("existing", view, mockk<ContextThemeWrapper>(), mockk<MutableContextWrapper>(), requireNotNull(workspace.token.value), "about:blank", "", false, null, false,
                 ArrayDeque<Any>(), null, null, null, java.util.concurrent.ConcurrentHashMap<String, Any>(), null)
         @Suppress("UNCHECKED_CAST")
         val tabs = BrowserManager::class.java.getDeclaredField("tabs").apply { isAccessible = true }.get(manager) as MutableList<Any>

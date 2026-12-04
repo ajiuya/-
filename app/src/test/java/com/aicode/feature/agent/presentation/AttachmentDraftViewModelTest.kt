@@ -104,6 +104,19 @@ class AttachmentDraftViewModelTest {
                 afterEnqueue?.awaitRelease()
                 return accepted
             }
+
+            override suspend fun invalidateRecoverySession(sessionId: String, reason: String, generationBump: Boolean, now: Long): Boolean {
+                val invalidated = ledger.dao.invalidateRecoverySession(sessionId, reason, generationBump, now)
+                val session = fixture.sessionRows[sessionId]
+                val gate = ledger.sessions[sessionId]
+                if (session != null && gate != null) {
+                    fixture.sessionRows[sessionId] = session.copy(
+                        executionGeneration = gate.executionGeneration,
+                        autoDispatchBlockedReason = gate.autoDispatchBlockedReason
+                    )
+                }
+                return invalidated
+            }
         }
         val repository = RecoveryRepository(gatedDao)
         fixture = SubAgentViewModelQueueFixture(context, recovery = repository, configureBeforeStart = {

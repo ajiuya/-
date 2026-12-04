@@ -220,7 +220,11 @@ class PluginStoreViewModel @Inject constructor(
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
-                FileLogger.w("PluginStore", "Package request failed for ${item.plugin.id}@${item.plugin.version.orEmpty()}: ${failure.javaClass.simpleName}")
+                if (failure is NoMatchingReleaseException) {
+                    FileLogger.w("PluginStore", "Release resolution failed for ${item.plugin.id}@${item.plugin.version.orEmpty()}", failure)
+                } else {
+                    FileLogger.w("PluginStore", "Package request failed for ${item.plugin.id}@${item.plugin.version.orEmpty()}: ${failure.javaClass.simpleName}")
+                }
                 mutableState.update { state -> if (current()) state.copy(
                     itemProblems = state.itemProblems + (item.key to downloadProblem(failure))) else state }
             }

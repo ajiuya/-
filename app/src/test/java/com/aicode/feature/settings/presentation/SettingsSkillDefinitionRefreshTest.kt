@@ -260,6 +260,66 @@ class SettingsSkillDefinitionRefreshTest {
     }
 
     @Test
+    fun ordinaryDeletionUsesThePublishedFallbackEvenWhenTheUiSelectionFlowIsStillOld() {
+        val removed = chrootProfile.copy(id = "removed-proot", localRuntime = LocalContainerRuntime.PROOT,
+            rootfsSource = RootfsSource.LocalFile("content://fixture/removed"))
+        val fallback = removed.copy(id = "remaining-ssh", mode = ExecutionMode.REMOTE_SSH,
+            rootfsSource = RootfsSource.RemoteSsh("channel", "/remote"))
+        val identity = Any()
+        val before = ContainerProfileSnapshot(removed.id, removed.id, listOf(removed, fallback), 7L, 9L, identity)
+        val after = ContainerProfileSnapshot(fallback.id, ContainerProfile.BUILTIN_ID, listOf(fallback), 8L, 10L, identity)
+        coEvery { containerSettings.captureProfileSnapshot() } returnsMany listOf(before, after)
+        assertEquals(chrootProfile.id, viewModel.activeProfileId.value)
+
+        viewModel.deleteContainerProfile(removed)
+        settle()
+
+        coVerify(exactly = 1) { containerSettings.deleteCustomProfile(removed.id) }
+        coVerify(exactly = 0) { containerSettings.setActiveProfile(any()) }
+        coVerify(exactly = 0) { containerSettings.setDefaultContainerId(any()) }
+        coVerify(exactly = 1) { executionModeRepository.setExecutionMode(ExecutionMode.REMOTE_SSH) }
+        assertEquals(ExecutionMode.REMOTE_SSH, executionModeHolder.currentMode())
+        coVerify(exactly = 1) { containerInstaller.deleteCustomRootfs(removed, any()) }
+    }
+
+    @Test
+    fun aNewerSelectionAfterOrdinaryDeletionIsNotReplacedByTheOldFallback() {
+        val removed = chrootProfile.copy(id = "removed-proot", localRuntime = LocalContainerRuntime.PROOT)
+        val next = removed.copy(id = "next")
+        val identity = Any()
+        val before = ContainerProfileSnapshot(removed.id, removed.id, listOf(removed, next), 7L, 9L, identity)
+        val after = ContainerProfileSnapshot(next.id, next.id, listOf(next), 10L, 10L, identity)
+        coEvery { containerSettings.captureProfileSnapshot() } returnsMany listOf(before, after)
+
+        viewModel.deleteContainerProfile(removed)
+        settle()
+
+        coVerify(exactly = 1) { containerSettings.deleteCustomProfile(removed.id) }
+        coVerify(exactly = 0) { executionModeRepository.setExecutionMode(any()) }
+        coVerify(exactly = 0) { containerSettings.setActiveProfile(any()) }
+        assertEquals(ExecutionMode.LOCAL_PROOT, executionModeHolder.currentMode())
+        coVerify(exactly = 1) { containerInstaller.deleteCustomRootfs(removed, any()) }
+    }
+
+    @Test
+    fun deletingTheLastOrdinaryProfileDoesNotRestoreTheUserListOrRewriteTheDefaultInTheViewModel() {
+        val removed = chrootProfile.copy(id = "last-proot", localRuntime = LocalContainerRuntime.PROOT)
+        val identity = Any()
+        val before = ContainerProfileSnapshot(removed.id, removed.id, listOf(removed), 7L, 9L, identity)
+        val after = ContainerProfileSnapshot(ContainerProfile.BUILTIN_ID, ContainerProfile.BUILTIN_ID, emptyList(), 8L, 10L, identity)
+        coEvery { containerSettings.captureProfileSnapshot() } returnsMany listOf(before, after)
+
+        viewModel.deleteContainerProfile(removed)
+        settle()
+
+        coVerify(exactly = 1) { containerSettings.deleteCustomProfile(removed.id) }
+        coVerify(exactly = 0) { containerSettings.upsertCustomProfile(any(), any()) }
+        coVerify(exactly = 0) { containerSettings.setDefaultContainerId(any()) }
+        coVerify(exactly = 1) { executionModeRepository.setExecutionMode(ExecutionMode.LOCAL_PROOT) }
+        assertTrue(after.profiles.isEmpty())
+    }
+
+    @Test
     fun uriEditPublishesTheExpectedSnapshotInsideTheCleanupBoundary() {
         val old = chrootProfile.copy(localRuntime = LocalContainerRuntime.PROOT, rootfsSource = RootfsSource.LocalFile("content://fixture/old"))
         val edited = old.copy(rootfsSource = RootfsSource.LocalFile("content://fixture/new"))

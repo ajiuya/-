@@ -121,7 +121,7 @@ class CompactionCheckpointResumeTest {
             coEvery { dao.compactionGeneration(any()) } answers { generation }
             coEvery { dao.getMessagesBySessionOnce(any()) } answers { rows[firstArg()].orEmpty() }
             coEvery { recordsDao.insert(any()) } answers { records += firstArg<LlmCallRecordEntity>() }
-            coEvery { dao.commitCompaction(any(), any(), any(), any(), any(), any()) } coAnswers {
+            coEvery { dao.commitCompaction(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
                 val commit = Commit(firstArg(), secondArg(), thirdArg(), arg(3), arg(4), arg(5))
                 commits += commit
                 onCommit(commit)
@@ -400,7 +400,7 @@ class CompactionCheckpointResumeTest {
         } catch (expected: CancellationException) {
             assertTrue(expected.message.orEmpty().contains("source", ignoreCase = true))
         }
-        coVerify(exactly = 2) { f.persistence.matchesCompactionSource(listOf(original.first()), entities) }
+        coVerify(exactly = 2) { f.persistence.matchesCompactionSource(original, entities) }
         assertEquals(requestsBefore, f.requests.size)
         assertEquals(requestsBefore, f.records.size)
         assertTrue(f.commits.isEmpty())
@@ -441,7 +441,7 @@ class CompactionCheckpointResumeTest {
         assertEquals(1, f.commits.size)
         assertEquals(0, f.store.size())
         verify(exactly = 0) { f.persistence.invalidateHistory(any()) }
-        coVerify(exactly = 1) { f.dao.commitCompaction("s", listOf("old"), any(), any(), expected, 1L) }
+        coVerify(exactly = 1) { f.dao.commitCompaction("s", listOf("old"), any(), any(), expected, 1L, any()) }
     }
 
     private fun realPersistence(): MessagePersistenceUseCase {

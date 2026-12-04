@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tool_browser_workspace_changed">浏览器工作区已切换或不可用，请在当前工作区重新发起请求。</string>
+    <string name="chat_context_usage_calculating">正在估算上下文用量</string>
+    <string name="chat_queue_stopping">上一轮正在停止，随后发送</string>
+    <string name="plugins_drawer_group_count">插件（%1$d）</string>
     <string name="backup_data_memories">记忆</string>
     <string name="backup_data_memories_hint">手机侧全局、项目及已保存的远程项目记忆</string>
     <string name="backup_data_skills">技能</string>

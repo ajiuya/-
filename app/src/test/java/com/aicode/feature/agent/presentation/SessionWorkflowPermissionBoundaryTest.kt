@@ -188,6 +188,7 @@ class SessionWorkflowPermissionBoundaryTest {
             val selection = MutableStateFlow(WorkspaceRepository.Selection(Workspace("work", "/work", ref = ref)))
             val repository = mockk<WorkspaceRepository>()
             every { repository.selection } returns selection
+            every { repository.browserWorkspaceToken } returns MutableStateFlow(null)
             every { repository.currentWorkspaceRef() } returns ref
             val backends = ExecutionBackendRegistry()
             val backend = NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID, ref.backendInstanceId,

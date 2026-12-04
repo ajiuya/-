@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tool_browser_workspace_changed">The browser workspace changed or is unavailable. Start a new request in the current workspace.</string>
+    <string name="chat_context_usage_calculating">Estimating context usage</string>
+    <string name="chat_queue_stopping">Previous turn is stopping; queued messages will be sent next.</string>
+    <string name="plugins_drawer_group_count">Plugins (%1$d)</string>
     <string name="backup_data_memories">Memories</string>
     <string name="backup_data_memories_hint">Phone-side global, project, and saved remote-project memories</string>
     <string name="backup_data_skills">Skills</string>

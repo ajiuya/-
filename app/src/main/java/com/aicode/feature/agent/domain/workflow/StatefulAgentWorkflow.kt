@@ -306,6 +306,15 @@ class StatefulAgentWorkflow @Inject constructor(
         return null
     }
 
+    override suspend fun estimateContextUsage(context: AgentContext, tools: List<AgentTool>): ContextUsageEstimate {
+        val config = getEffectiveProviderConfig(context.sessionId)
+        val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
+        val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(context) }
+        val tokens = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt, context.history, tools) }
+        return ContextUsageEstimate(config.id, config.effectiveModel,
+            AgentEvent.ContextUsage(tokens, ModelContextPolicy.effectiveInputBudget(metadata), estimated = true))
+    }
+
     override fun discardCompactionCheckpoint(sessionId: String) = contextCompactor.discardCheckpoint(sessionId)
 
     override suspend fun compactSession(

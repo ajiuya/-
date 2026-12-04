@@ -376,10 +376,12 @@ class PluginHostGateway @Inject constructor(
                     buildJsonObject { put("status", "success"); put("data", output.getValue("output")) }
                 } else {
                     if (com.aicode.feature.agent.domain.tool.ToolCapability.EXTERNAL_TOOL !in tool.capabilities && args.keys.any { it !in tool.parameters }) invalid()
+                    val browserWorkspaceToken = if (name == "browser") workspaces.bindBrowserWorkspace(execution) else null
                     authorize(context, name, args, PluginApprovalOperation.EXECUTE_TOOL, "$name\n$args")
                     if (tools.getTool(name) !== tool) throw PluginHostException("CONTEXT_CHANGED", "Tool registration changed")
                     val value: ToolResult = tool.executeWithContext(args, AgentContext(currentFile = null, selectedCode = null,
-                        projectRoot = context.workspacePath, language = null, sessionId = context.sessionId))
+                        projectRoot = context.workspacePath, language = null, sessionId = context.sessionId,
+                        browserWorkspaceToken = browserWorkspaceToken))
                     Json.parseToJsonElement(value.toTransportString())
                 }
             } ?: throw PluginHostException("TOOL_TIMEOUT", "Tool call timed out")
@@ -409,8 +411,9 @@ class PluginHostGateway @Inject constructor(
                     }
                     throw PluginHostException("RUNTIME_UNAVAILABLE", "Execution environment is not ready")
                 }
-                val result = commands.runCommandSyncWithExit(command, context.workspacePath, seconds * 1000)
-                buildJsonObject { put("output", result.output); put("exitCode", result.exitCode); put("truncated", result.outputTruncated) }
+                val result = commands.runCommandSyncUnbounded(command, context.workspacePath, seconds * 1000)
+                if (result.outputTruncated) throw PluginHostException("OUTPUT_TOO_LARGE", "Command output exceeds its limit")
+                buildJsonObject { put("output", result.output); put("exitCode", result.exitCode); put("truncated", false) }
             }
         } catch (_: ContainerNotInitializedException) {
             throw PluginHostException(ContainerNotInitializedException.CODE, androidApp.getString(R.string.common_container_not_initialized))

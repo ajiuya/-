@@ -53,7 +53,7 @@ class CompactionProvenanceTest {
                 flowOf(AIStreamChunk.Final(AIResponse("Short handoff", stopReason = "stop")))
             }
             coEvery { dao.getMessagesBySessionOnce("s") } answers { entities }
-            coEvery { dao.commitCompaction("s", any(), any(), any(), any(), any()) } coAnswers { committedIds = secondArg(); committedRows = thirdArg() }
+            coEvery { dao.commitCompaction("s", any(), any(), any(), any(), any(), any()) } coAnswers { committedIds = secondArg(); committedRows = thirdArg() }
         }
 
         fun rows(history: List<AgentMessage>) {
@@ -67,7 +67,7 @@ class CompactionProvenanceTest {
         suspend fun compact(history: List<AgentMessage>) = compactor.compactIfNeeded(history, provider, sessionId = "s", force = true)
         fun assertNoDispatchOrCommit() {
             assertTrue(requests.isEmpty())
-            coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any(), any(), any()) }
+            coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any(), any(), any(), any()) }
         }
     }
     private fun history() = listOf(

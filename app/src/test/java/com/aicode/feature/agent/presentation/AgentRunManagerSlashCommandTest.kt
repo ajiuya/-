@@ -214,6 +214,7 @@ class AgentRunManagerSlashCommandTest {
             RecoveryResumeSnapshot(RecoveryStage.TEXT, "partial draft", "previous", inputMessageExists = true))
         coEvery { h.fixture.recoveryRepository.request(request.id) } returns request
         coEvery { h.fixture.recoveryRepository.payload(request.id) } returns RecoveryRequestPayload("/usage", ROOT)
+        coEvery { h.fixture.recoveryRepository.isCurrent(run.id) } returns true
         h.manager.executeAgentRequestStream("/usage", projectRoot = ROOT, targetSessionId = PARENT, acceptedRecoveryRun = run, resuming = true).join()
         val body = h.turns.single().request
         assertTrue(body.startsWith("The user explicitly confirmed continuing this interrupted request."))

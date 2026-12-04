@@ -38,9 +38,25 @@ class PluginIndexParserTest {
             assertThrows(PluginIndexException::class.java) { PluginIndexParser.parse(index().replace("https://github.com/test/sample", url).toByteArray()) }
         }
     }
-    @Test fun rejectsUnknownTagsAndNormalizedDuplicateLocales(): Unit {
-        assertThrows(PluginIndexException::class.java) { PluginIndexParser.parse(index().replace("\"tool\"", "\"unknown\"").toByteArray()) }
+    @Test fun rejectsNormalizedDuplicateLocales(): Unit {
         assertThrows(PluginIndexException::class.java) { PluginIndexParser.parse(index().replace("\"zh\":\"示例\"", "\"EN\":\"other\"").toByteArray()) }
+    }
+    @Test fun unknownTagsMapToOtherAfterRawValidation(): Unit {
+        assertEquals(listOf(PluginTags.OTHER), PluginIndexParser.parse(index().replace("\"tool\"", "\"unknown\"").toByteArray()).plugins.single().tags)
+        assertEquals(listOf(PluginTags.TOOL, PluginTags.OTHER), PluginIndexParser.parse(index().replace(
+            "\"tool\"", "\"tool\",\"future-tag\",\"other\",\"another-future-tag\""
+        ).toByteArray()).plugins.single().tags)
+        assertEquals(listOf(PluginTags.OTHER, PluginTags.UI), PluginIndexParser.parse(index().replace(
+            "\"tool\"", "\"future-tag\",\"ui\",\"another-future-tag\""
+        ).toByteArray()).plugins.single().tags)
+    }
+    @Test fun originalTagCountAndDuplicateChecksPrecedeNormalization(): Unit {
+        for (tags in listOf(
+            "\"tool\",\"tool\"", "\"future-tag\",\"future-tag\"",
+            "\"future-one\",\"future-two\",\"future-three\",\"future-four\",\"future-five\""
+        )) {
+            assertThrows(PluginIndexException::class.java) { PluginIndexParser.parse(index().replace("\"tool\"", tags).toByteArray()) }
+        }
     }
     @Test fun releaseAssetNamesUseOfficialUnderscore(): Unit {
         assertEquals("test.sample_1.2.3.zip", PluginIndexClient.assetName("test.sample", "1.2.3"))

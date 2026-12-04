@@ -345,7 +345,7 @@ class ContainerInstaller @Inject constructor(
     private val nativeLibDir: File
         get() = File(context.applicationInfo.nativeLibraryDir)
 
-    /** PRoot 可执行文件（Termux 构建，含 statx，动态链接 libtalloc/libandroid-shmem） */
+    /** PRoot 可执行文件（Termux 构建，含 statx，静态链接 talloc/libandroid-shmem）。 */
     val prootBin: File
         get() = File(nativeLibDir, "libproot.so")
 
@@ -354,10 +354,6 @@ class ContainerInstaller @Inject constructor(
         get() = File(nativeLibDir, "libproot-loader.so")
     val prootLoader32: File
         get() = File(nativeLibDir, "libproot-loader32.so")
-
-    /** proot 的动态依赖库目录（libtalloc.so / libandroid-shmem.so），由 LD_LIBRARY_PATH 指向。 */
-    val prootLibDir: File
-        get() = nativeLibDir
 
     /**
      * 内置容器的 PRoot 临时目录（Android 没有 /tmp）。**私有**：容器启动一律走 [prootTmpDirFor]，

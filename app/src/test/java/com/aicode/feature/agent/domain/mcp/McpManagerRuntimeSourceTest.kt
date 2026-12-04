@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.mcp
 import android.app.Application
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
@@ -14,6 +15,7 @@ import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.model.Workspace
@@ -26,10 +28,22 @@ import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.unmockkConstructor
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -50,18 +64,20 @@ class McpManagerRuntimeSourceTest {
     private val profile = ContainerProfile.BUILTIN_ALPINE.copy(id = "phone", localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
     private val entries = MutableStateFlow(listOf(McpServerEntry(McpServerConfig("server", command = "node"), McpScope.GLOBAL, 1L, "global")))
     private val selection = MutableStateFlow(WorkspaceRepository.Selection(Workspace("work", "/work", WorkspaceType.INTERNAL)))
-    private val owners = mutableListOf<RuntimeOwner>()
-    private val sourceChecks = mutableListOf<() -> Unit>()
+    private val owners = CopyOnWriteArrayList<RuntimeOwner>()
+    private val sourceChecks = CopyOnWriteArrayList<() -> Unit>()
     private var authorized = true
     private var connects = 0
     private var beforeEntriesReturn: () -> Unit = {}
+    private val config = mockk<McpConfigRepository>()
     private val workspaces = mockk<WorkspaceRepository>()
     private val settings = mockk<ContainerSettingsRepository>()
     private val engine = mockk<LinuxContainerEngine>()
     private val commands = mockk<LocalRuntimeCommands>()
+    private val backends = LocalServiceBackendFixture()
     private lateinit var snapshot: ContainerProfileSnapshot
-    private val capturePaths = mutableListOf<String>()
-    private val localDirectories = mutableListOf<Pair<String, String>>()
+    private val capturePaths = CopyOnWriteArrayList<String>()
+    private val localDirectories = CopyOnWriteArrayList<Pair<String, String>>()
     private lateinit var manager: McpManager
 
     @Before fun setup() {
@@ -69,7 +85,6 @@ class McpManagerRuntimeSourceTest {
         coEvery { anyConstructed<McpClient>().connect() } answers { connects++; 1 }
         every { anyConstructed<McpClient>().tools } returns emptyList()
         every { anyConstructed<McpClient>().close() } returns Unit
-        val config = mockk<McpConfigRepository>()
         entries.value = entries.value.map { it.copy(workspacePath = selection.value.workspace?.path, workspaceSelectionId = selection.value.id) }
         coEvery { config.getEffectiveEntries() } answers {
             val captured = entries.value
@@ -77,11 +92,13 @@ class McpManagerRuntimeSourceTest {
             captured
         }
         every { config.effectiveEntriesFlow } returns entries
+        every { config.externalChanges } returns MutableSharedFlow<Unit>()
         every { config.serialize(any()) } answers { firstArg<List<McpServerConfig>>().toString() }
         every { config.checkEntryCurrent(any()) } answers {
             if (firstArg<McpServerEntry>() !in entries.value) throw CancellationException("Config source changed")
         }
         every { workspaces.selection } returns selection
+        every { workspaces.current } returns MutableStateFlow(selection.value.workspace)
         every { workspaces.localMcpWorkspace(any()) } answers {
             val source = firstArg<String>()
             val directory = File(temporary.root, "phone-mcp/$source").apply { mkdirs() }.absolutePath
@@ -90,9 +107,11 @@ class McpManagerRuntimeSourceTest {
         }
         snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 2L, 3L, Any())
         coEvery { settings.captureProfileSnapshot() } answers { snapshot }
+        coEvery { settings.captureRuntimeProfileSnapshot(any()) } coAnswers { callOriginal() }
         every { settings.checkProfileSnapshot(any()) } answers {
             if (firstArg<ContainerProfileSnapshot>() !== snapshot) throw CancellationException("Profile changed")
         }
+        every { settings.activeProfileIdFlow } returns MutableStateFlow(profile.id)
         every { settings.activeProfileSelectionRevisions } returns MutableStateFlow(2L)
         every { settings.profileConfigurationRevisions } returns MutableStateFlow(3L)
         every { engine.notReadyHintFor(any()) } returns null
@@ -107,12 +126,24 @@ class McpManagerRuntimeSourceTest {
             LocalRuntimeCapture(owner, firstArg<ContainerProfile>().id, arg<Long>(1), instance, arg<String>(2), "/root", "digest", Any(), check)
         }
         val plugins = PluginManager(File(temporary.root, "plugins"), File(temporary.root, "registry/state.json"))
-        manager = McpManager(config, ToolRegistry(), mockk(), engine, workspaces, settings, mockk(), plugins, commands)
+        manager = McpManager(config, ToolRegistry(), mockk(), engine, workspaces, settings, mockk(), plugins, commands, backends.registry)
     }
 
-    @After fun cleanup() {
-        selection.value = WorkspaceRepository.Selection(null)
-        unmockkConstructor(McpClient::class)
+    private val managerJob: Job
+        get() = (McpManager::class.java.getDeclaredField("scope").apply { isAccessible = true }.get(manager) as CoroutineScope)
+            .coroutineContext.job
+
+    private val backendRevisionSubscribers
+        get() = (ExecutionBackendRegistry::class.java.getDeclaredField("mutableSelectionRevision").apply { isAccessible = true }
+            .get(backends.registry) as MutableStateFlow<*>).subscriptionCount
+
+    @After fun cleanup() = runBlocking<Unit> {
+        try {
+            if (::manager.isInitialized) withTimeout(5_000) { managerJob.cancelAndJoin() }
+            selection.value = WorkspaceRepository.Selection(null)
+        } finally {
+            unmockkConstructor(McpClient::class)
+        }
     }
 
     @Test fun authorizationWaitRetryKeepsServerOwnerButScopeChangesReplaceIt() = runBlocking<Unit> {
@@ -147,10 +178,11 @@ class McpManagerRuntimeSourceTest {
         entries.value = entries.value.map { it.copy(workspacePath = selection.value.workspace?.path, workspaceSelectionId = selection.value.id) }
         manager.reloadServer("server")
         assertNotEquals(old, owners.last())
-        sourceChecks.last()()
+        sourceChecks[sourceChecks.lastIndex]()
     }
 
     private fun remote(default: ContainerProfile = profile) {
+        backends.select(backends.ssh)
         val selected = ContainerProfile.BUILTIN_ALPINE.copy(id = "remote", mode = com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH,
             rootfsSource = com.aicode.feature.agent.domain.container.RootfsSource.RemoteSsh("server-channel", "/remote/project"))
         snapshot = ContainerProfileSnapshot(selected.id, default.id, listOf(selected, default), 2L, 3L, Any())
@@ -175,7 +207,7 @@ class McpManagerRuntimeSourceTest {
         val old = owners.first()
         selection.value = WorkspaceRepository.Selection(Workspace("other", "/remote/other", WorkspaceType.INTERNAL))
         selection.value = WorkspaceRepository.Selection(Workspace("remote", remotePath, WorkspaceType.INTERNAL))
-        try { sourceChecks.first()(); fail("Expected remote selection generation revocation") } catch (_: CancellationException) { }
+        try { sourceChecks[0](); fail("Expected remote selection generation revocation") } catch (_: CancellationException) { }
         entries.value = entries.value.map { it.copy(workspaceSelectionId = selection.value.id) }
         manager.reloadServer("server")
         assertNotEquals(old, owners.last())
@@ -227,6 +259,171 @@ class McpManagerRuntimeSourceTest {
         assertEquals(1, connects)
         coVerify(exactly = 0) { commands.capture(any(), any(), any(), any(), any(), any()) }
         verify(exactly = 0) { workspaces.localMcpWorkspace(any()) }
+    }
+
+    @Test fun aRemotePluginBackendUsesThePhoneDefaultEvenWhenTheSelectedProfileIsLocal() = runBlocking<Unit> {
+        val fallback = profile.copy(id = "phone-default")
+        snapshot = ContainerProfileSnapshot(profile.id, fallback.id, listOf(profile, fallback), 2L, 3L, Any())
+        val backend = backends.plugin(remote = true)
+        backends.select(backend)
+        manager.reloadServer("server")
+        coVerify(exactly = 1) { commands.capture(fallback, 3L, any(), any(), any(), any()) }
+        assertEquals(RuntimeOwnerKind.MCP, owners.single().kind)
+        assertTrue(capturePaths.single().startsWith(File(temporary.root, "phone-mcp").absolutePath + "/"))
+        assertNotEquals(selection.value.workspace!!.path, capturePaths.single())
+        val oldCheck = sourceChecks.single()
+        backends.select(backends.local)
+        backends.select(backend)
+        assertThrows(CancellationException::class.java) { oldCheck() }
+    }
+
+    @Test fun aSelectedSshProfileKeepsThePhoneServiceDirectoryDuringBackendSwitching() = runBlocking<Unit> {
+        remote()
+        backends.select(backends.local)
+        manager.reloadServer("server")
+        coVerify(exactly = 1) { commands.capture(profile, 3L, any(), any(), any(), any()) }
+        assertTrue(capturePaths.single().startsWith(File(temporary.root, "phone-mcp").absolutePath + "/"))
+        assertNotEquals(selection.value.workspace!!.path, capturePaths.single())
+    }
+
+    @Test fun aLocalPluginBackendFollowsTheSelectedNativeLocalProfile() = runBlocking<Unit> {
+        val fallback = profile.copy(id = "phone-default")
+        snapshot = ContainerProfileSnapshot(profile.id, fallback.id, listOf(profile, fallback), 2L, 3L, Any())
+        backends.select(backends.plugin(remote = false))
+        manager.reloadServer("server")
+        coVerify(exactly = 1) { commands.capture(profile, 3L, "/work", any(), any(), any()) }
+        verify(exactly = 0) { workspaces.localMcpWorkspace(any()) }
+    }
+
+    @Test fun aDeletedOrRemoteDefaultResolvesTheFirstNativeLocalContainer() = runBlocking<Unit> {
+        remote()
+        val ssh = snapshot.activeProfile
+        for (defaultId in listOf("deleted", ssh.id)) {
+            snapshot = ContainerProfileSnapshot(ssh.id, defaultId, listOf(ssh, profile), 2L, 3L, Any())
+            manager.reloadServer("server")
+        }
+        coVerify(exactly = 2) { commands.capture(profile, 3L, any(), any(), any(), any()) }
+        assertEquals(2, connects)
+        assertTrue(capturePaths.all { it.startsWith(File(temporary.root, "phone-mcp").absolutePath + "/") })
+        assertThrows(CancellationException::class.java) { sourceChecks[0]() }
+    }
+
+    @Test fun configurationChangesAfterConnectionRevokeTheCapturedRuntimeSource() = runBlocking<Unit> {
+        manager.reloadServer("server")
+        val previous = snapshot
+        snapshot = ContainerProfileSnapshot(previous.selectedProfileId, "deleted", previous.profiles, 2L, 4L, Any())
+        assertThrows(CancellationException::class.java) { sourceChecks.single()() }
+        manager.reloadServer("server")
+        assertNotEquals(owners.first(), owners.last())
+        sourceChecks[sourceChecks.lastIndex]()
+    }
+
+    @Test fun anEmptyProfileListUsesTheBuiltinDescriptorWithoutRebuildingTheList() = runBlocking<Unit> {
+        snapshot = ContainerProfileSnapshot("deleted", "deleted", emptyList(), 2L, 3L, Any())
+        manager.reloadServer("server")
+        assertEquals(1, connects)
+        assertTrue(snapshot.profiles.isEmpty())
+        verify(exactly = 1) { engine.notReadyHintFor(ContainerProfile.BUILTIN_ALPINE) }
+        coVerify(exactly = 0) { settings.ensureBuiltinDefault() }
+        coVerify(exactly = 0) { settings.upsertCustomProfile(any(), any()) }
+        coVerify(exactly = 0) { commands.capture(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun startedBackendSubscriptionSurvivesAStaleCaptureAndProcessesTheLatestAndNextSelection() = runBlocking<Unit> {
+        val originalSelection = selection.value
+        val backendB = backends.plugin(remote = true, localId = "B")
+        val backendC = backends.plugin(remote = true, localId = "C")
+        val backendD = backends.plugin(remote = true, localId = "D")
+        val enteredB = CompletableDeferred<Unit>()
+        val releaseB = CompletableDeferred<Unit>()
+        val rejectedB = CompletableDeferred<CancellationException>()
+        val attempted = CopyOnWriteArrayList<String>()
+        val connected = Channel<String>(Channel.UNLIMITED)
+        coEvery { commands.capture(any(), any(), any(), any(), any(), any()) } coAnswers {
+            val backendId = backends.registry.currentBackend().id
+            val check = arg<() -> Unit>(5)
+            attempted += backendId
+            check()
+            if (backendId == backendB.id) {
+                enteredB.complete(Unit)
+                withContext(NonCancellable) { releaseB.await() }
+                try {
+                    check()
+                    fail("A suspended capture must reject the obsolete backend source")
+                } catch (failure: CancellationException) {
+                    rejectedB.complete(failure)
+                    throw failure
+                }
+            }
+            check()
+            LocalRuntimeCapture(arg(3), firstArg<ContainerProfile>().id, arg(1), instance, arg(2), "/root", "digest", Any(), check)
+        }
+        coEvery { anyConstructed<McpClient>().connect() } coAnswers {
+            connected.send(backends.registry.currentBackend().id)
+            1
+        }
+        try {
+            manager.start()
+            withTimeout(5_000) { backendRevisionSubscribers.first { it >= 2 } }
+            assertEquals(backends.local.id, withTimeout(5_000) { connected.receive() })
+            withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.CONNECTED } }
+            backends.select(backendB)
+            withTimeout(5_000) { enteredB.await() }
+            backends.select(backendC)
+            releaseB.complete(Unit)
+            withTimeout(5_000) { rejectedB.await() }
+            assertEquals(backendC.id, withTimeout(5_000) { connected.receive() })
+            withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.CONNECTED } }
+            backends.select(backendD)
+            assertEquals(backendD.id, withTimeout(5_000) { connected.receive() })
+            withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.CONNECTED } }
+            assertEquals(listOf(backends.local.id, backendB.id, backendC.id, backendD.id), attempted.toList())
+            assertSame(originalSelection, selection.value)
+            assertTrue(managerJob.isActive)
+            coVerify(exactly = 3) { anyConstructed<McpClient>().connect() }
+            coVerify(exactly = 0) { commands.startStdio(any(), any(), any(), any(), any(), any()) }
+        } finally {
+            releaseB.complete(Unit)
+            withTimeout(5_000) { managerJob.cancelAndJoin() }
+            manager.removeServer("server")
+            connected.close()
+        }
+    }
+
+    @Test fun cancellingTheManagerJobStopsTheActualBackendSubscriptionAndSuspendedCapture() = runBlocking<Unit> {
+        val backend = backends.plugin(remote = true)
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val connected = Channel<Unit>(Channel.UNLIMITED)
+        coEvery { commands.capture(any(), any(), any(), any(), any(), any()) } coAnswers {
+            val check = arg<() -> Unit>(5)
+            check()
+            if (backends.registry.currentBackend().id == backend.id) {
+                entered.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            }
+            LocalRuntimeCapture(arg(3), firstArg<ContainerProfile>().id, arg(1), instance, arg(2), "/root", "digest", Any(), check)
+        }
+        coEvery { anyConstructed<McpClient>().connect() } coAnswers { connected.send(Unit); 1 }
+        try {
+            manager.start()
+            withTimeout(5_000) { backendRevisionSubscribers.first { it >= 2 } }
+            withTimeout(5_000) { connected.receive() }
+            withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.CONNECTED } }
+            backends.select(backend)
+            withTimeout(5_000) { entered.await() }
+            withTimeout(5_000) { managerJob.cancelAndJoin() }
+            withTimeout(5_000) { cancelled.await() }
+            assertTrue(managerJob.isCancelled)
+            assertTrue(managerJob.children.none())
+            backends.select(backends.local)
+            coVerify(exactly = 1) { anyConstructed<McpClient>().connect() }
+            coVerify(exactly = 2) { commands.capture(any(), any(), any(), any(), any(), any()) }
+        } finally {
+            withTimeout(5_000) { managerJob.cancelAndJoin() }
+            manager.removeServer("server")
+            connected.close()
+        }
     }
 
     @Test fun aManuallyConstructedEntryWithoutASelectionIdNeverActsAsAWildcard() = runBlocking<Unit> {
