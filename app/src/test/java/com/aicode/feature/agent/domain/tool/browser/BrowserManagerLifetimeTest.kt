@@ -16,8 +16,10 @@ import android.webkit.WebViewClient
 import androidx.test.core.app.ApplicationProvider
 import androidx.webkit.WebViewFeature
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
@@ -104,6 +106,25 @@ class BrowserManagerLifetimeTest {
             unmockkObject(FileLogger)
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun creatingATabChecksTheBoundExecutionOutsideTheWorkspaceMonitor() = runTest(dispatcher) {
+        val locks = mutableListOf<Boolean>()
+        val execution = WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "tab", files, null, null) {
+            locks += Thread.holdsLock(workspace.lock)
+        }
+        val bound = requireNotNull(workspace.bind(execution))
+        val id = manager.withWorkspace(bound) {
+            locks.clear()
+            val created = manager.newTab()
+            assertEquals(setOf(false), locks.toSet())
+            created
+        }
+        assertEquals(id, manager.getActiveTabId())
+        assertTrue(manager.listTabs().any { it.id == id })
+        assertTrue(manager.closeTab(id))
+        assertFalse(manager.listTabs().any { it.id == id })
     }
 
     @Test

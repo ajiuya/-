@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.job
@@ -39,12 +40,19 @@ class BrowserWorkspaceState @Inject constructor() {
     private val cleanupMutex = Mutex()
     private var clearTabs: (suspend (BrowserWorkspaceToken) -> Unit)? = null
 
-    internal fun invalidate() = synchronized(lock) {
-        val old = mutableToken.value
-        old?.let { retired[it.generation] = it }
+    internal fun invalidate() = cancelRetired(synchronized(lock) { retireLocked() })
+
+    internal fun retireLocked(): List<Job> {
+        val old = mutableToken.value ?: return emptyList()
+        retired[old.generation] = old
+        val jobs = operations.filterValues { it.generation === old.generation }.keys.toList()
         mutableToken.value = null
-        if (old != null) operations.filterValues { it.generation === old.generation }.keys.toList()
-            .forEach { it.cancel(StaleBrowserWorkspaceException()) }
+        return jobs
+    }
+
+    // Cancellation can synchronously close a CHROOT file session and acquire the Root gate.
+    internal fun cancelRetired(jobs: List<Job>) {
+        jobs.forEach { it.cancel(StaleBrowserWorkspaceException()) }
     }
 
     internal fun activate(
@@ -66,13 +74,14 @@ class BrowserWorkspaceState @Inject constructor() {
     fun bind(execution: WorkspaceExecutionContext): BrowserWorkspaceToken? =
         mutableToken.value?.let { bind(it, execution) }
 
-    internal fun bind(expected: BrowserWorkspaceToken, execution: WorkspaceExecutionContext): BrowserWorkspaceToken = synchronized(lock) {
+    internal fun bind(expected: BrowserWorkspaceToken, execution: WorkspaceExecutionContext): BrowserWorkspaceToken {
         requireCurrent(expected)
-        val current = requireNotNull(mutableToken.value)
+        val source = mutableToken.value?.takeIf { it.generation === expected.generation }
+            ?: throw StaleBrowserWorkspaceException()
         execution.checkCurrent()
-        if (execution.workspaceRef != current.workspaceRef) throw StaleBrowserWorkspaceException()
-        BrowserWorkspaceToken(current.generation, current.workspaceRef, current.selection, current.backendRevision,
-            current.publication, current.checkSource, execution).also(::requireCurrent)
+        if (execution.workspaceRef != source.workspaceRef) throw StaleBrowserWorkspaceException()
+        return BrowserWorkspaceToken(source.generation, source.workspaceRef, source.selection, source.backendRevision,
+            source.publication, source.checkSource, execution).also(::requireCurrent)
     }
 
     internal fun registerTabCleanup(clear: suspend (BrowserWorkspaceToken) -> Unit) = synchronized(lock) {
@@ -99,31 +108,47 @@ class BrowserWorkspaceState @Inject constructor() {
         if (!isCurrent(expected)) throw StaleBrowserWorkspaceException()
     }
 
-    fun isCurrent(expected: BrowserWorkspaceToken?): Boolean = synchronized(lock) {
-        if (expected == null || mutableToken.value?.generation !== expected.generation) return@synchronized false
+    fun isCurrent(expected: BrowserWorkspaceToken?): Boolean {
+        if (expected == null || mutableToken.value?.generation !== expected.generation) return false
         try {
             expected.checkSource()
             expected.publication?.checkCurrent()
-            if (mutableToken.value?.generation !== expected.generation) return@synchronized false
         } catch (_: CancellationException) {
-            if (mutableToken.value?.generation === expected.generation) invalidate()
-            return@synchronized false
+            val jobs = synchronized(lock) {
+                if (mutableToken.value?.generation === expected.generation) retireLocked() else emptyList()
+            }
+            cancelRetired(jobs)
+            return false
         }
+        if (mutableToken.value?.generation !== expected.generation) return false
+        // A bound execution can acquire the Root gate. Never hold the browser monitor across this call.
         try {
             expected.execution?.checkCurrent()
-            true
         } catch (_: CancellationException) {
-            false
+            return false
+        }
+        return synchronized(lock) { mutableToken.value?.generation === expected.generation }
+    }
+
+    // The commit only registers a tab or a job. Runtime checks and cleanup may take other locks.
+    internal fun commitCurrent(expected: BrowserWorkspaceToken, commit: () -> Unit) {
+        requireCurrent(expected)
+        synchronized(lock) {
+            if (mutableToken.value?.generation !== expected.generation) throw StaleBrowserWorkspaceException()
+            commit()
         }
     }
 
     internal suspend fun <T> withOperation(expected: BrowserWorkspaceToken?, block: suspend () -> T): T = coroutineScope {
+        val current = expected ?: throw StaleBrowserWorkspaceException()
         val operation = coroutineContext.job
-        synchronized(lock) {
-            requireCurrent(expected)
-            operations[operation] = requireNotNull(expected)
+        commitCurrent(current) {
+            operation.ensureActive()
+            operations[operation] = current
         }
         operation.invokeOnCompletion { synchronized(lock) { operations.remove(operation) } }
-        block().also { requireCurrent(expected) }
+        requireCurrent(current)
+        operation.ensureActive()
+        block().also { requireCurrent(current) }
     }
 }

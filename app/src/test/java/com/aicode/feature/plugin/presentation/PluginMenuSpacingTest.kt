@@ -43,10 +43,13 @@ import androidx.compose.ui.unit.dp
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.feature.agent.domain.model.SpeedTier
+import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
+import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.agent.presentation.ChatSearchState
 import com.aicode.feature.agent.presentation.FileBrowseState
 import com.aicode.feature.agent.presentation.component.ChatDrawerContent
 import com.aicode.feature.agent.presentation.component.ChatHeader
+import com.aicode.feature.agent.presentation.component.SessionWorkflowMenuState
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.LocalizedText
@@ -153,6 +156,49 @@ class PluginMenuSpacingTest {
         clickText(label(R.string.speed_tier_standard))
         assertEquals(listOf(SpeedTier.STANDARD), selected)
         assertTrue(popupViews().isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun selectedSessionShowsItsWorkflowBetweenNewSessionAndGitAndSwitchesOnlyOnChoice(): Unit = render {
+        val builtin = WorkflowDescriptor(AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID, "Agent")
+        val review = WorkflowDescriptor("test.sample:review", "Review", pluginId = "test.sample")
+        val edit = WorkflowDescriptor("test.sample:edit", "Edit", pluginId = "test.sample")
+        val workflows = listOf(builtin, review, edit)
+        var currentId by mutableStateOf(review.id)
+        var sessionId by mutableStateOf<String?>("session")
+        val selected = mutableListOf<String>()
+        screen = {
+            ChatHeader("Session", null, 0, 0, {}, {}, {}, {}, sessionId = sessionId,
+                workflowMenu = SessionWorkflowMenuState(currentId, workflows, associated = true, busy = false, problem = null),
+                onSelectWorkflow = { id -> selected += id; currentId = id })
+        }
+        settle()
+        val entry = label(R.string.chat_workflow_label, review.displayName)
+        assertFalse(hasText(entry))
+        clickDescription(label(R.string.chat_more_actions))
+        val popup = popupViews().single()
+        val row = clickable(text(entry))
+        assertEquals(48, row.size.height)
+        assertEquals(clickable(text(label(R.string.chat_new_session))).bounds().bottom, row.bounds().top, 0.5f)
+        assertEquals(row.bounds().bottom, clickable(text(label(R.string.chat_open_git))).bounds().top, 0.5f)
+
+        clickText(entry)
+        assertSame(popup, popupViews().single())
+        assertTrue(hasText(label(R.string.chat_workflow_builtin)))
+        assertTrue(hasText(review.displayName))
+        assertTrue(hasText(edit.displayName))
+        assertEquals(true, tag("session-workflow-${review.id}").config.getOrNull(SemanticsProperties.Selected))
+        assertEquals(false, tag("session-workflow-${edit.id}").config.getOrNull(SemanticsProperties.Selected))
+        assertTrue(selected.isEmpty())
+        click(tag("session-workflow-${edit.id}"))
+        assertEquals(listOf(edit.id), selected)
+        assertTrue(popupViews().isEmpty())
+        clickDescription(label(R.string.chat_more_actions))
+        assertTrue(hasText(label(R.string.chat_workflow_label, edit.displayName)))
+        sessionId = null
+        settle()
+        clickDescription(label(R.string.chat_more_actions))
+        assertMainMenuRows()
     }
 
     @Test(timeout = 30_000)
@@ -420,6 +466,7 @@ class PluginMenuSpacingTest {
                 label(R.string.plugin_project_tools), speedEntry(), label(R.string.speed_tier_open_mcp))
             val rows = labels.map { clickable(text(it)) }
             assertEquals(6, rows.distinctBy { it.id }.size)
+            assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "session-workflow-selector" })
             rows.forEach { assertEquals(48, it.size.height) }
             rows.zipWithNext().forEach { (before, after) -> assertEquals(before.bounds().bottom, after.bounds().top, 0.5f) }
         }

@@ -43,6 +43,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -114,6 +115,8 @@ import com.aicode.feature.agent.domain.mention.FileMentionState
 import com.aicode.feature.agent.domain.mention.fileMentionQuery
 import com.aicode.feature.agent.presentation.AgentUIState
 import com.aicode.feature.agent.presentation.QueuedRequest
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftError
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftState
 import com.aicode.feature.settings.data.remote.ModelTestResult
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
@@ -153,6 +156,36 @@ private val INPUT_FIELD_VERTICAL_PADDING = 6.dp
 private val INPUT_FIELD_EXPAND_BUTTON_SIZE = 32.dp
 private val INPUT_FIELD_MIN_EDITABLE_WIDTH = Spacing.xl
 
+@Composable
+private fun AttachmentDraftStatusRow(draft: AttachmentDraftState, onRetry: () -> Unit) {
+    val message = when (draft.error) {
+        AttachmentDraftError.LOAD -> R.string.chat_attachment_draft_load_failed
+        AttachmentDraftError.SAVE -> R.string.chat_attachment_draft_save_failed
+        AttachmentDraftError.SUBMIT -> R.string.chat_attachment_draft_submit_failed
+        AttachmentDraftError.DELETE -> R.string.chat_attachment_draft_delete_failed
+        null -> when {
+            draft.submitting -> R.string.chat_attachment_draft_submitting
+            draft.loading -> R.string.chat_attachment_draft_loading
+            else -> return
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+    ) {
+        Text(
+            text = stringResource(message),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (draft.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (draft.error != null && draft.error != AttachmentDraftError.SUBMIT) {
+            TextButton(onClick = onRetry) { Text(stringResource(R.string.common_retry)) }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatInputBar(
@@ -178,6 +211,8 @@ internal fun ChatInputBar(
     onReasoningEffortChange: (ReasoningEffort) -> Unit,
     pendingAttachments: List<PendingUploadAttachment>,
     onRemoveAttachment: (Int) -> Unit,
+    attachmentDraft: AttachmentDraftState = AttachmentDraftState(),
+    onRetryAttachmentDraft: () -> Unit = {},
     canUploadFiles: Boolean,
     canUploadImages: Boolean,
     onUploadFile: () -> Unit,
@@ -504,6 +539,7 @@ internal fun ChatInputBar(
                     attachments = pendingAttachments,
                     onRemoveAttachment = onRemoveAttachment
                 )
+                AttachmentDraftStatusRow(attachmentDraft, onRetryAttachmentDraft)
 
                 Row(
                     modifier = Modifier.fillMaxWidth().testTag("chat_composer_row"),

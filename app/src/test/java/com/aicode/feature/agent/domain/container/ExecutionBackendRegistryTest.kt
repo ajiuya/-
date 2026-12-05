@@ -1,14 +1,82 @@
 package com.aicode.feature.agent.domain.container
 
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class ExecutionBackendRegistryTest {
     private fun backend(plugin: String = "sample.plugin", local: String = "remote") = NativeExecutionBackend(
         "$plugin:$local", WorkspaceRef.pluginBackendId(plugin, local), "Remote", BackendCapabilities(), mockk(), mockk(), null)
+
+    @Test fun capturedPublicationChecksWhileAnotherThreadHoldsTheWorkspaceLock() {
+        val state = BrowserWorkspaceState()
+        val registry = ExecutionBackendRegistry(state)
+        var verifications = 0
+        val captured = registry.publish(backend(), Any()) { verifications++ }
+        val before = verifications
+        val check = FutureTask<Unit> { captured.checkCurrent() }
+        val reader = Thread(check, "captured-publication-check").apply { isDaemon = true }
+        try {
+            synchronized(state.lock) {
+                reader.start()
+                check.get(5, TimeUnit.SECONDS)
+            }
+        } finally {
+            reader.join(TimeUnit.SECONDS.toMillis(5))
+            assertFalse("Publication reader did not exit", reader.isAlive)
+        }
+        assertEquals(before + 1, verifications)
+    }
+
+    @Test fun sameObjectReplacementDuringVerificationRejectsTheCapturedPublication() {
+        val registry = ExecutionBackendRegistry()
+        val backend = backend()
+        val owner = Any()
+        var replace = false
+        lateinit var replacement: ExecutionBackendRegistry.Publication
+        val captured = registry.publish(backend, owner) {
+            if (replace) replacement = registry.publish(backend, owner) {}
+        }
+
+        replace = true
+        assertThrows(CancellationException::class.java) { captured.checkCurrent() }
+        assertSame(replacement, registry.publication(backend.id))
+    }
+
+    @Test fun revocationDuringVerificationRejectsTheCapturedPublication() {
+        val registry = ExecutionBackendRegistry()
+        lateinit var captured: ExecutionBackendRegistry.Publication
+        var revoke = false
+        captured = registry.publish(backend(), Any()) {
+            if (revoke) assertTrue(registry.revoke(captured))
+        }
+
+        revoke = true
+        assertThrows(CancellationException::class.java) { captured.checkCurrent() }
+        assertNull(registry.publication(captured.backend.id))
+    }
+
+    @Test fun unrelatedPublicationChangeDuringVerificationKeepsTheCaptureCurrent() {
+        val registry = ExecutionBackendRegistry()
+        val other = backend(local = "other")
+        val original = registry.publish(other, Any()) {}
+        var replaceOther = false
+        val captured = registry.publish(backend(), Any()) {
+            if (replaceOther) registry.publish(other, Any()) {}
+        }
+
+        replaceOther = true
+        captured.checkCurrent()
+        replaceOther = false
+        assertThrows(CancellationException::class.java) { original.checkCurrent() }
+        assertSame(other, registry.find(other.id))
+        assertSame(captured, registry.publication(captured.backend.id))
+    }
 
     @Test fun missingSelectionAndUnknownBackendNeverFallBackToNative() {
         val registry = ExecutionBackendRegistry()

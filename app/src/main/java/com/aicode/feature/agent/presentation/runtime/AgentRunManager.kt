@@ -18,6 +18,7 @@ import com.aicode.feature.agent.domain.command.SlashCommandContext
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry.ResolvedCommand
 import com.aicode.feature.agent.domain.context.CompactionPhase
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
@@ -194,8 +195,7 @@ class AgentRunManager internal constructor(
         val modeRevision: Long,
         val profileRevision: Long,
         val remote: RemoteConnectionIdentity?,
-        val backendRevision: Long? = null,
-        val backendId: String? = null,
+        val backendSelection: ExecutionBackendRegistry.Selection? = null,
         val workspaceSelection: com.aicode.feature.workspace.data.repository.WorkspaceRepository.Selection? = null,
         val workspaceRef: com.aicode.feature.workspace.domain.model.WorkspaceRef? = null
     )
@@ -210,7 +210,7 @@ class AgentRunManager internal constructor(
         RunSource(mode, modeRevision, profileRevision,
             if (mode == ExecutionMode.REMOTE_SSH && ref?.backendKind != com.aicode.feature.workspace.domain.model.WorkspaceRef.BackendKind.PLUGIN)
                 remoteSshConnection.captureIdentity() else null,
-            backendRegistry?.selectionRevision, backendRegistry?.activeBackendId?.value, selection, ref).also(::checkSource)
+            backendRegistry?.captureSelection(), selection, ref).also(::checkSource)
     }
 
     private fun checkSource(source: RunSource) {
@@ -219,13 +219,20 @@ class AgentRunManager internal constructor(
             throw CancellationException("Agent execution source changed")
         }
         source.remote?.let(remoteSshConnection::checkIdentity)
-        if (source.backendRevision != null && (backendRegistry?.selectionRevision != source.backendRevision ||
-                backendRegistry.activeBackendId.value != source.backendId) ||
-            source.workspaceSelection != null && workspaceRepository?.selection?.value !== source.workspaceSelection) {
-            throw CancellationException("Agent workspace backend changed")
+        val backend = source.backendSelection
+        fun checkSelection() {
+            if (backend != null && (backendRegistry?.selectionRevision != backend.revision ||
+                    backendRegistry.activeBackendId.value != backend.id) ||
+                source.workspaceSelection != null && workspaceRepository?.selection?.value !== source.workspaceSelection) {
+                throw CancellationException("Agent workspace backend changed")
+            }
         }
-        source.backendId?.let { backendRegistry?.publication(it)?.checkCurrent()
-            ?: throw CancellationException("Agent backend is unavailable") }
+        checkSelection()
+        if (backend?.id != null) {
+            val publication = backend.publication ?: throw CancellationException("Agent backend is unavailable")
+            publication.checkCurrent()
+            checkSelection()
+        }
     }
 
     private fun checkSessionSource(session: ChatSessionEntity, source: RunSource) {

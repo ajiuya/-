@@ -27,7 +27,8 @@ import com.aicode.feature.agent.domain.container.ExecutionBackend
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
-import com.aicode.feature.agent.presentation.component.SessionWorkflowSelector
+import com.aicode.feature.agent.presentation.component.ChatHeader
+import com.aicode.feature.agent.presentation.component.SessionWorkflowMenuState
 import com.aicode.feature.plugin.domain.session.PluginSessionSummary
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.presentation.component.ExecutionBackendSelector
@@ -80,12 +81,15 @@ class PluginRuntimeSelectionUiTest {
     @Test fun missingWorkflowRemainsVisibleAndNeverFallsBackUntilAnExplicitChoice() = render {
         val chosen = mutableListOf<String>()
         val builtin = WorkflowDescriptor(AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID, "Agent")
-        screen = { SessionWorkflowSelector("test.removed:workflow", listOf(builtin), true, false, null, { chosen += it }, {}) }
-        pump(12)
+        openSessionMenu(
+            SessionWorkflowMenuState("test.removed:workflow", listOf(builtin), associated = true, busy = false, problem = null),
+            onSelect = { chosen += it }
+        )
         assertTrue(hasText(text(R.string.chat_workflow_label, text(R.string.chat_workflow_missing, "test.removed:workflow"))))
         assertTrue(hasText(text(R.string.chat_workflow_unavailable)))
         assertTrue(chosen.isEmpty())
         clickTag("session-workflow-selector")
+        assertTrue(chosen.isEmpty())
         clickTag("session-workflow-${builtin.id}")
         assertEquals(listOf(builtin.id), chosen)
     }
@@ -93,8 +97,11 @@ class PluginRuntimeSelectionUiTest {
     @Test fun unassociatedLegacySessionOffersConfirmationEntryWithoutChangingWorkflow() = render {
         var associations = 0
         val chosen = mutableListOf<String>()
-        screen = { SessionWorkflowSelector(null, listOf(WorkflowDescriptor(AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID, "Agent")), false, false, null, { chosen += it }, { associations++ }) }
-        pump(12)
+        val builtin = WorkflowDescriptor(AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID, "Agent")
+        openSessionMenu(
+            SessionWorkflowMenuState(null, listOf(builtin), associated = false, busy = false, problem = null),
+            onSelect = { chosen += it }, onAssociate = { associations++ }
+        )
         assertTrue(hasText(text(R.string.chat_legacy_unassociated)))
         assertTrue(tag("session-workflow-selector").config.contains(SemanticsProperties.Disabled))
         assertEquals(0, associations)
@@ -104,11 +111,23 @@ class PluginRuntimeSelectionUiTest {
     }
 
     @Test fun invalidIdentityCannotBeReassociated() = render {
-        screen = { SessionWorkflowSelector(null, emptyList(), false, false, null, { error("select") }, { error("associate") }, invalidIdentity = true) }
-        pump(12)
+        openSessionMenu(
+            SessionWorkflowMenuState(null, emptyList(), associated = false, busy = false, problem = null, invalidIdentity = true)
+        )
         assertTrue(hasText(text(R.string.chat_workspace_identity_invalid)))
         assertFalse(hasText(text(R.string.chat_legacy_associate)))
         assertTrue(tag("session-workflow-selector").config.contains(SemanticsProperties.Disabled))
+    }
+
+    @Test fun busyAssociatedSessionShowsItsWorkflowButDisablesSelection() = render {
+        val builtin = WorkflowDescriptor(AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID, "Agent")
+        openSessionMenu(
+            SessionWorkflowMenuState(null, listOf(builtin), associated = true, busy = true, problem = R.string.chat_workflow_change_failed)
+        )
+        assertTrue(hasText(text(R.string.chat_workflow_label, text(R.string.chat_workflow_builtin))))
+        assertTrue(hasText(text(R.string.chat_workflow_change_failed)))
+        assertTrue(tag("session-workflow-selector").config.contains(SemanticsProperties.Disabled))
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "session-workflow-${builtin.id}" })
     }
 
     @Test fun backendSelectionWaitsForConfirmationAndSourceRevisionInvalidatesIt() = render {
@@ -154,6 +173,20 @@ class PluginRuntimeSelectionUiTest {
         fun hasText(value: String) = nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
         fun tag(value: String) = nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == value }
         fun button(value: String) = nodes().single { it.config.contains(SemanticsActions.OnClick) && it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
+        fun openSessionMenu(
+            menu: SessionWorkflowMenuState,
+            onSelect: (String) -> Unit = { error("Unexpected workflow selection: $it") },
+            onAssociate: () -> Unit = { error("Unexpected association request") }
+        ) {
+            screen = {
+                ChatHeader("Session", null, 0, 0, {}, {}, {}, {}, sessionId = "session",
+                    workflowMenu = menu, onSelectWorkflow = onSelect, onAssociateLegacySession = onAssociate)
+            }
+            pump(12)
+            val more = text(R.string.chat_more_actions)
+            click(nodes().single { it.config.contains(SemanticsActions.OnClick) &&
+                more in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() })
+        }
         fun clickTag(value: String) { click(tag(value)) }
         fun clickText(value: String) { click(button(value)) }
         private fun click(node: SemanticsNode) {

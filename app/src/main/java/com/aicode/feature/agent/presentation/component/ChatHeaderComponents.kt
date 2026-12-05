@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -49,18 +50,36 @@ import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.feature.agent.domain.model.SpeedTier
+import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.onboarding.domain.OnboardingStep
 import com.aicode.feature.onboarding.presentation.onboardingTarget
 import com.aicode.feature.settings.presentation.component.ModelLogoIcon
 import compose.icons.FeatherIcons
+import compose.icons.feathericons.ArrowLeft
+import compose.icons.feathericons.Check
 import compose.icons.feathericons.GitBranch
 import compose.icons.feathericons.Globe
+import compose.icons.feathericons.Layers
+import compose.icons.feathericons.Link
 import compose.icons.feathericons.Menu
 import compose.icons.feathericons.MoreVertical
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.Server
 import compose.icons.feathericons.Terminal
+
+internal data class SessionWorkflowMenuState(
+    val workflowId: String?,
+    val workflows: List<WorkflowDescriptor>,
+    val associated: Boolean,
+    val busy: Boolean,
+    val problem: Int?,
+    val invalidIdentity: Boolean = false
+) {
+    val canSelect: Boolean get() = associated && !busy && !invalidIdentity
+}
+
+private enum class ChatHeaderMenuPage { ACTIONS, WORKFLOWS, SPEED_TIERS }
 
 @Composable
 internal fun ChatHeader(
@@ -84,10 +103,13 @@ internal fun ChatHeader(
     providerConfig: AIProviderConfig? = null,
     onOpenMcp: () -> Unit = {},
     onOpenProjectTools: () -> Unit = {},
-    sessionId: String? = null
+    sessionId: String? = null,
+    workflowMenu: SessionWorkflowMenuState? = null,
+    onSelectWorkflow: (String) -> Unit = {},
+    onAssociateLegacySession: () -> Unit = {}
 ) {
-    var moreActionsExpanded by remember { mutableStateOf(false) }
-    var speedTierMenuExpanded by remember { mutableStateOf(false) }
+    var menuPage by remember(sessionId) { mutableStateOf<ChatHeaderMenuPage?>(null) }
+    val sessionWorkflow = workflowMenu.takeIf { sessionId != null }
     Surface(
         color = MaterialTheme.colorScheme.background
     ) {
@@ -157,10 +179,7 @@ internal fun ChatHeader(
                     }
                 }
                 Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                    IconButton(onClick = {
-                        speedTierMenuExpanded = false
-                        moreActionsExpanded = true
-                    }) {
+                    IconButton(onClick = { menuPage = ChatHeaderMenuPage.ACTIONS }) {
                         Icon(
                             FeatherIcons.MoreVertical,
                             contentDescription = stringResource(R.string.chat_more_actions),
@@ -168,39 +187,54 @@ internal fun ChatHeader(
                         )
                     }
                     DropdownMenu(
-                        expanded = moreActionsExpanded,
-                        onDismissRequest = {
-                            moreActionsExpanded = false
-                            speedTierMenuExpanded = false
-                        },
+                        expanded = menuPage != null,
+                        onDismissRequest = { menuPage = null },
                         shape = RoundedCornerShape(Radius.mdLarge)
                     ) {
-                        if (speedTierMenuExpanded) {
+                        if (menuPage == ChatHeaderMenuPage.SPEED_TIERS) {
                             SpeedTierMenu(
                                 chosenSpeedTier = chosenSpeedTier,
                                 onSpeedTierChange = {
-                                    moreActionsExpanded = false
-                                    speedTierMenuExpanded = false
+                                    menuPage = null
                                     onSpeedTierChange(it)
                                 },
                                 providerConfig = providerConfig,
-                                onBack = { speedTierMenuExpanded = false }
+                                onBack = { menuPage = ChatHeaderMenuPage.ACTIONS }
                             )
-                        } else {
+                        } else if (menuPage == ChatHeaderMenuPage.WORKFLOWS && sessionWorkflow != null) {
+                            SessionWorkflowOptions(
+                                state = sessionWorkflow,
+                                onSelect = { id ->
+                                    menuPage = null
+                                    onSelectWorkflow(id)
+                                },
+                                onBack = { menuPage = ChatHeaderMenuPage.ACTIONS }
+                            )
+                        } else if (menuPage != null) {
                             ChatHeaderMenuItem(
                                 icon = FeatherIcons.Plus,
                                 label = stringResource(R.string.chat_new_session),
                                 onClick = {
-                                    moreActionsExpanded = false
+                                    menuPage = null
                                     onNewChat()
                                 }
                             )
+                            if (sessionWorkflow != null) {
+                                SessionWorkflowSelector(
+                                    state = sessionWorkflow,
+                                    onOpen = { menuPage = ChatHeaderMenuPage.WORKFLOWS },
+                                    onAssociate = {
+                                        menuPage = null
+                                        onAssociateLegacySession()
+                                    }
+                                )
+                            }
                             ChatHeaderMenuItem(
                                 icon = FeatherIcons.GitBranch,
                                 label = stringResource(R.string.chat_open_git),
                                 active = gitActive,
                                 onClick = {
-                                    moreActionsExpanded = false
+                                    menuPage = null
                                     onNavigateToGit()
                                 }
                             )
@@ -209,24 +243,24 @@ internal fun ChatHeader(
                                 label = stringResource(R.string.chat_open_terminal),
                                 active = terminalActive,
                                 onClick = {
-                                    moreActionsExpanded = false
+                                    menuPage = null
                                     onNavigateToTerminal()
                                 }
                             )
-                            ChatHeaderMenuItem(icon = FeatherIcons.Server, label = stringResource(R.string.plugin_project_tools), onClick = { moreActionsExpanded = false; onOpenProjectTools() })
+                            ChatHeaderMenuItem(icon = FeatherIcons.Server, label = stringResource(R.string.plugin_project_tools), onClick = { menuPage = null; onOpenProjectTools() })
                             com.aicode.feature.plugin.presentation.PluginSlotContent(
                                 com.aicode.feature.plugin.domain.PluginUiSlots.CHAT_HEADER_MENU,
                                 kotlinx.serialization.json.buildJsonObject { sessionId?.let { put("sessionId", kotlinx.serialization.json.JsonPrimitive(it)) } }
                             )
                             SpeedTierMenuEntry(
                                 chosenSpeedTier = chosenSpeedTier,
-                                onClick = { speedTierMenuExpanded = true }
+                                onClick = { menuPage = ChatHeaderMenuPage.SPEED_TIERS }
                             )
                             ChatHeaderMenuItem(
                                 icon = FeatherIcons.Server,
                                 label = stringResource(R.string.speed_tier_open_mcp),
                                 onClick = {
-                                    moreActionsExpanded = false
+                                    menuPage = null
                                     onOpenMcp()
                                 }
                             )
@@ -251,6 +285,80 @@ internal fun ChatHeader(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun WorkflowDescriptor.menuLabel(): String =
+    if (pluginId == null) stringResource(R.string.chat_workflow_builtin) else displayName
+
+@Composable
+private fun SessionWorkflowSelector(
+    state: SessionWorkflowMenuState,
+    onOpen: () -> Unit,
+    onAssociate: () -> Unit
+) {
+    val selected = selectedWorkflowDescriptor(state.workflowId, state.workflows)
+    val notices = listOfNotNull(
+        R.string.chat_workflow_unavailable.takeIf { selected == null },
+        when {
+            state.invalidIdentity -> R.string.chat_workspace_identity_invalid
+            !state.associated -> R.string.chat_legacy_unassociated
+            else -> null
+        },
+        state.problem
+    ).distinct()
+    DropdownMenuItem(
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                Text(stringResource(R.string.chat_workflow_label,
+                    selected?.menuLabel() ?: stringResource(R.string.chat_workflow_missing, state.workflowId.orEmpty())))
+                notices.forEach { notice ->
+                    Text(
+                        text = stringResource(notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (notice == R.string.chat_legacy_unassociated) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        leadingIcon = { Icon(FeatherIcons.Layers, contentDescription = null) },
+        modifier = Modifier.testTag("session-workflow-selector"),
+        enabled = state.canSelect,
+        onClick = onOpen
+    )
+    if (!state.associated && !state.invalidIdentity) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.chat_legacy_associate)) },
+            leadingIcon = { Icon(FeatherIcons.Link, contentDescription = null) },
+            enabled = !state.busy,
+            onClick = onAssociate
+        )
+    }
+}
+
+@Composable
+private fun SessionWorkflowOptions(
+    state: SessionWorkflowMenuState,
+    onSelect: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    DropdownMenuItem(
+        text = { Text(stringResource(R.string.common_back)) },
+        leadingIcon = { Icon(FeatherIcons.ArrowLeft, contentDescription = null) },
+        onClick = onBack
+    )
+    val selectedId = selectedWorkflowDescriptor(state.workflowId, state.workflows)?.id
+    state.workflows.forEach { workflow ->
+        val isSelected = workflow.id == selectedId
+        DropdownMenuItem(
+            text = { Text(workflow.menuLabel()) },
+            leadingIcon = { if (isSelected) Icon(FeatherIcons.Check, contentDescription = null) },
+            modifier = Modifier.testTag("session-workflow-${workflow.id}").semantics { selected = isSelected },
+            enabled = state.canSelect,
+            onClick = { onSelect(workflow.id) }
+        )
     }
 }
 

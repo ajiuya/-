@@ -767,10 +767,7 @@ class BrowserManager @Inject constructor(
         workspace.requireCurrent(token)
         val tab = newTabHolder(id, token)
         try {
-            synchronized(workspace.lock) {
-                workspace.requireCurrent(token)
-                tabs.add(tab)
-            }
+            workspace.commitCurrent(token) { tabs.add(tab) }
             configureWebView(tab)
             workspace.requireCurrent(token)
         } catch (stale: StaleBrowserWorkspaceException) {

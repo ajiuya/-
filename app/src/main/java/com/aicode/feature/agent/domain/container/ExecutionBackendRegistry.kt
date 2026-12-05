@@ -2,9 +2,11 @@ package com.aicode.feature.agent.domain.container
 
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
+import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,18 +24,22 @@ class ExecutionBackendRegistry @Inject constructor(
     ) {
         @Volatile internal var revoked = false
         fun checkCurrent() {
-            synchronized(lock) {
-                if (revoked || registered[backend.id] !== this) throw CancellationException("Execution backend publication changed")
-            }
+            checkRegistered()
             verify()
-            synchronized(lock) {
-                if (revoked || registered[backend.id] !== this) throw CancellationException("Execution backend publication changed")
+            checkRegistered()
+        }
+
+        private fun checkRegistered() {
+            if (registered[backend.id] !== this || revoked) {
+                throw CancellationException("Execution backend publication changed")
             }
         }
     }
 
+    internal data class Selection(val revision: Long, val id: String?, val publication: Publication?)
+
     private val lock = browserWorkspaceState.lock
-    private val registered = LinkedHashMap<String, Publication>()
+    @Volatile private var registered: Map<String, Publication> = emptyMap()
     private val mutableBackends = MutableStateFlow<List<ExecutionBackend>>(emptyList())
     val backends: StateFlow<List<ExecutionBackend>> = mutableBackends.asStateFlow()
     private val mutableActiveId = MutableStateFlow<String?>(null)
@@ -55,14 +61,14 @@ class ExecutionBackendRegistry @Inject constructor(
             WorkspaceRef.BackendKind.PLUGIN -> backend.id == "${ref.pluginId}:${ref.backendLocalId}"
         })
         checkCurrent()
-        return synchronized(lock) {
+        val publication = Publication(backend, owner, checkCurrent)
+        val jobs = synchronized(lock) {
             checkCurrent()
             registered[backend.id]?.revoked = true
-            Publication(backend, owner, checkCurrent).also {
-                registered[backend.id] = it
-                updateLocked()
-            }
+            updateLocked(registered + (backend.id to publication))
         }
+        browserWorkspaceState.cancelRetired(jobs)
+        return publication
     }
 
     fun publication(id: String): Publication? = synchronized(lock) { registered[id] }?.also { it.checkCurrent() }
@@ -74,57 +80,66 @@ class ExecutionBackendRegistry @Inject constructor(
     fun currentBackend(): ExecutionBackend = activeBackendId.value?.let(::find)
         ?: throw IllegalStateException("Execution backend is not selected")
 
+    internal fun captureSelection(): Selection = synchronized(lock) {
+        Selection(selectionRevision, mutableActiveId.value, selectedPublication)
+    }
+
     fun setActiveBackend(id: String): Boolean {
         val target = publication(id) ?: return false
-        synchronized(lock) {
+        val jobs = synchronized(lock) {
             target.checkCurrent()
-            if (mutableActiveId.value != id || selectedPublication !== target) {
-                browserWorkspaceState.invalidate()
-                selectedPublication = target
-                mutableActiveId.value = id
-                mutableActive.value = target.backend
-                mutableSelectionRevision.value++
-            }
+            selectLocked(id, target)
         }
+        browserWorkspaceState.cancelRetired(jobs)
         return true
     }
 
-    fun restoreSelection(id: String?) = synchronized(lock) {
-        require(id == null || id.isNotBlank() && id.length <= 256 && id.none(Char::isISOControl))
-        val next = id?.let { registered[it] }
-        if (mutableActiveId.value != id || selectedPublication !== next) {
-            browserWorkspaceState.invalidate()
-            selectedPublication = next
-            mutableActiveId.value = id
-            mutableActive.value = next?.backend
-            mutableSelectionRevision.value++
+    fun restoreSelection(id: String?) {
+        val jobs = synchronized(lock) {
+            require(id == null || id.isNotBlank() && id.length <= 256 && id.none(Char::isISOControl))
+            selectLocked(id, id?.let { registered[it] })
         }
+        browserWorkspaceState.cancelRetired(jobs)
     }
 
-    fun revoke(publication: Publication): Boolean = synchronized(lock) {
-        publication.revoked = true
-        if (registered[publication.backend.id] !== publication) return@synchronized false
-        registered.remove(publication.backend.id)
-        updateLocked()
-        true
-    }
-
-    fun revokeOwner(owner: Any) = synchronized(lock) {
-        val retired = registered.values.filter { it.owner === owner }
-        retired.forEach { it.revoked = true; registered.remove(it.backend.id) }
-        if (retired.isNotEmpty()) updateLocked()
-    }
-
-    private fun updateLocked() {
-        mutableBackends.value = java.util.Collections.unmodifiableList(registered.values.map { it.backend })
-        val next = mutableActiveId.value?.let { registered[it] }
-        if (next !== selectedPublication) {
-            browserWorkspaceState.invalidate()
-            selectedPublication = next
-            mutableActive.value = next?.backend
-            mutableSelectionRevision.value++
+    fun revoke(publication: Publication): Boolean {
+        val jobs = synchronized(lock) {
+            publication.revoked = true
+            val id = publication.backend.id
+            if (registered[id] !== publication) return false
+            updateLocked(registered - id)
         }
+        browserWorkspaceState.cancelRetired(jobs)
+        return true
+    }
+
+    fun revokeOwner(owner: Any) {
+        val jobs = synchronized(lock) {
+            val retired = registered.filterValues { it.owner === owner }
+            if (retired.isEmpty()) return
+            retired.values.forEach { it.revoked = true }
+            updateLocked(registered - retired.keys)
+        }
+        browserWorkspaceState.cancelRetired(jobs)
+    }
+
+    private fun selectLocked(id: String?, next: Publication?): List<Job> {
+        if (mutableActiveId.value == id && selectedPublication === next) return emptyList()
+        val jobs = browserWorkspaceState.retireLocked()
+        selectedPublication = next
+        mutableActiveId.value = id
+        mutableActive.value = next?.backend
+        mutableSelectionRevision.value++
+        return jobs
+    }
+
+    private fun updateLocked(updated: Map<String, Publication>): List<Job> {
+        registered = Collections.unmodifiableMap(updated)
+        mutableBackends.value = Collections.unmodifiableList(registered.values.map { it.backend })
+        val id = mutableActiveId.value
+        val jobs = selectLocked(id, id?.let { registered[it] })
         mutablePublicationRevision.value++
+        return jobs
     }
 
     companion object {

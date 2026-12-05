@@ -25,7 +25,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
@@ -44,8 +43,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -90,7 +87,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -123,7 +119,6 @@ import com.aicode.feature.agent.presentation.ChatNavigationMarker
 import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.agent.presentation.QueuedRequest
 import com.aicode.feature.agent.presentation.WorkflowStatus
-import com.aicode.feature.agent.presentation.draft.AttachmentDraftError
 import com.aicode.feature.agent.presentation.hasVisibleContent
 import com.aicode.feature.onboarding.domain.OnboardingStep
 import com.aicode.feature.onboarding.presentation.onboardingTarget
@@ -169,48 +164,6 @@ internal fun ChatTailStatus(kind: TailKind, generation: Any?, content: @Composab
 
 internal fun selectedWorkflowDescriptor(workflowId: String?, choices: List<WorkflowDescriptor>): WorkflowDescriptor? =
     choices.firstOrNull { it.id == (workflowId ?: AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID) }
-
-@Composable
-internal fun SessionWorkflowSelector(
-    workflowId: String?,
-    workflows: List<WorkflowDescriptor>,
-    associated: Boolean,
-    busy: Boolean,
-    problem: Int?,
-    onSelect: (String) -> Unit,
-    onAssociate: () -> Unit,
-    invalidIdentity: Boolean = false
-) {
-    var expanded by remember(workflowId) { mutableStateOf(false) }
-    val selected = selectedWorkflowDescriptor(workflowId, workflows)
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth()) {
-            Box(Modifier.weight(1f)) {
-                TextButton(onClick = { expanded = true }, enabled = !busy && associated && !invalidIdentity, modifier = Modifier.testTag("session-workflow-selector")) {
-                    Text(stringResource(R.string.chat_workflow_label, when {
-                        selected == null -> stringResource(R.string.chat_workflow_missing, workflowId.orEmpty())
-                        selected.pluginId == null -> stringResource(R.string.chat_workflow_builtin)
-                        else -> selected.displayName
-                    }))
-                }
-                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    workflows.forEach { workflow ->
-                        DropdownMenuItem(
-                            text = { Text(if (workflow.pluginId == null) stringResource(R.string.chat_workflow_builtin) else workflow.displayName) },
-                            modifier = Modifier.testTag("session-workflow-${workflow.id}"),
-                            onClick = { expanded = false; onSelect(workflow.id) }
-                        )
-                    }
-                }
-            }
-            if (!associated && !invalidIdentity) TextButton(enabled = !busy, onClick = onAssociate) { Text(stringResource(R.string.chat_legacy_associate)) }
-        }
-        if (selected == null) Text(stringResource(R.string.chat_workflow_unavailable), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        if (invalidIdentity) Text(stringResource(R.string.chat_workspace_identity_invalid), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        else if (!associated) Text(stringResource(R.string.chat_legacy_unassociated), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        problem?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-    }
-}
 
 internal fun shouldShowToolPreparation(
     preparingTool: String?,
@@ -1087,6 +1040,8 @@ fun AIChatPanel(
     val assistantBubbleStyle = settingsViewModel?.assistantChatBubbleStyle?.collectAsStateWithLifecycle()?.value ?: ChatBubbleStyle.DOCUMENT
     val currentSessionState by viewModel.currentSessionState.collectAsStateWithLifecycle()
     val currentSession = currentSessionState
+    val workflowSession = currentSession?.takeIf { it.id == currentSessionId }
+    fun workflowSessionIsCurrent() = workflowSession != null && viewModel.currentSessionId.value == workflowSession.id
     val workflows by viewModel.availableWorkflows.collectAsStateWithLifecycle()
     val workflowBusy by viewModel.workflowBusy.collectAsStateWithLifecycle()
     val workflowProblem by viewModel.workflowProblem.collectAsStateWithLifecycle()
@@ -1217,6 +1172,12 @@ fun AIChatPanel(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+
+    UiWorkEffect(workflowSession?.id, workflowProblem) {
+        if (workflowSessionIsCurrent()) {
+            workflowProblem?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+        }
+    }
 
     // 回滚代码时若有文件因「快照后被改过」被跳过，必须告知用户——静默跳过等于把数据丢失
     // 换成了无声的失败。展示后立即清空状态，避免重组时重复弹。
@@ -2197,7 +2158,23 @@ fun AIChatPanel(
                 providerConfig = activeProvider,
                 onOpenMcp = onOpenMcp,
                 onOpenProjectTools = onOpenProjectTools,
-                sessionId = currentSessionId
+                sessionId = currentSessionId,
+                workflowMenu = workflowSession?.let {
+                    SessionWorkflowMenuState(
+                        workflowId = it.workflowId,
+                        workflows = workflows,
+                        associated = it.workspaceRef != null,
+                        busy = workflowBusy || isBusy,
+                        problem = workflowProblem,
+                        invalidIdentity = it.hasInvalidWorkspaceIdentity
+                    )
+                },
+                onSelectWorkflow = { id ->
+                    if (workflowSessionIsCurrent()) viewModel.selectSessionWorkflow(id)
+                },
+                onAssociateLegacySession = {
+                    if (workflowSessionIsCurrent()) viewModel.requestLegacySessionAssociation()
+                }
             )
         }
     ) { padding ->
@@ -2508,51 +2485,7 @@ fun AIChatPanel(
             ChatInputBar(
                 onFullScreenInputChanged = { fullScreenInputVisible = it },
                 recoveryBubble = {
-                    if (currentSession?.id == currentSessionId) {
-                        SessionWorkflowSelector(
-                            workflowId = currentSession?.workflowId,
-                            workflows = workflows,
-                            associated = currentSession?.workspaceRef != null,
-                            busy = workflowBusy || isBusy,
-                            problem = workflowProblem,
-                            onSelect = viewModel::selectSessionWorkflow,
-                            onAssociate = viewModel::requestLegacySessionAssociation,
-                            invalidIdentity = currentSession?.hasInvalidWorkspaceIdentity == true
-                        )
-                    }
-                    legacyAssociation?.let {
-                        AlertDialog(
-                            onDismissRequest = viewModel::cancelLegacySessionAssociation,
-                            title = { Text(stringResource(R.string.chat_legacy_associate)) },
-                            text = { Text(stringResource(R.string.chat_legacy_association_confirm, currentWorkspace?.name.orEmpty())) },
-                            confirmButton = { TextButton(enabled = !workflowBusy, onClick = viewModel::confirmLegacySessionAssociation) { Text(stringResource(R.string.workspace_confirm)) } },
-                            dismissButton = { TextButton(onClick = viewModel::cancelLegacySessionAssociation) { Text(stringResource(R.string.common_cancel)) } }
-                        )
-                    }
-                    if (attachmentDraft.loading || attachmentDraft.submitting || attachmentDraft.error != null) {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.md)) {
-                            Text(
-                                text = stringResource(when {
-                                    attachmentDraft.error == AttachmentDraftError.LOAD -> R.string.chat_attachment_draft_load_failed
-                                    attachmentDraft.error == AttachmentDraftError.SAVE -> R.string.chat_attachment_draft_save_failed
-                                    attachmentDraft.error == AttachmentDraftError.SUBMIT -> R.string.chat_attachment_draft_submit_failed
-                                    attachmentDraft.error == AttachmentDraftError.DELETE -> R.string.chat_attachment_draft_delete_failed
-                                    attachmentDraft.submitting -> R.string.chat_attachment_draft_submitting
-                                    else -> R.string.chat_attachment_draft_loading
-                                }),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (attachmentDraft.error != null) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (attachmentDraft.error == AttachmentDraftError.LOAD || attachmentDraft.error == AttachmentDraftError.SAVE ||
-                                attachmentDraft.error == AttachmentDraftError.DELETE) {
-                                TextButton(onClick = viewModel::retryAttachmentDraft) {
-                                    Text(stringResource(R.string.common_retry))
-                                }
-                            }
-                        }
-                    }
-                    val snapshot = recoverySnapshot.takeIf { it.scope?.sessionId == currentSessionId }
+                    val snapshot = recoverySnapshot.takeIf { currentSessionId != null && it.scope?.sessionId == currentSessionId }
                     if (snapshot != null && snapshot.items.isNotEmpty()) {
                         val targets = snapshot.continueTargets
                         val unknownTools = targets.flatMap { it.unknownTools }.map { it.toolName }.distinct()
@@ -2611,6 +2544,8 @@ fun AIChatPanel(
                 generationSpeed = generationSpeed,
                 pendingAttachments = pendingAttachments,
                 onRemoveAttachment = ::removePendingAttachment,
+                attachmentDraft = attachmentDraft,
+                onRetryAttachmentDraft = viewModel::retryAttachmentDraft,
                 canUploadFiles = canUploadFiles,
                 canUploadImages = canUploadImages,
                 onUploadFile = {
@@ -2781,6 +2716,21 @@ fun AIChatPanel(
         }
     }
 
+        legacyAssociation?.takeIf { it.id == workflowSession?.id }?.let {
+            AlertDialog(
+                onDismissRequest = viewModel::cancelLegacySessionAssociation,
+                title = { Text(stringResource(R.string.chat_legacy_associate)) },
+                text = { Text(stringResource(R.string.chat_legacy_association_confirm, currentWorkspace?.name.orEmpty())) },
+                confirmButton = {
+                    TextButton(enabled = !workflowBusy, onClick = viewModel::confirmLegacySessionAssociation) {
+                        Text(stringResource(R.string.workspace_confirm))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::cancelLegacySessionAssociation) { Text(stringResource(R.string.common_cancel)) }
+                }
+            )
+        }
         // Dialog 是独立 window、不占父布局尺寸，挂在 Scaffold 之后即可覆盖整屏 ——
         // 平板双栏下不会只盖住聊天列，也不会被 MainActivity 画在最上层的全局背景水印压住。
         ImageViewerHost(state = imageViewerState, load = chatImageLoad)

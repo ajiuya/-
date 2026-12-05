@@ -56,6 +56,9 @@ import com.aicode.feature.agent.domain.command.SlashCommand
 import com.aicode.feature.agent.domain.command.SlashCommandKind
 import com.aicode.feature.agent.domain.mention.FileMentionState
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftError
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftKey
+import com.aicode.feature.agent.presentation.draft.AttachmentDraftState
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -479,6 +482,46 @@ class ChatComposerTextFieldTest {
 
     @Test(timeout = 30_000)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun attachmentRetryStaysWithThePreviewAboveTheRecoveryBubbleAndBothActionsDispatch() {
+        val value = mutableStateOf("")
+        val attachment = PendingUploadAttachment("notes.txt", "notes.txt", "", "text/plain", 12L)
+        val draft = AttachmentDraftState(key = AttachmentDraftKey("session", "/workspace", "local"),
+            attachments = listOf(attachment), error = AttachmentDraftError.SAVE)
+        val calls = mutableListOf<String>()
+        render(widthPx = 320, content = {
+            InputBar(value, pendingAttachments = draft.attachments, attachmentDraft = draft,
+                onRetryAttachmentDraft = { calls += "retry" }, recoveryBubble = {
+                    SessionRecoveryBubble(1, true, true, false, { calls += "continue" }, { calls += "abandon" })
+                })
+        }) {
+            val card = taggedBounds("chat_composer")
+            val row = taggedBounds("chat_composer_row")
+            val bubble = taggedBounds("session_recovery_bubble")
+            val error = activity.getString(R.string.chat_attachment_draft_save_failed)
+            val retry = activity.getString(R.string.common_retry)
+            val previewBounds = hostNodes().single { attachment.fileName in it.texts() }.boundsInRoot
+            val errorBounds = hostNodes().single { error in it.texts() }.boundsInRoot
+            val retryBounds = hostNodes(merged = true).single {
+                retry in it.texts() && it.config.contains(SemanticsActions.OnClick)
+            }.boundsInRoot
+            for (bounds in listOf(previewBounds, errorBounds, retryBounds)) {
+                assertTrue(bounds.width > 0f && bounds.height > 0f)
+                assertTrue(bounds.top >= card.top && bounds.bottom <= row.top)
+            }
+            assertFalse(previewBounds.overlaps(errorBounds))
+            assertFalse(previewBounds.overlaps(retryBounds))
+            assertEquals(row.right, bubble.right, 0.01f)
+            assertTrue(bubble.top >= row.top && bubble.bottom <= row.bottom)
+            assertTrue(editor().layoutBounds().right <= bubble.left)
+            tap(retryBounds.center)
+            assertEquals(listOf("retry"), calls)
+            tap(taggedBounds("session_recovery_continue").center)
+            assertEquals(listOf("retry", "continue"), calls)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Config(sdk = [30])
     fun imeInsetAddsOnlyItsOwnHeightAndKeepsTheCompactCardAboveIt() {
         val value = mutableStateOf("")
@@ -693,6 +736,8 @@ class ChatComposerTextFieldTest {
         onSend: () -> Unit = {},
         onStop: () -> Unit = {},
         pendingAttachments: List<PendingUploadAttachment> = emptyList(),
+        attachmentDraft: AttachmentDraftState = AttachmentDraftState(),
+        onRetryAttachmentDraft: () -> Unit = {},
         onRemoveAttachment: (Int) -> Unit = {},
         onUploadFile: () -> Unit = {},
         onUploadImage: () -> Unit = {},
@@ -715,6 +760,8 @@ class ChatComposerTextFieldTest {
             reasoningEffort = ReasoningEffort.MEDIUM,
             onReasoningEffortChange = {},
             pendingAttachments = pendingAttachments,
+            attachmentDraft = attachmentDraft,
+            onRetryAttachmentDraft = onRetryAttachmentDraft,
             onRemoveAttachment = onRemoveAttachment,
             canUploadFiles = true,
             canUploadImages = true,
