@@ -116,7 +116,7 @@ class PluginUiTest {
         assertTextVisible("Sample publisher")
         assertTextVisible("https://example.invalid/repository")
         assertTextVisible(text(R.string.plugin_metadata_warning))
-        assertTextVisible(text(R.string.plugin_install_disabled))
+        assertTextVisible(text(R.string.plugin_center_review_warning))
         assertTextVisible(text(R.string.plugin_process_warning))
         assertTextVisible(text(R.string.plugin_page_security_hint))
         assertFalse(hasText(text(R.string.plugin_trust_enable)))
@@ -126,7 +126,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun replacementPreviewExplainsTrustResetEvenForTheSameVersion(): Unit = render {
+    fun replacementPreviewExplicitlyOffersToReplaceAndEnableEvenAtTheSameVersion(): Unit = render {
         screen = { PluginPreviewDialog(preview().copy(installedVersion = "1.0.0"), "en", false, { installed += it }, {}) }
         pump(18)
         assertTrue(hasText(text(R.string.plugin_replacement_warning, "1.0.0", "1.0.0")))
@@ -136,101 +136,48 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun storePreviewRequiresAnExactRepositoryAndPassesTheTypedShorthandWithItsToken(): Unit = render {
-        val repository = "https://github.com/sample-owner/sample-plugin"
-        val pending = preview().let { it.copy(manifest = it.manifest.copy(repository = repository)) }
-        screen = {
-            PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ },
-                repositoryToConfirm = repository,
-                onRepositoryInstall = { token, input -> repositoryInstalls += token to input })
-        }
+    fun localPackageShowsItsRepositoryAsReadOnlyMetadataAndOffersOneAction(): Unit = render {
+        val pending = preview()
+        screen = { PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ }) }
         pump(18)
-        assertTextVisible(repository)
-        assertTextVisible(text(R.string.plugin_install_disabled))
-        assertEquals("", tag("plugin-store-repository-confirmation").config[SemanticsProperties.EditableText].text)
-        assertDisabled(button(R.string.plugin_install))
-        assertTrue(repositoryInstalls.isEmpty())
-        for (invalid in listOf(
-            "sample-owner/other-plugin", "other-owner/sample-plugin",
-            "http://github.com/sample-owner/sample-plugin",
-            "https://example.invalid/sample-owner/sample-plugin",
-            "$repository?ref=main", "$repository#readme",
-            "https://user@github.com/sample-owner/sample-plugin"
-        )) {
-            edit("plugin-store-repository-confirmation", invalid)
-            assertDisabled(button(R.string.plugin_install))
-            assertTextVisible(text(R.string.plugin_store_repository_confirm_mismatch))
-            assertTrue(repositoryInstalls.isEmpty())
-            assertTrue(installed.isEmpty())
-        }
-        val input = "sample-owner/sample-plugin"
-        edit("plugin-store-repository-confirmation", input)
+        assertTextVisible(pending.manifest.repository)
+        assertFalse(hasTag("plugin-store-repository-confirmation"))
         assertEnabled(button(R.string.plugin_install))
-        assertFalse(hasTag("plugin-store-repository-mismatch"))
-        assertFalse(hasText(text(R.string.plugin_trust_enable)))
-        click(R.string.plugin_install)
-        assertEquals(listOf("preview-token" to input), repositoryInstalls)
         assertTrue(installed.isEmpty())
+        click(R.string.plugin_install)
+        assertEquals(listOf(pending.token), installed)
         assertTrue(requestedTrust.isEmpty())
-        assertTrue(enabled.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun storePreviewClearsRepositoryConfirmationWhenItsTokenChanges(): Unit = render {
-        val repository = "https://github.com/sample-owner/sample-plugin"
-        var pending by mutableStateOf(preview().let { it.copy(manifest = it.manifest.copy(repository = repository)) })
-        screen = {
-            PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ },
-                repositoryToConfirm = repository,
-                onRepositoryInstall = { token, input -> repositoryInstalls += token to input })
-        }
+    fun changingTheDisplayedPackageBindsTheActionToItsNewToken(): Unit = render {
+        var pending by mutableStateOf(preview())
+        screen = { PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ }) }
         pump(18)
-        edit("plugin-store-repository-confirmation", "sample-owner/sample-plugin")
-        assertEnabled(button(R.string.plugin_install))
         pending = pending.copy(token = "preview-next")
         pump(12)
-        assertEquals("", tag("plugin-store-repository-confirmation").config[SemanticsProperties.EditableText].text)
-        assertDisabled(button(R.string.plugin_install))
-        assertTrue(repositoryInstalls.isEmpty())
-        edit("plugin-store-repository-confirmation", repository)
         click(R.string.plugin_install)
-        assertEquals(listOf("preview-next" to repository), repositoryInstalls)
-        assertTrue(installed.isEmpty())
-        assertTrue(enabled.isEmpty())
+        assertEquals(listOf("preview-next"), installed)
     }
 
     @Test(timeout = 30_000)
-    fun storePreviewWithoutARepositoryCallbackCannotUseTheNativeInstallCallback(): Unit = render {
-        val repository = "https://github.com/sample-owner/sample-plugin"
-        screen = {
-            PluginPreviewDialog(preview(), "en", false, { installed += it }, { dismissed++ },
-                repositoryToConfirm = repository)
-        }
+    fun cancellingLocalPackageReviewNeverAuthorizesInstallation(): Unit = render {
+        screen = { PluginPreviewDialog(preview(), "en", false, { installed += it }, { dismissed++ }) }
         pump(18)
-        edit("plugin-store-repository-confirmation", "sample-owner/sample-plugin")
-        assertDisabled(button(R.string.plugin_install))
         click(R.string.plugin_cancel)
         assertEquals(1, dismissed)
         assertTrue(installed.isEmpty())
-        assertTrue(repositoryInstalls.isEmpty())
         assertTrue(enabled.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun storePreviewBusyDisablesConfirmationAndBackNeverInstalls(): Unit = render {
-        val repository = "https://github.com/sample-owner/sample-plugin"
+    fun busyLocalPreviewDisablesBothActionsAndBackNeverInstalls(): Unit = render {
         var busy by mutableStateOf(false)
-        screen = {
-            PluginPreviewDialog(preview(), "en", busy, { installed += it }, { dismissed++ },
-                repositoryToConfirm = repository,
-                onRepositoryInstall = { token, input -> repositoryInstalls += token to input })
-        }
+        screen = { PluginPreviewDialog(preview(), "en", busy, { installed += it }, { dismissed++ }) }
         pump(18)
-        edit("plugin-store-repository-confirmation", "sample-owner/sample-plugin")
         assertEnabled(button(R.string.plugin_install))
         busy = true
         pump(12)
-        assertDisabled(tag("plugin-store-repository-confirmation"))
         assertDisabled(button(R.string.plugin_install))
         assertDisabled(button(R.string.plugin_cancel))
         requireNotNull(ShadowDialog.getLatestDialog()).onBackPressed()
@@ -242,35 +189,23 @@ class PluginUiTest {
         settleLayout()
         assertEquals(1, dismissed)
         assertTrue(installed.isEmpty())
-        assertTrue(repositoryInstalls.isEmpty())
         assertTrue(enabled.isEmpty())
     }
 
     @Test(timeout = 30_000)
     @Config(qualifiers = "w320dp-h640dp")
-    fun storeRepositoryConfirmationKeepsTheInstallButtonVisibleWithLongContent(): Unit = render(
+    fun longLocalPackageDescriptionKeepsItsInstallActionVisible(): Unit = render(
         width = 320, height = 640, fontScale = 1.5f, darkTheme = true
     ) {
-        val repository = "https://github.com/sample-owner/sample-plugin"
         val pending = preview().let { it.copy(manifest = it.manifest.copy(
-            repository = repository, description = LocalizedText.single("Long plugin introduction. ".repeat(80))
+            description = LocalizedText.single("Long plugin introduction. ".repeat(80))
         )) }
-        screen = {
-            PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ },
-                repositoryToConfirm = repository,
-                onRepositoryInstall = { token, input -> repositoryInstalls += token to input })
-        }
+        screen = { PluginPreviewDialog(pending, "en", false, { installed += it }, { dismissed++ }) }
         pump(18)
         assertWholeNodeVisible(button(R.string.plugin_install))
-        assertDisabled(button(R.string.plugin_install))
-        val installTop = button(R.string.plugin_install).positionInRoot.y
-        edit("plugin-store-repository-confirmation", "sample-owner/sample-plugin")
-        assertWholeNodeVisible(button(R.string.plugin_install))
-        assertEquals(installTop, button(R.string.plugin_install).positionInRoot.y, 0.5f)
+        assertEnabled(button(R.string.plugin_install))
         click(R.string.plugin_install)
-        assertEquals(listOf("preview-token" to "sample-owner/sample-plugin"), repositoryInstalls)
-        assertTrue(installed.isEmpty())
-        assertTrue(enabled.isEmpty())
+        assertEquals(listOf(pending.token), installed)
     }
 
     @Test(timeout = 30_000)
@@ -517,7 +452,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun storeCardOpensAnIntroductionWithoutDownloadingAndRequiresExplicitPreview(): Unit = render {
+    fun openingTheIntroductionOnlyInstallsWhenInstallAndEnableIsTapped(): Unit = render {
         val item = storeItem()
         storeState = PluginStoreUiState(loading = false, items = listOf(item))
         showStore()
@@ -528,8 +463,9 @@ class PluginUiTest {
         assertTextVisible("Declared publisher")
         assertTextVisible("Sample publisher")
         assertTextVisible("https://example.invalid/repository")
+        assertTextVisible(text(R.string.plugin_install))
         assertTrue(downloads.isEmpty())
-        clickTag("plugin-store-preview-${item.key}")
+        clickTag("plugin-store-introduction-get-${item.key}")
         assertEquals(listOf(item), downloads)
         assertSame(item, downloads.single())
         assertTrue(managed.isEmpty())
@@ -567,7 +503,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun storeLogoReloadsOnlyWhenItsUrlTokenRefreshVersionOrLoaderChanges(): Unit = render {
+    fun storeLogoReloadsOnlyWhenItsUrlRefreshVersionOrLoaderChanges(): Unit = render {
         val firstUrl = "https://example.invalid/plugin-logo-one.png"
         val secondUrl = "https://example.invalid/plugin-logo-two.png"
         val item = storeItem().let { it.copy(plugin = it.plugin.copy(logo = firstUrl)) }
@@ -589,16 +525,16 @@ class PluginUiTest {
         storeState = storeState.copy(logoRefreshVersion = 1)
         pump(12)
         assertEquals(listOf(firstUrl, firstUrl), cached)
-        storeState = storeState.copy(preview = PluginStorePreview(preview(), "https://example.invalid/archive.zip"))
+        storeState = storeState.copy(downloading = item.key, installing = true)
         pump(12)
-        assertEquals(listOf(firstUrl, firstUrl, firstUrl), cached)
+        assertEquals(listOf(firstUrl, firstUrl), cached)
         storeState = storeState.copy(items = listOf(item.copy(plugin = item.plugin.copy(logo = secondUrl))))
         pump(12)
-        assertEquals(listOf(firstUrl, firstUrl, firstUrl, secondUrl), cached)
-        assertEquals(listOf(firstUrl, firstUrl, firstUrl, secondUrl), firstRefreshes)
+        assertEquals(listOf(firstUrl, firstUrl, secondUrl), cached)
+        assertEquals(listOf(firstUrl, firstUrl, secondUrl), firstRefreshes)
         refreshLogo = { secondRefreshes += it; null }
         pump(12)
-        assertEquals(listOf(firstUrl, firstUrl, firstUrl, secondUrl, secondUrl), cached)
+        assertEquals(listOf(firstUrl, firstUrl, secondUrl, secondUrl), cached)
         assertEquals(listOf(secondUrl), secondRefreshes)
         assertFalse(hasTag("plugin-store-logo-image-${item.key}"))
         assertTrue(downloads.isEmpty())
@@ -683,10 +619,10 @@ class PluginUiTest {
         assertTrue(downloads.isEmpty())
         clickTag("plugin-store-item-${item.key}")
         assertTextVisible(text(R.string.plugin_center_introduction))
-        assertTextVisible(text(R.string.plugin_center_get_preview))
+        assertTextVisible(text(R.string.plugin_install_latest))
         assertFalse(hasText(text(R.string.plugin_store_update)))
         assertTrue(downloads.isEmpty())
-        clickTag("plugin-store-preview-${item.key}")
+        clickTag("plugin-store-introduction-get-${item.key}")
         assertEquals(listOf(item), downloads)
         assertSame(item, downloads.single())
         assertEquals(listOf(ID), managed)
@@ -756,10 +692,10 @@ class PluginUiTest {
         pump(12)
         assertDisabled(tag("plugin-store-get-${first.key}"))
         assertDisabled(tag("plugin-store-get-${second.key}"))
-        storeState = storeState.copy(preview = PluginStorePreview(preview(), "https://example.invalid/archive.zip"))
+        storeState = storeState.copy(downloading = first.key, installing = true)
         nativeBusy = false
         pump(12)
-        assertDisabled(tag("plugin-store-get-${first.key}"))
+        assertFalse(hasTag("plugin-store-cancel-${first.key}"))
         assertDisabled(tag("plugin-store-get-${second.key}"))
         assertEquals(listOf(first), downloads)
     }
@@ -800,7 +736,7 @@ class PluginUiTest {
     fun storeInstallationNeverShowsDownloadProgressOrDownloadCancellation(): Unit = render {
         val item = storeItem()
         storeState = PluginStoreUiState(loading = false, items = listOf(item), downloading = item.key,
-            previewKey = item.key, downloadProgress = 0.75f)
+            installing = true, downloadProgress = 0.75f)
         showStore()
         pump(18)
         assertTextVisible(text(R.string.plugin_center_installing))
@@ -1129,23 +1065,23 @@ class PluginUiTest {
         clickTag("plugin-filter-enabled")
         assertTrue(hasTag("plugin-row-test.old"))
         clickTag("plugin-center-discover")
-        snapshot.value = PluginSnapshot(plugins = listOf(previous, installedPlugin()))
-        if (nativeInstall) nativeUi.value = nativeUi.value.copy(installedId = ID, notice = R.string.plugin_install_disabled)
-        else storeUi.value = storeUi.value.copy(installedId = ID, notice = R.string.plugin_install_disabled)
+        snapshot.value = PluginSnapshot(plugins = listOf(previous, installedPlugin(active = true)))
+        if (nativeInstall) nativeUi.value = nativeUi.value.copy(installedId = ID, notice = R.string.plugin_install_enabled)
+        else storeUi.value = storeUi.value.copy(installedId = ID, notice = R.string.plugin_install_enabled)
         pump(18)
         settleLayout()
         assertEquals(true, tag("plugin-center-mine").config[SemanticsProperties.Selected])
         assertEquals("", tag("plugin-installed-search").config[SemanticsProperties.EditableText].text)
         assertEquals(true, tag("plugin-filter-all").config[SemanticsProperties.Selected])
         assertWholeNodeVisible(tag("plugin-row-$ID"))
-        assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
+        assertEquals(ToggleableState.On, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
         if (nativeInstall) {
-            assertEquals(R.string.plugin_install_disabled, nativeUi.value.notice)
+            assertEquals(R.string.plugin_install_enabled, nativeUi.value.notice)
             assertEquals(null, nativeUi.value.installedId)
             verify(exactly = 1) { native.consumeInstalled() }
             verify(exactly = 0) { store.consumeInstalled() }
         } else {
-            assertTextVisible(text(R.string.plugin_install_disabled))
+            assertTextVisible(text(R.string.plugin_install_enabled))
             assertEquals(null, storeUi.value.installedId)
             verify(exactly = 1) { store.consumeInstalled() }
             verify(exactly = 0) { native.consumeInstalled() }
@@ -1167,7 +1103,6 @@ class PluginUiTest {
         val managed = mutableListOf<String>()
         var downloadCancelled = 0
         val installed = mutableListOf<String>()
-        val repositoryInstalls = mutableListOf<Pair<String, String>>()
         val requestedTrust = mutableListOf<String>()
         val enabled = mutableListOf<Pair<String, String>>()
         val disabled = mutableListOf<String>()

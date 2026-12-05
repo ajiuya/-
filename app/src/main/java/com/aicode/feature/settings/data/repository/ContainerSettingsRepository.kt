@@ -225,6 +225,10 @@ class ContainerSettingsRepository internal constructor(
         }
     }
 
+    internal suspend fun withMobileBuildProfiles(action: (List<ContainerProfile>) -> Unit) = profileMutation.withLock {
+        action(customProfilesFlow.first())
+    }
+
     /** 当前选中的 profile id；无值时默认内置 Alpine。 */
     val activeProfileIdFlow: Flow<String> = dataStore.data.map { prefs ->
         prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID

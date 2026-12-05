@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_accessibility_service">无障碍服务</string>
+    <string name="settings_accessibility_service_hint">在系统无障碍设置中选择“%1$s”，即可开启或关闭服务。</string>
+    <string name="accessibility_service_description">工作台会在「软件权限」中显示此服务的启用状态。你可以随时在系统设置中关闭它。</string>
+    <string name="accessibility_settings_unavailable">无法打开系统无障碍设置。请在系统设置中搜索“无障碍”。</string>
+</resources>

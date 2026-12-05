@@ -7,7 +7,7 @@
     <string name="mobile_build_summary">Heap %1$s · Daemon %2$s · Parallel %3$s · Workers %4$d · Tests %5$s</string>
     <string name="mobile_build_on">On</string>
     <string name="mobile_build_off">Off</string>
-    <string name="mobile_build_scope_hint">Applies only to the default Gradle user home on this device, starting with the next build. Turning this off restores project/user defaults and keeps your selections here. Custom Gradle user homes or explicit build arguments take priority.</string>
+    <string name="mobile_build_scope_hint">Applies to the default Gradle user home in local PRoot and CHROOT containers on the next build. Older CHROOT instances that are stopped sync the next time you open them. Turning this off restores your project and user settings and keeps your selections here. Custom Gradle user homes and explicit build arguments take priority.</string>
     <string name="mobile_build_options_title">Mobile build options</string>
     <string name="mobile_build_options_hint">Choose options and tap Save. Canceling or dismissing this panel changes nothing. You can save options even while optimization is off.</string>
     <string name="mobile_build_gradle_heap">Gradle heap limit</string>
@@ -31,5 +31,5 @@
     <string name="mobile_build_heap_3_gb">3 GB</string>
     <string name="mobile_build_heap_mb">%1$d MB</string>
     <string name="mobile_build_saving">Saving…</string>
-    <string name="mobile_build_save_failed">Could not save mobile build settings due to a possible configuration conflict or write failure. Check the local container and Gradle configuration, then try again.</string>
+    <string name="mobile_build_save_failed">Could not save mobile build settings. Check access to the default Gradle user home, symbolic links, and conflicting configuration files. For an older CHROOT, open its terminal and try saving again.</string>
 </resources>

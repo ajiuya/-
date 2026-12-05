@@ -215,16 +215,19 @@ class NativePluginViewModel @Inject constructor(
         mutableState.update { it.copy(preview = null) }
         perform(start = CoroutineStart.UNDISPATCHED) {
             val result = withContext(NonCancellable) {
-                try { manager.install(token) }
+                try { manager.installAndEnable(token) }
                 finally { manager.discardPreview(token) }
             }
             if (owner !== installOwner) return@perform
             when (result) {
                 is PluginInstallResult.Success -> mutableState.update {
                     it.copy(trust = null, dependency = null, selectedId = result.plugin.record.id,
-                        installedId = result.plugin.record.id, notice = R.string.plugin_install_disabled)
+                        installedId = result.plugin.record.id, notice = R.string.plugin_install_enabled)
                 }
-                is PluginInstallResult.Failure -> failed(result.errors)
+                is PluginInstallResult.Failure -> mutableState.update {
+                    it.copy(problems = result.errors.map { error -> error.toProblem() },
+                        notice = if (result.installed != null && !result.installed.isActive) R.string.plugin_install_not_enabled else null)
+                }
             }
         }
     }

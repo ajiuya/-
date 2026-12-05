@@ -404,15 +404,8 @@ internal fun PluginPreviewDialog(
     languageTag: String,
     busy: Boolean,
     onInstall: (String) -> Unit,
-    onDismiss: () -> Unit,
-    repositoryToConfirm: String? = null,
-    onRepositoryInstall: ((String, String) -> Unit)? = null
+    onDismiss: () -> Unit
 ) {
-    var repositoryConfirmation by rememberSaveable(preview.token) { mutableStateOf("") }
-    val repositoryMatches = repositoryToConfirm?.let {
-        isPluginRepositoryConfirmed(repositoryConfirmation, it)
-    } ?: true
-    val canInstall = !busy && repositoryMatches && (repositoryToConfirm == null || onRepositoryInstall != null)
     val currentBusy by rememberUpdatedState(busy)
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
@@ -442,7 +435,6 @@ internal fun PluginPreviewDialog(
                     preview.content.icon
                 )
                 Text(stringResource(R.string.plugin_center_review_warning), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.semanticColors.warning)
-                Text(stringResource(R.string.plugin_install_disabled), style = MaterialTheme.typography.bodyMedium)
                 preview.installedVersion?.let {
                     Text(stringResource(R.string.plugin_replacement_warning, it, preview.manifest.version.toString()), color = MaterialTheme.colorScheme.error)
                 }
@@ -455,25 +447,8 @@ internal fun PluginPreviewDialog(
                     SelectionContainer {
                         SettingsRow(
                             title = stringResource(R.string.plugin_repository),
-                            subtitle = repositoryToConfirm ?: preview.manifest.repository,
+                            subtitle = preview.manifest.repository,
                             modifier = Modifier.testTag("plugin-preview-repository")
-                        )
-                    }
-                }
-                if (repositoryToConfirm != null) {
-                    AppTextField(
-                        repositoryConfirmation, { repositoryConfirmation = it },
-                        label = stringResource(R.string.plugin_store_repository_confirm_label),
-                        placeholder = stringResource(R.string.plugin_store_repository_confirm_hint),
-                        enabled = !busy, isError = repositoryConfirmation.isNotBlank() && !repositoryMatches,
-                        colors = dialogTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth().testTag("plugin-store-repository-confirmation")
-                    )
-                    if (repositoryConfirmation.isNotBlank() && !repositoryMatches) {
-                        Text(
-                            stringResource(R.string.plugin_store_repository_confirm_mismatch),
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.testTag("plugin-store-repository-mismatch")
                         )
                     }
                 }
@@ -511,13 +486,8 @@ internal fun PluginPreviewDialog(
                 if (busy) CircularProgressIndicator(Modifier.weight(1f, fill = false))
                 TextButton(onClick = { if (!busy) onDismiss() }, enabled = !busy) { Text(stringResource(R.string.plugin_cancel)) }
                 Button(
-                    onClick = {
-                        if (canInstall) {
-                            if (repositoryToConfirm == null) onInstall(preview.token)
-                            else onRepositoryInstall?.invoke(preview.token, repositoryConfirmation)
-                        }
-                    },
-                    enabled = canInstall, modifier = Modifier.testTag("plugin-preview-install")
+                    onClick = { onInstall(preview.token) },
+                    enabled = !busy, modifier = Modifier.testTag("plugin-preview-install")
                 ) {
                     Text(stringResource(if (preview.installedVersion == null) R.string.plugin_install else R.string.plugin_replace))
                 }

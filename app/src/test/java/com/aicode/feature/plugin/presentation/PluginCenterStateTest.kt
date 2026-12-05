@@ -118,7 +118,7 @@ class PluginCenterStateTest {
         fixture.viewModel.cancelDownload()
         val cancelled = fixture.viewModel.state.awaitValue { it.downloading == null }
         assertEquals(setOf(second.key), cancelled.itemProblems.keys)
-        assertNull(cancelled.preview)
+        assertFalse(cancelled.installing)
     }
 
     @Test fun indexFailureIsNotOverwrittenByPackageOrSourceValidationFailure(): Unit = runTest {
@@ -146,45 +146,41 @@ class PluginCenterStateTest {
         assertEquals(invalid.itemProblems, saved.itemProblems)
     }
 
-    @Test fun dismissPreviewDiscardsExactTokenAndClearsPreviewKey(): Unit = runTest {
+    @Test fun discoveryReadsCatalogWithoutInstallingUntilTheUserClicks(): Unit = runTest {
         val fixture = StoreFixture()
+        fixture.viewModel.state.awaitValue { !it.loading }
+        fixture.viewModel.openStore()
+        fixture.viewModel.refresh()
+        fixture.viewModel.state.awaitValue { !it.loading }
+        coVerify(exactly = 0) { fixture.client.resolveRelease(any()) }
+        coVerify(exactly = 0) { fixture.manager.installAndEnable(any()) }
         fixture.viewModel.download(item())
-        val staged = fixture.viewModel.state.awaitValue { it.preview != null && it.downloading == null }
-        assertEquals(item().key, staged.previewKey)
-        assertSame(fixture.preview, staged.preview?.preview)
-        assertNull(staged.installedId)
-        assertNull(staged.notice)
+        val completed = fixture.viewModel.state.awaitValue { it.installedId == ID && it.downloading == null }
+        assertEquals(R.string.plugin_install_enabled, completed.notice)
         coVerify(exactly = 1) { fixture.manager.preview(any(), match { it.sourceId == SOURCE.id }, match {
             it != null && it.id == ID && it.version == "1.0.0" && it.archiveSha256 == HASH
         }) }
-        fixture.viewModel.dismissPreview()
-        assertNull(fixture.viewModel.state.value.preview)
-        assertNull(fixture.viewModel.state.value.previewKey)
-        coVerify(exactly = 1) { fixture.manager.discardPreview("preview-token") }
-        coVerify(exactly = 0) { fixture.manager.install(any()) }
-        coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+        coVerify(exactly = 1) { fixture.manager.installAndEnable("preview-token") }
     }
 
-    @Test fun storeInstallClosesPreviewPublishesDisabledNoticeAndConsumesOnlyInstalledId(): Unit = runTest {
+    @Test fun oneClickInstallsVerifiedBytesOnceAndConsumesOnlyTheCompletionEvent(): Unit = runTest {
         val fixture = StoreFixture()
-        fixture.viewModel.download(item())
-        fixture.viewModel.state.awaitValue { it.preview != null && it.downloading == null }
-        fixture.viewModel.install("wrong-token", "test/plugin")
-        assertEquals("preview-token", fixture.viewModel.state.value.preview?.preview?.token)
-        coVerify(exactly = 0) { fixture.manager.install(any()) }
         val release = CompletableDeferred<PluginInstallResult>()
-        coEvery { fixture.manager.install("preview-token") } coAnswers { release.await() }
-        fixture.viewModel.install("preview-token", "test/plugin")
-        assertNull(fixture.viewModel.state.value.preview)
-        assertEquals(item().key, fixture.viewModel.state.value.downloading)
-        fixture.viewModel.install("preview-token", "test/plugin")
-        release.complete(PluginInstallResult.Success(installed()))
+        coEvery { fixture.manager.installAndEnable("preview-token") } coAnswers { release.await() }
+        fixture.viewModel.download(item())
+        val committing = fixture.viewModel.state.awaitValue { it.installing }
+        assertEquals(item().key, committing.downloading)
+        fixture.viewModel.download(item())
+        fixture.viewModel.cancelDownload()
+        assertEquals(committing, fixture.viewModel.state.value)
+        release.complete(PluginInstallResult.Success(enabled()))
         val completed = fixture.viewModel.state.awaitValue { it.installedId == ID && it.downloading == null }
-        assertEquals(R.string.plugin_install_disabled, completed.notice)
-        assertNull(completed.previewKey)
+        assertEquals(R.string.plugin_install_enabled, completed.notice)
+        assertFalse(completed.installing)
+        coVerify(exactly = 1) { fixture.client.download(any(), any()) }
         fixture.viewModel.consumeInstalled()
         assertEquals(completed.copy(installedId = null), fixture.viewModel.state.value)
-        coVerify(exactly = 1) { fixture.manager.install("preview-token") }
+        coVerify(exactly = 1) { fixture.manager.installAndEnable("preview-token") }
         coVerify(exactly = 1) { fixture.manager.discardPreview("preview-token") }
         coVerify(exactly = 0) { fixture.manager.prepareTrust(any()) }
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
@@ -192,18 +188,26 @@ class PluginCenterStateTest {
 
     @Test fun failedStoreInstallTargetsOriginalCardAndNeverPublishesInstalledId(): Unit = runTest {
         val fixture = StoreFixture()
+        coEvery { fixture.manager.installAndEnable("preview-token") } returns PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
         fixture.viewModel.download(item())
-        fixture.viewModel.state.awaitValue { it.preview != null && it.downloading == null }
-        coEvery { fixture.manager.install("preview-token") } returns PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
-        fixture.viewModel.install("preview-token", "test/plugin")
         val failed = fixture.viewModel.state.awaitValue { it.downloading == null && item().key in it.itemProblems }
         assertEquals(PluginError(PluginErrorCode.CONTENT_CHANGED).toProblem(), failed.itemProblems.getValue(item().key))
         assertNull(failed.problem)
-        assertNull(failed.preview)
-        assertNull(failed.previewKey)
+        assertFalse(failed.installing)
         assertNull(failed.installedId)
         assertNull(failed.notice)
         coVerify(exactly = 1) { fixture.manager.discardPreview("preview-token") }
+    }
+
+    @Test fun installedButDisabledPackageReportsActivationFailureOnTheOriginalCard(): Unit = runTest {
+        val fixture = StoreFixture()
+        coEvery { fixture.manager.installAndEnable(any()) } returns PluginInstallResult.Failure(
+            listOf(PluginError(PluginErrorCode.STALE_CAPTURE)), installed())
+        fixture.viewModel.download(item())
+        val result = fixture.viewModel.state.awaitValue { it.downloading == null && item().key in it.itemProblems }
+        assertNull(result.installedId)
+        assertEquals(R.string.plugin_install_not_enabled, result.notice)
+        assertEquals("STALE_CAPTURE", result.itemProblems.getValue(item().key).code)
     }
 
     @Test fun inFlightDownloadRejectsDuplicatesAndCancellationDoesNotBecomeAnError(): Unit = runTest {
@@ -221,7 +225,7 @@ class PluginCenterStateTest {
         val cancelled = fixture.viewModel.state.awaitValue { it.downloading == null }
         assertTrue(cancelled.itemProblems.isEmpty())
         assertNull(cancelled.problem)
-        assertNull(cancelled.preview)
+        assertFalse(cancelled.installing)
         coVerify(exactly = 0) { fixture.client.download(any(), any()) }
         fixture.viewModel.download(item().copy(compatible = false))
         assertNull(fixture.viewModel.state.value.downloading)
@@ -242,7 +246,7 @@ class PluginCenterStateTest {
         assertEquals(original, fixture.viewModel.state.value)
         coVerify(exactly = 0) { fixture.manager.ensureLoaded() }
         coVerify(exactly = 0) { fixture.manager.refresh() }
-        coVerify(exactly = 0) { fixture.manager.install(any()) }
+        coVerify(exactly = 0) { fixture.manager.installAndEnable(any()) }
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
         coVerify(exactly = 0) { fixture.manager.disable(any()) }
         coVerify(exactly = 0) { fixture.manager.uninstall(any(), any()) }
@@ -265,23 +269,23 @@ class PluginCenterStateTest {
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
     }
 
-    @Test fun nativeInstallClosesPreviewPublishesDisabledNoticeAndConsumesOnlyInstalledId(): Unit = runTest {
+    @Test fun nativeInstallUsesOnlyTheSelectedTokenAndPublishesAnEnabledNotice(): Unit = runTest {
         val fixture = NativeFixture()
         fixture.viewModel.preview(fixture.uri)
         fixture.viewModel.state.awaitValue { !it.busy && it.preview != null }
         fixture.viewModel.install("wrong-token")
         assertEquals("preview-token", fixture.viewModel.state.value.preview?.token)
-        coVerify(exactly = 0) { fixture.manager.install(any()) }
+        coVerify(exactly = 0) { fixture.manager.installAndEnable(any()) }
         val release = CompletableDeferred<PluginInstallResult>()
-        coEvery { fixture.manager.install("preview-token") } coAnswers { release.await() }
+        coEvery { fixture.manager.installAndEnable("preview-token") } coAnswers { release.await() }
         fixture.viewModel.install("preview-token")
         assertNull(fixture.viewModel.state.value.preview)
         assertTrue(fixture.viewModel.state.value.busy)
         fixture.viewModel.install("preview-token")
-        release.complete(PluginInstallResult.Success(installed()))
+        release.complete(PluginInstallResult.Success(enabled()))
         val completed = fixture.viewModel.state.awaitValue { !it.busy && it.installedId == ID }
         assertEquals(ID, completed.selectedId)
-        assertEquals(R.string.plugin_install_disabled, completed.notice)
+        assertEquals(R.string.plugin_install_enabled, completed.notice)
         assertNull(completed.trust)
         fixture.viewModel.showManagement(PluginManagementPanel.MANAGE)
         val withPanel = fixture.viewModel.state.value
@@ -289,7 +293,7 @@ class PluginCenterStateTest {
         assertEquals(withPanel.copy(installedId = null), fixture.viewModel.state.value)
         fixture.viewModel.dismissManagement()
         assertEquals(completed.copy(installedId = null), fixture.viewModel.state.value)
-        coVerify(exactly = 1) { fixture.manager.install("preview-token") }
+        coVerify(exactly = 1) { fixture.manager.installAndEnable("preview-token") }
         coVerify(exactly = 1) { fixture.manager.discardPreview("preview-token") }
         coVerify(exactly = 0) { fixture.manager.prepareTrust(any()) }
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
@@ -330,6 +334,7 @@ class PluginCenterStateTest {
         val viewModel: PluginStoreViewModel
 
         init {
+            every { manager.plugins } returns MutableStateFlow(emptyList())
             every { sources.sources } returns sourceList
             every { settings.downloadMirror } returns MutableStateFlow("")
             coEvery { client.readCachedIndex(any()) } returns null
@@ -342,7 +347,7 @@ class PluginCenterStateTest {
                 DownloadedPluginPackage(temporary.newFile().apply { writeBytes(byteArrayOf(1, 2, 3)) }, ASSET, HASH, ASSET.url)
             }
             coEvery { manager.preview(any(), any(), any()) } returns PluginPreviewResult.Success(preview)
-            coEvery { manager.install("preview-token") } returns PluginInstallResult.Success(installed())
+            coEvery { manager.installAndEnable("preview-token") } returns PluginInstallResult.Success(enabled())
             viewModel = PluginStoreViewModel(client, sources, settings, manager).also { viewModels += it }
         }
     }
@@ -361,7 +366,7 @@ class PluginCenterStateTest {
             every { context.contentResolver } returns resolver
             every { resolver.openInputStream(uri) } answers { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
             coEvery { manager.preview(any(), any(), any()) } returns PluginPreviewResult.Success(preview())
-            coEvery { manager.install("preview-token") } returns PluginInstallResult.Success(installed())
+            coEvery { manager.installAndEnable("preview-token") } returns PluginInstallResult.Success(enabled())
             viewModel = NativePluginViewModel(manager, mockk(), mockk(), mockk(), capabilities, mockk(), mockk(), context, overlays)
                 .also { viewModels += it }
         }
@@ -393,6 +398,7 @@ class PluginCenterStateTest {
                 installRevision = "revision-one", contentHash = HASH, fileHashes = emptyMap()),
             PluginStatus.DISABLED, manifest()
         )
+        private fun enabled() = installed().let { it.copy(status = PluginStatus.ENABLED, record = it.record.copy(enabled = true, trustHash = HASH)) }
         private fun risks() = PluginRiskSummary(true, false, false, true, false, false, false)
         private fun preview() = PluginPreview("preview-token", manifest(), PluginContent(), null, HASH, HASH, HASH, risks(), Long.MAX_VALUE)
     }

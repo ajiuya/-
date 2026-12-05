@@ -120,6 +120,10 @@ internal class ChrootRuntimeManager internal constructor(
         )
     }
 
+    fun hasActiveLaunch(leaseId: String): Boolean = authority.withLock {
+        active.values.any { it.lease.id == leaseId }
+    }
+
     fun hasUnverifiedCleanup(instanceId: String): Boolean = authority.withLock {
         instanceId in uncertainInstances || instanceId in recovery.blockedInstances.value
     }

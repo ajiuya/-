@@ -1,6 +1,5 @@
 package com.aicode.feature.plugin.presentation
 
-import android.app.Application
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
 import com.aicode.core.util.FileLogger
@@ -62,20 +61,12 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.ConscryptMode
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], application = Application::class, manifest = Config.NONE)
-@ConscryptMode(ConscryptMode.Mode.OFF)
 @OptIn(ExperimentalCoroutinesApi::class)
 class PluginStoreLoadingTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -167,20 +158,24 @@ class PluginStoreLoadingTest {
         }
     }
 
-    @Test fun changingTheSourceUrlClearsPreviewRejectsOldCardsAndCancelsDownloads(): Unit = runTest {
+    @Test fun changingTheSourceDuringValidationDiscardsThePackageAndRejectsOldCards(): Unit = runTest {
         withStore {
+            val validation = lateReply<PluginPreviewResult>(PluginPreviewResult.Success(preview()))
+            coEvery { manager.preview(any(), any(), any()) } coAnswers { validation.await() }
             ready()
             val originalItem = viewModel.state.value.items.single()
             viewModel.download(originalItem)
-            viewModel.state.awaitValue { it.preview != null && it.downloading == null }
+            val validating = awaitIo { validation.entered.await() }
             val replacement = SOURCE.copy(indexUrl = "https://replacement.invalid/index.json")
             sourceList.value = listOf(replacement)
             val replaced = viewModel.state.awaitValue {
-                !it.loading && it.items.singleOrNull()?.source == replacement
+                !it.loading && it.items.singleOrNull()?.source == replacement && it.downloading == null
             }
-            assertNull(replaced.preview)
-            assertNull(replaced.previewKey)
+            assertFalse(replaced.installing)
+            validation.release()
+            awaitIo { validating.join() }
             discarded.awaitValue { TOKEN in it }
+            coVerify(exactly = 0) { manager.installAndEnable(any()) }
             viewModel.download(originalItem)
             assertNull(viewModel.state.value.downloading)
             coVerify(exactly = 1) { client.resolveRelease(any()) }
@@ -197,7 +192,7 @@ class PluginStoreLoadingTest {
             assertNull(restored.downloadProgress)
             lateRelease.release()
             awaitIo { oldJob.join() }
-            assertNull(viewModel.state.value.preview)
+            assertNull(viewModel.state.value.installedId)
             assertTrue(viewModel.state.value.itemProblems.isEmpty())
             coVerify(exactly = 1) { client.download(any(), any()) }
             coVerify(exactly = 1) { manager.discardPreview(TOKEN) }
@@ -278,7 +273,7 @@ class PluginStoreLoadingTest {
             awaitIo { oldJob.join() }
             assertEquals(item.key, viewModel.state.value.downloading)
             assertEquals(0.5f, viewModel.state.value.downloadProgress!!, 0.0001f)
-            assertNull(viewModel.state.value.preview)
+            assertNull(viewModel.state.value.installedId)
             assertTrue(viewModel.state.value.itemProblems.isEmpty())
             viewModel.download(item)
             coVerify(exactly = 2) { client.download(any(), any()) }
@@ -288,7 +283,7 @@ class PluginStoreLoadingTest {
             assertNull(viewModel.state.value.downloadProgress)
             newRelease.complete(Unit)
             awaitIo { activeJob.join() }
-            assertNull(viewModel.state.value.preview)
+            assertNull(viewModel.state.value.installedId)
             coVerify(exactly = 0) { manager.preview(any(), any(), any()) }
         }
     }
@@ -306,17 +301,17 @@ class PluginStoreLoadingTest {
             latePreview.release()
             awaitIo { oldJob.join() }
             assertEquals(setOf(abandoned.token), discarded.value)
-            assertNull(viewModel.state.value.preview)
-            assertNull(viewModel.state.value.previewKey)
+            assertNull(viewModel.state.value.installedId)
+            assertFalse(viewModel.state.value.installing)
             assertNull(viewModel.state.value.downloadProgress)
             assertTrue(viewModel.state.value.itemProblems.isEmpty())
             coVerify(exactly = 1) { manager.discardPreview(abandoned.token) }
             coVerify(exactly = 0) { manager.discardPreview(TOKEN) }
-            coVerify(exactly = 0) { manager.install(any()) }
+            coVerify(exactly = 0) { manager.installAndEnable(any()) }
         }
     }
 
-    @Test fun progressIsPublishedClampedAndResetWhenThePreviewIsReady(): Unit = runTest {
+    @Test fun progressIsClampedDuringDownloadAndClearedAfterInstallation(): Unit = runTest {
         withStore {
             val callback = CompletableDeferred<(Long, Long) -> Unit>()
             val release = gate()
@@ -340,10 +335,10 @@ class PluginStoreLoadingTest {
                 assertEquals(expected, viewModel.state.value.downloadProgress!!, 0.0001f)
             }
             release.complete(Unit)
-            val completed = viewModel.state.awaitValue { it.preview != null && it.downloading == null }
+            val completed = viewModel.state.awaitValue { it.installedId == ID && it.downloading == null }
             assertNull(completed.downloadProgress)
-            assertEquals(TOKEN, completed.preview?.preview?.token)
-            assertEquals(item.key, completed.previewKey)
+            assertFalse(completed.installing)
+            coVerify(exactly = 1) { manager.installAndEnable(TOKEN) }
             assertFalse(archive.file.exists())
             coVerify(exactly = 1) { manager.preview(any(), match { it.sourceId == SOURCE.id }, match {
                 it != null && it.id == ID && it.version == ASSET.version && it.archiveSha256 == HASH
@@ -351,65 +346,52 @@ class PluginStoreLoadingTest {
         }
     }
 
-    @Test fun installationRequiresTheSameTokenAndRepositoryAndNeverEnablesThePlugin(): Unit = runTest {
+    @Test fun installationCommitKeepsItsSingleRequestEvenWhenCancellationIsTapped(): Unit = runTest {
         withStore {
-            val installEntered = CompletableDeferred<Unit>()
+            val entered = CompletableDeferred<Unit>()
             val release = gate()
-            coEvery { manager.install(TOKEN) } coAnswers {
-                installEntered.complete(Unit)
+            coEvery { manager.installAndEnable(TOKEN) } coAnswers {
+                entered.complete(Unit)
                 release.await()
                 PluginInstallResult.Success(installed())
             }
             ready()
-            viewModel.download(viewModel.state.value.items.single())
-            val staged = viewModel.state.awaitValue { it.preview != null && it.downloading == null }
-            for (confirmation in listOf("", " ", "other/plugin", "test/other", "http://github.com/test/plugin")) {
-                viewModel.install(TOKEN, confirmation)
-                assertEquals(staged, viewModel.state.value)
-            }
-            viewModel.install("wrong-token", "test/plugin")
-            assertEquals(staged, viewModel.state.value)
-            coVerify(exactly = 0) { manager.install(any()) }
-            viewModel.install(TOKEN, "TEST/PLUGIN")
-            awaitIo { installEntered.await() }
-            assertNull(viewModel.state.value.preview)
-            assertEquals(staged.previewKey, viewModel.state.value.downloading)
-            viewModel.install(TOKEN, "test/plugin")
+            val item = viewModel.state.value.items.single()
+            viewModel.download(item)
+            awaitIo { entered.await() }
+            assertTrue(viewModel.state.value.installing)
+            viewModel.cancelDownload()
+            viewModel.download(item)
+            assertEquals(item.key, viewModel.state.value.downloading)
+            assertNull(viewModel.state.value.installedId)
             release.complete(Unit)
             val completed = viewModel.state.awaitValue { it.installedId == ID && it.downloading == null }
-            assertNull(completed.previewKey)
-            assertEquals(R.string.plugin_install_disabled, completed.notice)
-            coVerify(exactly = 1) { manager.install(TOKEN) }
+            assertEquals(R.string.plugin_install_enabled, completed.notice)
+            coVerify(exactly = 1) { manager.installAndEnable(TOKEN) }
             coVerify(exactly = 1) { manager.discardPreview(TOKEN) }
-            coVerify(exactly = 0) { manager.enable(any(), any()) }
-            coVerify(exactly = 0) { manager.prepareTrust(any()) }
         }
     }
 
-    @Test fun aDismissedTokenCannotInstallTheNextPreviewOfTheSameItem(): Unit = runTest {
+    @Test fun aReplacementOrDisableDuringDownloadCannotBeOverriddenByTheClick(): Unit = runTest {
         withStore {
-            val first = preview("old-token")
-            val second = preview("current-token")
-            val attempts = AtomicInteger()
-            coEvery { manager.preview(any(), any(), any()) } coAnswers {
-                PluginPreviewResult.Success(if (attempts.incrementAndGet() == 1) first else second)
-            }
+            val current = installed()
+            val records = MutableStateFlow(listOf(current))
+            every { manager.plugins } returns records
+            val latePreview = lateReply<PluginPreviewResult>(PluginPreviewResult.Success(
+                preview().copy(previousRevision = current.record.installRevision, previousActivationEpoch = current.record.activationEpoch + 1)))
+            coEvery { manager.preview(any(), any(), any()) } coAnswers { latePreview.await() }
             ready()
             val item = viewModel.state.value.items.single()
             viewModel.download(item)
-            viewModel.state.awaitValue { it.preview?.preview?.token == first.token && it.downloading == null }
-            viewModel.dismissPreview()
-            discarded.awaitValue { first.token in it }
-            viewModel.download(item)
-            val current = viewModel.state.awaitValue { it.preview?.preview?.token == second.token && it.downloading == null }
-            viewModel.install(first.token, "test/plugin")
-            assertEquals(current, viewModel.state.value)
-            assertSame(second, viewModel.state.value.preview?.preview)
-            assertNull(viewModel.state.value.installedId)
-            coVerify(exactly = 0) { manager.install(any()) }
-            coVerify(exactly = 1) { manager.discardPreview(first.token) }
-            coVerify(exactly = 0) { manager.discardPreview(second.token) }
-            coVerify(exactly = 0) { manager.enable(any(), any()) }
+            awaitIo { latePreview.entered.await() }
+            records.value = listOf(current.copy(record = current.record.copy(enabled = false, trustHash = null,
+                activationEpoch = current.record.activationEpoch + 1), status = PluginStatus.DISABLED))
+            latePreview.release()
+            val failed = viewModel.state.awaitValue { it.downloading == null && item.key in it.itemProblems }
+            assertEquals("STALE_CAPTURE", failed.itemProblems.getValue(item.key).code)
+            assertNull(failed.installedId)
+            coVerify(exactly = 0) { manager.installAndEnable(any()) }
+            coVerify(exactly = 1) { manager.discardPreview(TOKEN) }
         }
     }
 
@@ -485,7 +467,7 @@ class PluginStoreLoadingTest {
                 val token = firstArg<String>()
                 discarded.update { it + token }
             }
-            coEvery { manager.install(any()) } returns PluginInstallResult.Success(installed())
+            coEvery { manager.installAndEnable(any()) } returns PluginInstallResult.Success(installed())
         }
 
         fun start() {
@@ -511,16 +493,7 @@ class PluginStoreLoadingTest {
 
         suspend fun close() {
             releaseAll()
-            if (::viewModel.isInitialized) {
-                try {
-                    viewModel.state.value.preview?.preview?.token?.let { token ->
-                        viewModel.dismissPreview()
-                        discarded.awaitValue { token in it }
-                    }
-                } finally {
-                    awaitIo { viewModel.viewModelScope.coroutineContext.job.cancelAndJoin() }
-                }
-            }
+            if (::viewModel.isInitialized) awaitIo { viewModel.viewModelScope.coroutineContext.job.cancelAndJoin() }
         }
     }
 
@@ -576,9 +549,9 @@ class PluginStoreLoadingTest {
             PluginRiskSummary(false, false, false, false, false, false, false), Long.MAX_VALUE
         )
         private fun installed() = InstalledPlugin(
-            PluginRecord(ID, "1.0.0", false, 1, archiveSha256 = HASH, manifestSha256 = HASH,
-                installRevision = "revision-one", contentHash = HASH, fileHashes = emptyMap()),
-            PluginStatus.DISABLED, manifest()
+            PluginRecord(ID, "1.0.0", true, 1, archiveSha256 = HASH, manifestSha256 = HASH,
+                installRevision = "revision-one", contentHash = HASH, trustHash = HASH, fileHashes = emptyMap()),
+            PluginStatus.ENABLED, manifest()
         )
     }
 }

@@ -85,7 +85,7 @@ class PluginManager internal constructor(
     private val previews = LinkedHashMap<String, Staged>()
     private val trusts = HashMap<String, PluginTrustPreview>()
     private val backupRestores = HashMap<String, BackupRestoreFence>()
-    private data class Staged(val pkg: ExtractedPackage, val preview: PluginPreview, val previousRevision: String?, val backupOnly: Boolean)
+    private data class Staged(val pkg: ExtractedPackage, val preview: PluginPreview, val backupOnly: Boolean)
 
     internal class BackupSourceChangedException : IllegalStateException("PLUGIN_SOURCE_CHANGED")
 
@@ -239,8 +239,8 @@ class PluginManager internal constructor(
                 val preview = PluginPreview(UUID.randomUUID().toString(), manifest, content,
                     previous?.version,
                     pkg.archiveSha256, pkg.manifestSha256, pkg.contentHash, risks(manifest), clock() + PREVIEW_TTL,
-                    source, previous?.installRevision)
-                previews[preview.token] = Staged(pkg, preview, previous?.installRevision, backupOnly)
+                    source, previous?.installRevision, previous?.activationEpoch)
+                previews[preview.token] = Staged(pkg, preview, backupOnly)
                 PluginPreviewResult.Success(preview)
             } catch (e: Exception) {
                 if (owned) runCatching { PluginFiles.deleteOwned(dir) }
@@ -257,9 +257,25 @@ class PluginManager internal constructor(
     }
     suspend fun install(token: String): PluginInstallResult = installPackage(token, null)
 
+    internal suspend fun installAndEnable(token: String): PluginInstallResult {
+        val result = installPackage(token, null, enableRequested = true)
+        if (result !is PluginInstallResult.Success) return result
+        val record = result.plugin.record
+        val activation = activate(record.id) { current ->
+            if (sameIdentity(record, current)) null else PluginErrorCode.STALE_CAPTURE
+        }
+        val current = plugins.value.firstOrNull { it.record.id == record.id && it.record.installRevision == record.installRevision }
+        return if (activation is PluginOperationResult.Success && current?.isActive == true) {
+            PluginInstallResult.Success(current)
+        } else {
+            val errors = (activation as? PluginOperationResult.Failure)?.errors ?: listOf(PluginError(PluginErrorCode.STALE_CAPTURE))
+            PluginInstallResult.Failure(errors, current)
+        }
+    }
+
     internal suspend fun installForBackup(token: String, fence: BackupRestoreFence): PluginInstallResult = installPackage(token, fence)
 
-    private suspend fun installPackage(token: String, fence: BackupRestoreFence?): PluginInstallResult = withContext(Dispatchers.IO) {
+    private suspend fun installPackage(token: String, fence: BackupRestoreFence?, enableRequested: Boolean = false): PluginInstallResult = withContext(Dispatchers.IO) {
         operationMutex.withLock {
             loadLocked()
             if (storageBlocked) return@withLock PluginInstallResult.Failure(snapshot.value.errors)
@@ -277,7 +293,9 @@ class PluginManager internal constructor(
                 }
                 fence?.checkCurrent()
                 if (clock() >= staged.preview.expiresAt) return@withLock PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.PREVIEW_EXPIRED)))
-                if (currentRecord(id)?.installRevision != staged.previousRevision) {
+                val current = currentRecord(id)
+                if (current?.installRevision != staged.preview.previousRevision ||
+                    enableRequested && current?.activationEpoch != staged.preview.previousActivationEpoch) {
                     return@withLock PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.STALE_CAPTURE)))
                 }
                 if (!PluginFiles.verify(pkg.dir, pkg.fileHashes)) return@withLock PluginInstallResult.Failure(listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
@@ -349,22 +367,27 @@ class PluginManager internal constructor(
             }
         }
     }
-    suspend fun enable(id: String, trustToken: String): PluginOperationResult = withContext(Dispatchers.IO) {
+    suspend fun enable(id: String, trustToken: String): PluginOperationResult = activate(id) { record ->
+        val challenge = synchronized(stateLock) { trusts.remove(trustToken) }
+        when {
+            challenge == null -> PluginErrorCode.TRUST_REQUIRED
+            clock() >= challenge.expiresAt -> PluginErrorCode.TRUST_EXPIRED
+            challenge.id != id || challenge.installRevision != record.installRevision ||
+                challenge.contentHash != record.contentHash || challenge.activationEpoch != record.activationEpoch -> PluginErrorCode.STALE_CAPTURE
+            else -> null
+        }
+    }
+
+    private suspend fun activate(id: String, authorizationError: (PluginRecord) -> PluginErrorCode?): PluginOperationResult = withContext(Dispatchers.IO) {
         var firstEnable = false
         var activated: PluginCapture? = null
         val result = operationMutex.withLock {
             loadLocked()
             if (storageBlocked) return@withLock operationFailure(PluginErrorCode.REGISTRY_CORRUPT)
             if (restoring(id)) return@withLock operationFailure(PluginErrorCode.STALE_CAPTURE)
-            val challenge = synchronized(stateLock) { trusts.remove(trustToken) }
-                ?: return@withLock operationFailure(PluginErrorCode.TRUST_REQUIRED)
-            if (clock() >= challenge.expiresAt) return@withLock operationFailure(PluginErrorCode.TRUST_EXPIRED)
             val plugin = snapshot.value.plugins.firstOrNull { it.record.id == id }
                 ?: return@withLock operationFailure(PluginErrorCode.NOT_INSTALLED)
-            if (challenge.id != id || challenge.installRevision != plugin.record.installRevision ||
-                challenge.contentHash != plugin.record.contentHash || challenge.activationEpoch != plugin.record.activationEpoch) {
-                return@withLock operationFailure(PluginErrorCode.STALE_CAPTURE)
-            }
+            authorizationError(plugin.record)?.let { return@withLock operationFailure(it) }
             if (plugin.manifest == null || plugin.errors.isNotEmpty() || !verifyRecord(plugin.record)) {
                 revoke(id)
                 return@withLock operationFailure(PluginErrorCode.CONTENT_CHANGED)
@@ -391,13 +414,16 @@ class PluginManager internal constructor(
                 }
             } catch (e: Exception) { if (e is CancellationException) throw e; PluginOperationResult.Failure(listOf(storageError(e))) }
         }
-        if (result == PluginOperationResult.Success) {
-            activated?.let { active ->
-                if (firstEnable) dispatchLifecycle(PluginLifecycleEvent(PluginLifecycleKind.INSTALLED, active))
-                dispatchLifecycle(PluginLifecycleEvent(PluginLifecycleKind.ENABLED, active))
-            }
+        if (result != PluginOperationResult.Success) return@withContext result
+        val active = activated ?: return@withContext operationFailure(PluginErrorCode.STALE_CAPTURE)
+        if (firstEnable) dispatchLifecycle(PluginLifecycleEvent(PluginLifecycleKind.INSTALLED, active))
+        dispatchLifecycle(PluginLifecycleEvent(PluginLifecycleKind.ENABLED, active))
+        try {
+            active.checkCurrent()
+            PluginOperationResult.Success
+        } catch (failure: PluginCaptureException) {
+            PluginOperationResult.Failure(listOf(failure.error))
         }
-        result
     }
     suspend fun disable(id: String): PluginOperationResult {
         if (!PluginManifestParser.isValidPluginId(id)) return operationFailure(PluginErrorCode.FIELD_INVALID)

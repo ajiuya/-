@@ -3,8 +3,10 @@ package com.aicode.feature.agent.domain.container.chroot
 import android.content.Context
 import com.aicode.R
 import com.aicode.core.util.BoundedLineReader
+import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LINE_TRUNCATED_NOTE
 import com.aicode.feature.agent.domain.container.BoundedOutput
+import com.aicode.feature.agent.domain.container.MobileBuildConfigurator
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandEvent
@@ -81,6 +83,7 @@ internal class ChrootRuntimeFacade internal constructor(
     private val captureSources: (ContainerProfile, String) -> ChrootAppSources,
     private val cacheDirectory: File,
     private val scope: CoroutineScope,
+    private val mobileBuild: MobileBuildConfigurator? = null,
     private val legacyInstanceMessage: () -> String = { "This instance uses the legacy read-only format; create a new CHROOT for writable Root without migrating the old instance." }
 ) : LocalRuntimeCommands, LocalRuntimeUserActions {
     @Inject
@@ -92,10 +95,13 @@ internal class ChrootRuntimeFacade internal constructor(
         installer: ChrootInstanceInstaller,
         settings: ContainerSettingsRepository,
         sessionFactory: ChrootRuntimeProcessFactory,
-        sources: ChrootAppSourceCapture
+        sources: ChrootAppSourceCapture,
+        mobileBuild: MobileBuildConfigurator
     ) : this(authority, manager, recovery, installer, settings, sessionFactory, sources::capture,
-        File(context.cacheDir, "chroot-files"), CoroutineScope(SupervisorJob() + Dispatchers.IO),
-        { context.getString(R.string.container_chroot_legacy_instance) })
+        File(context.cacheDir, "chroot-files"), CoroutineScope(SupervisorJob() + Dispatchers.IO), mobileBuild,
+        { context.getString(R.string.container_chroot_legacy_instance) }) {
+        mobileBuild.repairRunningHome = ::repairRunningGradleHome
+    }
 
     private class Request(
         val facade: Any,
@@ -520,7 +526,8 @@ internal class ChrootRuntimeFacade internal constructor(
         cwd: String?,
         extraEnv: Map<String, String>,
         timeoutMs: Long,
-        mode: ChrootIoMode
+        mode: ChrootIoMode,
+        prepareGradle: Boolean = true
     ): LocalRuntimeProcess {
         val cancellationOwner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
         var started: ChrootPublicProcess? = null
@@ -543,10 +550,17 @@ internal class ChrootRuntimeFacade internal constructor(
                     if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
                     cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts
                 )
-                val permit = manager.authorize(binding.leaseId, launch, request.revision)
-                    ?: throw IOException("CHROOT runtime launch authorization is unavailable")
-                val handle = manager.launch(binding.leaseId, permit, launch) { capture.checkCurrent() }
-                    ?: throw IOException("CHROOT runtime launch was denied")
+                suspend fun launchAuthorized(): ChrootLaunchHandle {
+                    capture.checkCurrent()
+                    val permit = manager.authorize(binding.leaseId, launch, request.revision)
+                        ?: throw IOException("CHROOT runtime launch authorization is unavailable")
+                    return manager.launch(binding.leaseId, permit, launch) { capture.checkCurrent() }
+                        ?: throw IOException("CHROOT runtime launch was denied")
+                }
+                val handle = if (prepareGradle && mobileBuild != null) mobileBuild.withChrootLaunch {
+                    prepareGradleHome(mobileBuild, capture, fresh.sources)
+                    launchAuthorized()
+                } else launchAuthorized()
                 val process = ChrootPublicProcess(handle, scope, cancellationOwner, terminalHandoffAllowed = mode == ChrootIoMode.PTY)
                 started = process
                 if (!handle.awaitReady()) {
@@ -568,6 +582,48 @@ internal class ChrootRuntimeFacade internal constructor(
                 withContext(NonCancellable) { process.awaitCleanup() }
             }
             throw failure
+        }
+    }
+
+    private suspend fun prepareGradleHome(configurator: MobileBuildConfigurator, capture: LocalRuntimeCapture, sources: ChrootAppSources) {
+        val home = sources.mounts.single { it.target == "/root" }.identity
+        try {
+            try {
+                configurator.prepareMountedHome(sources.profile, home)
+            } catch (_: ChrootGradleAccessRequired) {
+                repairGradleHome(capture, sources)
+                configurator.prepareMountedHome(sources.profile, home)
+            }
+        } catch (failure: IOException) {
+            FileLogger.w("ChrootRuntime", "Could not synchronize the instance’s mobile build configuration", failure)
+        }
+    }
+
+    private suspend fun repairRunningGradleHome(instance: ChrootInstance): Boolean {
+        val current = authority.withLock {
+            val binding = bindings.values.firstOrNull {
+                it.request.sources.profile.chrootInstance == instance && manager.hasActiveLaunch(it.leaseId) && bindingCurrent(it)
+            } ?: return@withLock null
+            capture(binding, binding.sourceCheck) to binding.request.sources
+        } ?: return false
+        repairGradleHome(current.first, current.second)
+        return true
+    }
+
+    private suspend fun repairGradleHome(capture: LocalRuntimeCapture, sources: ChrootAppSources) {
+        val home = sources.mounts.single { it.target == "/root" }
+        val argv = chrootGradleAccessCommand(capture.instance, sources.appIdentity.uid, home.identity)
+        val process = start(capture, argv, "/root", emptyMap(), 5_000, ChrootIoMode.STDIO, prepareGradle = false)
+        try {
+            process.outputStream.close()
+            val result = process.awaitTaskExit()
+            if (process.awaitCleanup() != LocalRuntimeCleanup.VERIFIED || result !is LocalRuntimeTaskResult.Exited || result.code != 0) {
+                throw IOException("Could not prepare the existing private CHROOT Gradle configuration")
+            }
+            capture.checkCurrent()
+        } finally {
+            process.stop()
+            withContext(NonCancellable) { process.awaitCleanup() }
         }
     }
 

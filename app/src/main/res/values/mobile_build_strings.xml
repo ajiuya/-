@@ -7,7 +7,7 @@
     <string name="mobile_build_summary">堆 %1$s · Daemon %2$s · 并行 %3$s · %4$d worker · 单测 %5$s</string>
     <string name="mobile_build_on">开</string>
     <string name="mobile_build_off">关</string>
-    <string name="mobile_build_scope_hint">仅作用于本机默认 Gradle 用户目录，下次构建生效。关闭后恢复项目／用户默认设置，并保留本页选择。自定义 Gradle 用户目录或显式构建参数优先。</string>
+    <string name="mobile_build_scope_hint">应用于本机 PRoot 和 CHROOT 的默认 Gradle 用户目录，下次构建生效。未运行的旧 CHROOT 会在下次打开时同步。关闭后恢复项目和用户的原设置，并保留本页选择。自定义 Gradle 用户目录和显式构建参数优先。</string>
     <string name="mobile_build_options_title">手机构建参数</string>
     <string name="mobile_build_options_hint">调整后点击保存；取消或关闭面板不会更改设置。未启用时也可先保存选项。</string>
     <string name="mobile_build_gradle_heap">Gradle 堆上限</string>
@@ -31,5 +31,5 @@
     <string name="mobile_build_heap_3_gb">3 GB</string>
     <string name="mobile_build_heap_mb">%1$d MB</string>
     <string name="mobile_build_saving">正在保存…</string>
-    <string name="mobile_build_save_failed">无法保存手机构建设置，可能存在配置冲突或写入失败。请检查本机容器与 Gradle 配置后重试。</string>
+    <string name="mobile_build_save_failed">无法保存手机构建设置。请检查默认 Gradle 目录的访问权限、符号链接和同名配置文件。旧 CHROOT 可先打开该实例的终端，再回这里重试。</string>
 </resources>

@@ -73,7 +73,8 @@ data class PluginPreview(
     val risks: PluginRiskSummary,
     val expiresAt: Long,
     val source: PluginInstallOrigin = PluginInstallOrigin(),
-    val previousRevision: String? = null
+    val previousRevision: String? = null,
+    val previousActivationEpoch: Long? = null
 )
 sealed interface PluginPreviewResult {
     data class Success(val preview: PluginPreview) : PluginPreviewResult
@@ -81,7 +82,7 @@ sealed interface PluginPreviewResult {
 }
 sealed interface PluginInstallResult {
     data class Success(val plugin: InstalledPlugin) : PluginInstallResult
-    data class Failure(val errors: List<PluginError>) : PluginInstallResult
+    data class Failure(val errors: List<PluginError>, val installed: InstalledPlugin? = null) : PluginInstallResult
 }
 sealed interface PluginOperationResult {
     data object Success : PluginOperationResult

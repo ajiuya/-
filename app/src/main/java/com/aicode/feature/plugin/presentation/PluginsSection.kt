@@ -49,7 +49,7 @@ fun PluginsSection(
     val storeState by store.state.collectAsStateWithLifecycle()
     val grants by viewModel.capabilityGrants.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val storeBusy = storeState.downloading != null || storeState.preview != null
+    val storeBusy = storeState.downloading != null
     val busy = state.busy || storeBusy
     val languageTag = LocalConfiguration.current.locales[0].toLanguageTag()
     val owner = remember { Any() }
@@ -61,7 +61,7 @@ fun PluginsSection(
         if (uri != null) viewModel.preview(uri)
     }
     val launchImport = {
-        if (!state.busy && store.state.value.downloading == null && store.state.value.preview == null) {
+        if (!state.busy && store.state.value.downloading == null) {
             zipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
         }
     }
@@ -105,14 +105,6 @@ fun PluginsSection(
         }, onOpenPage = openPluginPage)
     }
 
-    storeState.preview?.let { preview ->
-        PluginPreviewDialog(preview.preview, languageTag, state.busy || storeState.downloading != null,
-            onInstall = {}, onDismiss = store::dismissPreview,
-            repositoryToConfirm = preview.preview.manifest.repository,
-            onRepositoryInstall = { token, input ->
-                if (!viewModel.state.value.busy) store.install(token, input)
-            })
-    }
     state.preview?.let { PluginPreviewDialog(it, languageTag, busy, viewModel::install, viewModel::dismissPreview) }
     state.capability?.let { PluginCapabilityDialog(it, state.busy, viewModel::confirmCapability, viewModel::dismissCapability) }
     state.trust?.let { PluginTrustDialog(it, languageTag, state.busy, viewModel::enable, viewModel::dismissTrust) }

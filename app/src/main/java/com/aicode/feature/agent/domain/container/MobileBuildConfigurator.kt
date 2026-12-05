@@ -1,11 +1,15 @@
 package com.aicode.feature.agent.domain.container
 
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
+import com.aicode.feature.agent.domain.container.chroot.ChrootGradleAccessRequired
+import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildHomes
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.MobileBuildSettingsRepository
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -15,26 +19,43 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class MobileBuildConfigurator @Inject constructor(
+class MobileBuildConfigurator @Inject internal constructor(
     private val settingsRepository: MobileBuildSettingsRepository,
     private val containerSettingsRepository: ContainerSettingsRepository,
-    private val containerInstaller: ContainerInstaller
+    private val containerInstaller: ContainerInstaller,
+    private val chrootHomes: ChrootMobileBuildHomes
 ) {
     private val lock = Any()
+    private val launchMutex = Mutex()
+    @Volatile internal var repairRunningHome: suspend (ChrootInstance) -> Boolean = { false }
+
+    internal suspend fun <T> withChrootLaunch(action: suspend () -> T): T = launchMutex.withLock { action() }
 
     suspend fun update(transform: (MobileBuildSettings) -> MobileBuildSettings) = withContext(Dispatchers.IO) {
-        val profiles = containerSettingsRepository.customProfilesFlow.first()
-            .let { profiles ->
-                if (profiles.any { it.id == ContainerProfile.BUILTIN_ID }) profiles
-                else profiles + ContainerProfile.BUILTIN_ALPINE
+        launchMutex.withLock { updateProfiles(transform) }
+    }
+
+    private suspend fun updateProfiles(transform: (MobileBuildSettings) -> MobileBuildSettings) {
+        val attempted = mutableSetOf<ChrootInstance>()
+        val inactive = mutableSetOf<ChrootInstance>()
+        while (true) {
+            try {
+                containerSettingsRepository.withMobileBuildProfiles { profiles ->
+                    synchronized(lock) {
+                        val next = transform(settingsRepository.settings.value)
+                        require(next.gradleHeapMb in MobileBuildSettings.GRADLE_HEAP_OPTIONS)
+                        require(next.maxWorkers in MobileBuildSettings.WORKER_OPTIONS)
+                        require(next.testHeapMb in MobileBuildSettings.TEST_HEAP_OPTIONS)
+                        val changes = (profiles + ContainerProfile.BUILTIN_ALPINE).distinctBy { it.id }
+                            .flatMap { changesFor(it, next, deferPrivateHome = it.chrootInstance in inactive) }
+                        applyChanges(changes) { settingsRepository.save(next) }
+                    }
+                }
+                break
+            } catch (required: ChrootGradleAccessRequired) {
+                if (!attempted.add(required.instance)) throw required
+                if (!repairRunningHome(required.instance)) inactive.add(required.instance)
             }
-        synchronized(lock) {
-            val next = transform(settingsRepository.settings.value)
-            require(next.gradleHeapMb in MobileBuildSettings.GRADLE_HEAP_OPTIONS)
-            require(next.maxWorkers in MobileBuildSettings.WORKER_OPTIONS)
-            require(next.testHeapMb in MobileBuildSettings.TEST_HEAP_OPTIONS)
-            val changes = profiles.distinctBy { it.id }.flatMap { changesFor(it, next) }
-            applyChanges(changes) { settingsRepository.save(next) }
         }
     }
 
@@ -44,13 +65,31 @@ class MobileBuildConfigurator @Inject constructor(
         }
     }
 
-    private fun changesFor(profile: ContainerProfile, settings: MobileBuildSettings): List<MobileBuildFileChange> {
+    internal fun prepareMountedHome(profile: ContainerProfile, identity: ChrootFileIdentity) {
+        synchronized(lock) {
+            applyChanges(changesFor(profile, settingsRepository.settings.value, identity))
+        }
+    }
+
+    private fun changesFor(
+        profile: ContainerProfile,
+        settings: MobileBuildSettings,
+        mountedHome: ChrootFileIdentity? = null,
+        deferPrivateHome: Boolean = false
+    ): List<MobileBuildFileChange> {
         if (profile.mode != ExecutionMode.LOCAL_PROOT || profile.rootfsSource is RootfsSource.RemoteSsh) return emptyList()
+        val home = profile.env["HOME"]
+        val gradleHome = profile.env["GRADLE_USER_HOME"]
+        if (settings.enabled && (home != null && home != "/root" || gradleHome != null && gradleHome != "/root/.gradle")) return emptyList()
+        if (profile.isChroot) {
+            val instance = profile.chrootInstance ?: return emptyList()
+            if (profile.extraBindings.isNotEmpty() || profile.extraArgs.isNotEmpty()) {
+                throw IOException("CHROOT requires a dedicated profile without PRoot arguments or bindings")
+            }
+            return chrootHomes.changes(instance, mountedHome, settings, deferPrivateHome)
+        }
         if (!containerInstaller.isInstalledFor(profile)) return emptyList()
         if (settings.enabled) {
-            val home = profile.env["HOME"]
-            val gradleHome = profile.env["GRADLE_USER_HOME"]
-            if (home != null && home != "/root" || gradleHome != null && gradleHome != "/root/.gradle") return emptyList()
             if (profile.extraArgs.any {
                     it == "-b" || it.startsWith("-b") || it.startsWith("--bind") ||
                         it == "-r" || it.startsWith("-r") || it.startsWith("--rootfs") ||
@@ -90,17 +129,15 @@ class MobileBuildConfigurator @Inject constructor(
         val applied = mutableListOf<MobileBuildFileChange>()
         try {
             changes.forEach { change ->
-                if (change.currentContent() != change.before) throw IOException("Gradle configuration changed during update")
                 change.write(change.after)
                 applied += change
             }
+            applied.forEach { it.verifyApplied() }
             persist()
         } catch (failure: Exception) {
             applied.asReversed().forEach { change ->
                 try {
-                    if (change.currentContent() != change.after) throw IOException("Gradle configuration changed during rollback")
-                    if (change.before == null) Files.deleteIfExists(change.file.toPath())
-                    else change.write(change.before)
+                    change.rollback()
                 } catch (rollbackFailure: Exception) {
                     failure.addSuppressed(rollbackFailure)
                 }
@@ -110,14 +147,33 @@ class MobileBuildConfigurator @Inject constructor(
     }
 }
 
-internal data class MobileBuildFileChange(val file: File, val before: String?, val after: String, private val rootfs: File) {
-    fun currentContent(): String? {
+internal interface MobileBuildTarget {
+    val file: File
+    fun read(): String?
+    fun replace(expected: String?, content: String?)
+}
+
+internal class MobileBuildFileChange(private val target: MobileBuildTarget, val before: String?, val after: String) {
+    val file: File get() = target.file
+    fun write(content: String) = target.replace(before, content)
+    fun rollback() = target.replace(after, before)
+    fun verifyApplied() {
+        if (target.read() != after) throw IOException("Gradle configuration changed before publication")
+    }
+}
+
+private class ProotGradleTarget(private val rootfs: File, override val file: File) : MobileBuildTarget {
+    override fun read(): String? {
         checkPath()
         return if (file.exists()) file.readText(Charsets.ISO_8859_1) else null
     }
 
-    fun write(content: String) {
-        checkPath()
+    override fun replace(expected: String?, content: String?) {
+        if (read() != expected) throw IOException("Gradle configuration changed during update")
+        if (content == null) {
+            Files.deleteIfExists(file.toPath())
+            return
+        }
         file.parentFile!!.mkdirs()
         checkPath()
         val temporary = Files.createTempFile(file.parentFile!!.toPath(), ".ajiu-mobile-", ".tmp")
@@ -160,21 +216,24 @@ internal object MobileBuildGradleFiles {
         }
     """.trimIndent() + "\n"
 
-    fun changes(rootfs: File, settings: MobileBuildSettings): List<MobileBuildFileChange> {
-        val properties = checkedFile(rootfs, "root/.gradle/gradle.properties")
-        val previous = if (properties.exists()) properties.readText(Charsets.ISO_8859_1) else null
+    fun changes(rootfs: File, settings: MobileBuildSettings): List<MobileBuildFileChange> = changes(
+        settings, ProotGradleTarget(rootfs, File(rootfs, "root/.gradle/gradle.properties")),
+        ProotGradleTarget(rootfs, File(rootfs, "root/.gradle/init.d/$INIT_SCRIPT_NAME"))
+    )
+
+    fun changes(settings: MobileBuildSettings, properties: MobileBuildTarget, init: MobileBuildTarget): List<MobileBuildFileChange> {
+        val previous = properties.read()
         val updated = properties(previous.orEmpty(), settings)
         if (!settings.enabled) {
             return if (previous != null && updated != previous) {
-                listOf(MobileBuildFileChange(properties, previous, updated, rootfs))
+                listOf(MobileBuildFileChange(properties, previous, updated))
             } else emptyList()
         }
-        val init = checkedFile(rootfs, "root/.gradle/init.d/$INIT_SCRIPT_NAME")
-        val oldInit = if (init.exists()) init.readText(Charsets.ISO_8859_1) else null
+        val oldInit = init.read()
         if (oldInit != null && oldInit != INIT_SCRIPT) throw IOException("Mobile build init script conflicts with an existing file")
         return buildList {
-            if (oldInit == null) add(MobileBuildFileChange(init, null, INIT_SCRIPT, rootfs))
-            if (previous != updated) add(MobileBuildFileChange(properties, previous, updated, rootfs))
+            if (oldInit == null) add(MobileBuildFileChange(init, null, INIT_SCRIPT))
+            if (previous != updated) add(MobileBuildFileChange(properties, previous, updated))
         }
     }
 

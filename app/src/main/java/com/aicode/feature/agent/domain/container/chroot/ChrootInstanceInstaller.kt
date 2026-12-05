@@ -452,7 +452,7 @@ class ChrootInstanceInstaller internal constructor(
         requireDirectory(filesDir, filesDir, create = false)
         val homeBase = requireDirectory(File(filesDir, "chroot-home"), filesDir, create = !requireExisting)
         val dnsBase = requireDirectory(File(filesDir, "chroot-dns"), filesDir, create = !requireExisting)
-        val marker = "${instance.id}\n${instance.device}\n${instance.inode}\n${instance.installGeneration}\n".toByteArray(Charsets.US_ASCII)
+        val marker = instance.homeMarker().toByteArray(Charsets.US_ASCII)
         val home = instanceDirectory(homeBase, instance.id, marker, requireExisting)
         val dns = instanceDirectory(dnsBase, instance.id, marker, requireExisting)
         val resolver = File(dns, "resolv.conf")

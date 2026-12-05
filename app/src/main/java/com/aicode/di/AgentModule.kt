@@ -17,6 +17,8 @@ import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.agent.data.local.database.AgentDatabase
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.aicode.feature.agent.data.remote.ProviderHttpCallFactory
+import com.aicode.feature.plugin.runtime.PluginHookDispatcher
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.gemini.GeminiApi
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
@@ -84,6 +86,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import javax.inject.Named
+import javax.inject.Provider
 import javax.inject.Singleton
 
 import com.aicode.core.db.MigrationLoader
@@ -302,11 +305,17 @@ object AgentModule {
 
     @Provides
     @Singleton
+    @Named("ProviderHttpCalls")
+    fun provideProviderHttpCalls(client: OkHttpClient, hooks: Provider<PluginHookDispatcher>): Call.Factory =
+        ProviderHttpCallFactory(client, mayRewriteUrl = { hooks.get().hasHttpHooks() })
+
+    @Provides
+    @Singleton
     @Named("OpenAI")
-    fun provideOpenAIRetrofit(client: OkHttpClient): Retrofit {
+    fun provideOpenAIRetrofit(@Named("ProviderHttpCalls") calls: Call.Factory): Retrofit {
         return Retrofit.Builder()
             .baseUrl("https://api.openai.com/")
-            .client(client)
+            .callFactory(calls)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }
@@ -314,10 +323,10 @@ object AgentModule {
     @Provides
     @Singleton
     @Named("Anthropic")
-    fun provideAnthropicRetrofit(client: OkHttpClient): Retrofit {
+    fun provideAnthropicRetrofit(@Named("ProviderHttpCalls") calls: Call.Factory): Retrofit {
         return Retrofit.Builder()
             .baseUrl("https://api.anthropic.com/")
-            .client(client)
+            .callFactory(calls)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }
@@ -337,10 +346,10 @@ object AgentModule {
     @Provides
     @Singleton
     @Named("Gemini")
-    fun provideGeminiRetrofit(client: OkHttpClient): Retrofit {
+    fun provideGeminiRetrofit(@Named("ProviderHttpCalls") calls: Call.Factory): Retrofit {
         return Retrofit.Builder()
             .baseUrl("https://generativelanguage.googleapis.com/")
-            .client(client)
+            .callFactory(calls)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
     }

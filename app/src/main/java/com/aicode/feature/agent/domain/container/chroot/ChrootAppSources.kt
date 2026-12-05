@@ -54,7 +54,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         val home = File(filesDir, "chroot-home/${instance.id}")
         val marker = File(home, ".instance")
         captureIdentity(marker, false, identity.uid, owned = true)
-        val expectedMarker = "${instance.id}\n${instance.device}\n${instance.inode}\n${instance.installGeneration}\n"
+        val expectedMarker = instance.homeMarker()
         if (readBounded(marker, 256) != expectedMarker) throw IOException("CHROOT home identity does not match the instance")
         val dnsFile = File(filesDir, "chroot-dns/${instance.id}/resolv.conf")
         ChrootNetworkConfig.currentResolvConf(connectivity)?.let { refreshResolver(dnsFile, expectedMarker, it, identity.uid) }

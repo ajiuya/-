@@ -1,7 +1,9 @@
 package com.aicode.feature.settings.presentation.component
 
 import android.app.Application
+import android.content.ComponentName
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -31,6 +33,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
+import com.aicode.feature.accessibility.AjiuAccessibilityService
 import com.aicode.feature.agent.domain.shizuku.ShizukuState
 import java.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -58,7 +61,7 @@ import org.robolectric.annotation.LooperMode
 @OptIn(InternalComposeUiApi::class, ExperimentalCoroutinesApi::class)
 class ShizukuPermissionsUiTest {
     @Test(timeout = 90_000)
-    fun deniedPermissionShowsTheRequestHintAndOnlyRequestsPermission(): Unit = render(ShizukuState.PERMISSION_DENIED) {
+    fun deniedPermissionShowsCompactStatusAndOnlyRequestsPermission(): Unit = render(ShizukuState.PERMISSION_DENIED) {
         assertPresentation(R.string.settings_shizuku_status_denied, R.string.settings_shizuku_hint_denied)
         assertAbsent(R.string.shizuku_shell_required, R.string.settings_shizuku_status_shell_required,
             R.string.settings_shizuku_status_root_ready, R.string.settings_shizuku_hint_root_ready)
@@ -69,7 +72,7 @@ class ShizukuPermissionsUiTest {
     }
 
     @Test(timeout = 90_000)
-    fun unavailableIdentityShowsItsOwnHintAndOnlyRefreshesAfterTheResumeBaseline(): Unit = render(ShizukuState.IDENTITY_UNAVAILABLE) {
+    fun unavailableIdentityShowsCompactStatusAndOnlyRefreshesAfterTheResumeBaseline(): Unit = render(ShizukuState.IDENTITY_UNAVAILABLE) {
         assertPresentation(R.string.settings_shizuku_status_identity_unavailable, R.string.settings_shizuku_hint_identity_unavailable)
         assertAbsent(R.string.shizuku_shell_required, R.string.settings_shizuku_status_shell_required,
             R.string.settings_shizuku_hint_denied, R.string.settings_shizuku_status_root_ready,
@@ -81,7 +84,7 @@ class ShizukuPermissionsUiTest {
     }
 
     @Test(timeout = 90_000)
-    fun confirmedNonShellIdentityKeepsTheOriginalHintAndOnlyOpensShizukuWithRootOff(): Unit = render(ShizukuState.SHELL_REQUIRED) {
+    fun confirmedNonShellIdentityShowsCompactStatusAndOnlyOpensShizukuWithRootOff(): Unit = render(ShizukuState.SHELL_REQUIRED) {
         assertPresentation(R.string.settings_shizuku_status_shell_required, R.string.shizuku_shell_required)
         assertAbsent(R.string.settings_shizuku_hint_denied, R.string.settings_shizuku_hint_identity_unavailable,
             R.string.settings_shizuku_status_root_ready, R.string.settings_shizuku_hint_root_ready)
@@ -207,14 +210,50 @@ class ShizukuPermissionsUiTest {
         assertCalls()
     }
 
+    @Test(timeout = 90_000)
+    fun rootShowsOnlyItsCurrentErrorUnderTheTitle(): Unit = render(ShizukuState.READY) {
+        for (error in listOf("Root authorization denied", "", null)) {
+            rootError = error
+            settle()
+            assertCalls()
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun accessibilitySwitchReadsTheSystemChoiceOnEntryAndEveryReturn(): Unit = render(
+        ShizukuState.READY,
+        beforeContent = { activity -> setEnabledServices(activity, ownServiceId(activity)) }
+    ) {
+        assertAccessibilityState(ToggleableState.On)
+        clickAccessibility()
+        returnFromSettings { }
+        settle()
+        assertAccessibilityState(ToggleableState.On)
+
+        val others = "${activity.packageName}/.OtherService:${activity.packageName}.beta/${AjiuAccessibilityService::class.java.name}"
+        clickAccessibility()
+        returnFromSettings { setEnabledServices(activity, others) }
+        settle()
+        assertAccessibilityState(ToggleableState.Off)
+
+        clickAccessibility()
+        assertAccessibilityState(ToggleableState.Off)
+        returnFromSettings { setEnabledServices(activity, "$others:${ownServiceId(activity)}") }
+        settle()
+        assertAccessibilityState(ToggleableState.On)
+        assertCalls(refreshes = 3)
+    }
+
     private class Ui(
         val activity: ComponentActivity,
         private val view: ComposeView,
         initialState: ShizukuState,
+        val returnFromSettings: (change: () -> Unit) -> Unit,
         val pump: (Int) -> Unit
     ) {
         var state by mutableStateOf(initialState)
         var rootEnabled by mutableStateOf(false)
+        var rootError by mutableStateOf<String?>(null)
         private var requests = 0
         private var opens = 0
         private var refreshes = 0
@@ -231,6 +270,7 @@ class ShizukuPermissionsUiTest {
                 onOpenShizuku = { opens++ },
                 onRefreshShizuku = { refreshes++ },
                 rootEnabled = rootEnabled,
+                rootError = rootError,
                 onSetRootEnabled = { rootChanges += it }
             )
         }
@@ -256,11 +296,11 @@ class ShizukuPermissionsUiTest {
             }
         }
 
-        fun assertPresentation(status: Int, hint: Int) {
+        fun assertPresentation(status: Int, removedHint: Int) {
             val visible = texts()
             assertTrue(activity.getString(R.string.settings_shizuku) in visible)
             assertTrue(activity.getString(status) in visible)
-            assertTrue(activity.getString(hint) in visible)
+            assertFalse("The Shizuku status should have no persistent explanation", activity.getString(removedHint) in visible)
             assertRootMatchesEnabled()
         }
 
@@ -281,19 +321,45 @@ class ShizukuPermissionsUiTest {
             assertNull("No external activity may be launched", shadowOf(activity.application).nextStartedActivity)
         }
 
+        private fun rootRow(): SemanticsNode = generateSequence(textNode(R.string.settings_root_access)) { it.parent }
+            .first { node -> descendants(node).any { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch } }
+
         private fun assertRootMatchesEnabled() {
-            val rootRow = generateSequence(textNode(R.string.settings_root_access)) { it.parent }
-                .first { node -> descendants(node).any { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch } }
-            val rowNodes = descendants(rootRow)
+            val rowNodes = descendants(rootRow())
             assertFalse("Locate only the Root row, not the surrounding permissions page", rowNodes.any { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any {
                     it.text == activity.getString(R.string.mobile_build_enable) ||
                         it.text == activity.getString(R.string.settings_shizuku)
                 } == true
             })
+            val rowTexts = rowNodes.flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+            }
+            val rootTitle = activity.getString(R.string.settings_root_access)
+            assertEquals(listOfNotNull(rootTitle, rootError?.takeIf { it.isNotBlank() }), rowTexts)
             val toggle = rowNodes.single { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
             val expected = if (rootEnabled) ToggleableState.On else ToggleableState.Off
             assertEquals("The Root switch must follow only rootEnabled", expected, toggle.config[SemanticsProperties.ToggleableState])
+        }
+
+        private fun accessibilityToggle(): SemanticsNode = generateSequence(textNode(R.string.settings_accessibility_service)) { it.parent }
+            .first { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
+
+        fun assertAccessibilityState(expected: ToggleableState) {
+            val root = rootRow()
+            val service = accessibilityToggle()
+            val siblings = requireNotNull(root.parent).children.map { it.id }
+            val rootIndex = siblings.indexOf(root.id)
+            assertTrue(rootIndex >= 0)
+            assertEquals("The accessibility row belongs immediately below Root", service.id, siblings.getOrNull(rootIndex + 1))
+            assertEquals(expected, service.config[SemanticsProperties.ToggleableState])
+        }
+
+        fun clickAccessibility() {
+            val toggle = accessibilityToggle()
+            assertTrue(requireNotNull(toggle.config[SemanticsActions.OnClick].action).invoke())
+            settle()
+            assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS, shadowOf(activity.application).nextStartedActivity?.action)
         }
 
         private fun shizukuAction(): SemanticsNode? = generateSequence(textNode(R.string.settings_shizuku)) { it.parent }
@@ -315,11 +381,11 @@ class ShizukuPermissionsUiTest {
 
         fun assertShizukuNotClickable(
             status: Int = R.string.settings_shizuku_status_ready,
-            hint: Int = R.string.settings_shizuku_hint_ready
+            removedHint: Int = R.string.settings_shizuku_hint_ready
         ) {
             assertNull("READY and READY_ROOT must remove the Shizuku row action, not retain an earlier callback", shizukuAction())
             assertFalse(textNode(status).config.contains(SemanticsActions.OnClick))
-            assertFalse(textNode(hint).config.contains(SemanticsActions.OnClick))
+            assertAbsent(removedHint)
         }
 
         fun settle() {
@@ -341,7 +407,11 @@ class ShizukuPermissionsUiTest {
         }
     }
 
-    private fun render(initialState: ShizukuState, inspect: Ui.() -> Unit): Unit = runTest(timeout = 60.seconds) {
+    private fun render(
+        initialState: ShizukuState,
+        beforeContent: (ComponentActivity) -> Unit = {},
+        inspect: Ui.() -> Unit
+    ): Unit = runTest(timeout = 60.seconds) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
         val view = ComposeView(activity)
@@ -357,7 +427,11 @@ class ShizukuPermissionsUiTest {
             view.layout(0, 0, view.measuredWidth, view.measuredHeight)
             findRoot(view)?.measureAndLayoutForTest()
         }
-        val ui = Ui(activity, view, initialState) { count -> repeat(count) {
+        val ui = Ui(activity, view, initialState, returnFromSettings = { change ->
+            controller.pause()
+            change()
+            controller.resume()
+        }) { count -> repeat(count) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
             testScheduler.advanceTimeBy(16)
             Snapshot.sendApplyNotifications()
@@ -368,6 +442,7 @@ class ShizukuPermissionsUiTest {
         } }
         try {
             assertEquals(Lifecycle.State.RESUMED, activity.lifecycle.currentState)
+            beforeContent(activity)
             view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             view.setParentCompositionContext(recomposer)
             view.setContent {
@@ -389,6 +464,13 @@ class ShizukuPermissionsUiTest {
     }
 
     companion object {
+        private fun ownServiceId(activity: ComponentActivity): String =
+            ComponentName(activity, AjiuAccessibilityService::class.java).flattenToString()
+
+        private fun setEnabledServices(activity: ComponentActivity, services: String) {
+            Settings.Secure.putString(activity.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, services)
+        }
+
         private fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
 
         private fun findRoot(view: View): ViewRootForTest? {

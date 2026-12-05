@@ -1,14 +1,20 @@
 package com.aicode.feature.agent.domain.container
 
+import com.aicode.feature.agent.domain.container.chroot.ChrootGradleAccessRequired
+import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildHomes
+import com.aicode.feature.agent.domain.container.chroot.openHostGradleEntry
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.MobileBuildSettingsRepository
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -383,6 +389,90 @@ class MobileBuildConfiguratorTest {
         assertTrue(fileSnapshot(rootfs).isEmpty())
         assertFalse(File(rootfs, "root").exists())
         verify(exactly = 0) { fixture.settingsRepository.save(any()) }
+    }
+
+    @Test
+    fun settingsUpdatesAndFirstLaunchUseTheInstalledChrootHomeAndRollbackAcrossRuntimes() = runTest {
+        val files = temporary.newFolder()
+        val uid = (Files.getAttribute(files.toPath(), "unix:uid") as Number).toInt()
+        val proot = localProfile("proot")
+        val rootfs = temporary.newFolder()
+        writeFile(propertiesFile(rootfs), "keep=proot")
+        val chroot = localProfile("chroot").copy(localRuntime = LocalContainerRuntime.CHROOT)
+        val instance = ChrootInstance("d".repeat(24), 5, 17, 1)
+        val installed = chroot.copy(chrootInstance = instance)
+        val profiles = mutableListOf(chroot, proot)
+        val fixture = Fixture(profiles, mapOf(proot.id to rootfs), chrootHomes = ChrootMobileBuildHomes(files, uid, ::openHostGradleEntry))
+        fixture.configurator.update { enabled }
+        assertFalse(File(files, "chroot-home").exists())
+        for (base in listOf("chroot-home", "chroot-dns")) {
+            writeFile(File(files, "$base/${instance.id}/.instance"), instance.homeMarker())
+        }
+        val home = File(files, "chroot-home/${instance.id}")
+        val properties = File(home, ".gradle/gradle.properties")
+        writeFile(properties, "keep=chroot")
+        profiles[0] = installed
+        val mounted = openHostGradleEntry(home, true).use { it.identity }
+        fixture.configurator.prepareMountedHome(installed, mounted)
+        assertTrue(properties.readText().contains("aicodeMobileBuild=true"))
+        val selected = enabled.copy(gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 768)
+        fixture.configurator.update { selected }
+        assertTrue(properties.readText().contains("aicodeMobileTestHeap=768m"))
+        val applied = fileSnapshot(home)
+        val prootApplied = fileSnapshot(rootfs)
+        every { fixture.settingsRepository.save(any()) } throws IOException("persistence unavailable")
+        expectFailure<IOException> { fixture.configurator.update { it.copy(enabled = false) } }
+        assertEquals(applied, fileSnapshot(home))
+        assertEquals(prootApplied, fileSnapshot(rootfs))
+        assertEquals(selected, fixture.state.value)
+        every { fixture.settingsRepository.save(any()) } answers { fixture.state.value = firstArg() }
+        fixture.configurator.update { it.copy(enabled = false) }
+        assertEquals("keep=chroot", properties.readText())
+        assertEquals("keep=proot", propertiesFile(rootfs).readText())
+        verify(exactly = 0) { fixture.installer.rootfsDirFor(match { it.isChroot }) }
+        verify(exactly = 0) { fixture.installer.isInstalledFor(match { it.isChroot }) }
+    }
+
+    @Test
+    fun aConcurrentSettingsUpdateSeesTheNewlyStartedPrivateHomeBeforeItCanDefer() = runTest {
+        val instance = ChrootInstance("c".repeat(24), 3, 42, 123)
+        val profile = localProfile("old").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
+        val homes = mockk<ChrootMobileBuildHomes>()
+        val fixture = Fixture(listOf(profile), emptyMap(), chrootHomes = homes)
+        val preparing = CompletableDeferred<Unit>()
+        val releaseLaunch = CompletableDeferred<Unit>()
+        val registeringUpdate = CompletableDeferred<Unit>()
+        val active = CompletableDeferred<Unit>()
+        var accessible = false
+        every { homes.changes(instance, null, enabled, false) } answers {
+            if (!accessible) throw ChrootGradleAccessRequired(instance, IOException("private guest directory"))
+            emptyList()
+        }
+        fixture.configurator.repairRunningHome = {
+            assertEquals(instance, it)
+            assertTrue(active.isCompleted)
+            accessible = true
+            true
+        }
+        val launch = async(Dispatchers.Default) {
+            fixture.configurator.withChrootLaunch {
+                preparing.complete(Unit)
+                releaseLaunch.await()
+                active.complete(Unit)
+            }
+        }
+        preparing.await()
+        val update = async(Dispatchers.Default) {
+            registeringUpdate.complete(Unit)
+            fixture.configurator.update { enabled }
+        }
+        registeringUpdate.await()
+        releaseLaunch.complete(Unit)
+        launch.await()
+        update.await()
+        assertTrue(accessible)
+        assertEquals(enabled, fixture.state.value)
+        verify(exactly = 0) { homes.changes(instance, null, any(), true) }
     }
 
     @Test
@@ -788,7 +878,8 @@ class MobileBuildConfiguratorTest {
     private class Fixture(
         profiles: List<ContainerProfile>,
         roots: Map<String, File>,
-        initial: MobileBuildSettings = MobileBuildSettings()
+        initial: MobileBuildSettings = MobileBuildSettings(),
+        chrootHomes: ChrootMobileBuildHomes = mockk()
     ) {
         val state = MutableStateFlow(initial)
         val settingsRepository = mockk<MobileBuildSettingsRepository>()
@@ -799,10 +890,12 @@ class MobileBuildConfiguratorTest {
         init {
             every { settingsRepository.settings } returns state
             every { settingsRepository.save(any()) } answers { state.value = firstArg() }
-            every { containerSettingsRepository.customProfilesFlow } returns flowOf(profiles)
+            coEvery { containerSettingsRepository.withMobileBuildProfiles(any()) } answers {
+                firstArg<(List<ContainerProfile>) -> Unit>()(profiles)
+            }
             every { installer.isInstalledFor(any()) } answers { firstArg<ContainerProfile>().id in roots }
             every { installer.rootfsDirFor(any()) } answers { roots.getValue(firstArg<ContainerProfile>().id) }
-            configurator = MobileBuildConfigurator(settingsRepository, containerSettingsRepository, installer)
+            configurator = MobileBuildConfigurator(settingsRepository, containerSettingsRepository, installer, chrootHomes)
         }
     }
 

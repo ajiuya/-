@@ -1,0 +1,228 @@
+package com.aicode.feature.agent.data.remote
+
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.Http2Stream
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import okhttp3.mockwebserver.internal.duplex.DuplexResponseBody
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import okio.buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProviderHttpCallFactoryTest {
+    private var now = TimeUnit.MINUTES.toNanos(10)
+    private var rewriteTo: HttpUrl? = null
+    private val servers = mutableListOf<MockWebServer>()
+    private val client = OkHttpClient.Builder()
+        .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
+        .proxy(Proxy.NO_PROXY)
+        .retryOnConnectionFailure(false)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val request = chain.request().newBuilder().header("X-Provider-Hook", "observed")
+            rewriteTo?.let { request.url(it) }
+            chain.proceed(request.build())
+        }
+        .build()
+    private val factory = ProviderHttpCallFactory(client, mayRewriteUrl = { rewriteTo != null }, nanoTime = { now })
+
+    @After
+    fun tearDown() {
+        client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+        servers.forEach(MockWebServer::close)
+    }
+
+    @Test(timeout = 20_000)
+    fun protocolResetAffectsOnlyTheSameOriginForFiveMinutesWithoutReplayingThePost() {
+        val origin = server()
+        val otherPort = server()
+        val endpoint = origin.url("/v1/model")
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+        assertStreamReset(origin, endpoint, ErrorCode.PROTOCOL_ERROR)
+        assertEquals(2, origin.requestCount)
+
+        assertExchange(origin, origin.url("/v1/stream"), Protocol.HTTP_1_1)
+        assertExchange(otherPort, otherPort.url("/v1/model"), Protocol.HTTP_2)
+        assertExchange(origin, endpoint.newBuilder().host("127.0.0.1").build(), Protocol.HTTP_2)
+        now += TimeUnit.MINUTES.toNanos(5) - 1L
+        assertExchange(origin, endpoint, Protocol.HTTP_1_1)
+        now += 2L
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+        assertEquals(6, origin.requestCount)
+        assertEquals(1, otherPort.requestCount)
+    }
+
+    @Test(timeout = 20_000)
+    fun protocolResetAfterAnEventIsPropagatedAndCoolsDownTheNextCall() {
+        val origin = server()
+        val endpoint = origin.url("/v1/stream")
+        val reset = CountDownLatch(1)
+        val events = object : DuplexResponseBody {
+            override fun onRequest(request: RecordedRequest, http2Stream: Http2Stream) {
+                val sink = http2Stream.getSink().buffer()
+                sink.writeUtf8("data: partial\n\n").flush()
+                check(reset.await(5, TimeUnit.SECONDS)) { "Client did not consume the event" }
+                http2Stream.close(ErrorCode.PROTOCOL_ERROR, null)
+            }
+        }
+        origin.enqueue(MockResponse().setBody(events).removeHeader("Content-Length").setHeader("Content-Type", "text/event-stream"))
+        val call = modelCall(endpoint)
+        try {
+            call.execute().use { response ->
+                assertEquals(Protocol.HTTP_2, response.protocol)
+                val source = requireNotNull(response.body).source()
+                assertEquals("data: partial", source.readUtf8LineStrict())
+                assertEquals("", source.readUtf8LineStrict())
+                reset.countDown()
+                val error = assertThrows(IOException::class.java) { source.readByte() }
+                assertEquals("stream was reset: PROTOCOL_ERROR", error.message)
+            }
+        } finally {
+            reset.countDown()
+        }
+        assertFalse(call.isCanceled())
+        assertEquals(endpoint.encodedPath, takeRequest(origin).path)
+        assertEquals(1, origin.requestCount)
+        assertExchange(origin, endpoint, Protocol.HTTP_1_1)
+    }
+
+    @Test(timeout = 20_000)
+    fun callerCancellationAndRemoteCancelLeaveHttp2Available() {
+        val origin = server()
+        val endpoint = origin.url("/v1/model")
+        assertStreamReset(origin, endpoint, ErrorCode.CANCEL)
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+
+        origin.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val call = modelCall(endpoint)
+        val completion = CompletableFuture<IOException>()
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { completion.complete(e) }
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+                completion.completeExceptionally(AssertionError("Cancelled request returned a response"))
+            }
+        })
+        try {
+            assertEquals(endpoint.encodedPath, takeRequest(origin).path)
+        } finally {
+            call.cancel()
+        }
+        completion.get(5, TimeUnit.SECONDS)
+        assertTrue(call.isCanceled())
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+        assertEquals(4, origin.requestCount)
+    }
+
+    @Test(timeout = 20_000)
+    fun truncatedHttpsHttp1BodyDoesNotCoolDownAnOriginThatCanThenNegotiateHttp2() {
+        val origin = server(protocols = listOf(Protocol.HTTP_1_1))
+        val endpoint = origin.url("/v1/model")
+        origin.enqueue(MockResponse().setBody("short").setHeader("Content-Length", "100").setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
+        modelCall(endpoint).execute().use { response ->
+            assertEquals(Protocol.HTTP_1_1, response.protocol)
+            val error = assertThrows(IOException::class.java) { requireNotNull(response.body).string() }
+            assertTrue(error.toString(), error.message.orEmpty().contains("unexpected end of stream"))
+        }
+        assertEquals(endpoint.encodedPath, takeRequest(origin).path)
+        origin.protocols = negotiatedProtocols
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+        assertEquals(2, origin.requestCount)
+    }
+
+    @Test(timeout = 20_000)
+    fun activeUrlHookUsesNormalNegotiationAndHttp505ReleasesTheAffectedOrigin() {
+        val origin = server()
+        val hookTarget = server()
+        val endpoint = origin.url("/v1/model")
+        assertStreamReset(origin, endpoint, ErrorCode.PROTOCOL_ERROR)
+        rewriteTo = hookTarget.url("/hook/model")
+        assertExchange(hookTarget, endpoint, Protocol.HTTP_2, receivedPath = "/hook/model")
+        assertEquals(1, origin.requestCount)
+
+        rewriteTo = null
+        assertExchange(origin, endpoint, Protocol.HTTP_1_1, code = 505)
+        assertEquals(2, origin.requestCount)
+        assertExchange(origin, endpoint, Protocol.HTTP_2)
+        assertEquals(3, origin.requestCount)
+        assertEquals(1, hookTarget.requestCount)
+    }
+
+    private fun server(protocols: List<Protocol> = negotiatedProtocols): MockWebServer = MockWebServer().apply {
+        this.protocols = protocols
+        dispatcher = QueueDispatcher().apply { setFailFast(true) }
+        useHttps(serverTls.sslSocketFactory(), false)
+        start(InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1)), 0)
+        servers.add(this)
+    }
+
+    private fun modelCall(url: HttpUrl): Call = factory.newCall(
+        Request.Builder().url(url).post(modelBody.toRequestBody("application/json".toMediaType())).build()
+    )
+
+    private fun assertStreamReset(server: MockWebServer, url: HttpUrl, code: ErrorCode) {
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.RESET_STREAM_AT_START).setHttp2ErrorCode(code.httpCode))
+        val call = modelCall(url)
+        val error = assertThrows(IOException::class.java) { call.execute().use { } }
+        assertEquals("stream was reset: $code", error.message)
+        assertFalse(call.isCanceled())
+        takeRequest(server)
+    }
+
+    private fun assertExchange(
+        server: MockWebServer,
+        url: HttpUrl,
+        protocol: Protocol,
+        code: Int = 200,
+        receivedPath: String = url.encodedPath
+    ) {
+        server.enqueue(MockResponse().setResponseCode(code).setBody("reply"))
+        modelCall(url).execute().use { response ->
+            assertEquals(code, response.code)
+            assertEquals(protocol, response.protocol)
+            assertEquals("reply", requireNotNull(response.body).string())
+        }
+        val received = takeRequest(server)
+        assertEquals(receivedPath, received.path)
+        assertEquals("POST", received.method)
+        assertEquals(modelBody, received.body.readUtf8())
+        assertEquals("observed", received.getHeader("X-Provider-Hook"))
+    }
+
+    private fun takeRequest(server: MockWebServer): RecordedRequest =
+        checkNotNull(server.takeRequest(5, TimeUnit.SECONDS)) { "No request recorded on port ${server.port}" }
+
+    private companion object {
+        const val modelBody = """{"model":"local","stream":true}"""
+        val negotiatedProtocols = listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost")
+            .addSubjectAlternativeName("127.0.0.1").build()
+        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+    }
+}

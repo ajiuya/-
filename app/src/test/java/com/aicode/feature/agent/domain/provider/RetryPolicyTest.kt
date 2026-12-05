@@ -339,6 +339,8 @@ class RetryPolicyTest {
         assertEquals(RetryErrorKind.SSL_ERROR, SSLException("handshake failed").toRetryErrorInfo().kind)
         assertEquals(RetryErrorKind.CONNECTION_RESET, IOException("Connection reset by peer").toRetryErrorInfo().kind)
         assertEquals(RetryErrorKind.CONNECTION_RESET, IOException("unexpected end of stream").toRetryErrorInfo().kind)
+        assertEquals(RetryErrorKind.CONNECTION_RESET, IOException("stream was reset: PROTOCOL_ERROR").toRetryErrorInfo().kind)
+        assertEquals(RetryErrorKind.CONNECTION_RESET, java.net.SocketException("Software caused connection abort").toRetryErrorInfo().kind)
         assertEquals(RetryErrorKind.NETWORK, IOException("SSE 流被中断").toRetryErrorInfo().kind)
     }
 

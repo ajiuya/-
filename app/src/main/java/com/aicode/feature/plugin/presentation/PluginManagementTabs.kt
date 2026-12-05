@@ -62,6 +62,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -129,7 +130,7 @@ internal fun PluginManagementTabs(
     val tabStates = rememberSaveableStateHolder()
     val nativeBusy = nativeState.busy || nativeState.preview != null || nativeState.trust != null ||
         nativeState.capability != null || nativeState.dependency != null || nativeState.action != null
-    val busy = nativeBusy || state.downloading != null || state.preview != null
+    val busy = nativeBusy || state.downloading != null
     val titles = listOf(R.string.plugin_center_mine, R.string.plugin_center_discover)
     val readLogoCache = remember(store) { store::readPluginLogoCache }
     val refreshLogo = remember(store) { store::refreshPluginLogo }
@@ -403,7 +404,7 @@ internal fun PluginStoreContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         PluginStoreLogo(
-                            item, state.logoRefreshVersion, state.preview?.preview?.token,
+                            item, state.logoRefreshVersion,
                             readLogoCache, refreshLogo,
                             modifier = Modifier.size(48.dp).testTag("plugin-store-icon-${item.key}")
                         )
@@ -417,7 +418,8 @@ internal fun PluginStoreContent(
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (state.downloading != item.key) {
-                            PluginStoreAction(item, state, nativeBusy, onDownload, onManage)
+                            PluginStoreAction(item, state, nativeBusy, onDownload, onManage,
+                                modifier = Modifier.weight(1f, fill = false))
                         }
                     }
                     Text(item.plugin.description.resolve(languageTag), style = MaterialTheme.typography.bodySmall,
@@ -442,7 +444,7 @@ internal fun PluginStoreContent(
                         )
                     }
                     if (state.downloading == item.key) {
-                        val installing = state.previewKey == item.key && state.preview == null
+                        val installing = state.installing
                         val progress = state.downloadProgress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
                         if (!installing && progress != null) {
                             LinearProgressIndicator(
@@ -500,7 +502,7 @@ internal fun PluginStoreContent(
                         ExpandableChevronIcon(expanded = showDiagnostics, size = 14.dp,
                             tint = MaterialTheme.semanticColors.onWarningContainer)
                         TextButton(onClick = { onDownload(item) },
-                            enabled = item.compatible && !nativeBusy && state.downloading == null && state.preview == null,
+                            enabled = item.compatible && !nativeBusy && state.downloading == null,
                             contentPadding = PaddingValues(horizontal = Spacing.xs),
                             modifier = Modifier.testTag("plugin-store-retry-${item.key}")) {
                             Icon(FeatherIcons.RefreshCw, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -544,14 +546,13 @@ internal fun PluginStoreContent(
 private fun PluginStoreLogo(
     item: PluginStoreItem,
     refreshVersion: Long,
-    previewToken: String?,
     readLogoCache: suspend (String) -> PluginLogoCacheEntry?,
     refreshLogo: suspend (String) -> PluginLogoCacheEntry?,
     modifier: Modifier = Modifier
 ) {
     val url = item.plugin.logo?.takeIf { it.isNotBlank() }
     var image by remember(item.key, url) { mutableStateOf<ImageBitmap?>(null) }
-    val request = remember(item.key, url, refreshVersion, previewToken, readLogoCache, refreshLogo) { Any() }
+    val request = remember(item.key, url, refreshVersion, readLogoCache, refreshLogo) { Any() }
     val currentRequest by rememberUpdatedState(request)
     LaunchedEffect(request) {
         val address = url ?: return@LaunchedEffect
@@ -618,23 +619,26 @@ private fun PluginStoreAction(
     nativeBusy: Boolean,
     onDownload: (PluginStoreItem) -> Unit,
     onManage: (String) -> Unit,
-    previewAction: Boolean = false
+    modifier: Modifier = Modifier,
+    inIntroduction: Boolean = false
 ) {
-    val manage = item.installedVersion != null && !item.updateAvailable && !(previewAction && item.plugin.version == null)
-    val enabled = !nativeBusy && state.downloading == null && state.preview == null && (manage || item.compatible)
+    val installLatest = inIntroduction && item.installedVersion != null && item.plugin.version == null
+    val manage = item.installedVersion != null && !item.updateAvailable && !installLatest
+    val enabled = !nativeBusy && state.downloading == null && (manage || item.compatible)
     val onClick = { if (manage) onManage(item.plugin.id) else onDownload(item) }
-    val modifier = Modifier.heightIn(min = 32.dp)
-        .testTag("plugin-store-${if (previewAction) "preview" else if (manage) "manage" else "get"}-${item.key}")
+    val action = if (manage) "manage" else "get"
+    val actionTag = if (inIntroduction) "plugin-store-introduction-$action-${item.key}" else "plugin-store-$action-${item.key}"
+    val buttonModifier = modifier.heightIn(min = 32.dp).testTag(actionTag)
     val label = stringResource(when {
         manage -> R.string.plugin_center_manage
         !item.compatible -> R.string.plugin_store_incompatible
-        previewAction -> R.string.plugin_center_get_preview
+        installLatest -> R.string.plugin_install_latest
         item.updateAvailable -> R.string.plugin_store_update
-        else -> R.string.plugin_center_get
+        else -> R.string.plugin_install
     })
     if (manage) {
         FilledTonalButton(
-            onClick = onClick, enabled = enabled, modifier = modifier,
+            onClick = onClick, enabled = enabled, modifier = buttonModifier,
             shape = RoundedCornerShape(Radius.sm),
             contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs),
             colors = ButtonDefaults.filledTonalButtonColors(
@@ -642,15 +646,15 @@ private fun PluginStoreAction(
                 contentColor = MaterialTheme.colorScheme.primary
             )
         ) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(label, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
         }
     } else {
         Button(
-            onClick = onClick, enabled = enabled, modifier = modifier,
+            onClick = onClick, enabled = enabled, modifier = buttonModifier,
             shape = RoundedCornerShape(Radius.sm),
             contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
         ) {
-            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(label, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
         }
     }
 }
@@ -679,7 +683,7 @@ private fun PluginStoreIntroductionSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 PluginStoreLogo(
-                    item, state.logoRefreshVersion, state.preview?.preview?.token,
+                    item, state.logoRefreshVersion,
                     readLogoCache, refreshLogo,
                     modifier = Modifier.size(56.dp).testTag("plugin-store-introduction-icon-${item.key}")
                 )
@@ -705,7 +709,7 @@ private fun PluginStoreIntroductionSheet(
             if (!item.compatible) Text(stringResource(R.string.plugin_store_incompatible), color = MaterialTheme.semanticColors.warning)
             if (item.stale) Text(stringResource(R.string.plugin_store_stale), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.semanticColors.warning)
-            PluginStoreAction(item, state, nativeBusy, onDownload, onManage, previewAction = true)
+            PluginStoreAction(item, state, nativeBusy, onDownload, onManage, inIntroduction = true)
         }
     }
 }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_accessibility_service">Accessibility service</string>
+    <string name="settings_accessibility_service_hint">Select %1$s in the system accessibility settings to turn the service on or off.</string>
+    <string name="accessibility_service_description">The workbench shows the status of this service under App permissions. You can turn it off at any time in system settings.</string>
+    <string name="accessibility_settings_unavailable">Could not open accessibility settings. Search for accessibility in your system settings.</string>
+</resources>

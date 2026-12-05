@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.provider
 
 import com.aicode.core.net.NetworkStatus
+import com.aicode.core.net.isConnectionReset
 import com.aicode.core.util.FileLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -426,30 +427,12 @@ fun Throwable.toRetryErrorInfo(): RetryErrorInfo = when {
     this is ConnectException -> RetryErrorInfo(RetryErrorKind.CONNECTION_REFUSED)
     // SSLException / ConnectException / UnknownHostException 都是 IOException 子类，必须先于 IOException 匹配
     this is SSLException -> RetryErrorInfo(RetryErrorKind.SSL_ERROR)
-    this is IOException -> if (isConnectionReset(this)) {
+    this is IOException -> if (isConnectionReset()) {
         RetryErrorInfo(RetryErrorKind.CONNECTION_RESET)
     } else {
         RetryErrorInfo(RetryErrorKind.NETWORK)
     }
     else -> RetryErrorInfo(RetryErrorKind.UNKNOWN)
-}
-
-/** 流被对端/中间设备中断的常见报错文案，命中则归类为 [RetryErrorKind.CONNECTION_RESET]。 */
-private val RESET_MESSAGES = listOf(
-    "connection reset",
-    "reset by peer",
-    "broken pipe",
-    "unexpected end of stream",
-    "connection closed",
-    "socket hang up",
-    "econnreset",
-    "stream closed",
-    "eof"
-)
-
-private fun isConnectionReset(e: IOException): Boolean {
-    val message = e.message?.lowercase() ?: return false
-    return RESET_MESSAGES.any { message.contains(it) }
 }
 
 /**

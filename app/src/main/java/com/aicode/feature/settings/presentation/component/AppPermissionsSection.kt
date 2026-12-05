@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,11 +34,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.aicode.R
 import com.aicode.core.theme.Spacing
+import com.aicode.feature.accessibility.isAjiuAccessibilityServiceEnabled
+import com.aicode.feature.accessibility.openAccessibilitySettings
 import com.aicode.feature.agent.domain.shizuku.ShizukuState
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import compose.icons.FeatherIcons
@@ -49,6 +54,7 @@ import compose.icons.feathericons.RefreshCw
 import compose.icons.feathericons.Shield
 import compose.icons.feathericons.Sun
 import compose.icons.feathericons.Terminal
+import compose.icons.feathericons.User
 import compose.icons.feathericons.Zap
 
 /**
@@ -82,6 +88,7 @@ internal fun AppPermissionsSection(
     var apkInstallAllowed by remember { mutableStateOf(context.packageManager.canRequestPackageInstalls()) }
     var storageGranted by remember { mutableStateOf(checkStorageGranted(context)) }
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var accessibilityEnabled by remember(context) { mutableStateOf(isAjiuAccessibilityServiceEnabled(context)) }
 
     var showStorageDeniedDialog by remember { mutableStateOf(false) }
 
@@ -90,6 +97,7 @@ internal fun AppPermissionsSection(
         apkInstallAllowed = context.packageManager.canRequestPackageInstalls()
         storageGranted = checkStorageGranted(context)
         batteryExempt = isIgnoringBatteryOptimizations(context)
+        accessibilityEnabled = isAjiuAccessibilityServiceEnabled(context)
         onRefreshShizuku()
         onPauseOrDispose { }
     }
@@ -186,7 +194,6 @@ internal fun AppPermissionsSection(
             SettingsRow(
                 icon = FeatherIcons.Terminal,
                 title = stringResource(R.string.settings_shizuku),
-                subtitle = stringResource(shizukuState.hintRes()),
                 onClick = shizukuAction,
                 trailing = {
                     Text(
@@ -200,7 +207,7 @@ internal fun AppPermissionsSection(
             SettingsRow(
                 icon = FeatherIcons.Terminal,
                 title = stringResource(R.string.settings_root_access),
-                subtitle = rootError ?: stringResource(R.string.settings_root_access_hint),
+                subtitle = rootError?.takeIf { it.isNotBlank() },
                 modifier = Modifier.semantics(mergeDescendants = true) {},
                 trailing = {
                     AppSwitch(
@@ -209,6 +216,20 @@ internal fun AppPermissionsSection(
                         onCheckedChange = onSetRootEnabled
                     )
                 }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.User,
+                title = stringResource(R.string.settings_accessibility_service),
+                subtitle = stringResource(
+                    R.string.settings_accessibility_service_hint, stringResource(R.string.app_name)
+                ),
+                modifier = Modifier.toggleable(value = accessibilityEnabled, role = Role.Switch) {
+                    if (!openAccessibilitySettings(context)) {
+                        Toast.makeText(context, R.string.accessibility_settings_unavailable, Toast.LENGTH_LONG).show()
+                    }
+                },
+                trailing = { AppSwitch(checked = accessibilityEnabled, onCheckedChange = null) }
             )
         }
         MobileBuildSettingsGroup(
@@ -389,18 +410,6 @@ private fun ShizukuState.statusRes(): Int = when (this) {
     ShizukuState.IDENTITY_UNAVAILABLE -> R.string.settings_shizuku_status_identity_unavailable
     ShizukuState.READY -> R.string.settings_shizuku_status_ready
     ShizukuState.READY_ROOT -> R.string.settings_shizuku_status_root_ready
-}
-
-/** Shizuku 状态对应的副标题（点击提示）。 */
-@StringRes
-private fun ShizukuState.hintRes(): Int = when (this) {
-    ShizukuState.NOT_INSTALLED -> R.string.settings_shizuku_hint_not_installed
-    ShizukuState.NOT_RUNNING -> R.string.settings_shizuku_hint_not_running
-    ShizukuState.PERMISSION_DENIED -> R.string.settings_shizuku_hint_denied
-    ShizukuState.SHELL_REQUIRED -> R.string.shizuku_shell_required
-    ShizukuState.IDENTITY_UNAVAILABLE -> R.string.settings_shizuku_hint_identity_unavailable
-    ShizukuState.READY -> R.string.settings_shizuku_hint_ready
-    ShizukuState.READY_ROOT -> R.string.settings_shizuku_hint_root_ready
 }
 
 /** 权限无法通过系统弹框授予时，提醒用户去系统设置手动开启。 */

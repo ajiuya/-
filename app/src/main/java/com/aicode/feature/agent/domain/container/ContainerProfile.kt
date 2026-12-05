@@ -74,7 +74,12 @@ data class ChrootInstance(
     val device: Long,
     val inode: Long,
     val installGeneration: Long
-)
+) {
+    internal fun homeMarker(): String {
+        require(id.matches(Regex("[0-9a-f]{24}")) && device > 0 && inode > 0 && installGeneration > 0)
+        return "$id\n$device\n$inode\n$installGeneration\n"
+    }
+}
 
 @Serializable
 sealed interface RootfsSource {
