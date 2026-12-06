@@ -151,8 +151,40 @@ static void check_stop_diagnostic(bool usable)
     diagnostic_stdout = diagnostic_stderr = -1;
 }
 
+static void check_cleanup_proof_levels(void)
+{
+    struct shared shared = {0};
+    struct runtime runtime = { .shared = &shared };
+    for (int i = 0; i < ANCHORS; ++i) runtime.a[i].fd = -1;
+    /* Clean state: nothing blocks cleanup and nothing needs resolving. */
+    CHECK(!cleanup_blocked(&runtime) && resolve_member_proof(&runtime) == 0 && !load(&shared.members_resolved));
+    /* A lost member proof blocks pid-level cleanup until resolved, and repeated guards never escalate it. */
+    store(&shared.unsafe, 1);
+    CHECK(cleanup_blocked(&runtime));
+    errno = 0;
+    CHECK(members_guard(&runtime) == -1 && errno == ESTALE);
+    CHECK(load(&shared.unsafe) && !load(&shared.resource_unsafe) && !load(&shared.members_resolved));
+    CHECK(load(&shared.first_error) == ((unsigned int)SUPERVISION_ANCHORS << 12 | ESTALE));
+    /* Without a fresh unique-group anchor proof the member loss stays unresolved. */
+    CHECK(resolve_member_proof(&runtime) == -1 && !load(&shared.members_resolved) && cleanup_blocked(&runtime));
+    CHECK(!load(&shared.resource_unsafe));
+    /* cgroup.kill needs only the anchor proof; when even that fails, the loss becomes resource-level. */
+    CHECK(kill_group(&runtime) == -1 && errno == ESTALE && load(&shared.resource_unsafe) && cleanup_blocked(&runtime));
+    /* A resolved member loss no longer blocks cleanup; a resource-level loss always does. */
+    shared = (struct shared){0};
+    store(&shared.unsafe, 1); store(&shared.members_resolved, 1);
+    CHECK(!cleanup_blocked(&runtime) && resolve_member_proof(&runtime) == 0);
+    mark_resource_unsafe(&shared);
+    CHECK(load(&shared.unsafe) && cleanup_blocked(&runtime) && resolve_member_proof(&runtime) == 0);
+    shared = (struct shared){0};
+    mark_resource_unsafe(&shared);
+    CHECK(load(&shared.unsafe) && cleanup_blocked(&runtime) && resolve_member_proof(&runtime) == -1);
+    CHECK(members_guard(&runtime) == -1 && !load(&shared.members_resolved));
+}
+
 int main(void)
 {
+    check_cleanup_proof_levels();
     check_stop_diagnostic(true);
     check_stop_diagnostic(false);
     check_error(13, 13, true);

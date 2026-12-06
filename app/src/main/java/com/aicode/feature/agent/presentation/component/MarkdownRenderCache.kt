@@ -35,7 +35,13 @@ internal class MarkdownRenderCache(
     }
 
     fun put(state: MarkdownParseState.Success) {
-        parsedStates.put(state.content, state)
+        val key = state.content
+        // 流式回复的每个中间前缀都会解析一次：只保留最长的那个，否则一条长回复就能把历史消息的
+        // 解析结果全部挤出 LRU，往回翻时重新异步解析，表现为占位闪烁与高度跳变。
+        if (key.length > STREAMING_PREFIX_MIN_CHARS) {
+            parsedStates.removeKeys { it.length in STREAMING_PREFIX_MIN_CHARS until key.length && key.startsWith(it) }
+        }
+        parsedStates.put(key, state)
     }
 
     suspend fun resolve(text: String): MarkdownParseState {
@@ -62,6 +68,11 @@ internal class MarkdownRenderCache(
         .maxByOrNull { it.raw.length }
 
     fun stats() = parsedStates.stats()
+
+    private companion object {
+        /** 短于此长度的前缀解析很便宜，也更可能是独立的短消息，不做前缀淘汰。 */
+        const val STREAMING_PREFIX_MIN_CHARS = 64
+    }
 }
 
 internal fun markdownAstWeight(key: String, state: MarkdownParseState.Success): Long {

@@ -438,7 +438,7 @@ class PluginPageSecurityTest {
         val raw = "Private host path /private/plugin/settings.json; secret=host-do-not-show"
         val script = assertBridgeFailure("zh", "overlay.create", PluginHostException("PRIVATE_HOST_FAILURE", raw),
             "PRIVATE_HOST_FAILURE", R.string.plugin_error_runtime)
-        assertTrue(script.contains("插件进程或宿主调用失败。"))
+        assertTrue(script.contains("插件进程或宿主调用失败（错误码：PRIVATE_HOST_FAILURE）。"))
         assertFalse(script.contains(raw))
         assertFalse(script.contains("host-do-not-show"))
         assertFalse(script.contains("/private/plugin/settings.json"))
@@ -535,7 +535,11 @@ class PluginPageSecurityTest {
                 put("ok", false)
                 put("error", buildJsonObject {
                     put("code", expectedCode)
-                    put("message", view.context.getString(expectedMessageRes))
+                    put("message", if (expectedMessageRes == R.string.plugin_error_runtime) {
+                        view.context.getString(R.string.plugin_error_runtime_code, expectedCode)
+                    } else {
+                        view.context.getString(expectedMessageRes)
+                    })
                 })
             })
             val script = shadowOf(view).lastEvaluatedJavascript

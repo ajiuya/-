@@ -54,6 +54,19 @@ internal class WeightedLruCache<K : Any, V>(
         }
     }
 
+    /** 移除所有键满足 [predicate] 的条目（不影响其余条目的访问顺序）。 */
+    @Synchronized
+    fun removeKeys(predicate: (K) -> Boolean) {
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (predicate(entry.key)) {
+                weight -= entry.value.weight
+                iterator.remove()
+            }
+        }
+    }
+
     data class Stats(val entries: Int, val weight: Long)
 
     @Synchronized

@@ -105,6 +105,9 @@ static struct {
     const char *process_fault_file;
     int process_fault_errno;
     unsigned int process_fault_after, process_fault_reads, process_fault_events;
+    const char *procs_values;
+    int procs_errno;
+    unsigned int procs_reads;
     bool process_files_gone;
     short positive_poll_revents, outer_pidfd_revents;
     int64_t fake_clock_ms;
@@ -377,10 +380,13 @@ static int guest_stat(const char *path, struct stat *st)
 }
 static ssize_t guest_pread(int fd, void *bytes, size_t size, off_t offset)
 {
-    CHECK((fd == 900 || (mock.leader_ns_missing && fd == 902)) && offset >= 0);
+    CHECK((fd == 900 || (mock.leader_ns_missing && fd == 902) || fd == 904) && offset >= 0);
     if (fd == 902 && offset == 0) ++mock.thread_lists;
     if (fd == 902 && mock.thread_list_errno) { errno = mock.thread_list_errno; return -1; }
-    const char *value = fd == 902 ? (mock.thread_values ? mock.thread_values : "334\n") : proc_value;
+    if (fd == 904 && offset == 0) ++mock.procs_reads;
+    if (fd == 904 && mock.procs_errno) { errno = mock.procs_errno; return -1; }
+    const char *value = fd == 902 ? (mock.thread_values ? mock.thread_values : "334\n") :
+        fd == 904 ? (mock.procs_values ? mock.procs_values : "") : proc_value;
     size_t length = strlen(value), begin = (size_t)offset;
     if (begin >= length) return 0;
     if (size > length - begin) size = length - begin;
@@ -1132,6 +1138,35 @@ static void check_review_regression_process_read_pinned_caller(void)
     }
 }
 
+static void check_review_regression_track_pidfd_open_einval_membership(void)
+{
+    const char *const values[] = { "444\n", "333\n", "333\ninvalid\n", "", "" };
+    const bool valid_anchor[] = { true, true, true, true, false };
+    const int read_errors[] = { 0, 0, 0, EACCES, 0 };
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+        struct ajiu_launch launch;
+        struct shared shared;
+        struct runtime runtime;
+        prepare_exit_transition(&launch, &shared, &runtime);
+        runtime.a[PROCS].fd = 904;
+        runtime.a[PROCS].valid = valid_anchor[i];
+        mock.pidfd_open_errno = EINVAL;
+        mock.procs_values = values[i];
+        mock.procs_errno = read_errors[i];
+        int rc = track(&runtime, mock.process, mock.start, false, member_exit_deadline());
+        int observed_errno = errno;
+        unsigned int first = load(&shared.first_error);
+        CHECK(rc == (i == 0 ? 0 : -1));
+        if (i == 0) CHECK(first == 0 && mock.procs_reads == 1);
+        else CHECK(observed_errno == EINVAL && first == (((unsigned int)SUPERVISION_MEMBER_STAT << 12) | EINVAL));
+        CHECK(mock.pidfd_open_attempts == 1 && mock.opens == 0 && mock.closes == 0);
+        CHECK(mock.signals == 0 && runtime.registry.count == 0 && !load(&shared.unsafe));
+        CHECK(mock.procs_reads == (valid_anchor[i] ? 1U : 0U));
+        free(runtime.registry.tasks);
+    }
+    puts("Track pidfd EINVAL membership: only a strict pinned cgroup.procs snapshot proving absence is ignored; presence, malformed/unreadable data, and invalid anchors preserve EINVAL.");
+}
+
 static void check_review_regression_track_pidfd_open_first_error(void)
 {
     const int errors[] = { EACCES, EMFILE, ENFILE, ESRCH };
@@ -1151,6 +1186,7 @@ static void check_review_regression_track_pidfd_open_first_error(void)
         CHECK(rc == (errors[i] == ESRCH ? 0 : -1));
         CHECK(observed_errno == errors[i]);
         CHECK(mock.pidfd_open_attempts == 1 && mock.opens == 0 && mock.closes == 0);
+        CHECK(mock.procs_reads == 0);
         CHECK(mock.signals == 0 && runtime.registry.count == 0 && !load(&shared.unsafe));
         CHECK(mock.positive_pidfd_polls == 0 && mock.zero_pidfd_polls == 0);
         if (errors[i] == ESRCH) CHECK(first == 0);
@@ -1591,6 +1627,8 @@ int main(int argc, char **argv)
             check_review_regression_process_read_pinned_caller();
         } else if (!strcmp(argv[1], "reviewRegressionTrackPidfdOpenFirstError")) {
             check_review_regression_track_pidfd_open_first_error();
+        } else if (!strcmp(argv[1], "reviewRegressionTrackPidfdOpenEinvalMembership")) {
+            check_review_regression_track_pidfd_open_einval_membership();
         } else
         if (!strcmp(argv[1], "reviewRegressionExitTransitionPidfdWait")) check_review_regression_exit_transition_pidfd_wait();
         else if (!strcmp(argv[1], "reviewRegressionExitTransitionControls")) check_review_regression_exit_transition_controls();
@@ -1619,6 +1657,7 @@ int main(int argc, char **argv)
         check_review_regression_process_read_disappearance(window);
     check_review_regression_process_read_live_and_budget();
     check_review_regression_track_pidfd_open_first_error();
+    check_review_regression_track_pidfd_open_einval_membership();
     check_review_regression_thread_namespace_observation();
     printf("Root guest checks: %u; controlled capability/UID/proc/namespace mocks and explicit exec/setuid semantics model only. No production main, Root, exec, chroot, mount, device or kernel capability proof.\n", checks);
     return 0;

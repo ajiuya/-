@@ -15,12 +15,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ProtocolException
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -358,7 +360,7 @@ internal class ChrootRuntimeManager internal constructor(
             scope.launch(dispatcher) { readFrames(execution, process) }
             scope.launch(dispatcher) { readHelperErrors(execution, process) }
             scope.launch(dispatcher) {
-                while (process.isAlive && !execution.finished) delay(20L)
+                awaitHelperExit(process) { execution.finished }
                 if (!process.isAlive) {
                     val wrapperStatus = runCatching { process.exitValue() }.getOrNull()
                     execution.stopAudit.recordReason(if (wrapperStatus == 0) ChrootStopReason.HELPER_EXIT else ChrootStopReason.HELPER_EXIT_FAILED)
@@ -904,8 +906,25 @@ internal class ChrootRuntimeManager internal constructor(
         false
     }
 
+    /**
+     * Wait for the helper wrapper to exit or the launch to finish. The broker process latches its exit, so a
+     * long-running CHROOT terminal blocks one IO thread instead of waking a dispatcher every 20 ms for hours.
+     * Other Process implementations keep the original short poll.
+     */
+    private suspend fun awaitHelperExit(process: Process, finished: () -> Boolean) {
+        if (process is ChrootBrokerProcess) {
+            while (!finished()) {
+                val exited = runInterruptible(Dispatchers.IO) { process.waitFor(HELPER_EXIT_WAIT_MS, TimeUnit.MILLISECONDS) }
+                if (exited) return
+            }
+        } else {
+            while (process.isAlive && !finished()) delay(20L)
+        }
+    }
+
     private companion object {
         const val START_TIMEOUT_MS = 5_000L
+        const val HELPER_EXIT_WAIT_MS = 500L
         val NONCE = Regex("[0-9a-f]{24}")
     }
 }

@@ -104,6 +104,26 @@ class ChatCapsuleEntranceTest {
     }
 
     @Test
+    fun unchangedInputInstancesAreSkippedButNewMessagesStillAnimate() {
+        val tracker = ChatCapsuleEntranceTracker()
+        val initial = listOf(item("user-1"))
+        val initialMessages = initial.map { it.message }
+        val initialProjection = projectSubAgentGroup(initial, sessionId, activeTurnKey = turnKey)
+        var mapped = 0
+        val idOf: (AgentUIMessage) -> String = { mapped++; it.id }
+        assertTrue(tracker.updateIfChanged(sessionId, true, true, initialMessages, initialProjection, idOf).isEmpty())
+        val afterFirst = mapped
+        // 同一批实例重复调用（面板每次重组）不再遍历消息。
+        repeat(3) { assertTrue(tracker.updateIfChanged(sessionId, true, true, initialMessages, initialProjection, idOf).isEmpty()) }
+        assertEquals(afterFirst, mapped)
+
+        val updated = initial + item("new-tool", MessageRole.TOOL)
+        val updatedProjection = projectSubAgentGroup(updated, sessionId, activeTurnKey = turnKey)
+        assertEquals(setOf("new-tool"), tracker.updateIfChanged(sessionId, true, true, updated.map { it.message }, updatedProjection, idOf))
+        assertTrue(mapped > afterFirst)
+    }
+
+    @Test
     fun videoCurveClampsEndpointsAndKeepsOvershootSubtle() {
         assertEquals(0f, capsuleEntranceEase(-1f), 0f)
         assertEquals(1f, capsuleEntranceEase(1f), 0f)

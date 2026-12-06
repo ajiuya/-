@@ -93,6 +93,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.aicode.core.util.throttleLatest
 import com.aicode.R
 import com.aicode.feature.filepreview.domain.PreviewRequest
 import com.aicode.feature.filepreview.presentation.FilePreviewHost
@@ -219,6 +220,8 @@ private const val SCROLL_TO_BOTTOM_BTN_SIZE = 34
 
 /** 消息未就绪时延迟多久才显示加载提示（ms）：本地读库很快，立即显示反而闪。 */
 private const val MESSAGES_LOADING_HINT_DELAY_MS = 220L
+/** 流式正文/思考推给聊天面板的最小间隔（约 30Hz），打字机在两次之间自行平滑。 */
+private const val STREAMING_UI_INTERVAL_MS = 32L
 
 /**
  * 长消息拆块渲染：
@@ -1078,8 +1081,14 @@ fun AIChatPanel(
     val retryState by viewModel.retryState.collectAsStateWithLifecycle()
     val keySwitchState by viewModel.keySwitchState.collectAsStateWithLifecycle()
     val requestQueueState by viewModel.requestQueueState.collectAsStateWithLifecycle()
-    val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
-    val streamingReasoning by viewModel.streamingReasoning.collectAsStateWithLifecycle()
+    // 流式增量可能每秒上百次；在面板顶层读取会让整页逐增量重组。UI 只需最新文本（打字机自行平滑），
+    // 所以在这里按帧节流；ViewModel 的状态仍是实时值。
+    val streamingText by remember(viewModel) {
+        viewModel.streamingText.throttleLatest(STREAMING_UI_INTERVAL_MS)
+    }.collectAsStateWithLifecycle(initialValue = viewModel.streamingText.value)
+    val streamingReasoning by remember(viewModel) {
+        viewModel.streamingReasoning.throttleLatest(STREAMING_UI_INTERVAL_MS)
+    }.collectAsStateWithLifecycle(initialValue = viewModel.streamingReasoning.value)
     val reasoningTiming by viewModel.reasoningTiming.collectAsStateWithLifecycle()
     val preparingTool by viewModel.preparingTool.collectAsStateWithLifecycle()
     // 等待模型或工具执行时的状态文案：
@@ -1099,17 +1108,21 @@ fun AIChatPanel(
     val queuedRequests by viewModel.queuedRequests.collectAsStateWithLifecycle()
     val targetRewindMessageId by viewModel.targetRewindMessageId.collectAsStateWithLifecycle()
     val rewindConflicts by viewModel.rewindConflicts.collectAsStateWithLifecycle()
-    val providers = (settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value ?: emptyList()).filter { it.isEnabled }
+    val providerSource = settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value ?: emptyList()
+    // 保持实例稳定：每次重组都 filter/copy 出新对象，会让输入栏与顶栏在流式输出期间无法跳过重组。
+    val providers = remember(providerSource) { providerSource.filter { it.isEnabled } }
     val modelMetadata = settingsViewModel?.modelMetadata?.collectAsStateWithLifecycle()?.value.orEmpty()
     val sessionProviderModel by viewModel.currentSessionProviderModel.collectAsStateWithLifecycle()
     val defaultProviderId = settingsViewModel?.defaultModelProviderId?.collectAsStateWithLifecycle()?.value ?: ""
     val defaultModelName = settingsViewModel?.defaultModel?.collectAsStateWithLifecycle()?.value ?: ""
     // 未绑定会话回退：新会话默认模型（主页空会话中选择后记忆），未设置则为 null（UI 显示默认图标/顶栏模型名留空）。
-    val defaultFallbackProvider = providers
-        .find { it.id == defaultProviderId }
-        ?.takeIf { it.hasUsableApiKey }
-        ?.let { if (defaultModelName.isNotBlank() && defaultModelName in it.models) it.copy(selectedModel = defaultModelName) else it }
-    val activeProvider = run {
+    val defaultFallbackProvider = remember(providers, defaultProviderId, defaultModelName) {
+        providers
+            .find { it.id == defaultProviderId }
+            ?.takeIf { it.hasUsableApiKey }
+            ?.let { if (defaultModelName.isNotBlank() && defaultModelName in it.models) it.copy(selectedModel = defaultModelName) else it }
+    }
+    val activeProvider = remember(providers, sessionProviderModel, defaultFallbackProvider) {
         val (boundProviderId, boundModel) = sessionProviderModel
         if (!boundProviderId.isNullOrBlank()) {
             // 与 workflow.resolveProviderConfig 保持一致：绑定 provider 须启用且已填 apiKey，否则回退默认模型
@@ -1612,13 +1625,13 @@ fun AIChatPanel(
     }
     val capsuleEntranceEnabled = chatAnimationsEnabled()
     SideEffect {
-        val newlyEligible = capsuleEntranceTracker.update(
+        val newlyEligible = capsuleEntranceTracker.updateIfChanged(
             currentSessionId = currentSessionId,
             ready = displayReady,
             allowAnimation = followBottom && !userScrollGesture,
-            messageIds = messages.map { it.id },
+            messages = messages,
             projection = subAgentProjection,
-        )
+        ) { it.id }
         newlyEligible.forEach { key ->
             if (key !in capsuleEntranceAnimations) capsuleEntranceAnimations[key] = Animatable(0f)
         }
@@ -1640,8 +1653,11 @@ fun AIChatPanel(
                 TypewriterContentPlan(rows, playback.entry.text) to playback.body
             }
     }
+    // 只在条目数变化时通知组合：直接在组合期读 listState.layoutInfo 会让整个面板在滚动、跟随底部和
+    // 内容重测的每一帧都重组，连带全部可见 item 重跑，是长会话掉帧的主要放大器。
+    val layoutItemCount by remember(listState) { derivedStateOf { listState.layoutInfo.totalItemsCount } }
     val chatHistoryLayoutCommitted = metadataResult != null && chatHistoryLayoutReadyForPaging(
-        historyPage.state, metadataResult.request, listState.layoutInfo.totalItemsCount,
+        historyPage.state, metadataResult.request, layoutItemCount,
         emptyProjection = messages.isEmpty() && chatItems.isEmpty(),
     )
     // 异步列表尚未接到落库消息时仍留在尾巴；一旦原消息接管，这里不再渲染第二份。

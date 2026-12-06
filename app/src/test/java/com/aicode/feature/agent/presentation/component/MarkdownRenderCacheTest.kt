@@ -41,6 +41,28 @@ class MarkdownRenderCacheTest {
     }
 
     @Test
+    fun streamingPrefixesCollapseToTheLongestWithoutEvictingHistory() = runTest {
+        suspend fun parsed(text: String) =
+            parseMarkdownFlow(content = text).first { it is MarkdownParseState.Success } as MarkdownParseState.Success
+        val history = parsed("history message ".repeat(8))
+        val short = parsed("ok")
+        val cache = MarkdownRenderCache(maxEntries = 3)
+        cache.put(history)
+        cache.put(short)
+        val reply = "streaming reply body ".repeat(20)
+        // 一条回复流式增长时的多个中间前缀：容量只有 3，若全部保留会把历史消息挤掉。
+        for (length in listOf(80, 160, 240, 320, reply.length)) cache.put(parsed(reply.take(length)))
+        assertSame(history, cache.get(history.content))
+        assertSame(short, cache.get("ok"))
+        assertNotNull(cache.get(reply))
+        assertNull(cache.get(reply.take(320)))
+        assertEquals(3, cache.stats().entries)
+        // 短前缀不参与淘汰：独立的短消息即使是新文本的前缀也保留。
+        cache.put(parsed("ok" + " then a much longer follow-up message".repeat(3)))
+        assertSame(short, cache.get("ok"))
+    }
+
+    @Test
     fun sameAstRequestSharesParserAndCancellingOneConsumerDoesNotCancelAnother() = runTest {
         val entered = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()

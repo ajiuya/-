@@ -11,6 +11,26 @@ class PluginRuntimeProblemsTest {
         "overlay.setDragRegion", "overlay.moveBy", "overlay.resize", "overlay.setVisibilityPolicy"
     )
 
+    @Test fun pluginPageInitializationKeepsContainerContextAndRuntimeDetails(): Unit {
+        val container = pluginPageInitializationProblem(
+            com.aicode.feature.agent.domain.container.ContainerNotInitializedException("selected CHROOT instance is unavailable")
+        )
+        assertEquals(com.aicode.feature.agent.domain.container.ContainerNotInitializedException.CODE, container.code)
+        assertEquals(R.string.common_container_not_initialized, container.messageRes)
+        assertEquals("selected CHROOT instance is unavailable", container.detail)
+
+        val host = pluginPageInitializationProblem(
+            com.aicode.feature.plugin.runtime.PluginHostException("CHROOT_RUNTIME_UNAVAILABLE", "root authority is disabled")
+        )
+        assertEquals("CHROOT_RUNTIME_UNAVAILABLE", host.code)
+        assertEquals("root authority is disabled", host.detail)
+
+        val unknown = pluginPageInitializationProblem(java.io.IOException("runtime capture failed"))
+        assertEquals("PAGE_INITIALIZATION_FAILED", unknown.code)
+        assertEquals(R.string.plugin_page_init_failed, unknown.messageRes)
+        assertEquals("runtime capture failed", unknown.detail)
+    }
+
     @Test fun overlayFailureCodesUseSpecificActionableResources(): Unit {
         val expected = listOf(
             "OVERLAY_SYSTEM_PERMISSION_MISSING" to R.string.plugin_error_overlay_system_permission,

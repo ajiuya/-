@@ -204,6 +204,7 @@
     <string name="plugin_page_reopen">插件内容、启用状态、执行环境或授权已变化。旧页面已失效，请关闭后重新打开。</string>
     <string name="plugin_page_unsupported">设备 WebView 不支持安全的主框架消息桥，无法打开插件页面。请升级系统 WebView；不会回退到不安全接口。</string>
     <string name="plugin_page_failed">插件页面加载失败，已关闭页面能力。</string>
+    <string name="plugin_page_init_failed">无法初始化插件页面，请查看下方错误码和详情。</string>
     <string name="plugin_approval_title">插件请求宿主操作</string>
     <string name="plugin_approval_identity">插件：%1$s\nID：%2$s</string>
     <string name="plugin_approval_warning">以下按钮属于宿主原生审批。会话允许仅记住当前插件、来源与相同操作及参数；无聊天上下文时仅限本次插件运行，重启 App 后清除。“始终允许”另行持久保存下方明确的操作范围。拒绝、返回或关闭均视为拒绝，页面脚本不能代替你审批。</string>
@@ -234,6 +235,7 @@
     <string name="plugin_error_dependencies">插件依赖尚未准备，请在详情中单次确认。</string>
     <string name="plugin_error_runtime_missing">当前环境缺少 Node.js / Python 或依赖工具。请自行准备环境；应用不会自动安装系统软件。</string>
     <string name="plugin_error_runtime">插件进程或宿主调用失败。</string>
+    <string name="plugin_error_runtime_code">插件进程或宿主调用失败（错误码：%1$s）。</string>
     <string name="plugin_error_capability_required">尚未授予所需能力。请在插件详情的“权限与授权”中允许后重试。</string>
     <string name="plugin_error_overlay_capability_required">尚未授权系统浮层。请关闭此页，在插件详情的“权限与授权”中允许“系统浮层”后重试。</string>
     <string name="plugin_error_overlay_system_permission">系统悬浮窗权限未开启。请在插件详情打开系统授权设置，允许阿九工作台显示悬浮窗后重试。</string>

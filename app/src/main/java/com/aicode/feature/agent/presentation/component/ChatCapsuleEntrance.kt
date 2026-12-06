@@ -61,6 +61,36 @@ internal class ChatCapsuleEntranceTracker {
     private val knownMessageIds = linkedSetOf<String>()
     private val pendingMessageIds = linkedSetOf<String>()
     private val seenCapsuleKeys = linkedSetOf<String>()
+    private var hasLast = false
+    private var lastSessionId: String? = null
+    private var lastMessages: List<*>? = null
+    private var lastProjection: SubAgentGroupProjection? = null
+    private var lastReady = false
+    private var lastAllowAnimation = false
+
+    /**
+     * 与 [update] 等价，但输入实例全部未变时直接跳过：同样的输入再次 update 不会产生新的入场项，
+     * 而面板每次重组都会调用它；跳过可以省掉与消息数成正比的 id 映射与集合重建。
+     */
+    fun <T> updateIfChanged(
+        currentSessionId: String?,
+        ready: Boolean,
+        allowAnimation: Boolean,
+        messages: List<T>,
+        projection: SubAgentGroupProjection,
+        idOf: (T) -> String,
+    ): Set<String> {
+        if (hasLast && currentSessionId == lastSessionId && ready == lastReady && allowAnimation == lastAllowAnimation &&
+            messages === lastMessages && projection === lastProjection
+        ) return emptySet()
+        hasLast = true
+        lastSessionId = currentSessionId
+        lastMessages = messages
+        lastProjection = projection
+        lastReady = ready
+        lastAllowAnimation = allowAnimation
+        return update(currentSessionId, ready, allowAnimation, messages.map(idOf), projection)
+    }
 
     fun update(
         currentSessionId: String?,

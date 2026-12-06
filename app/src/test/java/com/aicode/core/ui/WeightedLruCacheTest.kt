@@ -5,6 +5,19 @@ import org.junit.Test
 
 class WeightedLruCacheTest {
     @Test
+    fun removeKeysSubtractsWeightAndKeepsOtherEntries() {
+        val cache = WeightedLruCache<String, String>(4, 100L) { _, value -> value.length.toLong() }
+        cache.put("keep", "1234")
+        cache.put("drop-a", "12345")
+        cache.put("drop-b", "123")
+        cache.removeKeys { it.startsWith("drop") }
+        assertNull(cache["drop-a"])
+        assertNull(cache["drop-b"])
+        assertEquals("1234", cache["keep"])
+        assertEquals(WeightedLruCache.Stats(1, 4L), cache.stats())
+    }
+
+    @Test
     fun entryAndByteLimitsApplyTogetherWithAccessOrder() {
         val cache = WeightedLruCache<String, String>(2, 9L) { _, value -> value.length.toLong() }
         cache.put("a", "aaa")

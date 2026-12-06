@@ -204,6 +204,7 @@
     <string name="plugin_page_reopen">Plugin content, activation, execution environment, or grants changed. The old page is invalid. Close and reopen it.</string>
     <string name="plugin_page_unsupported">This WebView does not support the secure main-frame message bridge. Update system WebView. No unsafe interface fallback is used.</string>
     <string name="plugin_page_failed">The plugin page failed to load. Its capabilities have been closed.</string>
+    <string name="plugin_page_init_failed">Could not initialize the plugin page. See the error code and details below.</string>
     <string name="plugin_approval_title">Plugin requests a host operation</string>
     <string name="plugin_approval_identity">Plugin: %1$s\nID: %2$s</string>
     <string name="plugin_approval_warning">These are native host approval controls. Session approval remembers only this plugin, source, operation, and exact arguments. Without a chat context, it applies only to this plugin run. It clears when the app restarts. Always allow separately persists the specified operation scope below. Rejecting, going back, or closing means denial. Page scripts cannot approve for you.</string>
@@ -234,6 +235,7 @@
     <string name="plugin_error_dependencies">Plugin dependencies are not ready. Confirm preparation once in plugin details.</string>
     <string name="plugin_error_runtime_missing">Node.js / Python or its package tool is missing from the current environment. Prepare the environment yourself; the app will not install system software.</string>
     <string name="plugin_error_runtime">The plugin process or host call failed.</string>
+    <string name="plugin_error_runtime_code">The plugin process or host call failed (error code: %1$s).</string>
     <string name="plugin_error_capability_required">The required capability has not been granted. Allow it under Permissions and grants in plugin details, then retry.</string>
     <string name="plugin_error_overlay_capability_required">Overlay capability has not been granted. Close this page, allow System overlays under Permissions and grants in plugin details, then retry.</string>
     <string name="plugin_error_overlay_system_permission">System overlay permission is off. Open the system permission settings from plugin details and allow Ajiu Workbench to display overlays, then retry.</string>

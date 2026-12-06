@@ -114,8 +114,14 @@ internal class PluginPageBridge(
     private fun error(code: String, method: String): JsonObject = buildJsonObject {
         put("ok", false)
         put("error", buildJsonObject {
-            put("code", code.take(80))
-            put("message", webView.context.getString(runtimeProblem(code, "", method).messageRes))
+            val safeCode = code.take(80)
+            val messageRes = runtimeProblem(code, "", method).messageRes
+            put("code", safeCode)
+            put("message", if (messageRes == com.aicode.R.string.plugin_error_runtime) {
+                webView.context.getString(com.aicode.R.string.plugin_error_runtime_code, safeCode)
+            } else {
+                webView.context.getString(messageRes)
+            })
         })
     }
 

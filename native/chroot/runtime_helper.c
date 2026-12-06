@@ -50,6 +50,10 @@
 #define FRAME_WAIT 1000U
 #define CLEANUP_WAIT 5000
 #define MEMBER_EXIT_OBSERVE_MS 20
+/* Steady-state cadence only: every I/O, control, child and pidfd event still wakes poll immediately. */
+#define MEMBER_GUARD_INTERVAL_MS 250
+#define IDLE_WAIT_MS 100
+#define BUSY_WAIT_MS 20
 #define IPC_MAGIC UINT32_C(0x414a4931)
 #define TRY(label, expression) do { stage = (label); if ((expression) < 0) return -1; } while (0)
 #define NEED(label, expression) do { stage = (label); if (!(expression)) { errno = ESTALE; return -1; } } while (0)
@@ -74,6 +78,10 @@ struct shared {
     dev_t guest_ns_dev;
     ino_t guest_ns_ino;
     unsigned int enrolled, dropped, executing, unsafe, namespace_closed, guest_ns_ready, first_error;
+    /* unsafe alone means a member/pid proof was lost; resource_unsafe means an anchor, mount, controller or
+     * enrollment proof was lost. Only the former can be resolved, by a fresh cgroup anchor proof plus a
+     * kernel-attested empty unique cgroup (members_resolved). */
+    unsigned int resource_unsafe, members_resolved;
 };
 struct task { pid_t pid; int fd; uint64_t start; };
 struct registry { struct task *tasks; size_t count, capacity; };
@@ -102,6 +110,17 @@ _Static_assert(__GCC_ATOMIC_POINTER_LOCK_FREE == 2, "signal evidence pointer mus
 
 static unsigned int load(const unsigned int *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void store(unsigned int *p, unsigned int value) { __atomic_store_n(p, value, __ATOMIC_RELEASE); }
+
+static void mark_resource_unsafe(struct shared *shared)
+{
+    store(&shared->resource_unsafe, 1);
+    store(&shared->unsafe, 1);
+}
+
+static bool cleanup_blocked(const struct runtime *r)
+{
+    return load(&r->shared->resource_unsafe) || (load(&r->shared->unsafe) && !load(&r->shared->members_resolved));
+}
 
 static void remember_stop(struct shared *shared, unsigned int reason, unsigned int sig, int error, unsigned int sender)
 {
@@ -924,9 +943,11 @@ static int no_subgroups(const struct runtime *r)
     return 0;
 }
 
-static int group_guard(struct runtime *r)
+/* Fresh proof that the pinned unique cgroup anchors still name this launch's root-owned domain group and that
+ * the caller is outside it. It never depends on member pid proofs, so cgroup.kill stays available after them. */
+static int cgroup_anchor_proof(struct runtime *r)
 {
-    NEED("safe_group", r->group_made && !load(&r->shared->unsafe));
+    NEED("safe_group", r->group_made && !load(&r->shared->resource_unsafe));
     struct stat ns;
     TRY("role_namespace", stat("/proc/self/ns/mnt", &ns));
     NEED("role_namespace_stable", ns.st_dev == r->namespace.st_dev && ns.st_ino == r->namespace.st_ino);
@@ -954,6 +975,12 @@ static int group_guard(struct runtime *r)
     return 0;
 }
 
+static int group_guard(struct runtime *r)
+{
+    NEED("safe_group", r->group_made && !cleanup_blocked(r));
+    return cgroup_anchor_proof(r);
+}
+
 static int populated(struct runtime *r)
 {
     char buffer[256];
@@ -961,6 +988,18 @@ static int populated(struct runtime *r)
     if (!strcmp(buffer, "populated 0\nfrozen 0\n")) return 0;
     if (!strcmp(buffer, "populated 1\nfrozen 0\n")) return 1;
     errno = EPROTO; return -1;
+}
+
+/* A lost member proof is resolved only when no member can remain: fresh anchors plus populated 0 from the
+ * pinned cgroup.events. Resource-level loss is never resolved here. */
+static int resolve_member_proof(struct runtime *r)
+{
+    if (!load(&r->shared->unsafe) || load(&r->shared->members_resolved)) return 0;
+    if (load(&r->shared->resource_unsafe) || cgroup_anchor_proof(r) < 0) return -1;
+    int state = populated(r);
+    if (state != 0) return -1;
+    store(&r->shared->members_resolved, 1);
+    return 0;
 }
 
 static int prepare(struct runtime *r)
@@ -1248,10 +1287,10 @@ static int open_sources(struct runtime *r)
     }
     if (pidfd >= 0 && wait_pidfd(pidfd, 2500) < 0) {
         error = ETIMEDOUT;
-        store(&r->shared->unsafe, 1);
+        mark_resource_unsafe(r->shared);
     }
     pid_t reaped = waitpid(pid, &status, WNOHANG);
-    if (reaped != pid) { store(&r->shared->unsafe, 1); error = ECHILD; }
+    if (reaped != pid) { mark_resource_unsafe(r->shared); error = ECHILD; }
     else if (!WIFEXITED(status) || WEXITSTATUS(status)) error = ECHILD;
     if (pidfd >= 0) close(pidfd);
     close(sockets[0]);
@@ -1260,6 +1299,31 @@ static int open_sources(struct runtime *r)
         errno = error; return -1;
     }
     for (int i = 0; i < receivedc; ++i) r->source[i] = received[i];
+    return 0;
+}
+
+static int cgroup_procs_contains(struct runtime *r, pid_t target, bool *contains)
+{
+    const struct anchor *procs = &r->a[PROCS];
+    if (!procs->valid || procs->fd < 0) { errno = ESTALE; return -1; }
+    size_t capacity = (size_t)MAX_TASKS * 12U + 1U;
+    char *buffer = malloc(capacity);
+    if (!buffer) return -1;
+    if (text(procs->fd, buffer, capacity) < 0) { int error = errno; free(buffer); errno = error; return -1; }
+    size_t count = 0;
+    bool found = false;
+    for (char *p = buffer; *p;) {
+        char *end; errno = 0;
+        long member = strtol(p, &end, 10);
+        if (errno || p == end || *p < '1' || *p > '9' || member <= 1 || member > INT_MAX ||
+            *end != '\n' || ++count > MAX_TASKS) {
+            free(buffer); errno = EPROTO; return -1;
+        }
+        if ((pid_t)member == target) found = true;
+        p = end + 1;
+    }
+    free(buffer);
+    *contains = found;
     return 0;
 }
 
@@ -1276,6 +1340,10 @@ static int track(struct runtime *r, pid_t pid, uint64_t expected_start, bool boo
     if (fd < 0) {
         int error = errno;
         if (error == ESRCH) return 0;
+        if (error == EINVAL) {
+            bool present = true;
+            if (cgroup_procs_contains(r, pid, &present) == 0 && !present) return 0;
+        }
         remember_failure(r->shared, SUPERVISION_MEMBER_STAT, error);
         errno = error; return -1;
     }
@@ -1304,6 +1372,12 @@ static int members_guard_until(struct runtime *r, int64_t exit_deadline)
 {
     enum supervision_stage failure = SUPERVISION_ANCHORS;
     int error = 0;
+    if (cleanup_blocked(r)) {
+        /* Proof was already lost; repeating the scan cannot restore it and must not escalate a member-level
+         * loss into a resource-level one. Only resolve_member_proof can lift a member-level loss. */
+        remember_failure(r->shared, SUPERVISION_ANCHORS, ESTALE);
+        errno = ESTALE; return -1;
+    }
     if (group_guard(r) < 0) { error = errno; goto unsafe; }
     for (size_t i = 0; i < r->registry.count;) {
         struct task *task = &r->registry.tasks[i];
@@ -1340,7 +1414,9 @@ static int members_guard_until(struct runtime *r, int64_t exit_deadline)
     return 0;
 unsafe:
     remember_failure(r->shared, failure, error ? error : ESTALE);
-    store(&r->shared->unsafe, 1); errno = ESTALE; return -1;
+    if (failure == SUPERVISION_ANCHORS) mark_resource_unsafe(r->shared);
+    else store(&r->shared->unsafe, 1);
+    errno = ESTALE; return -1;
 }
 
 static int members_guard(struct runtime *r)
@@ -1378,7 +1454,14 @@ static int signal_members(struct runtime *r, int sig)
 
 static int kill_group(struct runtime *r)
 {
-    if (members_guard(r) < 0) return -1;
+    /* cgroup.kill is scoped by the pinned unique cgroup, not by pid identities. A lost member proof must not
+     * leave members running until the PTY hangs up: only a failed fresh anchor proof blocks the kill. */
+    if (cgroup_anchor_proof(r) < 0) {
+        int error = errno ? errno : ESTALE;
+        remember_failure(r->shared, SUPERVISION_ANCHORS, error);
+        mark_resource_unsafe(r->shared);
+        errno = error; return -1;
+    }
     TRY("kill_unique_cgroup", exact_write(r->a[KILLCTL].fd, "1\n", 2));
     return 0;
 }
@@ -1683,7 +1766,7 @@ static int empty_directory(int fd)
 
 static int remove_resources(struct runtime *r)
 {
-    NEED("cleanup_identity", !load(&r->shared->unsafe));
+    NEED("cleanup_identity", !cleanup_blocked(r));
     if (r->group_made) {
         if (members_guard(r) < 0) return -1;
         NEED("cleanup_empty_group", populated(r) == 0 && r->registry.count == 0);
@@ -1864,6 +1947,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
     bool prepared = false, running = false, stopped = false, killed = false, exited = false, no_children = false;
     bool input_eof = false, peer_dead = false, quiet = false, exit_sent = false, migration_resolved = false;
     bool pty_paused = false, failure_sent = false, proof_notified = false;
+    unsigned int guest_wakeups = 0;
     int error = 0, result_status = 0;
     int64_t start = now_ms(), stop_at = 0, last_parent = start, pty_probe_at = 0;
     unsigned char pending[AJIU_MAX_FRAME_BYTES]; size_t pending_used = 0, pending_offset = 0;
@@ -2007,7 +2091,8 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                 if (kill_group(r) < 0) error = errno;
                 else killed = true;
             }
-            int pop = r->group_made && !load(&r->shared->unsafe) ? populated(r) : -1;
+            if (r->group_made && no_children) (void)resolve_member_proof(r);
+            int pop = r->group_made && !cleanup_blocked(r) ? populated(r) : -1;
             if (r->launch->io_mode == AJIU_IO_PTY && no_children && pop == 0 &&
                 controller_output_step(socket, &io, true, discard, true, &pty_paused, &pty_probe_at, now) < 0) peer_dead = true;
             controller_failure(socket, error, &failure_sent, &stopped, &stop_at, now, r->shared);
@@ -2030,7 +2115,7 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
                 io.input = io.output = io.error = io.master = io.slave = -1;
                 if (restore_namespace(r, &original, view) < 0) {
                     error = errno; remember_failure(r->shared, SUPERVISION_ANCHORS, error);
-                    store(&r->shared->unsafe, 1);
+                    mark_resource_unsafe(r->shared);
                 }
                 else {
                     view = -1; quiet = true;
@@ -2043,17 +2128,23 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             }
             if (now - stop_at >= CLEANUP_WAIT) break;
         }
-        struct pollfd pf[5] = { { can_receive ? socket : -1, POLLIN, 0 }, { parentfd, POLLIN, 0 },
+        /* Event sources wake poll immediately; the timeout only paces lease/identity checks while running.
+         * Closed peers and an unreaped dead guest are not re-polled, so they cannot spin this loop. */
+        bool watch_guest = guestfd >= 0 && migration_resolved && !exited && guest_wakeups < 3;
+        struct pollfd pf[7] = { { can_receive && !peer_dead ? socket : -1, POLLIN, 0 }, { peer_dead ? -1 : parentfd, POLLIN, 0 },
             { controller_output_pollfd(&io, r->launch->io_mode == AJIU_IO_PTY, pty_paused), POLLIN, 0 },
-            { io.error, POLLIN, 0 }, { pending_used && !pty_paused ? io.input : -1, POLLOUT, 0 } };
-        if (poll(pf, 5, 20) < 0 && errno != EINTR) {
+            { io.error, POLLIN, 0 }, { pending_used && !pty_paused ? io.input : -1, POLLOUT, 0 },
+            { watch_guest ? guestfd : -1, POLLIN, 0 }, { !prepared && !stopped ? report[0] : -1, POLLIN, 0 } };
+        int wait = stopped || pty_paused || !running ? BUSY_WAIT_MS : IDLE_WAIT_MS;
+        if (poll(pf, 7, wait) < 0 && errno != EINTR) {
             error = errno; remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             if (!stopped) { stopped = true; stop_at = now; }
         }
+        if (pf[5].revents) ++guest_wakeups;
     }
     close_runtime(r);
     close(socket); close(parentfd);
-    _exit(quiet && !load(&r->shared->unsafe) ? 0 : 5);
+    _exit(quiet && !cleanup_blocked(r) ? 0 : 5);
 }
 
 static int output_frame(bool *usable, uint16_t type, const unsigned char *body, uint32_t length)
@@ -2168,7 +2259,8 @@ static int enroll_bootstrap(struct runtime *r, const struct enrollment *enroll, 
     if (r->registry.count != 1) goto unsafe;
     return 0;
 unsafe:
-    store(&r->shared->unsafe, 1);
+    /* Enrollment proves the bootstrap joined the unique group; without it an empty group proves nothing. */
+    mark_resource_unsafe(r->shared);
     if (!error) error = ESTALE;
 failed:
     if (fd >= 0) close(fd);
@@ -2301,7 +2393,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     bool ready = false, stopped = false, killed = false, controller_exited = false;
     bool no_children = false, got_exit = false, quiet = false, input_ok = true, controller_ok = true;
     bool enrollment_closed = false, migration_acknowledged = false;
-    int64_t start = now_ms(), lease_at = start, command_at = 0, stop_at = 0, ping_at = start;
+    int64_t start = now_ms(), lease_at = start, command_at = 0, stop_at = 0, ping_at = start, guard_at = 0;
     pid_t parent = getpid(), parent_ppid, controller_pid = -1;
     uint64_t parent_start = 0, controller_start = 0;
     stage = "control_channel";
@@ -2333,7 +2425,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             if (state < 0) {
                 remember_failure(r->shared, SUPERVISION_CONTROLLER_IDENTITY, errno);
                 remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, errno, 0);
-                controller_ok = false; store(&r->shared->unsafe, 1);
+                controller_ok = false; mark_resource_unsafe(r->shared);
                 if (!error) error = ESTALE;
                 if (!stopped) { stopped = true; stop_at = now; }
             } else if (state > 0 && !stopped) {
@@ -2437,9 +2529,13 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             }
             ping_at = now;
         }
-        if (!stopped && load(&r->shared->dropped) && members_guard(r) < 0) {
-            error = errno; stopped = true; stop_at = now;
-            remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+        /* Full /proc member proofs are the dominant steady-state cost; events never wait for this cadence. */
+        if (!stopped && load(&r->shared->dropped) && now - guard_at >= MEMBER_GUARD_INTERVAL_MS) {
+            guard_at = now;
+            if (members_guard(r) < 0) {
+                error = errno; stopped = true; stop_at = now;
+                remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            }
         }
         if (stopped) {
             emit_stop_reason(r->shared, output_ok);
@@ -2480,7 +2576,8 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         if (controller_exited && !stopped) {
             stopped = true; stop_at = now;
         }
-        if (stopped && controller_exited && no_children && !load(&r->shared->unsafe)) {
+        if (stopped && controller_exited && no_children) (void)resolve_member_proof(r);
+        if (stopped && controller_exited && no_children && !cleanup_blocked(r)) {
             if (members_guard(r) < 0) { if (!error) error = errno; }
             else if (populated(r) == 0 && r->registry.count == 0) break;
         }
@@ -2488,17 +2585,17 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         struct pollfd pf[5] = { { !stopped && input_ok ? STDIN_FILENO : -1, POLLIN | POLLHUP, 0 },
             { !stopped ? control : -1, POLLIN | POLLHUP, 0 }, { !stopped ? r->app_fd : -1, POLLIN, 0 },
             { controller_ok ? sockets[0] : -1, POLLIN, 0 }, { controller_exited ? -1 : controllerfd, POLLIN, 0 } };
-        if (poll(pf, 5, 20) < 0 && errno != EINTR) {
+        if (poll(pf, 5, stopped ? BUSY_WAIT_MS : IDLE_WAIT_MS) < 0 && errno != EINTR) {
             if (!error) error = errno;
             remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             if (!stopped) { stopped = true; stop_at = now; }
         }
     }
-    if (!controller_exited || !no_children || load(&r->shared->unsafe) || members_guard(r) < 0 ||
+    if (!controller_exited || !no_children || cleanup_blocked(r) || members_guard(r) < 0 ||
         populated(r) != 0 || r->registry.count || !load(&r->shared->namespace_closed) ||
         !WIFEXITED(controller_status) || WEXITSTATUS(controller_status)) {
         remember_failure(r->shared, SUPERVISION_FINISH_PREDICATES, ESTALE);
-        store(&r->shared->unsafe, 1);
+        mark_resource_unsafe(r->shared);
         if (!error) error = ESTALE;
     }
     if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
@@ -2591,7 +2688,7 @@ int main(int argc, char **argv)
     }
     if (control >= 0) close(control);
     if (result < 0 && !supervised) public_error(&output_ok, "prepare_failed", stage, errno);
-    bool unknown = load(&r.shared->unsafe) || remove_resources(&r) < 0;
+    bool unknown = cleanup_blocked(&r) || remove_resources(&r) < 0;
     if (unknown) public_error(&output_ok, "cleanup_unknown", "resource_proof", errno);
     unsigned char cleanup = unknown ? 1 : 0;
     (void)output_frame(&output_ok, AJIU_CLEANUP, &cleanup, 1);

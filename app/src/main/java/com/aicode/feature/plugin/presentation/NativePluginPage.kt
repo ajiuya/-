@@ -43,7 +43,11 @@ import androidx.compose.ui.window.DialogProperties
 import com.aicode.R
 import com.aicode.core.theme.Spacing
 import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginCaptureException
 import com.aicode.feature.plugin.domain.PluginPage
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.plugin.runtime.PluginHostException
+import com.aicode.feature.plugin.runtime.PluginProcessException
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +73,7 @@ internal fun NativePluginPage(
     embedded: Boolean = false
 ) {
     var invocation by remember(capture, page) { mutableStateOf<PluginInvocationContext?>(null) }
+    var initializationProblem by remember(capture, page) { mutableStateOf<PluginProblem?>(null) }
     var errorRes by remember(capture, page) { mutableStateOf<Int?>(null) }
     val latestCaptureContext by rememberUpdatedState(captureContext)
     val latestCall by rememberUpdatedState(call)
@@ -80,9 +85,9 @@ internal fun NativePluginPage(
             }
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
-            errorRes = R.string.plugin_page_reopen
-        } catch (_: Exception) {
-            errorRes = R.string.plugin_page_reopen
+            initializationProblem = pluginPageInitializationProblem(cancelled)
+        } catch (failure: Exception) {
+            initializationProblem = pluginPageInitializationProblem(failure)
         }
     }
     val content: @Composable () -> Unit = {
@@ -94,8 +99,10 @@ internal fun NativePluginPage(
         }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 val source = invocation
+                val initializationError = initializationProblem
                 val error = errorRes
                 when {
+                    initializationError != null -> PluginProblems(listOf(initializationError), Modifier.padding(Spacing.lg))
                     error != null -> Column(Modifier.padding(Spacing.lg)) { Text(stringResource(error), color = MaterialTheme.colorScheme.error) }
                     source == null -> Text(stringResource(R.string.plugin_page_loading), modifier = Modifier.padding(Spacing.lg))
                     else -> ActivePluginPage(capture, page, source, { method, params -> latestCall(source, method, params) }, { errorRes = it }, onClose)
@@ -104,6 +111,18 @@ internal fun NativePluginPage(
         }
     }
     if (embedded) content() else Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) { content() }
+}
+
+internal fun pluginPageInitializationProblem(failure: Exception): PluginProblem {
+    val detail = failure.message.orEmpty().filterNot { it.isISOControl() }.take(2048)
+    return when (failure) {
+        is PluginCaptureException -> failure.error.toProblem()
+        is ContainerNotInitializedException -> runtimeProblem(ContainerNotInitializedException.CODE, detail)
+        is PluginHostException -> runtimeProblem(failure.code, detail)
+        is PluginProcessException -> runtimeProblem(failure.code, detail)
+        is CancellationException -> PluginProblem("CONTEXT_CHANGED", R.string.plugin_error_context, detail)
+        else -> PluginProblem("PAGE_INITIALIZATION_FAILED", R.string.plugin_page_init_failed, detail)
+    }
 }
 
 @Composable

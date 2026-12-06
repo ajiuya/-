@@ -82,6 +82,11 @@ class TerminalSessionManager @Inject constructor(
         /** 完成兜底监控轮询屏幕缓冲的间隔（毫秒）。旧值 200ms 每轮都会构建 2000 行 transcript 字符串，
          *  长命令（构建/安装）期间持续占 CPU；间隔放宽到 1s 并配合「输出无增长跳过扫描」后开销可忽略。 */
         const val EXIT_MARKER_POLL_MS = 1_000L
+        /**
+         * 后台任务历史快照间隔。每轮要在主线程读出最多 2000 行输出并编码、落盘，持续输出时 1.5s 一次会周期性卡帧。
+         * 任务结束时仍会写入完整输出，快照只用于异常退出后的恢复。
+         */
+        const val TASK_HISTORY_SNAPSHOT_MS = 5_000L
         /** 交互标签创建后多久仍无任何输出就 dump 容器诊断（proot 没起来/卡住时的主动取证）。 */
         const val SILENT_DIAGNOSTIC_DELAY_MS = 10_000L
         const val PLUGIN_CLEANUP_TIMEOUT_MS = 6_000L
@@ -733,7 +738,7 @@ class TerminalSessionManager @Inject constructor(
         monitorScope.launch(Dispatchers.Main.immediate) {
             var lastRevision = -1L
             while (true) {
-                delay(1_500L)
+                delay(TASK_HISTORY_SNAPSHOT_MS)
                 val current = tab(tabId) ?: return@launch
                 val historyId = current.historyId ?: return@launch
                 if (current.runState !is RunState.Running || current.historyDetached) return@launch
