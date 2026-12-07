@@ -67,6 +67,71 @@ static int parse(const struct fixture *f)
     return rc;
 }
 
+static void add_mount(struct fixture *f, const char *source, const char *target, uint64_t ino)
+{
+    ++f->bytes[f->mountc + 3];
+    add32(f, AJIU_MOUNT_DIRECTORY); add32(f, 0); add64(f, 123); add64(f, ino);
+    text(f, source); text(f, target);
+}
+
+static int check_hosts(struct fixture *f)
+{
+    int checks = 0;
+    const char *dir = "/storage/emulated/0/Download/\xe8\xb5\x84\xe6\x96\x99 A";
+    const char *target = "/mnt/host/\xe8\xb5\x84\xe6\x96\x99 A";
+    fixture(f, target, dir, "A=B"); CHECK(parse(f) == 0);
+    put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
+    put32(f->bytes + f->kind, AJIU_MOUNT_FILE); CHECK(parse(f) == -1);
+    const char *bad[] = { "/storage/emulated/0", "/storage/emulated/0/", "/storage/emulated/1/x",
+        "/storage/emulated/00/x", "/storage/1234/x", "/mnt/media_rw/card/x", "/storage/emulated/0/Android",
+        "/storage/emulated/0/aNdRoId/data/x", "/storage/emulated/0/ANDROID/media/x", "/storage/emulated/0/Android/obb/x",
+        "/storage/emulated/0/../x", "/storage/emulated/0/./x", "/storage/emulated/0//x", "/storage/emulated/0/x/",
+        "/storage/emulated/0/a\\b/x", "/storage/emulated/0/a\rb/x", "/data/user/0/com.ajiu/files/projects/x" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        char t[280]; (void)snprintf(t, sizeof(t), "/mnt/host/%s", strrchr(bad[i], '/') + 1);
+        fixture(f, t, bad[i], "A=B"); CHECK(parse(f) == -1);
+    }
+    for (int ch = 1; ch <= 127; ++ch) {
+        if (ch >= 32 && ch != 127 && ch != '\\') continue;
+        char s[96], t[64];
+        (void)snprintf(s, sizeof(s), "/storage/emulated/0/x%cy", ch);
+        (void)snprintf(t, sizeof(t), "/mnt/host/x%cy", ch);
+        fixture(f, t, s, "A=B"); CHECK(parse(f) == -1);
+    }
+    const char *targets[] = { "/mnt/host", "/mnt/host/", "/mnt/host/X", "/mnt/host/a/x", "/mnt/host/a/../x", "/mnt//host/x", "/mnt/host/x/" };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); ++i) {
+        fixture(f, targets[i], "/storage/emulated/0/x", "A=B"); CHECK(parse(f) == -1);
+    }
+    fixture(f, "/mnt/host/Android", "/storage/emulated/0/AndroidX/Android", "A=B"); CHECK(parse(f) == 0);
+    fixture(f, "/mnt/host/x", "/storage/emulated/10/x", "A=B");
+    put32(f->bytes + f->uid, 1010445); put32(f->bytes + f->gid, 1010445);
+    put32(f->bytes + f->groups + 12, 1020445); CHECK(parse(f) == 0);
+    struct pair { const char *s1, *t1, *s2, *t2; uint64_t ino; int valid; } pairs[] = {
+        { "Projects", "/root/workspace", "projects/A", "/mnt/host/A", 457, 0 },
+        { "p/A", "/root/workspace", "P", "/mnt/host/P", 457, 0 },
+        { "X", "/mnt/host/X", "x", "/root/workspace", 457, 0 },
+        { "a", "/mnt/host/a", "A/b", "/mnt/host/b", 457, 0 },
+        { "a/b", "/mnt/host/b", "other/B", "/mnt/host/B", 457, 0 },
+        { "a/b", "/mnt/host/b", "other/c", "/root/workspace", 456, 0 },
+        { "a/b", "/mnt/host/b", "other/c", "/mnt/host/c", 456, 0 },
+        { "a/b", "/mnt/host/b", "a/B2", "/mnt/host/B2", 457, 1 }
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(*pairs); ++i) for (int reverse = 0; reverse < 2; ++reverse) {
+        char a[128], b[128]; const struct pair *p = &pairs[i];
+        (void)snprintf(a, sizeof(a), "/storage/emulated/0/%s", reverse ? p->s2 : p->s1);
+        (void)snprintf(b, sizeof(b), "/storage/emulated/0/%s", reverse ? p->s1 : p->s2);
+        fixture(f, reverse ? p->t2 : p->t1, a, "A=B"); add_mount(f, b, reverse ? p->t1 : p->t2, p->ino);
+        CHECK(parse(f) == (p->valid ? 0 : -1));
+    }
+    valid(f);
+    for (unsigned int i = 0; i < 9; ++i) {
+        char src[64], tgt[64]; (void)snprintf(src, sizeof(src), "/storage/emulated/0/n%u", i);
+        (void)snprintf(tgt, sizeof(tgt), "/mnt/host/n%u", i); add_mount(f, src, tgt, 100 + i);
+        CHECK(parse(f) == (i < 8 ? 0 : -1));
+    }
+    return 0;
+}
+
 static int fixture_stdin(void)
 {
     unsigned char *bytes = malloc(AJIU_MAX_FRAME_BYTES + 1);
@@ -88,6 +153,7 @@ int main(int argc, char **argv)
     int checks = 0;
     struct fixture *f = malloc(sizeof(*f));
     CHECK(f != NULL);
+    CHECK(check_hosts(f) == 0);
     valid(f);
     struct ajiu_launch l;
     CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0);

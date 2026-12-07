@@ -158,6 +158,7 @@ class SettingsSkillDefinitionRefreshTest {
         every { announcementShownHashFlow } returns MutableStateFlow<String?>(null)
     }
     private val containerInstaller = mockk<ContainerInstaller>(relaxed = true)
+    private val runtimeActions = mockk<com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions>(relaxed = true)
     private val executionModeRepository = mockk<ExecutionModeRepository>(relaxed = true)
     private val executionModeHolder = ExecutionModeHolder()
     private var currentSource = "host-definitions:fixture-a"
@@ -377,6 +378,24 @@ class SettingsSkillDefinitionRefreshTest {
             coVerify(exactly = 1) { containerInstaller.replaceCustomRootfs(old, any(), any(), any()) }
             coVerify(exactly = 0) { containerInstaller.deleteCustomRootfs(any(), any()) }
         }
+    }
+
+    @Test
+    fun revokedPhoneGrantAtPublicationReportsFailureAndDoesNotChangeTheDefault() {
+        val old = chrootProfile
+        every { runtimeActions.state(old) } returns com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState(
+            old.chrootInstance, rootEnabled = true, journalHealthy = true, recoveryRequired = false,
+            activeLaunches = 0, authorizedOwners = 0, busy = false)
+        val edited = old.copy(chrootHostDirectories = listOf(com.aicode.feature.agent.domain.container.ChrootHostDirectory(
+            "content://com.android.externalstorage.documents/tree/primary%3ANotes", "/storage/emulated/0/Notes", 8L, 9L)))
+        val snapshot = ContainerProfileSnapshot(old.id, ContainerProfile.BUILTIN_ID, listOf(old), 7, 9, Any())
+        coEvery { containerSettings.captureProfileSnapshot() } returns snapshot
+        coEvery { containerSettings.upsertCustomProfile(edited, snapshot) } throws java.io.IOException("permission revoked")
+        var failure: Int? = null
+        viewModel.editCustomContainerProfile(edited, setAsDefault = true) { failure = it }
+        settle()
+        assertEquals(com.aicode.R.string.container_chroot_host_save_failed, failure)
+        coVerify(exactly = 0) { containerSettings.setDefaultContainerId(any()) }
     }
 
     @Test
@@ -1475,7 +1494,7 @@ class SettingsSkillDefinitionRefreshTest {
         containerImageDownloader = mockk(relaxed = true),
         containerImageVersionProbe = mockk(relaxed = true),
         containerInstaller = containerInstaller,
-        localRuntimeUserActions = mockk(relaxed = true),
+        localRuntimeUserActions = runtimeActions,
         containerOsDetector = mockk(relaxed = true) {
             every { osMap } returns MutableStateFlow(emptyMap())
         },

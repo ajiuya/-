@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -1034,6 +1035,108 @@ class ContainerProfileSelectionRevisionTest {
         assertEquals(snapshot.selectionRevision, settings.activeProfileSelectionRevision)
         assertEquals(1, revocations.get())
         assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(snapshot) }
+        Unit
+    }
+
+    private val notes = ChrootHostDirectory("content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FNotes",
+        "/storage/emulated/0/Documents/Notes", 7, 11)
+
+    @Test fun workspaceUnlinkPreservesTheTreeGrantUntilAllChrootProfilesStopReferencingIt() = runBlocking {
+        val settings = ContainerSettingsRepository(newDataStore(), verifyDirectories = {})
+        val first = profile("first").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootHostDirectories = listOf(notes))
+        val second = first.copy(id = "second", chrootHostDirectories = listOf(notes.copy(readOnly = false)))
+        settings.upsertCustomProfile(first)
+        settings.upsertCustomProfile(second)
+        var released = 0
+        settings.releaseIfUnusedByChroot(notes.treeUri) { released++ }
+        settings.deleteCustomProfile(first.id)
+        settings.releaseIfUnusedByChroot(notes.treeUri) { released++ }
+        assertEquals(0, released)
+        settings.releaseIfUnusedByChroot(notes.treeUri + "2") { released++ }
+        assertEquals(1, released)
+        settings.upsertCustomProfile(second.copy(chrootHostDirectories = emptyList()))
+        settings.releaseIfUnusedByChroot(notes.treeUri) { released++ }
+        assertEquals(2, released)
+    }
+
+    @Test fun hostDirectorySaveVerifiesAndPersistsTheSameFrozenList() = runBlocking {
+        val supplied = mutableListOf(notes)
+        val settings = ContainerSettingsRepository(newDataStore(), verifyDirectories = { checked ->
+            supplied[0] = notes.copy(readOnly = false)
+            assertEquals(listOf(notes), checked)
+        })
+        val original = profile("root").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootHostDirectories = supplied)
+        settings.upsertCustomProfile(original)
+        assertFalse(supplied.single().readOnly)
+        val snapshot = settings.captureProfileSnapshot()
+        assertEquals(listOf(notes), settings.customProfilesFlow.first().single().chrootHostDirectories)
+        assertEquals(listOf(notes), snapshot.activeProfile.chrootHostDirectories)
+        assertThrows(UnsupportedOperationException::class.java) {
+            (snapshot.activeProfile.chrootHostDirectories as MutableList<ChrootHostDirectory>).clear()
+        }
+        settings.checkProfileSnapshot(snapshot)
+    }
+
+    @Test fun rejectedDirectoryGrantLeavesTheProfileSnapshotAndRevisionIntact() = runBlocking {
+        val denial = IOException("Write grant is not available")
+        val settings = ContainerSettingsRepository(newDataStore(), verifyDirectories = { checked ->
+            if (checked != listOf(notes)) throw denial
+        })
+        val original = profile("root").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootHostDirectories = listOf(notes))
+        settings.upsertCustomProfile(original)
+        val snapshot = settings.captureProfileSnapshot()
+        var revoked = 0
+        settings.registerConfigurationRevocation { revoked++ }.use {
+            val edited = original.copy(chrootHostDirectories = listOf(notes.copy(readOnly = false)))
+            assertSame(denial, runCatching { settings.upsertCustomProfile(edited, snapshot) }.exceptionOrNull())
+            assertEquals(listOf(original), settings.customProfilesFlow.first())
+            assertEquals(0, revoked)
+            assertConfigurationRevision(settings, snapshot.configurationRevision)
+            settings.checkProfileSnapshot(snapshot)
+        }
+    }
+
+    @Test fun directoryGrantDoesNotAuthorizeNonChrootBuiltinOrRawBindingProfiles() = runBlocking {
+        val settings = ContainerSettingsRepository(newDataStore(), verifyDirectories = { })
+        val candidate = profile("root").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootHostDirectories = listOf(notes))
+        val remote = RootfsSource.RemoteSsh("connection", "/work")
+        val before = settings.captureProfileSnapshot()
+        for (invalid in listOf(candidate.copy(localRuntime = LocalContainerRuntime.PROOT),
+            candidate.copy(mode = ExecutionMode.REMOTE_SSH, rootfsSource = remote), candidate.copy(rootfsSource = remote),
+            candidate.copy(isBuiltin = true), candidate.copy(extraArgs = listOf("--link2symlink")),
+            candidate.copy(extraBindings = listOf("/source:/target")))) {
+            assertTrue(runCatching { settings.upsertCustomProfile(invalid) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(settings.customProfilesFlow.first().isEmpty())
+            assertConfigurationRevision(settings, before.configurationRevision)
+            settings.checkProfileSnapshot(before)
+        }
+    }
+
+    @Test fun addingChangingAndRemovingHostDirectoriesRevokesSnapshotsButAnEqualListDoesNot() = runBlocking {
+        val settings = ContainerSettingsRepository(newDataStore(), verifyDirectories = { })
+        val profile = profile("root").copy(localRuntime = LocalContainerRuntime.CHROOT)
+        settings.upsertCustomProfile(profile)
+        settings.setActiveProfile(profile.id)
+        val initial = settings.captureProfileSnapshot()
+        var before = initial
+        var revoked = 0
+        settings.registerConfigurationRevocation { revoked++ }.use {
+            for ((index, directories) in listOf(listOf(notes), listOf(notes.copy(readOnly = false)),
+                listOf(notes.copy(readOnly = false, inode = 12)), emptyList()).withIndex()) {
+                val edit = profile.copy(chrootHostDirectories = directories)
+                settings.upsertCustomProfile(edit, before)
+                assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(before) }
+                before = settings.captureProfileSnapshot()
+                assertEquals(edit, before.activeProfile)
+                assertEquals(initial.selectionRevision, before.selectionRevision)
+                settings.upsertCustomProfile(edit.copy(chrootHostDirectories = directories.toMutableList()), before)
+                settings.checkProfileSnapshot(before)
+                assertConfigurationRevision(settings, initial.configurationRevision + index + 1)
+                assertEquals(index + 1, revoked)
+            }
+            assertEquals(initial.activeProfile, before.activeProfile)
+            assertThrows(CancellationException::class.java) { settings.checkProfileSnapshot(initial) }
+        }
         Unit
     }
 

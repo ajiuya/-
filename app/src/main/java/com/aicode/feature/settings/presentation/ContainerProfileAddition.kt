@@ -39,6 +39,7 @@ internal data class ContainerProfileAdditionUiState(
 internal fun immutableContainerProfile(profile: ContainerProfile): ContainerProfile = profile.copy(
     extraBindings = Collections.unmodifiableList(profile.extraBindings.toList()),
     extraArgs = Collections.unmodifiableList(profile.extraArgs.toList()),
+    chrootHostDirectories = Collections.unmodifiableList(profile.chrootHostDirectories.toList()),
     env = Collections.unmodifiableMap(profile.env.toMap())
 )
 

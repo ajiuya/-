@@ -2073,6 +2073,29 @@ class ChrootRuntimeManagerTest {
     }
 
     @Test
+    fun lostPhoneFolderGrantBetweenNativePreparationAndGoStopsWithoutRunningTheCommand() = runTest {
+        fixture().use { fixture ->
+            val lease = fixture.lease()
+            val permit = fixture.manager.authorize(lease, spec(), 1L)!!
+            val checks = AtomicInteger()
+            val handle = fixture.manager.launch(lease, permit, spec(), {
+                checks.incrementAndGet()
+                throw IOException("Selected folder permission was revoked")
+            }) {}!!
+            awaitSignal(fixture.control.awaiting)
+            assertEquals(0, checks.get())
+            fixture.factory.process.frame(ChrootFrameType.READY, spec().token())
+            fixture.control.authenticated.complete(Unit)
+            eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+            assertEquals(1, checks.get())
+            assertFalse(fixture.control.sent.contains(ChrootFrameType.GO))
+            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+            fixture.factory.process.finish()
+            assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
+        }
+    }
+
+    @Test
     fun changedCaptureBetweenStartingAndReadyPreventsGo() = runTest {
         fixture().use { fixture ->
             val capture = AtomicBoolean(true)

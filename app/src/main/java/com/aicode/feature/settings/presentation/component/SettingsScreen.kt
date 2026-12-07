@@ -1274,7 +1274,11 @@ fun SettingsScreen(
                         onSaveCustom = { profile, setDefault, rootAtConsent ->
                             chrootViewModel.addProfileFromUser(ContainerProfileAddition(profile, setDefault), rootAtConsent)
                         },
-                        onEditCustom = { profile, setDefault -> viewModel.editCustomContainerProfile(profile, setDefault) },
+                        onEditCustom = { profile, setDefault ->
+                            viewModel.editCustomContainerProfile(profile, setDefault) { error ->
+                                Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onDeleteProfile = { viewModel.deleteContainerProfile(it) },
                         onSwitchConfirmed = onStopAllAndCloseTerminal,
                         onResetProfile = { profile ->

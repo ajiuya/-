@@ -140,14 +140,14 @@ object HostSystemFileAccessClassifier {
         return OptionScan(names, values, operands, uncertain)
     }
 
-    fun assessCommand(command: String, namespace: Namespace): Assessment =
-        Evidence(namespace).apply { visit(command, null, true, 0) }.snapshot()
+    fun assessCommand(command: String, namespace: Namespace, sharedFolders: Set<String> = emptySet()): Assessment =
+        Evidence(namespace, sharedFolders).apply { visit(command, null, true, 0) }.snapshot()
 
     fun commandTargets(command: String, namespace: Namespace): Set<String> = assessCommand(command, namespace).targets
 
     /** Uses schema-defined operands only; content, edits, names and prompts are never path-scanned. */
-    fun assessFileTool(toolName: String, args: Map<String, JsonElement>, namespace: Namespace): Assessment {
-        val evidence = Evidence(namespace)
+    fun assessFileTool(toolName: String, args: Map<String, JsonElement>, namespace: Namespace, sharedFolders: Set<String> = emptySet()): Assessment {
+        val evidence = Evidence(namespace, sharedFolders)
         fun text(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
         fun record(value: JsonElement?, access: Access) {
             val path = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return
@@ -183,7 +183,17 @@ object HostSystemFileAccessClassifier {
     fun fileToolTargets(toolName: String, args: Map<String, JsonElement>, namespace: Namespace): Set<String> =
         assessFileTool(toolName, args, namespace).targets
 
-    private class Evidence(private val namespace: Namespace) {
+    private class Evidence(private val namespace: Namespace, sharedFolders: Set<String>) {
+        private val phoneFolders = sharedFolders.takeIf { namespace == Namespace.CHROOT_GUEST }.orEmpty()
+        private val roots = if (namespace == Namespace.HOST) hostRoots else androidHostHints + phoneFolders
+        private val hints = androidHostHints + interfaces + phoneFolders
+        private fun hasHostHint(value: String): Boolean {
+            if (phoneFolders.isNotEmpty() && value.startsWith('/')) {
+                val path = normalize(value)
+                if (phoneFolders.any { below(path, it) }) return true // A quoted phone-folder name can contain spaces.
+            }
+            return pathHasHint(value, hints)
+        }
         private val targets = linkedSetOf<String>()
         private val uncertainties = linkedSetOf<String>()
         private val hostLinkedUncertainties = linkedSetOf<String>()
@@ -218,7 +228,7 @@ object HostSystemFileAccessClassifier {
             val path = if (typed) raw.takeIf { it.startsWith('/') }?.let(::normalize) else literalPath(raw, cwd)
             if (path != null) {
                 if (writing && namespace == Namespace.CHROOT_GUEST && path in setOf("/", "/*")) unknown("guest-root-write", hostLinked = true)
-                target(path, access, namespace)?.let(targets::add)
+                target(path, access, namespace, roots)?.let(targets::add)
             }
         }
 
@@ -626,11 +636,10 @@ object HostSystemFileAccessClassifier {
         return if ('/' !in executable || executable.substringBeforeLast('/') in executableDirectories) executable.substringAfterLast('/') else null
     }
 
-    private fun target(path: String, access: Access, namespace: Namespace): String? {
+    private fun target(path: String, access: Access, namespace: Namespace, roots: Set<String>): String? {
         if (path in harmlessDevices) return null
         val special = interfaces.any { below(path, it) }
         // CHROOT Android prefixes are explicit host hints, not claims about the mount table.
-        val roots = if (namespace == Namespace.HOST) hostRoots else androidHostHints
         val system = roots.any { below(path, it) } ||
             (access != Access.READ && path in setOf("/data", "/data/*")) ||
             (namespace == Namespace.HOST && access != Access.READ && path in setOf("/", "/*"))
@@ -640,9 +649,9 @@ object HostSystemFileAccessClassifier {
     private fun below(path: String, root: String): Boolean = path == root || path.startsWith("$root/") ||
         path.startsWith("$root*") || path.startsWith("$root?")
 
-    private fun hasHostHint(value: String): Boolean = pathHints.findAll(value).any { match ->
+    private fun pathHasHint(value: String, hints: Set<String>): Boolean = pathHints.findAll(value).any { match ->
         val path = normalize(match.value)
-        path !in harmlessDevices && (androidHostHints + interfaces).any {
+        path !in harmlessDevices && hints.any {
             below(path, it) || path.startsWith("$it\$")
         }
     }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "runtime_guest.h"
+#include "runtime_launch.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,6 +36,10 @@
 #define FW_HANDLES 32U
 #define FW_ENTRIES 10000U
 #define FW_MOUNTS 32U
+#define FW_HOST_ROOT "/mnt/host"
+#define FW_HOST_PREFIX AJIU_HOST_TARGET_PREFIX
+#define FW_HOST_FLAGS (ST_NOSUID | ST_NODEV | ST_NOEXEC)
+#define FW_HOST_DIR_FLAGS (ST_RDONLY | FW_HOST_FLAGS)
 #define FW_BOUNDARIES 4096U
 #define FW_MOUNTINFO (4U * 1024U * 1024U)
 #define FW_WRITE_LIMIT (UINT64_C(512) * 1024U * 1024U)
@@ -53,10 +58,18 @@ struct fw_header { uint16_t op; uint32_t id, length; };
 struct fw_input { const unsigned char *bytes; size_t size, offset; };
 struct fw_output { unsigned char *bytes; size_t size; };
 struct fw_identity { struct statx st; };
+struct fw_host_grant { const char *path; uint64_t dev, ino; bool readonly; };
+struct fw_mount_info {
+    uint64_t id, parent;
+    unsigned long flags;
+    const char *device;
+    bool tmpfs_root;
+    char path[FW_PATH + 1];
+};
 struct fw_mount {
     uint64_t id;
     char path[FW_PATH + 1];
-    bool writable, shared_metadata;
+    bool writable, shared_metadata, host;
     int fd;
     struct fw_identity identity;
 };
@@ -79,8 +92,10 @@ struct fw_handle {
 };
 struct fw_boundary { uint64_t id; char *path; };
 struct fw_context {
-    int root, proc, proc_self, proc_fds;
-    struct fw_identity proc_identity;
+    int root, proc, proc_self, proc_fds, host_dir;
+    struct fw_identity proc_identity, host_dir_identity;
+    struct fw_host_grant hosts[AJIU_LAUNCH_MAX_HOST_MOUNTS];
+    size_t host_count;
     struct fw_mount mounts[FW_MOUNTS];
     size_t mount_count;
     struct fw_boundary *boundaries;
@@ -330,6 +345,53 @@ static int fw_metadata(struct fw_output *out, const struct fw_identity *id)
     return fw_out64(out, id->st.stx_ino);
 }
 
+static bool fw_host_target(const char *path)
+{
+    if (strncmp(path, FW_HOST_PREFIX, sizeof(FW_HOST_PREFIX) - 1)) return false;
+    const char *name = path + sizeof(FW_HOST_PREFIX) - 1;
+    size_t n = strnlen(name, FW_NAME + 1U);
+    if (!n || n > FW_NAME || !strcmp(name, ".") || !strcmp(name, "..") ||
+        !fw_utf8((const unsigned char *)name, n)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 32 || c == 127 || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
+static bool fw_positive_decimal(const char *text, uint64_t *out)
+{
+    if (*text < '1' || *text > '9') return false;
+    uint64_t value = 0;
+    for (const char *p = text; *p; ++p) {
+        if (*p < '0' || *p > '9' || value > (UINT64_MAX - (unsigned int)(*p - '0')) / 10) return false;
+        value = value * 10 + (unsigned int)(*p - '0');
+    }
+    *out = value; return true;
+}
+
+static const struct fw_host_grant *fw_find_host(const struct fw_context *ctx, const char *path)
+{
+    for (size_t i = 0; i < ctx->host_count; ++i)
+        if (!strcmp(path, ctx->hosts[i].path)) return &ctx->hosts[i];
+    return NULL;
+}
+
+static int fw_host_args(struct fw_context *ctx, int argc, char *const argv[])
+{
+    if (argc < 1 || (argc - 1) % 4 || (unsigned int)(argc - 1) / 4 > AJIU_LAUNCH_MAX_HOST_MOUNTS)
+        return fw_fail(EINVAL);
+    ctx->host_count = 0;
+    for (int i = 1; i < argc; i += 4) {
+        struct fw_host_grant grant = { .path = argv[i + 1], .readonly = !strcmp(argv[i], "--host-ro") };
+        if ((!grant.readonly && strcmp(argv[i], "--host-rw")) || !fw_host_target(grant.path) ||
+            fw_find_host(ctx, grant.path) || !fw_positive_decimal(argv[i + 2], &grant.dev) ||
+            !fw_positive_decimal(argv[i + 3], &grant.ino)) return fw_fail(EINVAL);
+        ctx->hosts[ctx->host_count++] = grant;
+    }
+    return 0;
+}
+
 static int fw_mount_class(const char *path, bool *must_ro)
 {
     *must_ro = false;
@@ -381,25 +443,27 @@ static int fw_unescape(const char *source, char target[FW_PATH + 1])
     return fw_path_valid(target);
 }
 
-static int fw_mount_line(char *line, uint64_t *id, char path[FW_PATH + 1], bool *readonly)
+static int fw_mount_line(char *line, struct fw_mount_info *info)
 {
     char *tokens[6], *save = NULL;
     for (size_t i = 0; i < 6; ++i) {
         tokens[i] = strtok_r(i ? NULL : line, " ", &save);
         if (!tokens[i]) return fw_fail(EPROTO);
     }
-    if (!save || (strncmp(save, "- ", 2) && !strstr(save, " - "))) return fw_fail(EPROTO);
-    if (!tokens[0][0]) return fw_fail(EPROTO);
-    uint64_t value = 0;
-    for (const char *p = tokens[0]; *p; ++p) {
-        if (*p < '0' || *p > '9' || value > (UINT64_MAX - (unsigned int)(*p - '0')) / 10)
-            return fw_fail(EPROTO);
-        value = value * 10 + (unsigned int)(*p - '0');
-    }
-    if (!value || fw_unescape(tokens[4], path) < 0) return fw_fail(EPROTO);
+    const char *separator = save ? (!strncmp(save, "- ", 2) ? save : strstr(save, " - ")) : NULL;
+    if (!separator) return fw_fail(EPROTO);
+    const char *type = separator + (*separator == '-' ? 2 : 3);
+    info->tmpfs_root = !strcmp(tokens[3], "/") && !strncmp(type, "tmpfs ", 6);
+    info->device = tokens[2];
+    if (!fw_positive_decimal(tokens[0], &info->id) || !fw_positive_decimal(tokens[1], &info->parent) ||
+        fw_unescape(tokens[4], info->path) < 0) return fw_fail(EPROTO);
     bool ro = fw_option(tokens[5], "ro"), rw = fw_option(tokens[5], "rw");
     if (ro == rw) return fw_fail(EPROTO);
-    *id = value; *readonly = ro; return 0;
+    info->flags = ro ? ST_RDONLY : 0;
+    if (fw_option(tokens[5], "nosuid")) info->flags |= ST_NOSUID;
+    if (fw_option(tokens[5], "nodev")) info->flags |= ST_NODEV;
+    if (fw_option(tokens[5], "noexec")) info->flags |= ST_NOEXEC;
+    return 0;
 }
 
 static const struct fw_mount *fw_find_mount(const struct fw_context *ctx, uint64_t id)
@@ -412,9 +476,17 @@ static int fw_authorize(const struct fw_context *ctx, int fd, const struct fw_id
                         const char *path, bool writing)
 {
     if (fw_reserved(path)) return fw_fail(EACCES);
+    if (ctx->host_count && !strcmp(path, FW_HOST_ROOT)) {
+        if (writing || ctx->host_dir < 0 || !fw_same(id, &ctx->host_dir_identity)) return fw_fail(EACCES);
+        struct statvfs fs;
+        if (fstatvfs(fd, &fs) < 0) return -1;
+        return (fs.f_flag & FW_HOST_DIR_FLAGS) == FW_HOST_DIR_FLAGS ? 0 : fw_fail(EACCES);
+    }
     const struct fw_mount *m = fw_find_mount(ctx, id->st.stx_mnt_id);
     if (!m) return fw_fail(EXDEV);
     if (strcmp(m->path, "/") && !fw_below(path, m->path)) return fw_fail(EXDEV);
+    if (ctx->host_count && fw_below(path, FW_HOST_ROOT) &&
+        (!m->host || (!strcmp(path, m->path) && !fw_same(id, &m->identity)))) return fw_fail(EXDEV);
     size_t mount_path_length = strlen(m->path);
     for (size_t i = 0; i < ctx->boundary_count; ++i)
         if (strlen(ctx->boundaries[i].path) > mount_path_length &&
@@ -422,17 +494,20 @@ static int fw_authorize(const struct fw_context *ctx, int fd, const struct fw_id
     if (fw_below(path, "/root/.aicode") && strcmp(m->path, "/root") &&
         strncmp(m->path, "/root/.aicode/", 14)) return fw_fail(EACCES);
     if (fw_kind(id) < 0) return -1;
-    if (writing) {
+    if (writing && !m->writable) return fw_fail(EROFS);
+    if (writing || m->host) {
         struct statvfs fs;
-        if (!m->writable) return fw_fail(EROFS);
         if (fstatvfs(fd, &fs) < 0) return -1;
-        if (fs.f_flag & ST_RDONLY) return fw_fail(EROFS);
+        if (m->host && ((fs.f_flag & FW_HOST_FLAGS) != FW_HOST_FLAGS ||
+            (!m->writable && !(fs.f_flag & ST_RDONLY)))) return fw_fail(EACCES);
+        if (writing && (fs.f_flag & ST_RDONLY)) return fw_fail(EROFS);
     }
     return 0;
 }
 static int fw_protected(const struct fw_context *ctx, const char *path)
 {
-    if (!strcmp(path, "/") || !strcmp(path, "/root/.aicode")) return fw_fail(EBUSY);
+    if (!strcmp(path, "/") || !strcmp(path, "/root/.aicode") ||
+        (ctx->host_count && fw_below(FW_HOST_ROOT, path))) return fw_fail(EBUSY);
     for (size_t i = 0; i < ctx->boundary_count; ++i)
         if (fw_below(ctx->boundaries[i].path, path)) return fw_fail(EBUSY);
     return 0;
@@ -477,8 +552,35 @@ static int fw_add_boundary(struct fw_context *ctx, uint64_t id, const char *path
     return 0;
 }
 
+static int fw_pin_host_dir(struct fw_context *ctx, uint64_t *root_id)
+{
+    struct fw_identity root;
+    if (fw_identify(ctx->root, &root) < 0) return -1;
+    *root_id = root.st.stx_mnt_id;
+    int mnt = fw_open(ctx->root, "mnt", FW_DF, 0, FW_RESOLVE | RESOLVE_NO_XDEV);
+    if (mnt < 0) return -1;
+    ctx->host_dir = fw_open(mnt, "host", FW_DF, 0, FW_RESOLVE);
+    int saved = errno; close(mnt); errno = saved;
+    struct statfs type;
+    struct statvfs flags;
+    if (ctx->host_dir < 0 || fw_identify(ctx->host_dir, &ctx->host_dir_identity) < 0 ||
+        fstatfs(ctx->host_dir, &type) < 0 || fstatvfs(ctx->host_dir, &flags) < 0) return -1;
+    if (ctx->host_dir_identity.st.stx_mnt_id == *root_id || type.f_type != TMPFS_MAGIC ||
+        (flags.f_flag & FW_HOST_DIR_FLAGS) != FW_HOST_DIR_FLAGS) return fw_fail(EACCES);
+    return 0;
+}
+
+static bool fw_mount_device(const struct fw_mount_info *info, const struct fw_identity *id)
+{
+    char device[32];
+    int n = snprintf(device, sizeof(device), "%u:%u", id->st.stx_dev_major, id->st.stx_dev_minor);
+    return n > 0 && (size_t)n < sizeof(device) && !strcmp(device, info->device);
+}
+
 static int fw_load_mounts(struct fw_context *ctx)
 {
+    uint64_t root_id = 0;
+    if (ctx->host_count && fw_pin_host_dir(ctx, &root_id) < 0) return -1;
     int fd = fw_open(ctx->proc_self, "mountinfo", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
         0, FW_RESOLVE | RESOLVE_NO_XDEV);
     if (fd < 0) return -1;
@@ -497,43 +599,72 @@ static int fw_load_mounts(struct fw_context *ctx)
     close(fd);
     if (!error && (!used || bytes[used - 1] != '\n' || memchr(bytes, 0, used))) error = EPROTO;
     bytes[used] = 0;
-    bool have_root = false, have_home = false, have_workspace = false;
+    bool have_root = false, have_home = false, have_workspace = false, have_host_dir = false;
+    size_t matched_hosts = 0;
     char *save = NULL;
     for (char *line = error ? NULL : strtok_r(bytes, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        uint64_t id; char path[FW_PATH + 1]; bool ro, must_ro;
-        if (fw_mount_line(line, &id, path, &ro) < 0 || fw_add_boundary(ctx, id, path) < 0) { error = errno; break; }
-        int kind = fw_mount_class(path, &must_ro);
+        struct fw_mount_info info;
+        if (fw_mount_line(line, &info) < 0 || fw_add_boundary(ctx, info.id, info.path) < 0) { error = errno; break; }
+        const char *path = info.path;
+        uint64_t id = info.id;
+        if (ctx->host_count && !strcmp(path, FW_HOST_ROOT)) {
+            if (have_host_dir || id != ctx->host_dir_identity.st.stx_mnt_id || info.parent != root_id ||
+                !info.tmpfs_root || !fw_mount_device(&info, &ctx->host_dir_identity) ||
+                (info.flags & FW_HOST_DIR_FLAGS) != FW_HOST_DIR_FLAGS) { error = EACCES; break; }
+            have_host_dir = true;
+            continue; /* Only the exact pinned directory, never its whole mount, is traversable. */
+        }
+        const struct fw_host_grant *host = fw_find_host(ctx, path);
+        bool ro = (info.flags & ST_RDONLY) != 0, must_ro = false;
+        int kind = host ? 1 : fw_mount_class(path, &must_ro);
         if (!kind) continue;
-        int anchor = fw_open(ctx->root, path, FW_PF, 0,
-            RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
+        int anchor = host ? fw_open(ctx->host_dir, path + sizeof(FW_HOST_PREFIX) - 1, FW_PF, 0, FW_RESOLVE) :
+            fw_open(ctx->root, path, FW_PF, 0, RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
         if (anchor < 0) { error = errno; break; }
         struct fw_identity identity;
         struct statvfs fs;
         if (fw_identify(anchor, &identity) < 0 || fstatvfs(anchor, &fs) < 0) {
             error = errno; close(anchor); break;
         }
-        if (identity.st.stx_mnt_id != id) { close(anchor); continue; }
+        if (identity.st.stx_mnt_id != id) {
+            close(anchor);
+            if (host) { error = EACCES; break; }
+            continue;
+        }
+        if (host && (info.parent != ctx->host_dir_identity.st.stx_mnt_id || id == info.parent ||
+            !fw_mount_device(&info, &identity) || host->ino != identity.st.stx_ino ||
+            host->dev != (uint64_t)makedev(identity.st.stx_dev_major, identity.st.stx_dev_minor) ||
+            host->readonly != ro || (info.flags & FW_HOST_FLAGS) != FW_HOST_FLAGS ||
+            (fs.f_flag & FW_HOST_FLAGS) != FW_HOST_FLAGS)) { error = EACCES; close(anchor); break; }
         if ((kind == 1 ? !S_ISDIR(identity.st.stx_mode) : !S_ISREG(identity.st.stx_mode)) ||
             (must_ro && (!ro || !(fs.f_flag & ST_RDONLY))) || ro != ((fs.f_flag & ST_RDONLY) != 0) ||
             fw_find_mount(ctx, id) || ctx->mount_count == FW_MOUNTS) {
             error = EACCES; close(anchor); break;
         }
         bool shared_metadata = false;
-        if (!strcmp(path, "/root/workspace")) {
+        if (!strcmp(path, "/root/workspace") || (host && !ro)) {
             struct statfs type;
             if (fstatfs(anchor, &type) < 0) { error = errno; close(anchor); break; }
             shared_metadata = type.f_type == FUSE_SUPER_MAGIC || type.f_type == FW_SDCARDFS_MAGIC;
         }
         struct fw_mount *mount = &ctx->mounts[ctx->mount_count++];
         mount->id = id; mount->fd = anchor; mount->identity = identity; mount->writable = !ro;
-        mount->shared_metadata = shared_metadata;
+        mount->shared_metadata = shared_metadata; mount->host = host != NULL;
+        if (host) ++matched_hosts;
         memcpy(mount->path, path, strlen(path) + 1);
         if (!strcmp(path, "/")) have_root = true;
         if (!strcmp(path, "/root")) have_home = true;
         if (!strcmp(path, "/root/workspace")) have_workspace = true;
     }
     free(bytes);
-    if (!error && (!have_root || !have_home || !have_workspace)) error = EACCES;
+    if (!error && (!have_root || !have_home || !have_workspace || matched_hosts != ctx->host_count ||
+        (ctx->host_count && !have_host_dir))) error = EACCES;
+    if (!error && have_host_dir) {
+        int visible = fw_open(ctx->root, FW_HOST_ROOT, FW_DF, 0,
+            RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
+        if (visible < 0 || fw_fd_same(visible, &ctx->host_dir_identity) < 0) error = errno;
+        if (visible >= 0) close(visible);
+    }
     return error ? fw_fail(error) : 0;
 }
 
@@ -606,7 +737,9 @@ static int fw_resolve(const struct fw_context *ctx, const char *path, bool follo
             w->current[w->lengths[w->depth]] = 0; strcpy(w->pending, rest); continue;
         }
         if (fw_join(current, w->current, name) < 0) { error = errno; break; }
-        if (fw_reserved(current)) { error = EACCES; break; }
+        if (fw_reserved(current) || (ctx->host_count && !strcmp(w->current, FW_HOST_ROOT) && !fw_find_host(ctx, current))) {
+            error = EACCES; break;
+        }
         int fd = fw_open(w->fds[w->depth], name, FW_PF, 0, FW_RESOLVE);
         if (fd < 0) {
             if (errno != ENOENT || !missing || (final && end) || (!final && missing != 2)) { error = errno; break; }
@@ -630,6 +763,7 @@ static int fw_resolve(const struct fw_context *ctx, const char *path, bool follo
             error = errno; close(fd); break;
         }
         if (S_ISLNK(identity.st.stx_mode) && (!final || follow_final)) {
+            if (ctx->host_count && !strcmp(current, "/mnt")) { error = EACCES; close(fd); break; }
             if (++links > 40) { error = ELOOP; close(fd); break; }
             char link[FW_PATH + 1];
             ssize_t n = readlinkat(fd, "", link, sizeof(link));
@@ -762,8 +896,9 @@ static int fw_list_request(struct fw_context *ctx, struct fw_input *in, struct f
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         char child_path[FW_PATH + 1];
-        if (fw_entry_name(entry->d_name) < 0 || fw_join(child_path, r.path, entry->d_name) < 0) { error = errno; break; }
-        if (fw_reserved(child_path)) continue;
+        if (fw_join(child_path, r.path, entry->d_name) < 0) { error = errno; break; }
+        if (fw_reserved(child_path) || (ctx->host_count && !strcmp(r.path, FW_HOST_ROOT) && !fw_find_host(ctx, child_path))) continue;
+        if (fw_entry_name(entry->d_name) < 0) { error = errno; break; }
         int child = fw_open(fd, entry->d_name, FW_PF, 0, FW_RESOLVE);
         if (child < 0) { error = errno; break; }
         struct fw_identity identity;
@@ -905,7 +1040,7 @@ static int fw_creation_owner(const struct fw_context *ctx, uint64_t mount_id, ui
 static bool fw_shared_metadata(const struct fw_context *ctx, uint64_t mount_id)
 {
     const struct fw_mount *mount = fw_find_mount(ctx, mount_id);
-    return mount && mount->shared_metadata && !strcmp(mount->path, "/root/workspace");
+    return mount && mount->shared_metadata && (mount->host || !strcmp(mount->path, "/root/workspace"));
 }
 
 static bool fw_same_metadata(const struct fw_identity *a, const struct fw_identity *b)
@@ -982,6 +1117,15 @@ static int fw_begin_write_request(struct fw_context *ctx, struct fw_input *in, s
     if (fw_write_target(ctx, &r) < 0) error = errno;
     if (!error && !r.missing && !S_ISREG(r.identity.st.stx_mode)) error = EOPNOTSUPP;
     if (!error && !r.missing && !overwrite) error = EEXIST;
+    if (!error && !r.missing) {
+        const struct fw_mount *mount = fw_find_mount(ctx, r.identity.st.stx_mnt_id);
+        if (mount && mount->host && !mount->shared_metadata) {
+            uid_t uid; gid_t gid;
+            if (fw_creation_owner(ctx, mount->id, &uid, &gid) < 0) error = errno;
+            else if (r.identity.st.stx_uid != (uint32_t)uid || r.identity.st.stx_gid != (uint32_t)gid ||
+                (r.identity.st.stx_mode & 07000U)) error = EPERM;
+        }
+    }
     struct fw_handle *h = error ? NULL : fw_new_handle(ctx);
     if (!error && !h) error = errno;
     if (!error) {
@@ -1487,6 +1631,7 @@ static int fw_cleanup(struct fw_context *ctx)
     for (size_t i = 0; i < ctx->mount_count; ++i) close(ctx->mounts[i].fd);
     for (size_t i = 0; i < ctx->boundary_count; ++i) free(ctx->boundaries[i].path);
     free(ctx->boundaries);
+    if (ctx->host_dir >= 0) close(ctx->host_dir);
     if (ctx->proc_fds >= 0) close(ctx->proc_fds);
     if (ctx->proc_self >= 0) close(ctx->proc_self);
     if (ctx->proc >= 0) close(ctx->proc);
@@ -1498,19 +1643,19 @@ static int fw_cleanup(struct fw_context *ctx)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--help")) {
-        fputs("ajiu-file-worker: no arguments; AJFW v1 binary stdio; managed root guest (not a security sandbox).\n", stdout);
+        fputs("ajiu-file-worker: runtime-supplied host grants; AJFW v1 binary stdio; managed root guest (not a security sandbox).\n", stdout);
         return 0;
     }
-    if (argc != 1) { fputs("AJFW_ARGUMENT\n", stderr); return 2; }
-    if (fw_guard() < 0) { fputs("AJFW_GUARD\n", stderr); return 3; }
-    if (fw_signals() < 0 || syscall(SYS_close_range, 3U, UINT_MAX, 0U) < 0 ||
-        fw_nonblock(STDIN_FILENO) < 0 || fw_nonblock(STDOUT_FILENO) < 0) {
-        fputs("AJFW_STARTUP\n", stderr); return 3;
-    }
-    (void)umask(0077);
     struct fw_context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) { fputs("AJFW_STARTUP\n", stderr); return 3; }
-    ctx->root = ctx->proc = ctx->proc_self = ctx->proc_fds = -1; ctx->next_handle = 1;
+    if (fw_host_args(ctx, argc, argv) < 0) { fputs("AJFW_ARGUMENT\n", stderr); free(ctx); return 2; }
+    if (fw_guard() < 0) { fputs("AJFW_GUARD\n", stderr); free(ctx); return 3; }
+    if (fw_signals() < 0 || syscall(SYS_close_range, 3U, UINT_MAX, 0U) < 0 ||
+        fw_nonblock(STDIN_FILENO) < 0 || fw_nonblock(STDOUT_FILENO) < 0) {
+        fputs("AJFW_STARTUP\n", stderr); free(ctx); return 3;
+    }
+    (void)umask(0077);
+    ctx->root = ctx->proc = ctx->proc_self = ctx->proc_fds = ctx->host_dir = -1; ctx->next_handle = 1;
     for (size_t i = 0; i < FW_HANDLES; ++i) fw_handle_init(&ctx->handles[i]);
     ctx->root = open("/", FW_DF);
     if (ctx->root < 0 || fw_pin_proc(ctx) < 0 || fw_load_mounts(ctx) < 0) {

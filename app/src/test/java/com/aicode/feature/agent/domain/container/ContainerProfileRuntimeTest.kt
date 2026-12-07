@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,6 +40,7 @@ class ContainerProfileRuntimeTest {
         assertNull(decoded.chrootInstance)
         assertFalse(decoded.isChroot)
         assertEquals(RootfsSource.LocalFile("content://images/legacy"), decoded.rootfsSource)
+        assertTrue(decoded.chrootHostDirectories.isEmpty())
         assertEquals(listOf("/sdcard:/mnt/sdcard"), decoded.extraBindings)
         assertEquals(listOf("--link2symlink"), decoded.extraArgs)
         assertEquals(mapOf("EDITOR" to "vi"), decoded.env)
@@ -68,6 +70,7 @@ class ContainerProfileRuntimeTest {
         assertEquals(LocalContainerRuntime.PROOT, decoded.localRuntime)
         assertNull(decoded.chrootInstance)
         assertFalse(decoded.isChroot)
+        assertTrue(decoded.chrootHostDirectories.isEmpty())
         assertEquals(RootfsSource.RemoteSsh("connection-a", "/srv/project"), decoded.rootfsSource)
         assertEquals(decoded, roundTrip(decoded))
         val encoded = json.parseToJsonElement(json.encodeToString(ContainerProfile.serializer(), decoded)).jsonObject
@@ -109,6 +112,26 @@ class ContainerProfileRuntimeTest {
             assertNotEquals(profile.id, decoded.chrootInstance!!.id)
             assertTrue(decoded.isChroot)
         }
+    }
+
+    @Test
+    fun oldChrootJsonGetsNoHostAccessAndDirectoryRecordsDefaultToReadOnly() {
+        val old = """{"id":"old","name":"Old","rootfsSource":{"type":"com.aicode.feature.agent.domain.container.RootfsSource.Asset","path":"alpine-rootfs.bin"},"shellPath":null,"isBuiltin":false,"localRuntime":"CHROOT"}"""
+        val decoded = json.decodeFromString(ContainerProfile.serializer(), old)
+        assertTrue(decoded.isChroot)
+        assertTrue(decoded.chrootHostDirectories.isEmpty())
+
+        val uri = "content://com.android.externalstorage.documents/tree/primary%3ADocs"
+        val record = """{"treeUri":"$uri","sourcePath":"/storage/emulated/0/Docs","device":7,"inode":12}"""
+        val ro = json.decodeFromString(ChrootHostDirectory.serializer(), record)
+        assertTrue(ro.readOnly)
+        assertEquals("/mnt/host/Docs", ro.targetPath)
+        val writable = ChrootHostDirectory("${uri}2", "${ro.sourcePath}2", 7, 13, readOnly = false)
+        val profile = decoded.copy(chrootHostDirectories = listOf(ro, writable))
+        assertEquals(profile, roundTrip(profile))
+        val encoded = json.parseToJsonElement(json.encodeToString(ContainerProfile.serializer(), profile)).jsonObject
+        assertEquals(setOf("treeUri", "sourcePath", "device", "inode", "readOnly"),
+            encoded.getValue("chrootHostDirectories").jsonArray[1].jsonObject.keys)
     }
 
     @Test

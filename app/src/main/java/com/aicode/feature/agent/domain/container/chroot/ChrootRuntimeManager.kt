@@ -63,7 +63,8 @@ internal class ChrootRuntimeManager internal constructor(
 
     private data class Permit(val lease: Lease, val digest: String, val revision: Long)
 
-    private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit, clock: () -> Long) {
+    private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit,
+        val checkMountAccess: () -> Unit, clock: () -> Long) {
         val stopAudit = ChrootStopAuditRecorder(clock)
         lateinit var handle: ChrootLaunchHandle
         val prepared = CompletableDeferred<Unit>()
@@ -246,6 +247,14 @@ internal class ChrootRuntimeManager internal constructor(
         permitId: String,
         spec: ChrootLaunch,
         checkSource: () -> Unit
+    ): ChrootLaunchHandle? = launch(leaseId, permitId, spec, {}, checkSource)
+
+    suspend fun launch(
+        leaseId: String,
+        permitId: String,
+        spec: ChrootLaunch,
+        checkMountAccess: () -> Unit,
+        checkSource: () -> Unit
     ): ChrootLaunchHandle? {
         authority.accessSnapshot()
         if (!recovery.isHealthy.value || withContext(Dispatchers.IO) { recovery.containsLaunchId(spec.launchId) }) return null
@@ -256,7 +265,7 @@ internal class ChrootRuntimeManager internal constructor(
                 !matches(lease, spec, permit.revision) || !availableLocked() ||
                 spec.launchId in active ||
                 !sourceValid(checkSource)) return@withLock null
-            Execution(lease, spec, checkSource, clock).also { execution ->
+            Execution(lease, spec, checkSource, checkMountAccess, clock).also { execution ->
                 execution.handle = ChrootLaunchHandle(
                     spec.instanceId, spec.launchId,
                     { sendInput(execution, ChrootFrameType.STDIN, it) },
@@ -405,6 +414,11 @@ internal class ChrootRuntimeManager internal constructor(
                 return
             }
             execution.startupStage = ChrootRuntimeFailureStage.GO
+            // Android SAF and filesystem queries must not hold the Root authority lock or delay revocation.
+            if (!sourceValid(execution.checkMountAccess)) {
+                requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
+                return
+            }
             var goAttempted = false
             val sent = authority.withCurrent(execution.lease.root.authorityId, execution.lease.root.generation) {
                 if (execution.stopOnly || execution.finished) false else {
@@ -435,6 +449,10 @@ internal class ChrootRuntimeManager internal constructor(
                 while (!execution.finished && !execution.stopOnly && !execution.exitReceived) {
                     delay((execution.spec.leaseMs / 3L).coerceAtLeast(1_000L))
                     if (execution.finished || execution.stopOnly || execution.exitReceived) break
+                    if (!sourceValid(execution.checkMountAccess)) {
+                        requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
+                        break
+                    }
                     if (!sendControl(execution, ChrootFrameType.HEARTBEAT)) break
                 }
             }

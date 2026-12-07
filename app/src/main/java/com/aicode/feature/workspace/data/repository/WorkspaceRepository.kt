@@ -1209,8 +1209,16 @@ class WorkspaceRepository @Inject constructor(
         created
     }
 
-    private fun releaseUriGrant(uri: Uri, flags: Int) {
-        runCatching { context.contentResolver.releasePersistableUriPermission(uri, flags) }
+    private suspend fun releaseUriGrant(uri: Uri, flags: Int) {
+        try {
+            containerSettingsRepository.releaseIfUnusedByChroot(uri.toString()) {
+                context.contentResolver.releasePersistableUriPermission(uri, flags)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            FileLogger.w(TAG, "Could not safely release the workspace directory permission")
+        }
     }
 
     /** 删除工作区。内部/远程工作区连同文件与会话记录删除；外部本地工作区只解除关联，不删除物理目录，
@@ -1248,13 +1256,8 @@ class WorkspaceRepository @Inject constructor(
             val removed = records.firstOrNull { it.name == name }
             writeExternalWorkspaces(records.filterNot { it.name == name })
             removed?.let { record ->
-                runCatching {
-                    context.contentResolver.releasePersistableUriPermission(
-                        Uri.parse(record.uri),
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    )
-                }
+                releaseUriGrant(Uri.parse(record.uri), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             }
             if (generalSettingsRepository.deleteExternalWorkspaceSessions()) {
                 sessionUseCase.deleteSessionsByWorkspace(target.path)

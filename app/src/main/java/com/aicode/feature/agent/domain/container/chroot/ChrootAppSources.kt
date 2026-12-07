@@ -28,7 +28,8 @@ internal data class ChrootAppSources(
     val appIdentity: ChrootAppIdentity,
     val mounts: List<ChrootMount>,
     val dns: String,
-    val proxyEnvironment: Map<String, String> = emptyMap()
+    val proxyEnvironment: Map<String, String> = emptyMap(),
+    val checkPhoneDirectories: () -> Unit = {}
 )
 
 @Singleton
@@ -47,6 +48,9 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         }
         ChrootFileIdentity(instance.device, instance.inode)
         val identity = appIdentity()
+        val directories = Collections.unmodifiableList(profile.chrootHostDirectories.toList())
+        val checkDirectories = { ChrootHostDirectories.verifyAll(appContext, directories) }
+        checkDirectories()
         val workspace = File(workspacePath)
         if (!workspace.isAbsolute || workspace.path != workspace.canonicalPath) {
             throw IOException("CHROOT workspace requires an ordinary absolute source")
@@ -73,7 +77,13 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
                 mounts += mount(source, "/root/.aicode/$name", name in READ_ONLY_CONFIG, true, identity.uid)
             }
         }
+        directories.forEach { entry ->
+            mounts += ChrootMount(ChrootMountKind.DIRECTORY, entry.readOnly, entry.sourcePath, entry.targetPath,
+                ChrootFileIdentity(entry.device, entry.inode))
+        }
+        ChrootHostDirectories.checkDisjointMounts(mounts)
         val frozen = profile.copy(
+            chrootHostDirectories = directories,
             extraBindings = Collections.unmodifiableList(profile.extraBindings.toList()),
             extraArgs = Collections.unmodifiableList(profile.extraArgs.toList()),
             env = Collections.unmodifiableMap(profile.env.toMap())
@@ -84,7 +94,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             ChrootIoMode.STDIO, 15_000, 0, "/root/workspace", listOf(profile.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"),
             profile.env.map { "${it.key}=${it.value}" }, mounts)
         return ChrootAppSources(frozen, workspace.path, home.path, identity, Collections.unmodifiableList(mounts), dns,
-            Collections.unmodifiableMap(proxyEnvironment.toMap()))
+            Collections.unmodifiableMap(proxyEnvironment.toMap()), checkDirectories)
     }
 
     private fun refreshResolver(file: File, expectedMarker: String, contents: String, uid: Int) = synchronized(resolverLock) {

@@ -9,12 +9,16 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aicode.core.datastore.preferencesCorruptionHandler
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
+import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
 import com.aicode.feature.agent.domain.container.ExecutionBackend
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.versionFromDownloadFileName
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -69,6 +73,7 @@ private val ContainerProfile.isNativeLocal: Boolean
 private fun ContainerProfile.frozenProfile(): ContainerProfile = copy(
     extraBindings = Collections.unmodifiableList(extraBindings.toList()),
     extraArgs = Collections.unmodifiableList(extraArgs.toList()),
+    chrootHostDirectories = Collections.unmodifiableList(chrootHostDirectories.toList()),
     env = Collections.unmodifiableMap(env.toMap())
 )
 
@@ -115,10 +120,11 @@ class ContainerRuntimeProfileSnapshot internal constructor(
  */
 @Singleton
 class ContainerSettingsRepository internal constructor(
-    private val dataStore: DataStore<Preferences>
+    private val dataStore: DataStore<Preferences>,
+    private val verifyDirectories: (List<ChrootHostDirectory>) -> Unit = { require(it.isEmpty()) }
 ) {
     @Inject
-    constructor(@ApplicationContext context: Context) : this(context.containerDataStore)
+    constructor(@ApplicationContext context: Context) : this(context.containerDataStore, { ChrootHostDirectories.verifyAll(context, it) })
 
     private companion object {
         val ACTIVE_PROFILE_ID_KEY = stringPreferencesKey("active_profile_id")
@@ -227,6 +233,14 @@ class ContainerSettingsRepository internal constructor(
 
     internal suspend fun withMobileBuildProfiles(action: (List<ContainerProfile>) -> Unit) = profileMutation.withLock {
         action(customProfilesFlow.first())
+    }
+
+    /** SAF permissions are app-wide. Serialize workspace release with profile verification/publication. */
+    internal suspend fun releaseIfUnusedByChroot(tree: String, release: () -> Unit) = profileMutation.withLock {
+        val raw = dataStore.data.first()[CUSTOM_PROFILES_KEY]
+        // An unreadable profile list is not proof that nobody needs this grant.
+        val profiles = raw?.let { json.decodeFromString(profileSerializer, it) }.orEmpty()
+        if (profiles.none { p -> p.isChroot && p.chrootHostDirectories.any { it.treeUri == tree } }) release()
     }
 
     /** 当前选中的 profile id；无值时默认内置 Alpine。 */
@@ -400,8 +414,15 @@ class ContainerSettingsRepository internal constructor(
     suspend fun upsertCustomProfile(
         profile: ContainerProfile,
         expectedSnapshot: ContainerProfileSnapshot? = null
-    ): Unit = mutateProfiles {
+    ) = upsertFrozenProfile(profile.frozenProfile(), expectedSnapshot)
+
+    private suspend fun upsertFrozenProfile(profile: ContainerProfile, expectedSnapshot: ContainerProfileSnapshot?): Unit = mutateProfiles {
         expectedSnapshot?.let(::checkProfileSnapshotRevision)
+        if (profile.chrootHostDirectories.isNotEmpty()) {
+            require(profile.isChroot && !profile.isBuiltin && profile.rootfsSource !is RootfsSource.RemoteSsh &&
+                profile.extraArgs.isEmpty() && profile.extraBindings.isEmpty())
+            withContext(Dispatchers.IO) { verifyDirectories(profile.chrootHostDirectories) }
+        }
         var changed = false
         dataStore.edit { prefs ->
             expectedSnapshot?.let(::checkProfileSnapshotRevision)

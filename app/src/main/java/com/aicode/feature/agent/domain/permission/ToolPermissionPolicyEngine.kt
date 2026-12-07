@@ -187,9 +187,9 @@ class ToolPermissionPolicyEngine @Inject constructor(
             val namespace = if (source.namespace == PermissionNamespace.HOST) HostSystemFileAccessClassifier.Namespace.HOST
                 else HostSystemFileAccessClassifier.Namespace.CHROOT_GUEST
             val assessment = if (toolName == TERMINAL_TOOL && action in setOf("send", "key"))
-                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
-            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace)
-            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace, sourceCapture.sharedFolders)
+            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace, sourceCapture.sharedFolders)
+            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace, sourceCapture.sharedFolders)
             val targets = immutable(assessment.targets)
             // Host proof contains only review evidence. Preserve ordinary guest uncertainty in
             // a separate diagnostic snapshot so it cannot be mistaken for approval authority.
@@ -286,12 +286,13 @@ class ToolPermissionPolicyEngine @Inject constructor(
         }.copy(permissionSource = source)
     }
 
-    private data class CapturedPermissionSource(val value: PermissionSource, val checkCurrent: () -> Unit)
+    private data class CapturedPermissionSource(val value: PermissionSource, val checkCurrent: () -> Unit,
+        val sharedFolders: Set<String> = emptySet())
 
     private suspend fun capturePermissionSource(toolName: String, execution: WorkspaceExecutionContext?): CapturedPermissionSource {
         // Explicit host channels are independent of the currently selected guest/workspace.
         if (toolName == ROOT_TOOL || toolName == SHIZUKU_TOOL) {
-            return CapturedPermissionSource(PermissionSource(PermissionNamespace.HOST)) {}
+            return CapturedPermissionSource(PermissionSource(PermissionNamespace.HOST), {})
         }
         execution?.checkCurrent()
         val revision = modeHolder?.modeSelectionRevision
@@ -345,7 +346,9 @@ class ToolPermissionPolicyEngine @Inject constructor(
                 namespace, mode, revision, profile?.selectedProfileId, profile?.selectionRevision,
                 profile?.configurationRevision, active?.id, active?.localRuntime, active?.chrootInstance,
                 workspaceSelection?.id, workspacePath, remote?.generation?.toString()
-            ), checkCurrent
+            ), checkCurrent, if (namespace == PermissionNamespace.CHROOT_GUEST && !active?.chrootHostDirectories.isNullOrEmpty()) {
+                immutable(active!!.chrootHostDirectories.map { it.sourcePath } + "/mnt/host")
+            } else emptySet()
         )
     }
 

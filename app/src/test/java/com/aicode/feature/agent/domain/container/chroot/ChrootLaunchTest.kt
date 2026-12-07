@@ -158,6 +158,65 @@ class ChrootLaunchTest {
         rejects { freeze(mounts = listOf(mount("/tmp", "/proc", true))) }
     }
 
+    private fun phoneMount(leaf: String, inode: Long, readOnly: Boolean = true) = ChrootMount(
+        ChrootMountKind.DIRECTORY, readOnly, "/storage/emulated/0/Documents/$leaf", "/mnt/host/$leaf",
+        ChrootFileIdentity(0x1_0000_0001L, inode)
+    )
+
+    @Test
+    fun freezesBothPhoneDirectoryModesInTheNativeMountRecords() {
+        val ro = phoneMount("Notes", 0x2_0000_0001L)
+        val rw = phoneMount("Exports", 0x2_0000_0002L, readOnly = false)
+        val requested = mutableListOf(ro, rw)
+        val launch = freeze(mounts = requested)
+        requested.clear()
+        assertEquals(listOf(ro, rw), launch.mounts)
+        assertNotEquals(launch.digest, freeze(mounts = listOf(ro, rw.copy(readOnly = true))).digest)
+        assertNotEquals(launch.digest, freeze(mounts = listOf(ro, rw.copy(identity = ro.identity.copy(inode = 3)))).digest)
+
+        // The empty launch ends with the same header followed by a 32-bit mount count.
+        val headerSize = freeze().payload().size - Int.SIZE_BYTES
+        DataInputStream(ByteArrayInputStream(launch.payload())).use { input ->
+            assertEquals(headerSize, input.skipBytes(headerSize))
+            assertEquals(2, input.readInt())
+            for (expected in listOf(ro, rw)) {
+                assertEquals(1, input.readInt())
+                assertEquals(if (expected.readOnly) 1 else 0, input.readInt())
+                assertEquals(expected.identity.device, input.readLong())
+                assertEquals(expected.identity.inode, input.readLong())
+                assertEquals(expected.source, input.string())
+                assertEquals(expected.target, input.string())
+            }
+            assertEquals(-1, input.read())
+        }
+    }
+
+    @Test
+    fun phoneMountsMustBeDirectoriesWithAnExactTargetAndSourceForTheLaunchingUid() {
+        val notes = phoneMount("Notes", 3)
+        val secondary = ChrootAppIdentity(1_010_445, 1_010_445, emptyList())
+        val userTen = notes.copy(source = "/storage/emulated/10/Documents/Notes")
+        assertEquals(listOf(userTen), freeze(identity = secondary, mounts = listOf(userTen)).mounts)
+        rejects { freeze(identity = secondary, mounts = listOf(notes)) }
+        for (bad in listOf(userTen, notes.copy(kind = ChrootMountKind.FILE),
+            notes.copy(target = "/mnt/host/notes"), notes.copy(target = "/mnt/host/Notes/child"),
+            notes.copy(target = "/mnt/other/Notes"), notes.copy(source = "/storage/emulated/0/Android/media/Notes"),
+            notes.copy(source = "/data/user/0/com.ajiu/files/projects/Notes"))) {
+            rejects { freeze(mounts = listOf(bad)) }
+        }
+    }
+
+    @Test
+    fun freezeEnforcesPhoneFolderBudgetAndDisjointnessWithWorkspace() {
+        val eight = (1L..8L).map { phoneMount("Folder$it", it) }
+        val workspace = ChrootMount(ChrootMountKind.DIRECTORY, false, "/storage/emulated/0/Projects",
+            "/root/workspace", ChrootFileIdentity(7, 99))
+        assertEquals(9, freeze(mounts = eight + workspace).mounts.size)
+        rejects { freeze(mounts = eight + phoneMount("Folder9", 9)) }
+        rejects { freeze(mounts = eight + workspace.copy(source = "/storage/emulated/0/documents")) }
+        rejects { freeze(mounts = listOf(workspace.copy(identity = eight.first().identity)) + eight) }
+    }
+
     @Test
     fun toolOutputIsWritableWithoutExposingHostPrivateConfiguration() {
         fun mount(source: String, target: String, readOnly: Boolean = false) =

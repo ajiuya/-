@@ -2742,14 +2742,14 @@ class SettingsViewModel @Inject constructor(
     }
 
     /** 编辑自定义 profile：覆盖配置；若镜像来源变了则删旧 rootfs 触发重新解压。 */
-    fun editCustomContainerProfile(profile: ContainerProfile, setAsDefault: Boolean) {
+    fun editCustomContainerProfile(profile: ContainerProfile, setAsDefault: Boolean, onSaveFailed: (Int) -> Unit = {}) {
         viewModelScope.launch {
             val snapshot = containerSettingsRepository.captureProfileSnapshot()
             val old = snapshot.profiles.firstOrNull { it.id == profile.id } ?: return@launch
             if (old.mode != profile.mode || old.localRuntime != profile.localRuntime) return@launch
             if (old.isChroot) {
                 val state = localRuntimeUserActions.state(old)
-                if (!state.journalHealthy || state.recoveryRequired || state.busy ||
+                if (!state.journalHealthy || state.recoveryRequired || state.removalPending || state.busy ||
                     old.rootfsSource != profile.rootfsSource || old.chrootInstance != profile.chrootInstance) return@launch
             }
             val publish: suspend () -> Unit = {
@@ -2766,7 +2766,15 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
             } else {
-                publish()
+                try {
+                    publish()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (profile.chrootHostDirectories.isEmpty()) throw failure
+                    onSaveFailed(R.string.container_chroot_host_save_failed)
+                    return@launch
+                }
             }
             // Await the edit before changing the default; never race the configuration snapshot.
             if (profile.mode == ExecutionMode.LOCAL_PROOT) {

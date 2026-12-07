@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.aicode.R
 import com.aicode.core.theme.Spacing
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.RootfsSource
@@ -50,11 +51,12 @@ internal fun ChrootProfileSettings(
     profile: ContainerProfile,
     uiState: ChrootSettingsUiState,
     onInstanceAction: (String, ChrootInstanceAction) -> Unit,
-    onAuthorization: (LocalRuntimeAuthorization) -> Unit
+    onAuthorization: (LocalRuntimeAuthorization) -> Unit,
+    actionsEnabled: Boolean = true
 ) {
     val state = uiState.states[profile.id]
     val action = uiState.workingAction.takeIf { uiState.workingProfileId == profile.id }
-    fun available(action: ChrootInstanceAction) = uiState.workingProfileId == null &&
+    fun available(action: ChrootInstanceAction) = actionsEnabled && uiState.workingProfileId == null &&
         action.isAvailable(profile, state, uiState.rootState)
     val rootAvailable = uiState.rootState.enabled && state?.rootEnabled == true
     SettingsGroup {
@@ -142,6 +144,7 @@ internal fun ChrootSettingsDialogs(
                         is RootfsSource.LocalFile -> source.uri
                         is RootfsSource.RemoteSsh -> source.connectionId
                     })
+                    ChrootHostDirectorySummary(confirmation.profile.chrootHostDirectories)
                     confirmation.profile.chrootInstance?.let { InstanceSummary(it) }
                     RootSummary(confirmation.rootState)
                     Text(stringResource(when (confirmation.action) {
@@ -193,12 +196,16 @@ internal fun ChrootAuthorizationSummary(authorization: LocalRuntimeAuthorization
     SummaryField(R.string.container_chroot_summary_workspace, authorization.workspacePath)
     SummaryField(R.string.container_chroot_summary_home, authorization.homePath)
     SummaryField(R.string.container_chroot_summary_mounts, authorization.mounts.map {
-        stringResource(
-            if (it.readOnly) R.string.container_chroot_mount_read_only else R.string.container_chroot_mount_read_write,
-            it.source, it.target
-        )
+        chrootMountLabel(it.source, it.target, it.readOnly)
     }.joinToString("\n"))
     Text(stringResource(R.string.container_chroot_authorization_scope_notice))
+}
+
+@Composable
+internal fun ChrootHostDirectorySummary(directories: List<ChrootHostDirectory>) {
+    val mounts = directories.map { chrootMountLabel(it.sourcePath, it.targetPath, it.readOnly) }
+    SummaryField(R.string.container_chroot_host_directories,
+        if (mounts.isEmpty()) stringResource(R.string.container_chroot_host_empty) else mounts.joinToString("\n"))
 }
 
 @Composable

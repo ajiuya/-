@@ -71,8 +71,10 @@ import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.ToolPreviewPalette
-import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.AdaptiveModalBottomSheet
+import com.aicode.core.ui.ImageSource
+import com.aicode.core.ui.ImageViewerRequest
+import com.aicode.core.ui.LocalImageViewer
 import com.aicode.core.ui.appPressFeedback
 import com.aicode.core.ui.isCompactWidth
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
@@ -176,6 +178,8 @@ internal fun ToolDetailSheet(
     val display = presentation.display
     val stage = display?.stage ?: target.stage
     val active = stage == ToolPreviewStage.PREPARING || stage == ToolPreviewStage.RUNNING
+    val isImageTool = target.name.equals("viewImage", true)
+    val imageViewer = LocalImageViewer.current
     val host = LocalSubAgentCardHost.current
     val isTask = target.name.equals("task", true) && stage != ToolPreviewStage.PREPARING
     val taskInput by rememberUpdatedState(Triple(display, host?.summaries.orEmpty(), stage))
@@ -198,6 +202,7 @@ internal fun ToolDetailSheet(
     val bitmap = rememberToolPreviewBitmap(target, browserManager, cache, enabled = true,
         resolveLocalImage = resolveLocalImage, readFileBytes = readFileBytes, maxEdge = TOOL_DETAIL_MAX_EDGE_PX,
         safety = safety, samplingPaused = !updateContent)
+    val showImageResult = isImageTool && bitmap != null && stage == ToolPreviewStage.COMPLETED && display != null && !display.bodyHidden
     val notExecuted = stringResource(R.string.tool_preview_not_executed)
     val sensitiveBody = stringResource(R.string.tool_preview_sensitive)
     val noOutput = stringResource(R.string.tool_preview_no_output)
@@ -229,6 +234,17 @@ internal fun ToolDetailSheet(
         }
     }
     val copyLabel = stringResource(R.string.tool_preview_copy_all)
+    val imageOpenLabel = stringResource(R.string.tool_preview_image_open_fullscreen)
+    val imageTitle = stringResource(R.string.tool_preview_image)
+    var imageResultExpanded by remember(target.sourceSessionId, target.id, safety.bodyHidden) { mutableStateOf(false) }
+    val openImage: () -> Unit = {
+        target.imagePath?.takeIf(String::isNotBlank)?.let { path ->
+            imageViewer.show(ImageViewerRequest(
+                sources = listOf(ImageSource.LocalFile(path), ImageSource.ContainerPath(path)),
+                title = imageTitle,
+            ))
+        }
+    }
     AdaptiveModalBottomSheet(onDismissRequest = closeDetails, sheetState = sheetState, dragHandle = null,
         sheetGesturesEnabled = buttonDismissOwner == null, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxWidth().height((LocalConfiguration.current.screenHeightDp * ToolPreviewMetrics.detailHeightFraction).dp)
@@ -271,8 +287,11 @@ internal fun ToolDetailSheet(
                         .then(if (isTask) Modifier else Modifier.clip(RoundedCornerShape(Radius.md)).background(ToolPreviewPalette.terminalBackground)),
                         state = scrollState) {
                         if (bitmap != null) item(key = "image") {
-                            Image(bitmap.asImageBitmap(), stringResource(R.string.tool_preview_image),
-                                Modifier.fillMaxWidth().heightIn(max = ToolPreviewMetrics.detailImageMaxHeight).clip(RoundedCornerShape(Radius.mdLarge)),
+                            Image(bitmap.asImageBitmap(), imageTitle,
+                                Modifier.fillMaxWidth()
+                                    .heightIn(max = if (isImageTool) ToolPreviewMetrics.imageToolDetailMaxHeight else ToolPreviewMetrics.detailImageMaxHeight)
+                                    .clip(RoundedCornerShape(Radius.mdLarge))
+                                    .then(if (isImageTool) Modifier.clickable(onClickLabel = imageOpenLabel, onClick = openImage) else Modifier),
                                 contentScale = ContentScale.Fit)
                             Spacer(Modifier.height(Spacing.sm))
                         }
@@ -296,12 +315,25 @@ internal fun ToolDetailSheet(
                             if (display.bodyHidden) item(key = "sensitive") {
                                 TerminalTextBlock(ToolDetailTextBlock(AnnotatedString(sensitiveBody)), ToolPreviewPalette.placeholder)
                             }
-                            if (stage != ToolPreviewStage.PREPARING && !display.bodyHidden && display.body.isBlank() && display.command.isEmpty()) item(key = "no_output") {
-                                TerminalTextBlock(ToolDetailTextBlock(AnnotatedString(noOutput)), ToolPreviewPalette.placeholder)
-                            }
-                            items(display.terminalBody.size, key = { "body:$it" }) { index ->
-                                TerminalTextBlock(display.terminalBody[index],
-                                    if (stage == ToolPreviewStage.FAILED) ToolPreviewPalette.terminalError else ToolPreviewPalette.terminalOutput)
+                            if (showImageResult) {
+                                if (display.body.isNotBlank()) {
+                                    item(key = "image_result_toggle") {
+                                        TextButton(onClick = { imageResultExpanded = !imageResultExpanded }) {
+                                            Text(stringResource(if (imageResultExpanded) R.string.tool_preview_image_hide_raw else R.string.tool_preview_image_show_raw))
+                                        }
+                                    }
+                                    if (imageResultExpanded) items(display.terminalBody.size, key = { "image_raw:$it" }) { index ->
+                                        TerminalTextBlock(display.terminalBody[index], ToolPreviewPalette.terminalOutput)
+                                    }
+                                }
+                            } else {
+                                if (stage != ToolPreviewStage.PREPARING && !display.bodyHidden && display.body.isBlank() && display.command.isEmpty()) item(key = "no_output") {
+                                    TerminalTextBlock(ToolDetailTextBlock(AnnotatedString(noOutput)), ToolPreviewPalette.placeholder)
+                                }
+                                items(display.terminalBody.size, key = { "body:$it" }) { index ->
+                                    TerminalTextBlock(display.terminalBody[index],
+                                        if (stage == ToolPreviewStage.FAILED) ToolPreviewPalette.terminalError else ToolPreviewPalette.terminalOutput)
+                                }
                             }
                             item(key = "bottom") { Spacer(Modifier.height(ToolPreviewMetrics.terminalVerticalPadding)) }
                         }

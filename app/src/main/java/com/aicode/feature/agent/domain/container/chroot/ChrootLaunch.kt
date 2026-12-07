@@ -118,6 +118,7 @@ class ChrootLaunch private constructor(
                 require('=' in it && environmentKey.matches(key) && keys.add(key))
             }
             require(mounts.size <= 32 && mounts.map { it.target }.distinct().size == mounts.size)
+            ChrootHostMountPolicy.validateCombination(mounts)
             mounts.forEach { mount ->
                 path(mount.source)
                 path(mount.target)
@@ -129,6 +130,7 @@ class ChrootLaunch private constructor(
                         require(name in configDirectories && mount.kind == ChrootMountKind.DIRECTORY)
                         require(name !in readOnlyConfigDirectories || mount.readOnly)
                     }
+                    ChrootHostMountPolicy.isHostTarget(mount.target) -> require(mount.kind == ChrootMountKind.DIRECTORY)
                     else -> throw IllegalArgumentException("Unsupported chroot mount target")
                 }
                 require(sourceAllowed(instanceId, appIdentity.uid, mount))
@@ -196,6 +198,8 @@ class ChrootLaunch private constructor(
                 mount.target == "/root/workspace" ->
                     relative?.let { it.startsWith("projects/") && it.length > "projects/".length } == true ||
                         mount.source.startsWith("/storage/emulated/$user/")
+                ChrootHostMountPolicy.isHostTarget(mount.target) ->
+                    mount.target == ChrootHostMountPolicy.targetFor(mount.source, uid)
                 else -> false
             }
         }

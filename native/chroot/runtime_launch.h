@@ -11,6 +11,8 @@
 #define AJIU_LAUNCH_MAX_ARGS 256U
 #define AJIU_LAUNCH_MAX_ENV 256U
 #define AJIU_LAUNCH_MAX_MOUNTS 32U
+#define AJIU_LAUNCH_MAX_HOST_MOUNTS 8U
+#define AJIU_HOST_TARGET_PREFIX "/mnt/host/"
 #define AJIU_LAUNCH_MAX_PATH 4096U
 #define AJIU_LAUNCH_MAX_STRING 65536U
 
@@ -41,6 +43,8 @@ struct ajiu_launch_session {
 };
 
 int ajiu_launch_group_allowed(uint32_t uid, uint32_t group);
+const char *ajiu_launch_host_name(const struct ajiu_launch_mount *mount);
+const char *ajiu_launch_storage_relative(uint32_t uid, const char *source);
 int ajiu_launch_target_allowed(const struct ajiu_launch_mount *mount);
 int ajiu_launch_source_allowed(const struct ajiu_launch *launch,
                               const struct ajiu_launch_mount *mount);

@@ -554,7 +554,7 @@ internal class ChrootRuntimeFacade internal constructor(
                     capture.checkCurrent()
                     val permit = manager.authorize(binding.leaseId, launch, request.revision)
                         ?: throw IOException("CHROOT runtime launch authorization is unavailable")
-                    return manager.launch(binding.leaseId, permit, launch) { capture.checkCurrent() }
+                    return manager.launch(binding.leaseId, permit, launch, fresh.sources.checkPhoneDirectories) { capture.checkCurrent() }
                         ?: throw IOException("CHROOT runtime launch was denied")
                 }
                 val handle = if (prepareGradle && mobileBuild != null) mobileBuild.withChrootLaunch {
@@ -817,7 +817,8 @@ internal class ChrootRuntimeFacade internal constructor(
             profile = captured.profile.copy(
                 env = Collections.unmodifiableMap(captured.profile.env.toMap()),
                 extraBindings = Collections.unmodifiableList(captured.profile.extraBindings.toList()),
-                extraArgs = Collections.unmodifiableList(captured.profile.extraArgs.toList())
+                extraArgs = Collections.unmodifiableList(captured.profile.extraArgs.toList()),
+                chrootHostDirectories = Collections.unmodifiableList(captured.profile.chrootHostDirectories.toList())
             ),
             mounts = Collections.unmodifiableList(captured.mounts.toList())
         )
@@ -918,7 +919,11 @@ internal class ChrootRuntimeFacade internal constructor(
         val binding = capture.binding as? Binding ?: throw IOException("CHROOT capture is invalid")
         val mount = binding.request.sources.mounts.filter { path == it.source || path.startsWith(it.source + "/") }
             .maxByOrNull { it.source.length } ?: return path
-        return mount.target + path.removePrefix(mount.source)
+        val suffix = path.removePrefix(mount.source)
+        if (ChrootHostMountPolicy.isHostTarget(mount.target) && suffix.split('/').any { it == ".." }) {
+            throw IOException("A mapped CHROOT phone folder path cannot traverse its parent")
+        }
+        return mount.target + suffix
     }
 
     private fun cwd(capture: LocalRuntimeCapture, path: String?): String =

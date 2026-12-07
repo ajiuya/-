@@ -58,10 +58,12 @@ import com.aicode.core.ui.AppTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
@@ -90,6 +92,8 @@ import com.aicode.core.ui.containerOsLogo
 import com.aicode.core.ui.SwipeToDeleteRow
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
+import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ExecutionBackend
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
@@ -368,20 +372,22 @@ internal fun ContainerSection(
     }
 
     editingProfile?.let { selected -> profiles.firstOrNull { it.id == selected.id } }?.let { editing ->
-        ProfileEditSheet(
-            initial = editing,
-            defaultContainerId = defaultContainerId,
-            remoteConnections = remoteConnections,
-            chrootUiState = chrootUiState,
-            onChrootInstanceAction = onChrootInstanceAction,
-            onChrootAuthorization = onChrootAuthorization,
-            onDismiss = { editingProfile = null },
-            onReset = { pendingReset = editing },
-            onConfirm = { profile, setDefault, _ ->
-                onEditCustom(profile.copy(id = editing.id), setDefault)
-                editingProfile = null
-            }
-        )
+        key(editing) {
+            ProfileEditSheet(
+                initial = editing,
+                defaultContainerId = defaultContainerId,
+                remoteConnections = remoteConnections,
+                chrootUiState = chrootUiState,
+                onChrootInstanceAction = onChrootInstanceAction,
+                onChrootAuthorization = onChrootAuthorization,
+                onDismiss = { editingProfile = null },
+                onReset = { pendingReset = editing },
+                onConfirm = { profile, setDefault, _ ->
+                    onEditCustom(profile.copy(id = editing.id), setDefault)
+                    editingProfile = null
+                }
+            )
+        }
     }
 
     ChrootSettingsDialogs(chrootUiState, onChrootConfirm, onChrootCancel, onChrootClearError)
@@ -403,17 +409,23 @@ internal fun ContainerSection(
     }
 
     pendingSwitch?.let { target ->
+        val current = profiles.any { it == target } && chrootUiState.workingProfileId == null &&
+            chrootUiState.addition?.inProgress != true
         AlertDialog(
             onDismissRequest = { pendingSwitch = null },
             title = { Text(stringResource(R.string.container_switch_image)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                     Text(stringResource(R.string.container_switch_confirm, target.name))
-                    if (target.isChroot) Text(stringResource(R.string.container_chroot_selection_notice))
+                    if (target.isChroot) {
+                        Text(stringResource(R.string.container_chroot_selection_notice))
+                        ChrootHostDirectorySummary(target.chrootHostDirectories)
+                    }
+                    if (!current) Text(stringResource(R.string.container_chroot_summary_stale), color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = current, onClick = {
                     onSwitchConfirmed()
                     onSelect(target.id)
                     pendingSwitch = null
@@ -726,11 +738,15 @@ private fun ProfileEditSheet(
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
     var importJob by remember { mutableStateOf<Job?>(null) }
-    var importFailed by remember { mutableStateOf(false) }
-    val dismiss = { importJob?.cancel(); onDismiss() }
+    var verifying by remember { mutableStateOf(false) }
+    val hostDraft = remember { ChrootHostDirectoryDraft(initial?.chrootHostDirectories.orEmpty()) }
+    val dismiss = { importJob?.cancel(); hostDraft.pending?.let { hostDraft.finish(it) }; onDismiss() }
     val chrootState = initial?.takeIf { it.isChroot }?.let { chrootUiState.states[it.id] }
     val chrootEditable = initial?.isChroot != true || (chrootState != null && chrootState.journalHealthy &&
-        !chrootState.recoveryRequired && !chrootState.removalPending && !chrootState.busy && chrootUiState.workingProfileId == null)
+        !chrootState.recoveryRequired && !chrootState.removalPending && !chrootState.busy && chrootState.instance == initial.chrootInstance)
+    val formAvailable = chrootEditable && chrootUiState.workingProfileId == null &&
+        chrootUiState.confirmation == null && chrootUiState.addition?.inProgress != true
+    fun formReady() = formAvailable && !importing && hostDraft.pending == null
     // SFTP 通道才适合 SSH exec（FTP/LOCAL 不走 sshj）
     val sshConnections = remoteConnections.filter { it.protocol == RemoteProtocol.SFTP }
     // 编辑内置 Alpine 时保持 Asset 来源（可选导入覆盖）
@@ -764,13 +780,22 @@ private fun ProfileEditSheet(
     var pickedUri by remember { mutableStateOf(initialUri) }
     var pickedName by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val chrootForm = mode == ExecutionMode.LOCAL_PROOT && runtime == LocalContainerRuntime.CHROOT
+    val validDirectories = !chrootForm || remember(hostDraft.directories, context.applicationInfo.uid) {
+        validHostDirectoryList(hostDraft.directories, context.applicationInfo.uid)
+    }
+    val consentVersion = remember(initial, formAvailable, chrootUiState.rootState.takeIf { chrootForm }) { Any() }
+    val saveVersion = if (chrootForm) remember(consentVersion, name, shellPath, setAsDefault, pickedUri,
+        useBundledImage, envList.toList(), hostDraft.directories) { Any() } else consentVersion
+    val latestVersion by rememberUpdatedState(saveVersion)
+    var submitError by remember(mode, runtime, hostDraft.directories) { mutableStateOf<String?>(null) }
     LaunchedEffect(pickedUri) {
         pickedName = pickedUri?.let { queryImageDisplayName(context, it) }
     }
     val pickLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && formReady() && mode == ExecutionMode.LOCAL_PROOT) {
             pickedUri = uri.toString()
             useBundledImage = false
         }
@@ -842,8 +867,8 @@ private fun ProfileEditSheet(
                     stringResource(R.string.container_local_image),
                     stringResource(R.string.container_remote_ssh)
                 ),
-                onSelect = { mode = modes[it] },
-                enabled = initial == null && !importing
+                onSelect = { if (formReady()) mode = modes[it] },
+                enabled = initial == null && formReady()
             )
 
             // 中间可滚动表单区域：通过 weight(1f) 撑满剩余高度，杜绝左右 tab 切换时高度跳动
@@ -868,11 +893,12 @@ private fun ProfileEditSheet(
 
                         ContainerRuntimePicker(
                             runtime = runtime,
-                            locked = initial != null || importing,
-                            onChange = { runtime = it }
+                            locked = initial != null || !formReady(),
+                            onChange = { if (formReady()) runtime = it }
                         )
                         if (initial?.isChroot == true) {
-                            ChrootProfileSettings(initial, chrootUiState, onChrootInstanceAction, onChrootAuthorization)
+                            ChrootProfileSettings(initial, chrootUiState, onChrootInstanceAction, onChrootAuthorization,
+                                actionsEnabled = !importing && hostDraft.pending == null)
                         }
                         if (runtime == LocalContainerRuntime.CHROOT) {
                             Text(
@@ -892,7 +918,12 @@ private fun ProfileEditSheet(
                             label = stringResource(R.string.container_shell_path)
                         )
 
-                        if (runtime == LocalContainerRuntime.PROOT) {
+                        if (runtime == LocalContainerRuntime.CHROOT) {
+                            key(consentVersion) {
+                                ChrootHostDirectoryEditor(hostDraft, enabled = formAvailable && !importing,
+                                    listValid = validDirectories)
+                            }
+                        } else {
                             MountListEditor(
                                 title = stringResource(R.string.container_extra_bindings),
                                 items = bindingsList,
@@ -924,7 +955,8 @@ private fun ProfileEditSheet(
                         if (initial?.rootfsSource !is RootfsSource.Asset && initial?.isChroot != true) {
                             Spacer(modifier = Modifier.size(Spacing.xs))
                             Surface(
-                                onClick = { if (!importing) pickLauncher.launch(arrayOf("*/*")) },
+                                enabled = formReady(),
+                                onClick = { if (formReady()) pickLauncher.launch(arrayOf("*/*")) },
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                             ) {
                                 Row(
@@ -952,7 +984,7 @@ private fun ProfileEditSheet(
                         }
 
                         if (runtime == LocalContainerRuntime.CHROOT && initial == null) {
-                            TextButton(onClick = { useBundledImage = true; pickedUri = null }, enabled = !importing) {
+                            TextButton(onClick = { useBundledImage = true; pickedUri = null }, enabled = formReady()) {
                                 Text(stringResource(R.string.container_chroot_use_bundled))
                             }
                             if (useBundledImage) {
@@ -965,7 +997,7 @@ private fun ProfileEditSheet(
                                         if (index > 0) SettingsDivider()
                                         SettingsRow(
                                             title = Uri.parse(image.fileUri).lastPathSegment ?: image.entryId,
-                                            enabled = !importing,
+                                            enabled = formReady(),
                                             onClick = { pickedUri = image.fileUri; useBundledImage = false }
                                         )
                                     }
@@ -999,7 +1031,8 @@ private fun ProfileEditSheet(
                             }
                             AppSwitch(
                                 checked = setAsDefault,
-                                onCheckedChange = { if (!importing) setAsDefault = it }
+                                onCheckedChange = { setAsDefault = it },
+                                enabled = formReady()
                             )
                         }
                     }
@@ -1066,13 +1099,11 @@ private fun ProfileEditSheet(
                 }
             }
 
-            if (importFailed) {
-                Text(stringResource(R.string.container_chroot_import_failed), color = MaterialTheme.colorScheme.error)
-            }
+            submitError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(modifier = Modifier.size(Spacing.xs))
             Button(
                 onClick = {
-                    if (!importing && chrootUiState.workingProfileId == null) {
+                    if (formReady() && validDirectories) {
                         // Freeze all fields and the Root generation BEFORE the asynchronous private copy.
                         val draft = buildContainerProfile(
                             initial = initial, mode = mode, runtime = runtime, useBundledImage = useBundledImage,
@@ -1081,37 +1112,63 @@ private fun ProfileEditSheet(
                                 .map { (local, container) -> "${local.trim()}:${container.trim()}" },
                             args = argsList.map { it.trim() }.filter { it.isNotEmpty() },
                             env = envList.map { it.first.trim() to it.second }.filter { it.first.isNotEmpty() }.toMap(),
-                            pickedUri = pickedUri, selectedConnId = selectedConnId, remotePath = remotePath
+                            pickedUri = pickedUri, selectedConnId = selectedConnId, remotePath = remotePath,
+                            chrootHostDirectories = hostDraft.directories, hostDirectoryUid = context.applicationInfo.uid
                         )
                         if (draft != null) {
                             val captured = if (initial == null) newContainerProfile(draft) else immutableContainerProfile(draft.copy(id = initial.id))
+                            val directoryReview = hostDraft.freezeForSave(captured.chrootHostDirectories)
                             val selectedUri = pickedUri
                             val selectedDefault = setAsDefault && captured.mode == ExecutionMode.LOCAL_PROOT
                             val rootAtConsent = chrootUiState.rootState
                             importing = true
-                            importFailed = false
+                            submitError = null
                             importJob = scope.launch {
+                                if (captured.chrootHostDirectories.isNotEmpty()) {
+                                    verifying = true
+                                    val invalid = directoryReview.firstInaccessible(context)
+                                    verifying = false
+                                    if (invalid != null || latestVersion !== saveVersion) {
+                                        submitError = if (invalid != null) context.getString(R.string.container_chroot_host_verify_failed, invalid.sourcePath)
+                                            else context.getString(R.string.container_chroot_summary_stale)
+                                        importing = false
+                                        return@launch
+                                    }
+                                }
                                 val finalUri = if (captured.mode != ExecutionMode.LOCAL_PROOT || selectedUri == initialUri) selectedUri
                                 else selectedUri?.let { uri ->
                                     withContext(Dispatchers.IO) { copyImageToPrivate(context, uri, captured.id) }
                                         ?: selectedUri.takeIf { !captured.isChroot }
                                 }
                                 currentCoroutineContext().ensureActive()
-                                if (captured.isChroot && selectedUri != null && finalUri == null) {
-                                    importFailed = true
-                                    importing = false
-                                } else {
-                                    val final = if (captured.mode == ExecutionMode.LOCAL_PROOT && finalUri != null) {
-                                        captured.copy(rootfsSource = RootfsSource.LocalFile(finalUri))
-                                    } else captured
-                                    // Keep importing=true until dismissed, even if a stale double click fires.
-                                    onConfirm(final, selectedDefault, rootAtConsent)
+                                val error = when {
+                                    latestVersion !== saveVersion -> R.string.container_chroot_summary_stale
+                                    captured.isChroot && selectedUri != null && finalUri == null -> R.string.container_chroot_import_failed
+                                    captured.chrootHostDirectories.isEmpty() -> null
+                                    else -> withContext(Dispatchers.IO) {
+                                        val saving = currentCoroutineContext()[Job]
+                                        directoryReview.persistIfCurrent(
+                                            current = { saving?.isActive == true && latestVersion === saveVersion },
+                                            verifyExisting = { ChrootHostDirectories.verify(context, it) },
+                                            persistSelected = { ChrootHostDirectories.persistSelections(context, it) }
+                                        )
+                                    }
                                 }
+                                if (error != null || latestVersion !== saveVersion) {
+                                    submitError = context.getString(error ?: R.string.container_chroot_summary_stale)
+                                    importing = false
+                                    return@launch
+                                }
+                                val final = if (captured.mode == ExecutionMode.LOCAL_PROOT && finalUri != null) {
+                                    captured.copy(rootfsSource = RootfsSource.LocalFile(finalUri))
+                                } else captured
+                                // Keep importing=true until dismissed, even if a stale double click fires.
+                                onConfirm(final, selectedDefault, rootAtConsent)
                             }
                         }
                     }
                 },
-                enabled = !importing && chrootEditable && chrootUiState.workingProfileId == null && canConfirm(
+                enabled = formReady() && validDirectories && canConfirm(
                     mode, pickedUri, initialAsset, selectedConnId, sshConnections,
                     useBundledImage && runtime == LocalContainerRuntime.CHROOT
                 ),
@@ -1124,7 +1181,7 @@ private fun ProfileEditSheet(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     stringResource(
-                        containerProfileSubmitLabel(
+                        if (verifying) R.string.container_chroot_host_verifying else containerProfileSubmitLabel(
                             isNew = initial == null,
                             isChroot = mode == ExecutionMode.LOCAL_PROOT && runtime == LocalContainerRuntime.CHROOT,
                             importing = importing
@@ -1450,7 +1507,9 @@ internal fun buildContainerProfile(
     env: Map<String, String>,
     pickedUri: String?,
     selectedConnId: String,
-    remotePath: String
+    remotePath: String,
+    chrootHostDirectories: List<ChrootHostDirectory>? = null,
+    hostDirectoryUid: Int? = null
 ): ContainerProfile? {
     if (initial != null && (initial.mode != mode || initial.localRuntime != runtime)) return null
     return when (mode) {
@@ -1459,6 +1518,13 @@ internal fun buildContainerProfile(
                 ?: RootfsSource.Asset("alpine-rootfs.bin").takeIf { useBundledImage && runtime == LocalContainerRuntime.CHROOT }
             val rootfsSource = if (pickedUri != null) RootfsSource.LocalFile(pickedUri) else assetSource ?: return null
             if (initial?.isChroot == true && rootfsSource != initial.rootfsSource) return null
+            val directories = if (runtime == LocalContainerRuntime.CHROOT) {
+                val entries = chrootHostDirectories ?: initial?.chrootHostDirectories.orEmpty()
+                val copy = java.util.Collections.unmodifiableList(entries.toList())
+                if (chrootHostDirectories != null && copy.isNotEmpty() &&
+                    (hostDirectoryUid == null || !validHostDirectoryList(copy, hostDirectoryUid))) return null
+                copy
+            } else emptyList()
             ContainerProfile(
                 id = "", // 由调用方覆写
                 name = name,
@@ -1475,7 +1541,8 @@ internal fun buildContainerProfile(
                 mode = ExecutionMode.LOCAL_PROOT,
                 createdAt = initial?.createdAt ?: 0,
                 localRuntime = runtime,
-                chrootInstance = initial?.chrootInstance
+                chrootInstance = initial?.chrootInstance,
+                chrootHostDirectories = directories
             )
         }
 

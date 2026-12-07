@@ -26,6 +26,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -244,6 +245,8 @@ class ChrootSettingsUiTest {
             assertTrue(textEnabled(R.string.container_chroot_repair_journal))
             assertTrue(textEnabled(R.string.container_chroot_recover_remove))
             assertTrue(!textEnabled(R.string.common_save))
+            assertTrue(allText().contains(text(R.string.container_chroot_host_empty)))
+            assertTrue(!textEnabled(R.string.container_chroot_host_add))
             clickText(text(R.string.container_chroot_repair_journal))
             clickText(text(R.string.container_chroot_recover_remove))
             pump()
@@ -281,13 +284,19 @@ class ChrootSettingsUiTest {
             RuntimeOwner(RuntimeOwnerKind.MCP, "existing-service"), profile.id, 41, instance, root,
             "/actual/workspace", "/private/home", "plan-digest", listOf(
                 LocalRuntimeMount("/actual/workspace", "/workspace", false),
-                LocalRuntimeMount("/private/dns", "/etc/resolv.conf", true)
+                LocalRuntimeMount("/private/dns", "/etc/resolv.conf", true),
+                LocalRuntimeMount("/storage/emulated/0/Specs", "/mnt/host/Specs", true),
+                LocalRuntimeMount("/storage/emulated/0/Exports", "/mnt/host/Exports", false)
             ), "caller-fingerprint", Any()
         )
         render(content = { Column { ChrootAuthorizationSummary(request) } }) {
             val allText = nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.joinToString("\n") { it.text }
             for (expected in listOf("existing-service", "caller-fingerprint", profile.id, "41", instance.id, "19", "1234", root.authorityId, "7", "/actual/workspace", "/private/home", "/private/dns", "/etc/resolv.conf", "plan-digest")) {
                 assertTrue("Missing confirmation field: $expected", allText.contains(expected))
+            }
+            for (mount in request.mounts.takeLast(2)) {
+                val mode = if (mount.readOnly) R.string.container_chroot_mount_read_only else R.string.container_chroot_mount_read_write
+                assertTrue(allText.contains(view.context.getString(mode, mount.source, mount.target)))
             }
             assertTrue(nodes().none { it.config.contains(SemanticsActions.OnClick) })
         }
@@ -323,7 +332,9 @@ class ChrootSettingsUiTest {
 
     @Test(timeout = 30_000)
     fun recoverySummaryKeepsIdentityFieldsAndRechecksActionCapabilityAndRoot() {
-        val installed = profile.copy(chrootInstance = instance)
+        val folder = ChrootHostDirectory("content://com.android.externalstorage.documents/tree/primary%3AReports",
+            "/storage/emulated/0/Reports", 5, 1235, readOnly = false)
+        val installed = profile.copy(chrootInstance = instance, chrootHostDirectories = listOf(folder))
         val snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(installed), 1, 41, Any())
         val repairable = LocalRuntimeState(instance, true, false, true, 0, 0, false, journalRepairAvailable = true)
         val confirmation = ChrootConfirmation.Instance(ChrootInstanceAction.REPAIR_JOURNAL, installed, root, snapshot)
@@ -335,6 +346,7 @@ class ChrootSettingsUiTest {
                 assertTrue("Missing confirmation field: $expected", allText().contains(expected))
             }
             assertTrue(allText().contains(text(R.string.container_chroot_repair_journal_notice)))
+            assertTrue(allText().contains(view.context.getString(R.string.container_chroot_mount_read_write, folder.sourcePath, folder.targetPath)))
             assertTrue(textEnabled(R.string.common_confirm))
             assertEquals(0, confirmed)
             clickText(text(R.string.common_confirm))

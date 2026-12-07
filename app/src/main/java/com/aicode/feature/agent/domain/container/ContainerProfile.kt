@@ -32,7 +32,9 @@ data class ContainerProfile(
     /** 添加时间（毫秒时间戳），容器列表按此降序排列；旧数据/内置默认 0 排最后。 */
     val createdAt: Long = 0,
     val localRuntime: LocalContainerRuntime = LocalContainerRuntime.PROOT,
-    val chrootInstance: ChrootInstance? = null
+    val chrootInstance: ChrootInstance? = null,
+    /** Explicit SAF selections for CHROOT only; old profiles expose no additional directories. */
+    val chrootHostDirectories: List<ChrootHostDirectory> = emptyList()
 ) {
     val isChroot: Boolean
         get() = mode == ExecutionMode.LOCAL_PROOT && localRuntime == LocalContainerRuntime.CHROOT
@@ -59,6 +61,21 @@ data class ContainerProfile(
             extraArgs = DEFAULT_PROOT_ARGS,
             isBuiltin = true
         )
+    }
+}
+
+@Serializable
+data class ChrootHostDirectory(
+    val treeUri: String,
+    val sourcePath: String,
+    val device: Long,
+    val inode: Long,
+    val readOnly: Boolean = true
+) {
+    val targetPath: String get() = TARGET_PREFIX + sourcePath.substringAfterLast('/')
+
+    companion object {
+        internal const val TARGET_PREFIX = "/mnt/host/"
     }
 }
 

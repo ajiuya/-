@@ -1,6 +1,7 @@
 package com.aicode.feature.settings.presentation
 
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ContainerImageEntry
@@ -9,6 +10,7 @@ import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.DownloadedImageRecord
+import com.aicode.feature.settings.presentation.component.ChrootHostDirectoryDraft
 import com.aicode.feature.settings.presentation.component.buildContainerProfile
 import com.aicode.feature.settings.presentation.component.chrootStatusResource
 import com.aicode.feature.settings.presentation.component.containerProfileSubmitLabel
@@ -34,6 +36,127 @@ class ContainerRuntimeProfileTest {
         assertNull(created.chrootInstance)
         assertEquals(LocalContainerRuntime.PROOT, ContainerProfile.BUILTIN_ALPINE.localRuntime)
         assertEquals(ContainerProfile.DEFAULT_PROOT_ARGS, ContainerProfile.BUILTIN_ALPINE.extraArgs)
+    }
+
+    private fun directory(relative: String, inode: Long, readOnly: Boolean = true) = ChrootHostDirectory(
+        "content://com.android.externalstorage.documents/tree/primary%3A${relative.replace("/", "%2F")}",
+        "/storage/emulated/0/$relative", 9, inode, readOnly
+    )
+
+    @Test
+    fun newAndEditedHostFoldersAreSnapshotsAndOnlyChrootReceivesThem() {
+        val ro = directory("Examples/Read", 61)
+        val rw = directory("Documents/Write", 62, readOnly = false)
+        val form = mutableListOf(ro, rw)
+        val created = requireNotNull(build(runtime = LocalContainerRuntime.CHROOT, useBundled = true, directories = form))
+        form.clear()
+        assertEquals(listOf(ro, rw), created.chrootHostDirectories)
+        assertEquals(listOf("/mnt/host/Read", "/mnt/host/Write"), created.chrootHostDirectories.map { it.targetPath })
+        val original = created.copy(id = "selected", chrootInstance = instance)
+        assertEquals(created.chrootHostDirectories, requireNotNull(build(initial = original, runtime = LocalContainerRuntime.CHROOT)).chrootHostDirectories)
+        val removed = requireNotNull(build(initial = original, runtime = LocalContainerRuntime.CHROOT, directories = emptyList()))
+        assertTrue(removed.chrootHostDirectories.isEmpty())
+        assertEquals(instance, removed.chrootInstance)
+        val proot = requireNotNull(build(pickedUri = "file:///image", directories = listOf(rw)))
+        assertTrue(proot.chrootHostDirectories.isEmpty())
+        assertEquals(listOf("/outside:/mnt/outside"), proot.extraBindings)
+        assertTrue(requireNotNull(build(mode = ExecutionMode.REMOTE_SSH, runtime = LocalContainerRuntime.CHROOT,
+            directories = listOf(rw))).chrootHostDirectories.isEmpty())
+    }
+
+    @Test
+    fun invalidHostFolderCombinationsDoNotBuildAChrootProfile() {
+        val first = directory("Examples/Read", 61)
+        for (other in listOf(first, directory("Other/Read", 62), directory("Examples/Read/Child", 63),
+            directory("Different", 61))) {
+            assertNull(build(runtime = LocalContainerRuntime.CHROOT, useBundled = true, directories = listOf(first, other)))
+        }
+        assertNull(build(runtime = LocalContainerRuntime.CHROOT, useBundled = true,
+            directories = (1..9).map { directory("Folder$it", it.toLong()) }))
+    }
+
+    @Test
+    fun pickerConsumesOnlyTheCurrentRequestAndCannotSilentlyUpgradeAReadOnlyFolder() {
+        val ro = directory("Read", 61)
+        val draft = ChrootHostDirectoryDraft(emptyList())
+        draft.start(readOnly = true)
+        val cancelled = requireNotNull(draft.pending)
+        draft.finish(cancelled)
+        draft.start(readOnly = true)
+        val current = requireNotNull(draft.pending)
+        draft.accept(cancelled, ro.copy(readOnly = false), 10_123)
+        assertEquals(current, draft.pending)
+        assertTrue(draft.directories.isEmpty())
+        draft.accept(current, ro.copy(readOnly = false), 10_123)
+        assertEquals(R.string.container_chroot_host_pick_failed, draft.error)
+        draft.start(readOnly = true)
+        draft.accept(requireNotNull(draft.pending), ro, 10_123)
+        draft.start(readOnly = false)
+        draft.remove(ro)
+        draft.accept(requireNotNull(draft.pending), ro.copy(readOnly = false), 10_123)
+        assertEquals(R.string.container_chroot_host_list_invalid, draft.error)
+        assertEquals(listOf(ro), draft.directories)
+        draft.remove(ro)
+        draft.start(readOnly = false)
+        draft.accept(requireNotNull(draft.pending), ro.copy(readOnly = false), 10_123)
+        assertEquals(listOf(ro.copy(readOnly = false)), draft.directories)
+    }
+
+    @Test
+    fun saveReviewIncludesOnlyAcceptedPickerEntriesStillPresentWithTheirExactIdentityAndMode() {
+        val existing = directory("Phone", 71)
+        val changed = existing.copy(inode = 72, readOnly = false)
+        val second = directory("Notes", 73)
+        val draft = ChrootHostDirectoryDraft(listOf(existing))
+        fun review() = draft.freezeForSave(draft.directories)
+        assertEquals(listOf(existing), review().existing)
+        assertTrue(review().selected.isEmpty())
+        draft.start(false)
+        draft.accept(requireNotNull(draft.pending), changed, 10_123)
+        assertEquals(R.string.container_chroot_host_list_invalid, draft.error)
+        assertTrue(review().selected.isEmpty())
+        draft.remove(existing)
+        draft.start(false)
+        val cancelled = requireNotNull(draft.pending)
+        draft.finish(cancelled)
+        draft.accept(cancelled, changed, 10_123)
+        assertTrue(review().selected.isEmpty())
+        draft.start(false)
+        draft.accept(requireNotNull(draft.pending), changed, 10_123)
+        draft.start(true)
+        draft.accept(requireNotNull(draft.pending), second, 10_123)
+        val frozen = review()
+        assertEquals(listOf(changed, second), frozen.selected)
+        assertTrue(draft.freezeForSave(emptyList()).selected.isEmpty())
+        assertTrue(draft.freezeForSave(listOf(existing, changed.copy(readOnly = true))).selected.isEmpty())
+        draft.remove(changed)
+        assertEquals(listOf(second), review().selected)
+        assertEquals(listOf(changed, second), frozen.selected)
+    }
+
+    @Test
+    fun finalSaveRechecksOldGrantsAndStalenessAndNeverPersistsInitialFolders() {
+        val original = directory("Phone", 71)
+        val added = directory("Notes", 73, readOnly = false)
+        val draft = ChrootHostDirectoryDraft(listOf(original))
+        draft.start(false)
+        draft.accept(requireNotNull(draft.pending), added, 10_123)
+        val review = draft.freezeForSave(draft.directories)
+        var calls = 0
+        val persist: (List<ChrootHostDirectory>) -> Unit = { assertEquals(listOf(added), it); calls++ }
+        assertEquals(R.string.container_chroot_summary_stale, review.persistIfCurrent({ false }, { error("unexpected check") }, persist))
+        assertEquals(R.string.container_chroot_host_save_failed, review.persistIfCurrent({ true }, { throw SecurityException() }, persist))
+        var current = true
+        assertEquals(R.string.container_chroot_summary_stale, review.persistIfCurrent({ current }, { current = false }, persist))
+        assertEquals(0, calls)
+        assertEquals(R.string.container_chroot_host_save_failed, review.persistIfCurrent({ true }, {}, { throw SecurityException() }))
+        assertNull(review.persistIfCurrent({ true }, { assertEquals(original, it) }, persist))
+        current = true
+        assertEquals(R.string.container_chroot_summary_stale, review.persistIfCurrent({ current }, {}, { current = false; persist(it) }))
+        assertEquals(2, calls)
+        draft.remove(added)
+        assertNull(draft.freezeForSave(draft.directories).persistIfCurrent({ true }, { assertEquals(original, it) }, persist))
+        assertEquals(2, calls)
     }
 
     @Test
@@ -160,10 +283,12 @@ class ContainerRuntimeProfileTest {
         runtime: LocalContainerRuntime = LocalContainerRuntime.PROOT,
         useBundled: Boolean = false,
         pickedUri: String? = null,
-        args: List<String> = listOf("--kill-on-exit")
+        args: List<String> = listOf("--kill-on-exit"),
+        directories: List<ChrootHostDirectory>? = null
     ) = buildContainerProfile(
         initial = initial, mode = mode, runtime = runtime, useBundledImage = useBundled,
         name = "example", shellPath = "/bin/sh", bindings = listOf("/outside:/mnt/outside"), args = args,
-        env = mapOf("EXAMPLE" to "value"), pickedUri = pickedUri, selectedConnId = "existing-channel", remotePath = "/workspace"
+        env = mapOf("EXAMPLE" to "value"), pickedUri = pickedUri, selectedConnId = "existing-channel", remotePath = "/workspace",
+        chrootHostDirectories = directories, hostDirectoryUid = if (directories == null) null else 10_123
     )
 }

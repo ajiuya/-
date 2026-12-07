@@ -126,6 +126,21 @@ class HostSystemFileAccessClassifierTest {
         assertTrue(targets("rm -rf /data/local/tmp/build").isEmpty())
     }
 
+    @Test fun selectedPhoneMountsAreHostEvidenceForCommandsAndMappedFileTools() {
+        val shared = setOf("/storage/emulated/0/Documents/Work Notes", "/mnt/host")
+        val guest = Namespace.CHROOT_GUEST
+        fun command(text: String) = HostSystemFileAccessClassifier.assessCommand(text, guest, shared)
+        assertEquals(setOf("WRITE:/mnt/host/Work Notes/log"), command("cd '/mnt/host/Work Notes'; touch log").targets)
+        assertFalse(asks(command("cat '/mnt/host/Work Notes/log'")))
+        assertTrue(asks(command("custom '/mnt/host/Work Notes/log'")))
+        assertFalse(asks(command("touch /mnt/hosted/unrelated")))
+        assertFalse(asks(assess("touch /mnt/host/Notes/log", guest))) // No phone folders configured.
+        val path = "/storage/emulated/0/Documents/Work Notes/note.txt"
+        val args = mapOf("path" to JsonPrimitive(path))
+        assertEquals(setOf("WRITE:$path"), HostSystemFileAccessClassifier.assessFileTool("writeFile", args, guest, shared).targets)
+        assertFalse(asks(HostSystemFileAccessClassifier.assessFileTool("readFile", args, guest, shared)))
+    }
+
     @Test fun guestEtcUsrVarAndPackageManagerDifferFromExplicitAndroidHostHints() {
         for (command in listOf(
             "cat /etc/passwd", "touch /usr/local/bin/probe", "rm -rf /etc", "apt update",

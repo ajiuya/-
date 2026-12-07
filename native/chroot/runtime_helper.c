@@ -1186,9 +1186,32 @@ static int wait_pidfd(int fd, unsigned int timeout)
     return -1;
 }
 
-static int open_mount_source(const struct ajiu_launch_mount *m)
+static int open_storage_path(int root, const char *relative, int flags)
 {
-    int fd = open_at(AT_FDCWD, m->source_path, m->kind == AJIU_MOUNT_DIRECTORY ? DF : O_RDONLY, 0);
+    int parent = fcntl(root, F_DUPFD_CLOEXEC, 3);
+    if (parent < 0) return -1;
+    for (;;) {
+        const char *slash = strchr(relative, '/');
+        size_t len = slash ? (size_t)(slash - relative) : strlen(relative);
+        char name[256];
+        if (!len || len >= sizeof(name) || (len == 1 && *relative == '.') ||
+            (len == 2 && !memcmp(relative, "..", 2))) { close(parent); errno = EINVAL; return -1; }
+        memcpy(name, relative, len); name[len] = 0;
+        int next = open_at(parent, name, slash ? O_PATH | O_DIRECTORY : flags, RESOLVE_BENEATH | RESOLVE_NO_XDEV);
+        int saved = errno; close(parent);
+        if (next < 0) { errno = saved; return -1; }
+        if (!slash) return next;
+        relative = slash + 1; parent = next;
+    }
+}
+
+static int open_mount_source(const struct ajiu_launch_mount *m, int storage, const char *relative)
+{
+    bool host = ajiu_launch_host_name(m) != NULL;
+    if (host && (storage < 0 || !relative || m->kind != AJIU_MOUNT_DIRECTORY)) { errno = EPERM; return -1; }
+    int flags = m->kind == AJIU_MOUNT_DIRECTORY ? DF : O_RDONLY;
+    int fd = relative ? open_storage_path(storage, relative, flags) :
+        open_at(AT_FDCWD, m->source_path, flags, 0);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) < 0) { int saved = errno; close(fd); errno = saved; return -1; }
@@ -1196,7 +1219,65 @@ static int open_mount_source(const struct ajiu_launch_mount *m)
         (m->kind == AJIU_MOUNT_DIRECTORY ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
         close(fd); errno = ESTALE; return -1;
     }
+    if (host && syscall(SYS_faccessat2, fd, "", R_OK | X_OK | (m->read_only ? 0 : W_OK), AT_EMPTY_PATH | AT_EACCESS) < 0) {
+        int saved = errno; close(fd); errno = saved; return -1;
+    }
     return fd;
+}
+
+static bool has_host_mounts(const struct ajiu_launch *launch)
+{
+    for (uint32_t i = 0; i < launch->mountc; ++i) if (ajiu_launch_host_name(&launch->mounts[i])) return true;
+    return false;
+}
+
+static int storage_root(uint32_t uid)
+{
+    char path[64];
+    int n = snprintf(path, sizeof(path), "/storage/emulated/%u", uid / 100000);
+    if (n <= 0 || (size_t)n >= sizeof(path)) { errno = EOVERFLOW; return -1; }
+    return open_at(AT_FDCWD, path, O_PATH | O_DIRECTORY, 0);
+}
+
+/* The storage filesystem, not libc case folding, decides alias identity. Walk from the
+ * held leaf back to this user's pinned root without crossing a mount, then recheck its name. */
+static int storage_ancestry(const struct ajiu_launch *launch, uint32_t index, int fd, int storage,
+                            const struct stat *root, const char *relative)
+{
+    const struct ajiu_launch_mount *m = &launch->mounts[index];
+    unsigned int depth = 1;
+    for (const char *p = relative; *p; ++p) if (*p == '/') ++depth;
+    int cur = fcntl(fd, F_DUPFD_CLOEXEC, 3), error = 0;
+    if (cur < 0) return -1;
+    for (;;) {
+        struct stat st;
+        if (fstat(cur, &st) < 0) { error = errno; break; }
+        if (st.st_dev != root->st_dev || ((st.st_ino == root->st_ino) != (depth == 0))) { error = ESTALE; break; }
+        if (!depth) break;
+        for (uint32_t j = 0; j < launch->mountc; ++j) {
+            const struct ajiu_launch_mount *other = &launch->mounts[j];
+            if (j != index && (uint64_t)st.st_dev == other->source_dev && (uint64_t)st.st_ino == other->source_ino) {
+                error = EEXIST; break;
+            }
+        }
+        if (error) break;
+        int parent = open_at(cur, "..", O_PATH | O_DIRECTORY, RESOLVE_NO_XDEV);
+        if (parent < 0) { error = errno; break; }
+        close(cur); cur = parent; --depth;
+    }
+    close(cur);
+    if (!error) {
+        int named = open_at(storage, relative, O_PATH | O_DIRECTORY, RESOLVE_BENEATH | RESOLVE_NO_XDEV);
+        if (named < 0) error = errno;
+        else {
+            struct stat st;
+            if (fstat(named, &st) < 0) error = errno;
+            else if ((uint64_t)st.st_dev != m->source_dev || (uint64_t)st.st_ino != m->source_ino) error = ESTALE;
+            close(named);
+        }
+    }
+    if (error) { errno = error; return -1; }
+    return 0;
 }
 
 static void open_sources_child(struct runtime *r, int socket, pid_t parent)
@@ -1207,13 +1288,28 @@ static void open_sources_child(struct runtime *r, int socket, pid_t parent)
     if (close_except(keep, 1) < 0 || signals(true) < 0 || drop_identity(r, parent) < 0) _exit(3);
     struct identity opener;
     if (identity(getpid(), &opener) < 0 || !app_identity(r, &opener)) _exit(3);
-    int fds[32];
+    int fds[AJIU_LAUNCH_MAX_MOUNTS], storage = -1;
+    struct stat root = {0};
+    if (has_host_mounts(r->launch)) {
+        storage = storage_root(r->launch->uid);
+        if (storage < 0 || fstat(storage, &root) < 0) goto revoked;
+    }
     for (uint32_t i = 0; i < r->launch->mountc; ++i) {
-        fds[i] = open_mount_source(&r->launch->mounts[i]);
-        if (fds[i] < 0) {
-            remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
-            _exit(3);
+        const struct ajiu_launch_mount *m = &r->launch->mounts[i];
+        const char *relative = storage < 0 ? NULL : ajiu_launch_storage_relative(r->launch->uid, m->source_path);
+        /* An alias on the shared device outside the pinned user tree cannot prove disjointness. */
+        if (storage >= 0 && !relative && (m->source_dev == (uint64_t)root.st_dev || !strncmp(m->source_path, "/storage/", 9))) {
+            errno = EXDEV; goto revoked;
         }
+        fds[i] = open_mount_source(m, storage, relative);
+        if (fds[i] < 0) goto revoked;
+    }
+    if (storage >= 0) {
+        for (uint32_t i = 0; i < r->launch->mountc; ++i) {
+            const char *relative = ajiu_launch_storage_relative(r->launch->uid, r->launch->mounts[i].source_path);
+            if (relative && storage_ancestry(r->launch, i, fds[i], storage, &root, relative) < 0) goto revoked;
+        }
+        close(storage);
     }
     uint32_t count = r->launch->mountc;
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(fds))]; } control = {0};
@@ -1225,6 +1321,9 @@ static void open_sources_child(struct runtime *r, int socket, pid_t parent)
     memcpy(CMSG_DATA(c), fds, count * sizeof(int));
     if (sendmsg(socket, &msg, MSG_NOSIGNAL) != (ssize_t)sizeof(count)) _exit(3);
     _exit(0);
+revoked:
+    remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
+    _exit(3);
 }
 
 static int source_paths_match(const struct runtime *r)
@@ -1527,17 +1626,164 @@ static int resolve_target(int root, const char *path, bool directory)
     return open_at(root, path, directory ? DF : O_PATH, RESOLVE_IN_ROOT);
 }
 
+static int clone_tree(int source, bool recursive, const struct mount_attr *attr)
+{
+    unsigned int at = AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0);
+    int tree = (int)syscall(SYS_open_tree, source, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | at);
+    if (tree < 0) return -1;
+    if (syscall(SYS_mount_setattr, tree, "", at, attr, sizeof(*attr)) < 0) {
+        int saved = errno; close(tree); errno = saved; return -1;
+    }
+    return tree;
+}
+
+static int move_tree(int tree, int target)
+{
+    return (int)syscall(SYS_move_mount, tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH);
+}
+
 static int attach_tree(int source, int target, bool readonly, bool recursive, bool executable)
 {
-    int tree = (int)syscall(SYS_open_tree, source, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC |
-        AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0));
-    if (tree < 0) return -1;
     struct mount_attr attr = { .attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
         (readonly ? MOUNT_ATTR_RDONLY : 0) | (executable ? 0 : MOUNT_ATTR_NOEXEC),
         .attr_clr = (executable ? MOUNT_ATTR_NOEXEC : 0) | (readonly ? 0 : MOUNT_ATTR_RDONLY) };
-    int rc = (int)syscall(SYS_mount_setattr, tree, "", AT_EMPTY_PATH | AT_RECURSIVE, &attr, sizeof(attr));
-    if (!rc) rc = (int)syscall(SYS_move_mount, tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH);
-    int saved = errno; close(tree); errno = saved; return rc;
+    int tree = clone_tree(source, recursive, &attr);
+    if (tree < 0) return -1;
+    int rc = move_tree(tree, target), saved = errno; close(tree); errno = saved; return rc;
+}
+
+static int empty_directory(int fd);
+
+static int host_child(const struct anchor *parent, const char *name, struct anchor *child, bool image_mnt)
+{
+    unsigned int resolve = RESOLVE_BENEATH | RESOLVE_NO_XDEV;
+    child->fd = open_at(parent->fd, name, DF, resolve);
+    if (child->fd < 0) {
+        if (errno != ENOENT) return -1;
+        /* Single-threaded controller. Create the final mode atomically, including for racing launches. */
+        mode_t old = umask(0022);
+        int rc = mkdirat(parent->fd, name, 0755), saved = errno;
+        (void)umask(old);
+        if (rc < 0 && saved != EEXIST) { errno = saved; return -1; }
+        child->fd = open_at(parent->fd, name, DF, resolve);
+        if (child->fd < 0) return -1;
+    }
+    if (snapshot(child) < 0) return -1;
+    mode_t mode = child->st.st_mode & 07777;
+    NEED("anchor_unchanged", S_ISDIR(child->st.st_mode) && child->st.st_uid == 0 && child->st.st_gid == 0 &&
+        (mode == 0755 || (image_mnt && mode == 0555)) && child->mount_id == parent->mount_id && child->st.st_dev == parent->st.st_dev);
+    return 0;
+}
+
+static int host_named(int parent, const char *name, const struct anchor *expected, bool mounted)
+{
+    struct anchor found = { .fd = open_at(parent, name, O_PATH | O_DIRECTORY, RESOLVE_BENEATH | (mounted ? 0 : RESOLVE_NO_XDEV)) };
+    if (found.fd < 0) return -1;
+    int rc = snapshot(&found), saved = errno;
+    close(found.fd);
+    if (rc < 0) { errno = saved; return -1; }
+    NEED("anchor_unchanged", same(&found.st, &expected->st) && found.mount_id == expected->mount_id);
+    return 0;
+}
+
+struct host_leaf { const char *name; bool readonly; struct anchor target, tree; };
+
+static int host_flags(int fd, bool readonly, bool container)
+{
+    struct statfs fs;
+    TRY("source_fd_identity", fstatfs(fd, &fs));
+    NEED("frozen_source", (!container || fs.f_type == TMPFS_MAGIC) &&
+        (fs.f_flags & (ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RDONLY)) ==
+        (ST_NOSUID | ST_NODEV | ST_NOEXEC | (readonly ? ST_RDONLY : 0)));
+    return 0;
+}
+
+static int host_container(struct anchor *tmp, const struct anchor *root)
+{
+    stage = "private_tmpfs";
+    int fs = (int)syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
+    if (fs < 0) return -1;
+    if (syscall(SYS_fsconfig, fs, FSCONFIG_SET_STRING, "mode", "0755", 0) == 0 &&
+        syscall(SYS_fsconfig, fs, FSCONFIG_SET_STRING, "size", "64k", 0) == 0 &&
+        syscall(SYS_fsconfig, fs, FSCONFIG_SET_STRING, "nr_inodes", "32", 0) == 0 &&
+        syscall(SYS_fsconfig, fs, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0)
+        tmp->fd = (int)syscall(SYS_fsmount, fs, FSMOUNT_CLOEXEC, (unsigned int)(MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC));
+    int saved = errno; close(fs); errno = saved;
+    if (tmp->fd < 0 || snapshot(tmp) < 0 || host_flags(tmp->fd, false, true) < 0) return -1;
+    NEED("anchor_unchanged", tmp->mount_id != root->mount_id && tmp->st.st_dev != root->st.st_dev &&
+        S_ISDIR(tmp->st.st_mode) && (tmp->st.st_mode & 07777) == 0755 && tmp->st.st_uid == 0 && tmp->st.st_gid == 0);
+    return empty_directory(tmp->fd);
+}
+
+static int host_parents(int view, const struct anchor *mnt, const struct anchor *host, bool mounted)
+{
+    if (host_named(view, "mnt", mnt, false) < 0) return -1;
+    return host_named(mnt->fd, "host", host, mounted);
+}
+
+static int host_tree(int source, const struct ajiu_launch_mount *m, struct anchor *tree)
+{
+    const struct mount_attr attr = { .attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC |
+        (m->read_only ? MOUNT_ATTR_RDONLY : 0) };
+    tree->fd = clone_tree(source, false, &attr);
+    if (tree->fd < 0 || snapshot(tree) < 0) return -1;
+    NEED("frozen_source", S_ISDIR(tree->st.st_mode) && (uint64_t)tree->st.st_dev == m->source_dev &&
+        (uint64_t)tree->st.st_ino == m->source_ino);
+    return host_flags(tree->fd, m->read_only != 0, false);
+}
+
+static int mount_hosts(const struct runtime *r, int view)
+{
+    if (!has_host_mounts(r->launch)) return 0;
+    struct anchor root = { .fd = view }, mnt = { .fd = -1 }, host = { .fd = -1 }, tmp = { .fd = -1 };
+    struct host_leaf leaves[AJIU_LAUNCH_MAX_HOST_MOUNTS];
+    size_t count = 0;
+    int rc = -1;
+    if (snapshot(&root) < 0 || host_child(&root, "mnt", &mnt, true) < 0 || host_named(view, "mnt", &mnt, false) < 0 ||
+        host_child(&mnt, "host", &host, false) < 0 || empty_directory(host.fd) < 0 || host_container(&tmp, &root) < 0) goto done;
+    for (uint32_t i = 0; i < r->launch->mountc; ++i) {
+        const struct ajiu_launch_mount *m = &r->launch->mounts[i];
+        const char *name = ajiu_launch_host_name(m);
+        if (!name) continue;
+        if (count == AJIU_LAUNCH_MAX_HOST_MOUNTS) { errno = E2BIG; goto done; }
+        struct host_leaf *leaf = &leaves[count++];
+        *leaf = (struct host_leaf){ .name = name, .readonly = m->read_only != 0, .target.fd = -1, .tree.fd = -1 };
+        if (host_child(&tmp, name, &leaf->target, false) < 0 ||
+            empty_directory(leaf->target.fd) < 0 || host_tree(r->source[i], m, &leaf->tree) < 0) goto done;
+        for (size_t j = 0; j + 1 < count; ++j)
+            if (leaves[j].target.st.st_ino == leaf->target.st.st_ino) { errno = EEXIST; goto done; }
+    }
+    /* Older kernels require move_mount targets in the current namespace. Publish the pinned,
+     * per-launch tmpfs before attaching children; no guest is forked until sealing succeeds. */
+    if (host_parents(view, &mnt, &host, false) < 0 || empty_directory(host.fd) < 0 ||
+        move_tree(tmp.fd, host.fd) < 0 || host_parents(view, &mnt, &tmp, true) < 0) goto done;
+    for (size_t i = 0; i < count; ++i) {
+        const struct host_leaf *leaf = &leaves[i];
+        if (host_named(tmp.fd, leaf->name, &leaf->target, false) < 0 ||
+            empty_directory(leaf->target.fd) < 0 || move_tree(leaf->tree.fd, leaf->target.fd) < 0) goto done;
+    }
+    const struct mount_attr seal = { .attr_set = MOUNT_ATTR_RDONLY };
+    stage = "private_tmpfs";
+    if (syscall(SYS_mount_setattr, tmp.fd, "", AT_EMPTY_PATH, &seal, sizeof(seal)) < 0 ||
+        host_flags(tmp.fd, true, true) < 0) goto done;
+    for (size_t i = 0; i < count; ++i) {
+        const struct host_leaf *leaf = &leaves[i];
+        if (empty_directory(leaf->target.fd) < 0 || host_named(tmp.fd, leaf->name, &leaf->tree, true) < 0 ||
+            host_flags(leaf->tree.fd, leaf->readonly, false) < 0) goto done;
+    }
+    if (empty_directory(host.fd) == 0) rc = host_parents(view, &mnt, &tmp, true);
+done: {
+        int saved = errno;
+        for (size_t i = 0; i < count; ++i) {
+            if (leaves[i].tree.fd >= 0) close(leaves[i].tree.fd);
+            if (leaves[i].target.fd >= 0) close(leaves[i].target.fd);
+        }
+        if (tmp.fd >= 0) close(tmp.fd);
+        if (host.fd >= 0) close(host.fd);
+        if (mnt.fd >= 0) close(mnt.fd);
+        errno = saved;
+    }
+    return rc;
 }
 
 static int new_filesystem(int root, const char *target_name, const char *kind, const char *mode,
@@ -1578,9 +1824,19 @@ static int mount_file_worker(struct runtime *r, int view)
     int target = openat(run, "ajiu-file-worker", O_CREAT | O_EXCL | O_WRONLY | OF, 0555);
     close(run);
     if (target < 0) return -1;
-    int rc = fchmod(target, 0555);
-    if (!rc) rc = attach_tree(r->worker_fd, target, true, false, true);
-    int saved = errno; close(target); errno = saved; return rc;
+    int rc = -1, tree = -1;
+    struct stat trusted, clone;
+    const struct mount_attr attr = { .attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        .attr_clr = MOUNT_ATTR_NOEXEC };
+    if (fchmod(target, 0555) < 0 || fstat(r->worker_fd, &trusted) < 0 ||
+        (tree = clone_tree(r->worker_fd, false, &attr)) < 0 || fstat(tree, &clone) < 0) goto done;
+    if (!same(&trusted, &clone)) { errno = ESTALE; goto done; }
+    if (move_tree(tree, target) < 0) goto done;
+    close(r->worker_fd); r->worker_fd = tree; tree = -1; rc = 0;
+done: {
+        int saved = errno; close(target); if (tree >= 0) close(tree); errno = saved;
+    }
+    return rc;
 }
 
 static int mount_namespace(struct runtime *r, int *view)
@@ -1618,7 +1874,7 @@ static int mount_namespace(struct runtime *r, int *view)
     for (int pass = 0; pass < 2; ++pass) for (uint32_t i = 0; i < r->launch->mountc; ++i) {
         const struct ajiu_launch_mount *m = &r->launch->mounts[i];
         bool home = !strcmp(m->target_path, "/root");
-        if ((pass == 0) != home) continue;
+        if ((pass == 0) != home || ajiu_launch_host_name(m)) continue;
         struct stat source;
         TRY("source_fd_identity", fstat(r->source[i], &source));
         NEED("frozen_source", (uint64_t)source.st_dev == m->source_dev && (uint64_t)source.st_ino == m->source_ino &&
@@ -1632,6 +1888,7 @@ static int mount_namespace(struct runtime *r, int *view)
         if (!rc) rc = attach_tree(r->source[i], target, m->read_only != 0, m->kind == AJIU_MOUNT_DIRECTORY, true);
         int saved = errno; close(target); if (rc < 0) { errno = saved; return -1; }
     }
+    if (mount_hosts(r, *view) < 0) return -1;
     for (uint32_t i = 0; i < r->launch->mountc; ++i) {
         close(r->source[i]); r->source[i] = -1;
     }
@@ -1720,11 +1977,37 @@ static void child_failure(int report)
     _exit(127);
 }
 
+struct worker_args {
+    char *argv[2 + 4 * AJIU_LAUNCH_MAX_HOST_MOUNTS];
+    char ids[AJIU_LAUNCH_MAX_HOST_MOUNTS][2][21];
+};
+
+static int worker_arguments(const struct ajiu_launch *l, struct worker_args *args)
+{
+    if (l->argc != 1 || l->io_mode != AJIU_IO_STDIO || strcmp(l->argv[0], "/run/ajiu-file-worker")) { errno = EPROTO; return -1; }
+    size_t count = 0, argc = 0;
+    args->argv[argc++] = l->argv[0];
+    for (uint32_t i = 0; i < l->mountc; ++i) {
+        const struct ajiu_launch_mount *m = &l->mounts[i];
+        if (!ajiu_launch_host_name(m)) continue;
+        if (count == AJIU_LAUNCH_MAX_HOST_MOUNTS) { errno = E2BIG; return -1; }
+        (void)snprintf(args->ids[count][0], sizeof(args->ids[count][0]), "%llu", (unsigned long long)m->source_dev);
+        (void)snprintf(args->ids[count][1], sizeof(args->ids[count][1]), "%llu", (unsigned long long)m->source_ino);
+        args->argv[argc++] = m->read_only ? (char *)"--host-ro" : (char *)"--host-rw";
+        args->argv[argc++] = m->target_path;
+        args->argv[argc++] = args->ids[count][0];
+        args->argv[argc++] = args->ids[count][1];
+        ++count;
+    }
+    args->argv[argc] = NULL;
+    return 0;
+}
+
 static void guest(struct runtime *r, int view, struct controller_io *io, int gate, int report, pid_t parent)
 {
     (void)alarm(30);
-    int keep[] = { view, gate, report };
-    if (close_except(keep, 3) < 0) child_failure(report);
+    int keep[] = { view, gate, report, r->worker_fd };
+    if (close_except(keep, 4) < 0) child_failure(report);
     if (signals(true) < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != parent) child_failure(report);
     if (r->launch->io_mode == AJIU_IO_PTY) {
         if (setsid() < 0 || ioctl(STDIN_FILENO, TIOCSCTTY, 0) < 0 || tcsetpgrp(STDIN_FILENO, getpid()) < 0) child_failure(report);
@@ -1736,12 +2019,19 @@ static void guest(struct runtime *r, int view, struct controller_io *io, int gat
     if (exact_write(report, &ready, sizeof(ready)) < 0 || byte_wait(gate, 'G', -1, now_ms() + r->launch->lease_ms) < 0) child_failure(report);
     if (close(gate) < 0) child_failure(report);
     (void)alarm(0);
+    int final[] = { report, r->worker_fd };
+    if (close_except(final, 2) < 0) child_failure(report);
+    if (r->worker_fd >= 0) {
+        struct worker_args args;
+        char *const env[] = { NULL };
+        if (worker_arguments(r->launch, &args) == 0)
+            (void)syscall(SYS_execveat, r->worker_fd, "", args.argv, env, AT_EMPTY_PATH);
+        child_failure(report);
+    }
     char *argv[AJIU_LAUNCH_MAX_ARGS + 4];
     argv[0] = (char *)"sh"; argv[1] = (char *)"-c"; argv[2] = (char *)"exec \"$0\" \"$@\"";
     for (uint32_t i = 0; i < r->launch->argc; ++i) argv[i + 3] = r->launch->argv[i];
     argv[r->launch->argc + 3] = NULL;
-    int final[] = { report };
-    if (close_except(final, 1) < 0) child_failure(report);
     (void)io;
     execve("/bin/sh", argv, r->launch->env);
     child_failure(report);
@@ -1749,7 +2039,7 @@ static void guest(struct runtime *r, int view, struct controller_io *io, int gat
 
 static int empty_directory(int fd)
 {
-    int copy = open_at(fd, ".", DF, RESOLVE_BENEATH);
+    int copy = open_at(fd, ".", DF, RESOLVE_BENEATH | RESOLVE_NO_XDEV);
     if (copy < 0) return -1;
     DIR *dir = fdopendir(copy);
     if (!dir) { close(copy); return -1; }

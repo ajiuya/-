@@ -101,6 +101,44 @@ static int below(const char *s, const char *parent)
     return !strncmp(s, parent, n) && (!s[n] || s[n] == '/');
 }
 
+static int safe_host_text(const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
+        if (*p < 32 || *p == 127 || *p == '\\') return 0;
+    return 1;
+}
+
+static unsigned char ascii_lower(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+/* Equal or descendant, at a component boundary. No locale or UTF-8 byte folding. */
+static int below_folded(const char *s, const char *parent)
+{
+    while (*parent) {
+        if (ascii_lower((unsigned char)*s) != ascii_lower((unsigned char)*parent)) return 0;
+        ++s; ++parent;
+    }
+    return !*s || *s == '/';
+}
+
+const char *ajiu_launch_host_name(const struct ajiu_launch_mount *m)
+{
+    size_t n = sizeof(AJIU_HOST_TARGET_PREFIX) - 1;
+    if (!m || !m->target_path || strncmp(m->target_path, AJIU_HOST_TARGET_PREFIX, n)) return NULL;
+    const char *name = m->target_path + n;
+    return !strchr(name, '/') && path(m->target_path, 0) && safe_host_text(name) ? name : NULL;
+}
+
+const char *ajiu_launch_storage_relative(uint32_t uid, const char *source)
+{
+    char prefix[64];
+    int n = snprintf(prefix, sizeof(prefix), "/storage/emulated/%u/", uid / 100000);
+    if (!source || n <= 0 || (size_t)n >= sizeof(prefix) || strncmp(source, prefix, (size_t)n) || !source[n]) return NULL;
+    return source + n;
+}
+
 int ajiu_launch_group_allowed(uint32_t uid, uint32_t group)
 {
     if (uid < 10000 || uid > INT_MAX || group > INT_MAX) return 0;
@@ -130,6 +168,7 @@ int ajiu_launch_target_allowed(const struct ajiu_launch_mount *m)
     if (!strcmp(m->target_path, "/etc/resolv.conf"))
         return m->kind == AJIU_MOUNT_FILE && m->read_only == 1;
     if (m->kind != AJIU_MOUNT_DIRECTORY) return 0;
+    if (ajiu_launch_host_name(m)) return 1;
     if (!strcmp(m->target_path, "/root") || !strcmp(m->target_path, "/root/workspace")) return 1;
     const char *prefix = "/root/.aicode/";
     if (strncmp(m->target_path, prefix, strlen(prefix))) return 0;
@@ -159,6 +198,12 @@ int ajiu_launch_source_allowed(const struct ajiu_launch *l, const struct ajiu_la
         !ajiu_launch_target_allowed(m)) return 0;
     const char *relative = NULL;
     char expected[128];
+    const char *host = ajiu_launch_host_name(m);
+    if (host) {
+        relative = ajiu_launch_storage_relative(l->uid, m->source_path);
+        return relative && safe_host_text(relative) && !below_folded(relative, "Android") &&
+            !strcmp(strrchr(m->source_path, '/') + 1, host);
+    }
     if (!strcmp(m->target_path, "/root")) {
         (void)snprintf(expected, sizeof(expected), "chroot-home/%s", l->instance_id);
         return app_files(l, m->source_path, &relative) && !strcmp(relative, expected);
@@ -248,13 +293,23 @@ int ajiu_launch_parse(const unsigned char *bytes, size_t length, struct ajiu_lau
             if (!strncmp(l->env[i], l->env[j], key) && l->env[j][key] == '=') goto invalid;
     }
     if (u32(&c, &l->mountc) < 0 || l->mountc > AJIU_LAUNCH_MAX_MOUNTS) goto invalid;
+    unsigned int host_count = 0;
     for (uint32_t i = 0; i < l->mountc; ++i) {
         struct ajiu_launch_mount *m = &l->mounts[i];
         if (u32(&c, &m->kind) < 0 || u32(&c, &m->read_only) < 0 || u64(&c, &m->source_dev) < 0 ||
             u64(&c, &m->source_ino) < 0 || string(&c, &m->source_path, AJIU_LAUNCH_MAX_PATH, 0) < 0 ||
             string(&c, &m->target_path, AJIU_LAUNCH_MAX_PATH, 0) < 0 || !ajiu_launch_source_allowed(l, m)) goto invalid;
-        for (uint32_t j = 0; j < i; ++j)
-            if (!strcmp(m->target_path, l->mounts[j].target_path)) goto invalid;
+        const char *host = ajiu_launch_host_name(m);
+        if (host && ++host_count > AJIU_LAUNCH_MAX_HOST_MOUNTS) goto invalid;
+        for (uint32_t j = 0; j < i; ++j) {
+            const struct ajiu_launch_mount *other = &l->mounts[j];
+            if (!strcmp(m->target_path, other->target_path)) goto invalid;
+            const char *other_host = ajiu_launch_host_name(other);
+            if (!host && !other_host) continue;
+            if ((host && other_host && below_folded(host, other_host)) ||
+                below_folded(m->source_path, other->source_path) || below_folded(other->source_path, m->source_path) ||
+                (m->source_dev == other->source_dev && m->source_ino == other->source_ino)) goto invalid;
+        }
     }
     if (c.left) goto invalid;
     return 0;

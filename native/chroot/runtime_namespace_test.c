@@ -58,7 +58,7 @@ static int next_fd, fail_open, fail_stat, fail_pread;
 static unsigned int current_namespace, open_calls, stat_calls, pread_calls, root_opens, worker_opens;
 static bool fail_duplicate, invalid_worker_elf, invalid_runtime_elf;
 static bool fail_attributes, fail_move;
-static unsigned int cloned, moved, last_tree;
+static unsigned int cloned, moved, last_tree, last_clone_flags;
 static struct mount_attr last_attributes;
 static char executable_path[256];
 static int receipt_error;
@@ -286,13 +286,14 @@ static long namespace_syscall(long number, ...)
         unsigned int flags = va_arg(args, unsigned int);
         CHECK((flags & (OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH)) ==
             (OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH));
-        CHECK(((flags & AT_RECURSIVE) != 0) == S_ISDIR(source->st.st_mode));
+        last_clone_flags = flags;
+        CHECK(!(flags & AT_RECURSIVE) || S_ISDIR(source->st.st_mode));
         if (source->namespace_id != current_namespace) errno = EINVAL;
         else { rc = allocate_fd(N_TREE, current_namespace); last_tree = (unsigned int)rc; ++cloned; }
     } else if (number == SYS_mount_setattr) {
         CHECK(descriptor(va_arg(args, int))->node == N_TREE);
         CHECK(!strcmp(va_arg(args, const char *), ""));
-        CHECK(va_arg(args, int) == (AT_EMPTY_PATH | AT_RECURSIVE));
+        CHECK(va_arg(args, unsigned int) == (AT_EMPTY_PATH | (last_clone_flags & AT_RECURSIVE)));
         const struct mount_attr *attributes = va_arg(args, const struct mount_attr *);
         CHECK(va_arg(args, size_t) == sizeof(*attributes));
         last_attributes = *attributes;
@@ -339,11 +340,12 @@ static void check_sources(void)
         int inherited = allocate_fd(node, 1);
         CHECK(attach_tree(inherited, 9, true, directory != 0, true) < 0 && errno == EINVAL);
         CHECK(!cloned && !moved && live_fds() == 1);
-        int fresh = open_mount_source(&mount);
+        int fresh = open_mount_source(&mount, -1, NULL);
         CHECK(fresh >= 0 && descriptors[fresh].namespace_id == current_namespace);
         CHECK(same(&descriptors[fresh].st, &descriptors[inherited].st));
         CHECK(attach_tree(fresh, 9, true, directory != 0, true) == 0);
         CHECK(cloned == 1 && moved == 1 && !descriptors[last_tree].live);
+        CHECK(((last_clone_flags & AT_RECURSIVE) != 0) == (directory != 0));
         CHECK(last_attributes.attr_set == (MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_RDONLY));
         CHECK(last_attributes.attr_clr == MOUNT_ATTR_NOEXEC);
         CHECK(attach_tree(fresh, 9, false, directory != 0, true) == 0);
@@ -357,16 +359,16 @@ static void check_sources(void)
             else if (failure == 1) fail_stat = 1;
             else if (failure == 2) ++nodes[node].st_dev;
             else ++nodes[node].st_ino;
-            CHECK(open_mount_source(&mount) < 0);
+            CHECK(open_mount_source(&mount, -1, NULL) < 0);
             CHECK(errno == (!failure ? ENOENT : failure == 1 ? EACCES : ESTALE));
             CHECK(!live_fds() && !cloned && !moved);
         }
         reset_world();
         nodes[node].st_mode = directory ? S_IFREG | 0600 : S_IFDIR | 0700;
-        CHECK(open_mount_source(&mount) < 0 && errno == ESTALE);
+        CHECK(open_mount_source(&mount, -1, NULL) < 0 && errno == ESTALE);
         CHECK(!live_fds());
         reset_world();
-        fresh = open_mount_source(&mount);
+        fresh = open_mount_source(&mount, -1, NULL);
         CHECK(fresh >= 0);
         for (unsigned int failure = 0; failure < 2; ++failure) {
             fail_attributes = !failure;
@@ -500,10 +502,10 @@ static void check_static_order(const char *path)
         "protected_walk(true)", "namespace_cgroup_identity", "close(old[i].fd)", "r->namespace = ns", "group_guard(r)",
         "attach_tree(r->a[ROOT].fd, r->a[VIEW].fd, false, true, true)", "*view = resolve_target(", "fstatfs(*view, &fs)", "writable_executable_os",
         "(ST_NOSUID | ST_NODEV));", "open_sources(r)", "reopen_worker(r)",
-        "for (int pass = 0; pass < 2; ++pass)", "attach_tree(r->source[i]" };
+        "for (int pass = 0; pass < 2; ++pass)", "ajiu_launch_host_name(m)) continue", "attach_tree(r->source[i]", "mount_hosts(r, *view)" };
     ordered(mount_body, mount_order, sizeof(mount_order) / sizeof(*mount_order));
     struct source_body child = function_body(text, "static void open_sources_child(");
-    static const char *const child_order[] = { "close_except(keep, 1)", "drop_identity(r, parent)", "open_mount_source(", "sendmsg(" };
+    static const char *const child_order[] = { "close_except(keep, 1)", "drop_identity(r, parent)", "storage_root(", "open_mount_source(", "storage_ancestry(", "sendmsg(" };
     ordered(child, child_order, sizeof(child_order) / sizeof(*child_order));
     struct source_body opener = function_body(text, "static int open_sources(");
     static const char *const opener_order[] = { "source_paths_match(r)", "socketpair(", "SO_PASSCRED", "fork()",
@@ -512,7 +514,8 @@ static void check_static_order(const char *path)
     ordered(opener, opener_order, sizeof(opener_order) / sizeof(*opener_order));
     absent(function_body(text, "static int supervisor("), "close(r->source[");
     struct source_body guest_body = function_body(text, "static void guest(");
-    static const char *const guest_order[] = { "chroot(\".\")", "guest_credentials(r, parent)", "execve(\"/bin/sh\"" };
+    static const char *const guest_order[] = { "chroot(\".\")", "guest_credentials(r, parent)", "close_except(final, 2)",
+        "worker_arguments(r->launch, &args)", "SYS_execveat, r->worker_fd", "child_failure(report)", "execve(\"/bin/sh\"" };
     ordered(guest_body, guest_order, sizeof(guest_order) / sizeof(*guest_order));
     absent(guest_body, "drop_identity(");
     struct source_body instance_body = function_body(text, "static int instance(");
