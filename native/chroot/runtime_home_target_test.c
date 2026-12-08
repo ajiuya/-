@@ -59,7 +59,7 @@ static struct {
 static const char host_name[] = "data set";
 enum race { NO_RACE, CONFIG_SWAP, HOME_SWAP, LEAF_SWAP, LEAF_DIRECTORY_SWAP, COMPETING_APP, COMPETING_FOREIGN };
 static struct home_fixture {
-    char path[64];
+    char path[PATH_MAX];
     int root, home, config, outside;
     size_t home_metadata, config_metadata, output_metadata, created_metadata;
     enum race race;
@@ -380,7 +380,11 @@ static int home_test_fchmod(int fd, mode_t mode)
 
 static void setup(bool config, bool output)
 {
-    char path[] = "/tmp/ajiu-home-target-XXXXXX";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/ajiu-home-target-XXXXXX", tmpdir);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
     CHECK(mkdtemp(path) != NULL);
     memset(metadata, 0, sizeof(metadata)); metadata_count = 0;
     fixture = (struct home_fixture){ .root = -1, .home = -1, .config = -1, .outside = -1,
@@ -709,8 +713,8 @@ static void check_host_sources(void)
     CHECK(fstat(fixture.home, &root) == 0 && fstatat(fixture.home, "area", &area, 0) == 0 && fstatat(fixture.home, "area/name", &leaf, 0) == 0);
     struct ajiu_launch l = { .mountc = 1 };
     struct ajiu_launch_mount *m = &l.mounts[0];
-    *m = (struct ajiu_launch_mount){ .kind = AJIU_MOUNT_DIRECTORY, .target_path = "/mnt/host/name",
-        .source_dev = leaf.st_dev, .source_ino = leaf.st_ino };
+    *m = (struct ajiu_launch_mount){ .kind = AJIU_MOUNT_DIRECTORY, .source_path = "/synthetic/area/name",
+        .target_path = "/mnt/host/name", .source_dev = leaf.st_dev, .source_ino = leaf.st_ino };
     unsigned int before = descriptor_count();
     for (unsigned int ro = 0; ro < 2; ++ro) {
         m->read_only = ro;

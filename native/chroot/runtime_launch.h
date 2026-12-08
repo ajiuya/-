@@ -13,16 +13,32 @@
 #define AJIU_LAUNCH_MAX_MOUNTS 32U
 #define AJIU_LAUNCH_MAX_HOST_MOUNTS 8U
 #define AJIU_HOST_TARGET_PREFIX "/mnt/host/"
+#define AJIU_HOST_ROOT_TARGET "/mnt/host/root"
 #define AJIU_LAUNCH_MAX_PATH 4096U
 #define AJIU_LAUNCH_MAX_STRING 65536U
 
 enum ajiu_io_mode { AJIU_IO_STDIO = 0, AJIU_IO_PTY = 1 };
-enum ajiu_mount_kind { AJIU_MOUNT_DIRECTORY = 1, AJIU_MOUNT_FILE = 2 };
+enum ajiu_mount_kind { AJIU_MOUNT_DIRECTORY = 1, AJIU_MOUNT_FILE = 2, AJIU_MOUNT_HOST_ROOT_DIRECTORY = 3 };
 
 struct ajiu_launch_mount {
     uint32_t kind, read_only;
     uint64_t source_dev, source_ino;
     char *source_path, *target_path;
+};
+
+#define AJIU_REVIEW_MAGIC UINT32_C(0x52564631)
+#define AJIU_HOST_DIRECTORY_MAGIC UINT32_C(0x48564631)
+#define AJIU_HOST_DIRECTORY_POLICY_VERSION 1U
+#define AJIU_HOST_DIRECTORY_TARGET "/run/ajiu-host"
+#define AJIU_REVIEW_HOSTS_PATH "/system/etc/hosts"
+#define AJIU_REVIEW_FIXTURES "chroot-review-fixtures"
+enum ajiu_review_source { AJIU_SOURCE_NONE, AJIU_SOURCE_HOSTS, AJIU_SOURCE_FIXTURE, AJIU_SOURCE_HOST_DIRECTORY };
+struct ajiu_launch_review {
+    enum ajiu_review_source source;
+    uint32_t mode;
+    uint64_t parent_dev, parent_ino, file_dev, file_ino;
+    char *display_path;
+    char package[16], nonce[25];
 };
 
 struct ajiu_launch {
@@ -35,6 +51,7 @@ struct ajiu_launch {
     char *argv[AJIU_LAUNCH_MAX_ARGS + 1];
     char *env[AJIU_LAUNCH_MAX_ENV + 1];
     struct ajiu_launch_mount mounts[AJIU_LAUNCH_MAX_MOUNTS];
+    struct ajiu_launch_review review;
 };
 
 struct ajiu_launch_session {

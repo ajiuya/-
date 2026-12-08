@@ -176,6 +176,13 @@ int ajiu_launch_target_allowed(const struct ajiu_launch_mount *m)
     return aicode_name(m->target_path + strlen(prefix), &ro) && (!ro || m->read_only);
 }
 
+static int review_package(const char *pkg, size_t len)
+{
+    return (len == 8 && !memcmp(pkg, "com.ajiu", 8)) ||
+           (len == 14 && !memcmp(pkg, "com.ajiu.debug", 14)) ||
+           (len == 13 && !memcmp(pkg, "com.ajiu.beta", 13));
+}
+
 static int app_files(const struct ajiu_launch *l, const char *source, const char **relative)
 {
     char prefix[64];
@@ -184,9 +191,7 @@ static int app_files(const struct ajiu_launch *l, const char *source, const char
     const char *pkg = source + n, *slash = strchr(pkg, '/');
     if (!slash) return 0;
     size_t len = (size_t)(slash - pkg);
-    if (!((len == 8 && !memcmp(pkg, "com.ajiu", 8)) ||
-          (len == 14 && !memcmp(pkg, "com.ajiu.debug", 14)) ||
-          (len == 13 && !memcmp(pkg, "com.ajiu.beta", 13)))) return 0;
+    if (!review_package(pkg, len)) return 0;
     if (strncmp(slash, "/files/", 7)) return 0;
     *relative = slash + 7;
     return 1;
@@ -246,10 +251,79 @@ static int environment(const char *s, size_t *key_length)
     return 1;
 }
 
+/* The owner string has already passed the wire UTF-8 validator. Match App's nonblank,
+ * control-free session suffix and its byte limit, independently of the process arguments. */
+static int review_chat(const char *owner)
+{
+    if (strncmp(owner, "chat:", 5) || strlen(owner + 5) > 384) return 0;
+    int nonblank = 0;
+    const unsigned char *p = (const unsigned char *)owner + 5;
+    while (*p) {
+        uint32_t c = *p++;
+        if (c >= 0xc0) {
+            c &= c < 0xe0 ? 31U : c < 0xf0 ? 15U : 7U;
+            while ((*p & 0xc0U) == 0x80U) c = (c << 6) | (*p++ & 63U);
+        }
+        if (c < 32 || (c >= 0x7f && c <= 0x9f)) return 0;
+        if (!(c == 32 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+              c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000)) nonblank = 1;
+    }
+    return nonblank;
+}
+
+static int review_extension(struct cursor *c, struct ajiu_launch *l)
+{
+    struct ajiu_launch_review *r = &l->review;
+    uint32_t magic;
+    if (u32(c, &magic) < 0 || l->io_mode != AJIU_IO_STDIO || !review_chat(l->owner_identity) ||
+        !strcmp(l->argv[0], "/run/ajiu-file-worker")) return -1;
+    if (magic == AJIU_HOST_DIRECTORY_MAGIC) {
+        uint32_t version;
+        if (u32(c, &version) < 0 || version != AJIU_HOST_DIRECTORY_POLICY_VERSION || c->left) return -1;
+        r->display_path = malloc(sizeof(AJIU_HOST_DIRECTORY_TARGET));
+        if (!r->display_path) return -1;
+        memcpy(r->display_path, AJIU_HOST_DIRECTORY_TARGET, sizeof(AJIU_HOST_DIRECTORY_TARGET));
+        r->source = AJIU_SOURCE_HOST_DIRECTORY;
+        r->mode = 1;
+        return 0;
+    }
+    if (magic != AJIU_REVIEW_MAGIC || u32(c, &r->mode) < 0 || r->mode > 1 ||
+        u64(c, &r->parent_dev) < 0 || u64(c, &r->parent_ino) < 0 ||
+        u64(c, &r->file_dev) < 0 || u64(c, &r->file_ino) < 0 || !r->parent_dev || !r->parent_ino ||
+        r->file_dev != r->parent_dev || !r->file_ino || r->file_ino == r->parent_ino ||
+        string(c, &r->display_path, AJIU_WRITE_PATH_MAX_BYTES, 0) < 0 || c->left) return -1;
+    if (!strcmp(r->display_path, AJIU_REVIEW_HOSTS_PATH)) {
+        if (r->mode) return -1;
+        r->source = AJIU_SOURCE_HOSTS;
+        return 0;
+    }
+    char base[48];
+    int n = snprintf(base, sizeof(base), "/data/user/%u/", l->uid / 100000);
+    if (n <= 0 || (size_t)n >= sizeof(base) || strncmp(r->display_path, base, (size_t)n)) return -1;
+    const char *pkg = r->display_path + n, *slash = strchr(pkg, '/');
+    static const char cache[] = "/cache/" AJIU_REVIEW_FIXTURES "/";
+    if (!slash || !review_package(pkg, (size_t)(slash - pkg)) || strncmp(slash, cache, sizeof(cache) - 1)) return -1;
+    memcpy(r->package, pkg, (size_t)(slash - pkg));
+    const char *nonce = slash + sizeof(cache) - 1;
+    slash = strchr(nonce, '/');
+    if (!slash || slash - nonce != 24) return -1;
+    memcpy(r->nonce, nonce, 24);
+    const char *name = slash + 1;
+    size_t len = strlen(name);
+    if (!hex24(r->nonce) || !len || len > AJIU_WRITE_COMPONENT_MAX_BYTES || !strcmp(name, ".") || !strcmp(name, "..")) return -1;
+    for (const char *p = name; *p; ++p) {
+        char ch = *p;
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              ch == ' ' || ch == '-' || ch == '_' || ch == '.')) return -1;
+    }
+    r->source = AJIU_SOURCE_FIXTURE;
+    return 0;
+}
+
 void ajiu_launch_free(struct ajiu_launch *l)
 {
     if (!l) return;
-    free(l->instance_id); free(l->launch_id); free(l->owner_identity); free(l->cwd);
+    free(l->instance_id); free(l->launch_id); free(l->owner_identity); free(l->cwd); free(l->review.display_path);
     for (size_t i = 0; i < AJIU_LAUNCH_MAX_ARGS; ++i) free(l->argv[i]);
     for (size_t i = 0; i < AJIU_LAUNCH_MAX_ENV; ++i) free(l->env[i]);
     for (size_t i = 0; i < AJIU_LAUNCH_MAX_MOUNTS; ++i) {
@@ -311,7 +385,7 @@ int ajiu_launch_parse(const unsigned char *bytes, size_t length, struct ajiu_lau
                 (m->source_dev == other->source_dev && m->source_ino == other->source_ino)) goto invalid;
         }
     }
-    if (c.left) goto invalid;
+    if (c.left && review_extension(&c, l) < 0) goto invalid;
     return 0;
 invalid:
     ajiu_launch_free(l);

@@ -52,14 +52,20 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
         var fdCount = 0
         var productCount = 0
         var validated = false
+        var selectedMode: String? = null
+        var networkUsed = false
         var reportRunId: String? = null
         var persisted: Pair<Int, String>? = null
         try {
             val args = checkNotNull(arguments)
             ChrootProductVerificationMode.checkArguments(args.keySet().associateWith { args.getString(it) })
             validated = true
-            check(activeFixture == null)
+            selectedMode = checkNotNull(args.getString("mode"))
+            check(activeFixture == null && !pythonEnabled && !hostDirectoryEnabled)
             check(targetContext.packageName == "com.ajiu.debug")
+            pythonEnabled = selectedMode == ChrootProductVerificationMode.PYTHON_MODE
+            hostDirectoryEnabled = pythonEnabled
+            networkUsed = pythonEnabled
             page = ForegroundPage(trace)
             page.startPage()
             trace.phase(ChrootProductTrace.Phase.FD_SUITE)
@@ -95,7 +101,8 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
             }
             val full = JSONObject().apply {
                 put("schemaVersion", 1)
-                put("mode", ChrootProductVerificationMode.MODE)
+                put("mode", selectedMode ?: JSONObject.NULL)
+                put("networkUsed", networkUsed)
                 put("fdTestCount", fdCount)
                 put("productTestCount", productCount)
                 put("startedCount", listener.started)
@@ -123,6 +130,8 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
                 persisted = persist(directory, full)
             } catch (failure: Throwable) { infrastructure += "evidence_${failure.javaClass.simpleName}" }
             activeFixture = null
+            pythonEnabled = false
+            hostDirectoryEnabled = false
             arguments = null
         }
         val gate = page?.gate?.snapshot()
@@ -130,10 +139,15 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
             listener.ignored == 0 && listener.assumptions == 0 &&
             ChrootProductVerificationMode.countsMatch(fdCount, productCount, listener.started, listener.finished) &&
             gate?.established == true && !gate.lost && gate.closed && fixture?.isSuccessful() == true
+        val modeLabel = when (selectedMode) {
+            ChrootProductVerificationMode.MODE -> "offline"
+            ChrootProductVerificationMode.PYTHON_MODE -> "host-python"
+            else -> "unvalidated"
+        }
         val output = Bundle().apply {
             putBoolean("completed", infrastructure.isEmpty() && listener.finished == fdCount + productCount)
             putBoolean("successful", successful)
-            putString("verificationMode", ChrootProductVerificationMode.MODE)
+            putString("verificationMode", selectedMode)
             putInt("expectedTestCount", ChrootProductVerificationMode.TOTAL_COUNT)
             putInt("fdTestCount", fdCount)
             putInt("productTestCount", productCount)
@@ -146,11 +160,11 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
             putBoolean("foregroundEstablished", gate?.established == true)
             putBoolean("foregroundLost", gate?.lost == true)
             putBoolean("foregroundClosed", gate?.closed == true)
-            putBoolean("networkUsed", false)
+            putBoolean("networkUsed", networkUsed)
             putBoolean("rootSettingsChanged", false)
             reportRunId?.let { putString("runId", it) }
             persisted?.let { (bytes, digest) -> putInt("diagnosticBytes", bytes); putString("diagnosticSha256", digest) }
-            putString("stream", "CHROOT offline product verification ${if (successful) "PASSED" else "FAILED"}\n" +
+            putString("stream", "CHROOT $modeLabel product verification ${if (successful) "PASSED" else "FAILED"}\n" +
                 "fd=$fdCount product=$productCount started=${listener.started} finished=${listener.finished} " +
                 "failures=${listener.failed} skipped=${listener.ignored} assumptions=${listener.assumptions}\n" +
                 "infrastructure=${infrastructure.joinToString(",")}\n" +
@@ -336,6 +350,16 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
         }
 
         @Volatile private var activeFixture: ChrootProductFixture? = null
+        @Volatile private var pythonEnabled = false
+        @Volatile private var hostDirectoryEnabled = false
         internal fun requireFixture(): ChrootProductFixture = checkNotNull(activeFixture)
+        internal fun pythonEnabled(fixture: ChrootProductFixture): Boolean {
+            check(activeFixture === fixture)
+            return pythonEnabled
+        }
+        internal fun hostDirectoryEnabled(fixture: ChrootProductFixture): Boolean {
+            check(activeFixture === fixture)
+            return hostDirectoryEnabled
+        }
     }
 }

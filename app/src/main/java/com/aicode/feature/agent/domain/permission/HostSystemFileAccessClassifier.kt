@@ -140,14 +140,14 @@ object HostSystemFileAccessClassifier {
         return OptionScan(names, values, operands, uncertain)
     }
 
-    fun assessCommand(command: String, namespace: Namespace, sharedFolders: Set<String> = emptySet()): Assessment =
-        Evidence(namespace, sharedFolders).apply { visit(command, null, true, 0) }.snapshot()
+    fun assessCommand(command: String, namespace: Namespace): Assessment =
+        Evidence(namespace).apply { visit(command, null, true, 0) }.snapshot()
 
     fun commandTargets(command: String, namespace: Namespace): Set<String> = assessCommand(command, namespace).targets
 
     /** Uses schema-defined operands only; content, edits, names and prompts are never path-scanned. */
-    fun assessFileTool(toolName: String, args: Map<String, JsonElement>, namespace: Namespace, sharedFolders: Set<String> = emptySet()): Assessment {
-        val evidence = Evidence(namespace, sharedFolders)
+    fun assessFileTool(toolName: String, args: Map<String, JsonElement>, namespace: Namespace): Assessment {
+        val evidence = Evidence(namespace)
         fun text(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
         fun record(value: JsonElement?, access: Access) {
             val path = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return
@@ -183,17 +183,10 @@ object HostSystemFileAccessClassifier {
     fun fileToolTargets(toolName: String, args: Map<String, JsonElement>, namespace: Namespace): Set<String> =
         assessFileTool(toolName, args, namespace).targets
 
-    private class Evidence(private val namespace: Namespace, sharedFolders: Set<String>) {
-        private val phoneFolders = sharedFolders.takeIf { namespace == Namespace.CHROOT_GUEST }.orEmpty()
-        private val roots = if (namespace == Namespace.HOST) hostRoots else androidHostHints + phoneFolders
-        private val hints = androidHostHints + interfaces + phoneFolders
-        private fun hasHostHint(value: String): Boolean {
-            if (phoneFolders.isNotEmpty() && value.startsWith('/')) {
-                val path = normalize(value)
-                if (phoneFolders.any { below(path, it) }) return true // A quoted phone-folder name can contain spaces.
-            }
-            return pathHasHint(value, hints)
-        }
+    private class Evidence(private val namespace: Namespace) {
+        private val roots = if (namespace == Namespace.HOST) hostRoots else androidHostHints
+        private val hints = androidHostHints + interfaces
+        private fun hasHostHint(value: String): Boolean = pathHasHint(value, hints)
         private val targets = linkedSetOf<String>()
         private val uncertainties = linkedSetOf<String>()
         private val hostLinkedUncertainties = linkedSetOf<String>()

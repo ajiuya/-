@@ -24,6 +24,17 @@ static void write32(unsigned char *p, uint32_t value)
     p[3] = (unsigned char)value;
 }
 
+static uint64_t read64(const unsigned char *p)
+{
+    return ((uint64_t)read32(p) << 32) | read32(p + 4);
+}
+
+static void write64(unsigned char *p, uint64_t value)
+{
+    write32(p, (uint32_t)(value >> 32));
+    write32(p + 4, (uint32_t)value);
+}
+
 static int valid_stop_reason(const struct ajiu_stop_reason *reason)
 {
     return reason != NULL && reason->reason >= AJIU_STOP_CONTROL_STOP &&
@@ -54,6 +65,142 @@ int ajiu_decode_stop_reason(const unsigned char *bytes, size_t length,
     return 0;
 }
 
+static int valid_write_id(uint64_t id)
+{
+    return id != 0 && id <= INT64_MAX;
+}
+
+int ajiu_validate_write_component(const unsigned char *component, size_t length)
+{
+    if (!component || length == 0 || length > AJIU_WRITE_COMPONENT_MAX_BYTES ||
+        (length == 1 && component[0] == '.') ||
+        (length == 2 && component[0] == '.' && component[1] == '.'))
+        goto invalid;
+    for (size_t i = 0; i < length;) {
+        unsigned char c = component[i++];
+        uint32_t codepoint, minimum;
+        size_t remaining;
+        if (c < 0x80) { codepoint = c; minimum = 0; remaining = 0; }
+        else if (c >= 0xc2 && c <= 0xdf) { codepoint = c & 0x1f; minimum = 0x80; remaining = 1; }
+        else if (c >= 0xe0 && c <= 0xef) { codepoint = c & 0x0f; minimum = 0x800; remaining = 2; }
+        else if (c >= 0xf0 && c <= 0xf4) { codepoint = c & 0x07; minimum = 0x10000; remaining = 3; }
+        else goto invalid;
+        if (remaining > length - i) goto invalid;
+        while (remaining--) {
+            c = component[i++];
+            if ((c & 0xc0) != 0x80) goto invalid;
+            codepoint = (codepoint << 6) | (c & 0x3f);
+        }
+        if (codepoint < minimum || codepoint > 0x10ffff ||
+            (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
+            codepoint <= 0x1f || (codepoint >= 0x7f && codepoint <= 0x9f) ||
+            codepoint == '/' || codepoint == '\\' ||
+            (codepoint >= 0x202a && codepoint <= 0x202e) ||
+            (codepoint >= 0x2066 && codepoint <= 0x2069))
+            goto invalid;
+    }
+    return 0;
+invalid:
+    errno = EPROTO;
+    return -1;
+}
+
+static int valid_write_path(const unsigned char *path, size_t length)
+{
+    if (!path || length < AJIU_WRITE_PATH_MIN_BYTES || length > AJIU_WRITE_PATH_MAX_BYTES || path[0] != '/')
+        return 0;
+    size_t start = 1;
+    for (size_t i = start; i <= length; ++i) {
+        if (i == length || path[i] == '/') {
+            if (ajiu_validate_write_component(path + start, i - start) < 0)
+                return 0;
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
+static int valid_write_review(const struct ajiu_write_review *r)
+{
+    if (!r || !valid_write_id(r->id) || r->offset > INT64_MAX)
+        return 0;
+    switch (r->op) {
+    case AJIU_WRITE_PWRITE:
+        if (r->size == 0 || r->size > AJIU_WRITE_MAX_SIZE || r->offset > (uint64_t)INT64_MAX - r->size)
+            return 0;
+        break;
+    case AJIU_WRITE_TRUNCATE:
+        if (r->size != 0) return 0;
+        break;
+    default: return 0;
+    }
+    return valid_write_path(r->path, r->path_length);
+}
+
+static int valid_write_review_length(size_t length)
+{
+    return length >= AJIU_WRITE_REVIEW_FIXED_BYTES + AJIU_WRITE_PATH_MIN_BYTES &&
+           length <= AJIU_WRITE_REVIEW_FIXED_BYTES + AJIU_WRITE_PATH_MAX_BYTES;
+}
+
+int ajiu_encode_write_review(unsigned char *bytes, size_t capacity,
+                             const struct ajiu_write_review *review, size_t *length)
+{
+    if (!bytes || !length || !valid_write_review(review)) { errno = EPROTO; return -1; }
+    size_t n = AJIU_WRITE_REVIEW_FIXED_BYTES + review->path_length;
+    if (capacity < n) { errno = EMSGSIZE; return -1; }
+    memmove(bytes + AJIU_WRITE_REVIEW_FIXED_BYTES, review->path, review->path_length);
+    write64(bytes, review->id);
+    bytes[8] = review->op;
+    write64(bytes + 9, review->offset);
+    write32(bytes + 17, review->size);
+    *length = n;
+    return 0;
+}
+
+int ajiu_decode_write_review(const unsigned char *bytes, size_t length, struct ajiu_write_review *review)
+{
+    if (!bytes || !review || !valid_write_review_length(length)) { errno = EPROTO; return -1; }
+    struct ajiu_write_review r = {
+        .id = read64(bytes), .op = bytes[8], .offset = read64(bytes + 9), .size = read32(bytes + 17),
+        .path = bytes + AJIU_WRITE_REVIEW_FIXED_BYTES, .path_length = length - AJIU_WRITE_REVIEW_FIXED_BYTES
+    };
+    if (!valid_write_review(&r)) { errno = EPROTO; return -1; }
+    *review = r;
+    return 0;
+}
+
+static int valid_write_decision(const struct ajiu_write_decision *d)
+{
+    return d && valid_write_id(d->id) && (d->allow_once == AJIU_WRITE_DENY || d->allow_once == AJIU_WRITE_ALLOW_ONCE);
+}
+
+int ajiu_encode_write_decision(unsigned char bytes[AJIU_WRITE_DECISION_BYTES], const struct ajiu_write_decision *decision)
+{
+    if (!bytes || !valid_write_decision(decision)) { errno = EPROTO; return -1; }
+    write64(bytes, decision->id);
+    bytes[8] = decision->allow_once;
+    return 0;
+}
+
+static int parse_write_decision(const unsigned char *bytes, size_t length, struct ajiu_write_decision *decision)
+{
+    if (!bytes || length != AJIU_WRITE_DECISION_BYTES) { errno = EPROTO; return -1; }
+    struct ajiu_write_decision d = { .id = read64(bytes), .allow_once = bytes[8] };
+    if (!valid_write_decision(&d)) { errno = EPROTO; return -1; }
+    *decision = d;
+    return 0;
+}
+
+int ajiu_decode_write_decision(const unsigned char *bytes, size_t length, uint64_t expected_id,
+                               struct ajiu_write_decision *decision)
+{
+    struct ajiu_write_decision d;
+    if (!decision || parse_write_decision(bytes, length, &d) < 0 || d.id != expected_id) { errno = EPROTO; return -1; }
+    *decision = d;
+    return 0;
+}
+
 static int valid_header(uint16_t type, uint32_t length)
 {
     if (length > AJIU_MAX_FRAME_BYTES)
@@ -74,6 +221,8 @@ static int valid_header(uint16_t type, uint32_t length)
     case AJIU_CLEANUP: return length == 1;
     case AJIU_ERROR: return length > 0 && length <= 1024;
     case AJIU_STOP_REASON: return length == AJIU_STOP_REASON_BYTES;
+    case AJIU_WRITE_REVIEW: return valid_write_review_length(length);
+    case AJIU_WRITE_DECISION: return length == AJIU_WRITE_DECISION_BYTES;
     default: return 0;
     }
 }
@@ -112,6 +261,26 @@ int ajiu_encode_header(unsigned char bytes[AJIU_HEADER_BYTES], uint16_t type, ui
     bytes[10] = (unsigned char)(length >> 8);
     bytes[11] = (unsigned char)length;
     return 0;
+}
+
+int ajiu_validate_frame_body(uint16_t type, const unsigned char *body, uint32_t length)
+{
+    if (!valid_header(type, length) || (!body && length != 0)) { errno = EPROTO; return -1; }
+    switch (type) {
+    case AJIU_STOP_REASON: {
+        struct ajiu_stop_reason reason;
+        return ajiu_decode_stop_reason(body, length, &reason);
+    }
+    case AJIU_WRITE_REVIEW: {
+        struct ajiu_write_review review;
+        return ajiu_decode_write_review(body, length, &review);
+    }
+    case AJIU_WRITE_DECISION: {
+        struct ajiu_write_decision decision;
+        return parse_write_decision(body, length, &decision);
+    }
+    default: return 0;
+    }
 }
 
 int ajiu_validate_input(enum ajiu_protocol_phase phase, const struct ajiu_frame_header *header,

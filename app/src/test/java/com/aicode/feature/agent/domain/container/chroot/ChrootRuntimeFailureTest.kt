@@ -45,7 +45,7 @@ class ChrootRuntimeFailureTest {
 
     @Test
     fun writableRootGuestStagesAndLegacyReadonlyStagesRemainBoundedPublicDiagnostics() {
-        for (stage in listOf("clone_writable_root", "writable_os_flags", "writable_executable_os",
+        for (stage in listOf("review_capture", "clone_writable_root", "writable_os_flags", "writable_executable_os",
             "clone_readonly_root", "readonly_os_flags", "readonly_executable_os")) {
             val body = "code=prepare_failed;stage=$stage;errno=13"
             val parsed = ChrootRuntimeFailure.nativeError(body.toByteArray())

@@ -2,10 +2,12 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.security.MessageDigest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,10 +25,14 @@ class ChrootLaunchTest {
         env: List<String> = listOf("HOME=/root", "PATH=/bin:/usr/bin"),
         mounts: List<ChrootMount> = emptyList(),
         leaseMs: Int = 15000,
-        timeoutMs: Int = 120000
+        timeoutMs: Int = 120000,
+        ioMode: ChrootIoMode = ChrootIoMode.STDIO,
+        reviewedFile: ChrootReviewedFile? = null,
+        reviewedHostDirectory: Boolean = false
     ) = ChrootLaunch.freeze(
-        instanceId, launchId, owner, token, root, identity, ChrootIoMode.STDIO,
-        leaseMs, timeoutMs, cwd, argv, env, mounts
+        instanceId, launchId, owner, token, root, identity, ioMode,
+        leaseMs, timeoutMs, cwd, argv, env, mounts,
+        reviewedFile = reviewedFile, reviewedHostDirectory = reviewedHostDirectory
     )
 
     private fun rejects(block: () -> Unit) {
@@ -65,6 +71,100 @@ class ChrootLaunchTest {
             assertEquals(0, input.readInt())
             assertEquals(-1, input.read())
         }
+    }
+
+    private val reviewedFile = ChrootReviewedFile(
+        "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/$instanceId/original.txt",
+        ChrootFileIdentity(5, 20), ChrootFileIdentity(5, 21), readOnly = false
+    )
+
+    @Test
+    fun reviewedFileExtensionFreezesBothIdentitiesAccessModeAndLabel() {
+        val ordinary = freeze().payload()
+        val launch = freeze(reviewedFile = reviewedFile)
+        assertTrue(launch.reviewedFileView)
+        assertFalse(launch.reviewedHostDirectory)
+        assertEquals("/run/ajiu-reviewed/original.txt", reviewedFile.guestPath)
+        assertArrayEquals(ordinary, launch.payload().copyOf(ordinary.size))
+        DataInputStream(ByteArrayInputStream(launch.payload(), ordinary.size, launch.payload().size - ordinary.size)).use { input ->
+            assertEquals(0x52564631, input.readInt())
+            assertEquals(1, input.readInt())
+            assertEquals(5L, input.readLong())
+            assertEquals(20L, input.readLong())
+            assertEquals(5L, input.readLong())
+            assertEquals(21L, input.readLong())
+            assertEquals(reviewedFile.path, input.string())
+            assertEquals(-1, input.read())
+        }
+        assertFalse(freeze().reviewedFileView)
+        for (other in listOf(
+            reviewedFile.copy(readOnly = true), reviewedFile.copy(parentIdentity = ChrootFileIdentity(5, 22)),
+            reviewedFile.copy(fileIdentity = ChrootFileIdentity(5, 23)), reviewedFile.copy(path = reviewedFile.path + ".other")
+        )) assertNotEquals(launch.digest, freeze(reviewedFile = other).digest)
+    }
+
+    @Test
+    fun reviewedFileAllowsOnlyReadOnlyHostsOrOneUserScopedFixture() {
+        val hosts = reviewedFile.copy(path = "/system/etc/hosts", readOnly = true)
+        assertTrue(freeze(reviewedFile = hosts).reviewedFileView)
+        rejects { freeze(reviewedFile = hosts.copy(readOnly = false)) }
+        for (path in listOf(
+            "/", "/system/etc/passwd", "/proc/version", "/data/system/settings.xml",
+            reviewedFile.path.replace("/user/0/", "/user/1/"),
+            reviewedFile.path.replace("com.ajiu.debug", "com.other"),
+            reviewedFile.path.replace("/cache/", "/files/"),
+            reviewedFile.path.replace(instanceId, "not-a-nonce"),
+            reviewedFile.path + "/child", reviewedFile.path + "/..", reviewedFile.path + "\n"
+        )) rejects { freeze(reviewedFile = reviewedFile.copy(path = path)) }
+        rejects { freeze(reviewedFile = reviewedFile.copy(fileIdentity = reviewedFile.parentIdentity)) }
+        rejects { freeze(reviewedFile = reviewedFile.copy(fileIdentity = ChrootFileIdentity(6, 21))) }
+        rejects { freeze(owner = "terminal:one", reviewedFile = reviewedFile) }
+        rejects { freeze(owner = "chat:\n", reviewedFile = reviewedFile) }
+        rejects { freeze(argv = listOf("/run/ajiu-file-worker"), reviewedFile = reviewedFile) }
+    }
+
+    @Test
+    fun reviewedHostDirectoryExtensionAppendsExactBigEndianFlagsAfterMounts() {
+        for (mounts in listOf(emptyList(), listOf(phoneMount("Notes", 3)))) {
+            val ordinary = freeze(mounts = mounts)
+            val launch = freeze(mounts = mounts, reviewedHostDirectory = true)
+            val prefix = ordinary.payload()
+            val payload = launch.payload()
+            assertEquals(prefix.size + 8, payload.size)
+            assertArrayEquals(prefix, payload.copyOf(prefix.size))
+            DataInputStream(ByteArrayInputStream(payload, prefix.size, 8)).use { input ->
+                assertEquals(0x48564631, input.readInt())
+                assertEquals(1, input.readInt())
+                assertEquals(-1, input.read())
+            }
+            assertTrue(launch.reviewedHostDirectory)
+            assertTrue(launch.reviewedFileView)
+            assertNull(launch.reviewedFile)
+            assertFalse(ordinary.reviewedHostDirectory)
+            assertFalse(ordinary.reviewedFileView)
+        }
+    }
+
+    @Test
+    fun reviewedHostDirectoryExtensionIsCoveredByThePayloadDigest() {
+        val ordinary = freeze()
+        val launch = freeze(reviewedHostDirectory = true)
+        val expected = MessageDigest.getInstance("SHA-256").digest(launch.payload())
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        assertEquals(expected, launch.digest)
+        assertNotEquals(ordinary.digest, launch.digest)
+        assertNotEquals(freeze(reviewedFile = reviewedFile).digest, launch.digest)
+        assertEquals(launch.digest, freeze(reviewedHostDirectory = true).digest)
+    }
+
+    @Test
+    fun reviewedHostDirectoryRequiresChatStdioWithoutFileWorkerOrReviewedFile() {
+        for (owner in listOf("terminal:one", "plugin:one", "chat:", "chat: ", "chat:\n", "chat:session\t")) {
+            rejects { freeze(owner = owner, reviewedHostDirectory = true) }
+        }
+        rejects { freeze(ioMode = ChrootIoMode.PTY, reviewedHostDirectory = true) }
+        rejects { freeze(argv = listOf("/run/ajiu-file-worker"), reviewedHostDirectory = true) }
+        rejects { freeze(reviewedFile = reviewedFile, reviewedHostDirectory = true) }
     }
 
     @Test
@@ -188,6 +288,17 @@ class ChrootLaunchTest {
                 assertEquals(expected.target, input.string())
             }
             assertEquals(-1, input.read())
+        }
+    }
+
+    @Test
+    fun rootNamedPhoneFolderDoesNotGrantTheHostRoot() {
+        for (readOnly in listOf(true, false)) {
+            val folder = phoneMount("root", 31, readOnly)
+            assertEquals(listOf(folder), freeze(mounts = listOf(folder)).mounts)
+            rejects { freeze(mounts = listOf(folder.copy(source = "/"))) }
+            rejects { freeze(mounts = listOf(folder.copy(kind = ChrootMountKind.HOST_ROOT_DIRECTORY))) }
+            rejects { freeze(mounts = listOf(folder.copy(source = "/", kind = ChrootMountKind.HOST_ROOT_DIRECTORY))) }
         }
     }
 

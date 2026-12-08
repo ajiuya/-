@@ -102,6 +102,12 @@ static int check_hosts(struct fixture *f)
     for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); ++i) {
         fixture(f, targets[i], "/storage/emulated/0/x", "A=B"); CHECK(parse(f) == -1);
     }
+    fixture(f, AJIU_HOST_ROOT_TARGET, "/storage/emulated/0/Documents/root", "A=B"); CHECK(parse(f) == 0);
+    put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
+    put32(f->bytes + f->kind, AJIU_MOUNT_HOST_ROOT_DIRECTORY); CHECK(parse(f) == -1);
+    fixture(f, AJIU_HOST_ROOT_TARGET, "/", "A=B"); CHECK(parse(f) == -1);
+    put32(f->bytes + f->kind, AJIU_MOUNT_HOST_ROOT_DIRECTORY); CHECK(parse(f) == -1);
+    put32(f->bytes + f->mode, AJIU_IO_PTY); CHECK(parse(f) == -1);
     fixture(f, "/mnt/host/Android", "/storage/emulated/0/AndroidX/Android", "A=B"); CHECK(parse(f) == 0);
     fixture(f, "/mnt/host/x", "/storage/emulated/10/x", "A=B");
     put32(f->bytes + f->uid, 1010445); put32(f->bytes + f->gid, 1010445);
@@ -132,6 +138,133 @@ static int check_hosts(struct fixture *f)
     return 0;
 }
 
+static size_t review_base(struct fixture *f, const char *owner, const char *command)
+{
+    valid(f); f->used = f->owner;
+    text(f, owner); text(f, "/"); add32(f, 1); text(f, command); add32(f, 0);
+    f->mountc = add32(f, 0);
+    add_mount(f, "/storage/emulated/0/Documents/notes", "/mnt/host/notes", 1234);
+    return f->used;
+}
+
+static void add_review(struct fixture *f, uint32_t mode, const char *label)
+{
+    add32(f, UINT32_C(0x52564631)); add32(f, mode);
+    add64(f, UINT64_C(0x100000002)); add64(f, UINT64_C(0x300000004));
+    add64(f, UINT64_C(0x100000002)); add64(f, UINT64_C(0x500000006)); text(f, label);
+}
+
+#define FIXTURE_PREFIX "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/0123456789abcdef01234567/"
+static int check_review_launch(struct fixture *f)
+{
+    int checks = 0;
+    const char *label = FIXTURE_PREFIX "a Note-1.txt";
+    size_t end = review_base(f, "chat:session-1", "sh");
+    struct ajiu_launch l;
+    CHECK(ajiu_launch_parse(f->bytes, end, &l) == 0 && l.review.source == AJIU_SOURCE_NONE && !l.review.display_path);
+    ajiu_launch_free(&l);
+    add_review(f, 1, label);
+    CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0);
+    CHECK(l.review.source == AJIU_SOURCE_FIXTURE && l.review.mode == 1 && !strcmp(l.review.display_path, label) &&
+        !strcmp(l.review.package, "com.ajiu.debug") && !strcmp(l.review.nonce, "0123456789abcdef01234567"));
+    CHECK(l.review.parent_dev == UINT64_C(0x100000002) && l.review.parent_ino == UINT64_C(0x300000004) &&
+        l.review.file_dev == l.review.parent_dev && l.review.file_ino == UINT64_C(0x500000006));
+    ajiu_launch_free(&l);
+    for (size_t n = end + 1; n < f->used; ++n) {
+        CHECK(ajiu_launch_parse(f->bytes, n, &l) == -1 && !l.review.display_path && l.review.source == AJIU_SOURCE_NONE);
+    }
+    f->bytes[f->used++] = 0; CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 0, AJIU_REVIEW_HOSTS_PATH);
+    CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0 && l.review.source == AJIU_SOURCE_HOSTS && !l.review.mode);
+    ajiu_launch_free(&l); put32(f->bytes + end + 4, 1); CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 0, label); CHECK(parse(f) == 0);
+    put32(f->bytes + f->mode, AJIU_IO_PTY); CHECK(parse(f) == -1); put32(f->bytes + f->mode, AJIU_IO_STDIO);
+    put32(f->bytes + end, 1); CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 2, label); CHECK(parse(f) == -1);
+    for (size_t off = 8; off < 40; off += 8) {
+        f->used = end; add_review(f, 1, label); memset(f->bytes + end + off, 0, 8); CHECK(parse(f) == -1);
+    }
+    f->used = end; add_review(f, 1, label); f->bytes[end + 31] ^= 1; CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 1, label); memcpy(f->bytes + end + 32, f->bytes + end + 16, 8); CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 1, label); put32(f->bytes + end + 40, 4096); CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 1, label); f->bytes[f->used - 1] = 0; CHECK(parse(f) == -1);
+    const char *bad_owner[] = { "chat:", "chat:   ", "chat:\xc2\xa0", "chat:a\nb", "chat:x\xc2\x80", "CHaT:x", "terminal:x", "file_worker:1" };
+    for (size_t i = 0; i < sizeof(bad_owner) / sizeof(*bad_owner); ++i) {
+        review_base(f, bad_owner[i], "sh"); add_review(f, 0, label); CHECK(parse(f) == -1);
+    }
+    review_base(f, "chat:session", "/run/ajiu-file-worker"); add_review(f, 0, label); CHECK(parse(f) == -1);
+    end = review_base(f, "chat:\xe9\x98\xbf\xe4\xb9\x9d", "sh");
+    const char *bad_path[] = { "", "/", "/system/etc", "/system/etc/hosts/", "/etc/hosts", "/proc/self/status", "/sys/kernel/notes",
+        "/data/user/0/com.other/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/00/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/1/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/0/com.ajiu/files/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/0/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef0123456A/a",
+        FIXTURE_PREFIX, FIXTURE_PREFIX ".", FIXTURE_PREFIX "..", FIXTURE_PREFIX "a/b", FIXTURE_PREFIX "\\", FIXTURE_PREFIX "\xc3\xa9" };
+    for (size_t i = 0; i < sizeof(bad_path) / sizeof(*bad_path); ++i) {
+        f->used = end; add_review(f, 0, bad_path[i]); CHECK(parse(f) == -1);
+    }
+    char long_name[sizeof(FIXTURE_PREFIX) + 256] = FIXTURE_PREFIX;
+    char *name = long_name + strlen(long_name); memset(name, 'a', 256); name[256] = 0;
+    f->used = end; add_review(f, 0, long_name); CHECK(parse(f) == -1);
+    name[255] = 0; f->used = end; add_review(f, 0, long_name); CHECK(parse(f) == 0);
+    return 0;
+}
+
+static int check_host_directory_launch(struct fixture *f)
+{
+    int checks = 0;
+    size_t end = review_base(f, "chat:session-1", "sh");
+    add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, AJIU_HOST_DIRECTORY_POLICY_VERSION);
+    static const unsigned char extension[] = { 0x48, 0x56, 0x46, 0x31, 0, 0, 0, 1 };
+    CHECK(f->used == end + sizeof(extension) && !memcmp(f->bytes + end, extension, sizeof(extension)));
+    struct ajiu_launch l;
+    CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0);
+    CHECK(l.review.source == AJIU_SOURCE_HOST_DIRECTORY && l.review.mode == 1 &&
+        !strcmp(l.review.display_path, AJIU_HOST_DIRECTORY_TARGET));
+    CHECK(!l.review.parent_dev && !l.review.parent_ino && !l.review.file_dev && !l.review.file_ino &&
+        !l.review.package[0] && !l.review.nonce[0] && l.mountc == 1);
+    ajiu_launch_free(&l);
+    for (size_t n = end + 1; n < f->used; ++n)
+        CHECK(ajiu_launch_parse(f->bytes, n, &l) == -1 && errno == EPROTO && !l.review.display_path &&
+            l.review.source == AJIU_SOURCE_NONE);
+    put32(f->bytes + f->mode, AJIU_IO_PTY); CHECK(parse(f) == -1);
+    put32(f->bytes + f->mode, AJIU_IO_STDIO);
+    static const uint32_t versions[] = { 0, 2, UINT32_MAX };
+    for (size_t i = 0; i < sizeof(versions) / sizeof(*versions); ++i) {
+        put32(f->bytes + end + 4, versions[i]); CHECK(parse(f) == -1);
+    }
+    put32(f->bytes + end + 4, 1);
+    put32(f->bytes + end, UINT32_C(0x31465648)); CHECK(parse(f) == -1);
+    put32(f->bytes + end, AJIU_HOST_DIRECTORY_MAGIC);
+    for (unsigned int byte = 0; byte <= 255; ++byte) {
+        f->bytes[end + 8] = (unsigned char)byte; f->used = end + 9; CHECK(parse(f) == -1);
+    }
+    f->used = end + 8; add_review(f, 1, FIXTURE_PREFIX "item"); CHECK(parse(f) == -1);
+    f->used = end; add_review(f, 1, FIXTURE_PREFIX "item");
+    add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1); CHECK(parse(f) == -1);
+    f->used = end; add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1);
+    text(f, "/system/etc/hosts"); CHECK(parse(f) == -1);
+    const char *bad_owner[] = { "chat:", "chat: ", "chat:\xc2\xa0", "chat:\xe3\x80\x80", "chat:a\nb",
+        "chat:x\xc2\x80", "chat:x\x7f", "chat:x\xc2\x9f", "CHAT:x", "workspace:x", "terminal:x", "file_worker:1" };
+    for (size_t i = 0; i < sizeof(bad_owner) / sizeof(*bad_owner); ++i) {
+        review_base(f, bad_owner[i], "sh"); add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1); CHECK(parse(f) == -1);
+    }
+    char owner[5 + 386] = "chat:";
+    memset(owner + 5, 'x', 385); owner[390] = 0;
+    review_base(f, owner, "sh"); add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1); CHECK(parse(f) == -1);
+    owner[389] = 0;
+    review_base(f, owner, "sh"); add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1); CHECK(parse(f) == 0);
+    review_base(f, "chat:session", "/run/ajiu-file-worker");
+    add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1); CHECK(parse(f) == -1);
+    review_base(f, "chat:\xe9\x98\xbf\xe4\xb9\x9d", "sh");
+    f->used = f->mountc; add32(f, 0); add32(f, AJIU_HOST_DIRECTORY_MAGIC); add32(f, 1);
+    CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0 && !l.mountc && l.review.source == AJIU_SOURCE_HOST_DIRECTORY);
+    ajiu_launch_free(&l);
+    printf("HVF1 launch checks passed: %d; layout, owner, STDIO, version, trailing bytes and RVF1 exclusion.\n", checks);
+    return 0;
+}
+
 static int fixture_stdin(void)
 {
     unsigned char *bytes = malloc(AJIU_MAX_FRAME_BYTES + 1);
@@ -154,6 +287,8 @@ int main(int argc, char **argv)
     struct fixture *f = malloc(sizeof(*f));
     CHECK(f != NULL);
     CHECK(check_hosts(f) == 0);
+    CHECK(check_review_launch(f) == 0);
+    CHECK(check_host_directory_launch(f) == 0);
     valid(f);
     struct ajiu_launch l;
     CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0);

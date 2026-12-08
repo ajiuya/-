@@ -9,7 +9,6 @@
 #include <linux/capability.h>
 #include <linux/magic.h>
 #include <linux/openat2.h>
-#include <linux/stat.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -20,6 +19,9 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#ifndef STATX_TYPE
+#include <linux/stat.h>
+#endif
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <sys/syscall.h>
@@ -35,12 +37,12 @@
 #define FW_NAME 255U
 #define FW_HANDLES 32U
 #define FW_ENTRIES 10000U
-#define FW_MOUNTS 32U
 #define FW_HOST_ROOT "/mnt/host"
 #define FW_HOST_PREFIX AJIU_HOST_TARGET_PREFIX
 #define FW_HOST_FLAGS (ST_NOSUID | ST_NODEV | ST_NOEXEC)
 #define FW_HOST_DIR_FLAGS (ST_RDONLY | FW_HOST_FLAGS)
 #define FW_BOUNDARIES 4096U
+#define FW_MOUNTS_MAX FW_BOUNDARIES
 #define FW_MOUNTINFO (4U * 1024U * 1024U)
 #define FW_WRITE_LIMIT (UINT64_C(512) * 1024U * 1024U)
 #define FW_WAIT_MS 30000
@@ -90,14 +92,14 @@ struct fw_handle {
     struct fw_identity identity, parent_identity, original_identity, content_identity;
     char path[FW_PATH + 1], name[FW_NAME + 1], temporary[64];
 };
-struct fw_boundary { uint64_t id; char *path; };
+struct fw_boundary { uint64_t id, parent; char *path; };
 struct fw_context {
     int root, proc, proc_self, proc_fds, host_dir;
     struct fw_identity proc_identity, host_dir_identity;
     struct fw_host_grant hosts[AJIU_LAUNCH_MAX_HOST_MOUNTS];
     size_t host_count;
-    struct fw_mount mounts[FW_MOUNTS];
-    size_t mount_count;
+    struct fw_mount *mounts;
+    size_t mount_count, mount_capacity;
     struct fw_boundary *boundaries;
     size_t boundary_count, boundary_capacity;
     struct fw_handle handles[FW_HANDLES];
@@ -466,10 +468,37 @@ static int fw_mount_line(char *line, struct fw_mount_info *info)
     return 0;
 }
 
+static int fw_mount_reserve(struct fw_context *ctx, size_t needed)
+{
+    if (needed > FW_MOUNTS_MAX) return fw_fail(E2BIG);
+    if (needed <= ctx->mount_capacity) return 0;
+    size_t capacity = ctx->mount_capacity ? ctx->mount_capacity : 32;
+    while (capacity < needed) capacity = capacity > FW_MOUNTS_MAX / 2 ? FW_MOUNTS_MAX : capacity * 2;
+    struct fw_mount *mounts = realloc(ctx->mounts, capacity * sizeof(*mounts));
+    if (!mounts) return -1;
+    ctx->mounts = mounts; ctx->mount_capacity = capacity;
+    return 0;
+}
+
+static struct fw_mount *fw_new_mount(struct fw_context *ctx)
+{
+    if (fw_mount_reserve(ctx, ctx->mount_count + 1) < 0) return NULL;
+    struct fw_mount *mount = &ctx->mounts[ctx->mount_count++];
+    *mount = (struct fw_mount){ .fd = -1 };
+    return mount;
+}
+
 static const struct fw_mount *fw_find_mount(const struct fw_context *ctx, uint64_t id)
 {
     for (size_t i = 0; i < ctx->mount_count; ++i)
         if (ctx->mounts[i].id == id) return &ctx->mounts[i];
+    return NULL;
+}
+
+static const struct fw_boundary *fw_find_boundary(const struct fw_context *ctx, uint64_t id)
+{
+    for (size_t i = 0; i < ctx->boundary_count; ++i)
+        if (ctx->boundaries[i].id == id) return &ctx->boundaries[i];
     return NULL;
 }
 static int fw_authorize(const struct fw_context *ctx, int fd, const struct fw_identity *id,
@@ -537,7 +566,7 @@ static int fw_pin_proc(struct fw_context *ctx)
     return 0;
 }
 
-static int fw_add_boundary(struct fw_context *ctx, uint64_t id, const char *path)
+static int fw_add_boundary(struct fw_context *ctx, uint64_t id, uint64_t parent, const char *path)
 {
     if (ctx->boundary_count == FW_BOUNDARIES) return fw_fail(E2BIG);
     if (ctx->boundary_count == ctx->boundary_capacity) {
@@ -548,7 +577,7 @@ static int fw_add_boundary(struct fw_context *ctx, uint64_t id, const char *path
     }
     char *copy = strdup(path);
     if (!copy) return -1;
-    ctx->boundaries[ctx->boundary_count++] = (struct fw_boundary){ .id = id, .path = copy };
+    ctx->boundaries[ctx->boundary_count++] = (struct fw_boundary){ .id = id, .parent = parent, .path = copy };
     return 0;
 }
 
@@ -604,7 +633,9 @@ static int fw_load_mounts(struct fw_context *ctx)
     char *save = NULL;
     for (char *line = error ? NULL : strtok_r(bytes, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         struct fw_mount_info info;
-        if (fw_mount_line(line, &info) < 0 || fw_add_boundary(ctx, info.id, info.path) < 0) { error = errno; break; }
+        if (fw_mount_line(line, &info) < 0) { error = errno; break; }
+        if (fw_find_boundary(ctx, info.id)) { error = EACCES; break; }
+        if (fw_add_boundary(ctx, info.id, info.parent, info.path) < 0) { error = errno; break; }
         const char *path = info.path;
         uint64_t id = info.id;
         if (ctx->host_count && !strcmp(path, FW_HOST_ROOT)) {
@@ -638,7 +669,7 @@ static int fw_load_mounts(struct fw_context *ctx)
             (fs.f_flag & FW_HOST_FLAGS) != FW_HOST_FLAGS)) { error = EACCES; close(anchor); break; }
         if ((kind == 1 ? !S_ISDIR(identity.st.stx_mode) : !S_ISREG(identity.st.stx_mode)) ||
             (must_ro && (!ro || !(fs.f_flag & ST_RDONLY))) || ro != ((fs.f_flag & ST_RDONLY) != 0) ||
-            fw_find_mount(ctx, id) || ctx->mount_count == FW_MOUNTS) {
+            fw_find_mount(ctx, id)) {
             error = EACCES; close(anchor); break;
         }
         bool shared_metadata = false;
@@ -647,7 +678,8 @@ static int fw_load_mounts(struct fw_context *ctx)
             if (fstatfs(anchor, &type) < 0) { error = errno; close(anchor); break; }
             shared_metadata = type.f_type == FUSE_SUPER_MAGIC || type.f_type == FW_SDCARDFS_MAGIC;
         }
-        struct fw_mount *mount = &ctx->mounts[ctx->mount_count++];
+        struct fw_mount *mount = fw_new_mount(ctx);
+        if (!mount) { error = errno; close(anchor); break; }
         mount->id = id; mount->fd = anchor; mount->identity = identity; mount->writable = !ro;
         mount->shared_metadata = shared_metadata; mount->host = host != NULL;
         if (host) ++matched_hosts;
@@ -1628,7 +1660,9 @@ static int fw_cleanup(struct fw_context *ctx)
     int error = 0;
     for (size_t i = 0; i < FW_HANDLES; ++i)
         if (ctx->handles[i].number && fw_drop_handle(ctx, &ctx->handles[i], true) < 0) error = errno;
-    for (size_t i = 0; i < ctx->mount_count; ++i) close(ctx->mounts[i].fd);
+    for (size_t i = 0; i < ctx->mount_count; ++i)
+        if (ctx->mounts[i].fd >= 0) close(ctx->mounts[i].fd);
+    free(ctx->mounts);
     for (size_t i = 0; i < ctx->boundary_count; ++i) free(ctx->boundaries[i].path);
     free(ctx->boundaries);
     if (ctx->host_dir >= 0) close(ctx->host_dir);

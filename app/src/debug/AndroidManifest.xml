@@ -5,5 +5,10 @@
             android:name="com.aicode.testing.ChrootVerificationActivity"
             android:exported="false"
             android:theme="@style/Theme.AICode" />
+        <activity
+            android:name="com.aicode.testing.ChrootWriteReviewVerificationActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.AICode" />
     </application>
 </manifest>

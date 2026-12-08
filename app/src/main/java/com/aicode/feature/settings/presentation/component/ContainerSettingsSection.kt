@@ -419,7 +419,7 @@ internal fun ContainerSection(
                     Text(stringResource(R.string.container_switch_confirm, target.name))
                     if (target.isChroot) {
                         Text(stringResource(R.string.container_chroot_selection_notice))
-                        ChrootHostDirectorySummary(target.chrootHostDirectories)
+                        ChrootHostDirectorySummary(target.chrootHostDirectories, target.shareHostRoot)
                     }
                     if (!current) Text(stringResource(R.string.container_chroot_summary_stale), color = MaterialTheme.colorScheme.error)
                 }
@@ -740,6 +740,7 @@ private fun ProfileEditSheet(
     var importJob by remember { mutableStateOf<Job?>(null) }
     var verifying by remember { mutableStateOf(false) }
     val hostDraft = remember { ChrootHostDirectoryDraft(initial?.chrootHostDirectories.orEmpty()) }
+    var shareHostRoot by remember { mutableStateOf(initial?.shareHostRoot == true) }
     val dismiss = { importJob?.cancel(); hostDraft.pending?.let { hostDraft.finish(it) }; onDismiss() }
     val chrootState = initial?.takeIf { it.isChroot }?.let { chrootUiState.states[it.id] }
     val chrootEditable = initial?.isChroot != true || (chrootState != null && chrootState.journalHealthy &&
@@ -781,12 +782,13 @@ private fun ProfileEditSheet(
     var pickedName by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val chrootForm = mode == ExecutionMode.LOCAL_PROOT && runtime == LocalContainerRuntime.CHROOT
-    val validDirectories = !chrootForm || remember(hostDraft.directories, context.applicationInfo.uid) {
+    val directoryListValid = !chrootForm || remember(hostDraft.directories, context.applicationInfo.uid) {
         validHostDirectoryList(hostDraft.directories, context.applicationInfo.uid)
     }
+    val validDirectories = directoryListValid && !(chrootForm && shareHostRoot)
     val consentVersion = remember(initial, formAvailable, chrootUiState.rootState.takeIf { chrootForm }) { Any() }
     val saveVersion = if (chrootForm) remember(consentVersion, name, shellPath, setAsDefault, pickedUri,
-        useBundledImage, envList.toList(), hostDraft.directories) { Any() } else consentVersion
+        useBundledImage, envList.toList(), hostDraft.directories, shareHostRoot) { Any() } else consentVersion
     val latestVersion by rememberUpdatedState(saveVersion)
     var submitError by remember(mode, runtime, hostDraft.directories) { mutableStateOf<String?>(null) }
     LaunchedEffect(pickedUri) {
@@ -919,9 +921,16 @@ private fun ProfileEditSheet(
                         )
 
                         if (runtime == LocalContainerRuntime.CHROOT) {
+                            if (initial?.shareHostRoot == true) {
+                                ChrootHostRootEditor(
+                                    checked = shareHostRoot,
+                                    enabled = shareHostRoot && formAvailable && !importing && hostDraft.pending == null,
+                                    onCheckedChange = { shareHostRoot = it }
+                                )
+                            }
                             key(consentVersion) {
                                 ChrootHostDirectoryEditor(hostDraft, enabled = formAvailable && !importing,
-                                    listValid = validDirectories)
+                                    listValid = directoryListValid)
                             }
                         } else {
                             MountListEditor(
@@ -1113,7 +1122,8 @@ private fun ProfileEditSheet(
                             args = argsList.map { it.trim() }.filter { it.isNotEmpty() },
                             env = envList.map { it.first.trim() to it.second }.filter { it.first.isNotEmpty() }.toMap(),
                             pickedUri = pickedUri, selectedConnId = selectedConnId, remotePath = remotePath,
-                            chrootHostDirectories = hostDraft.directories, hostDirectoryUid = context.applicationInfo.uid
+                            chrootHostDirectories = hostDraft.directories, hostDirectoryUid = context.applicationInfo.uid,
+                            shareHostRoot = shareHostRoot
                         )
                         if (draft != null) {
                             val captured = if (initial == null) newContainerProfile(draft) else immutableContainerProfile(draft.copy(id = initial.id))
@@ -1509,9 +1519,11 @@ internal fun buildContainerProfile(
     selectedConnId: String,
     remotePath: String,
     chrootHostDirectories: List<ChrootHostDirectory>? = null,
-    hostDirectoryUid: Int? = null
+    hostDirectoryUid: Int? = null,
+    shareHostRoot: Boolean = initial?.shareHostRoot == true
 ): ContainerProfile? {
     if (initial != null && (initial.mode != mode || initial.localRuntime != runtime)) return null
+    if (mode == ExecutionMode.LOCAL_PROOT && runtime == LocalContainerRuntime.CHROOT && shareHostRoot) return null
     return when (mode) {
         ExecutionMode.LOCAL_PROOT -> {
             val assetSource = initial?.rootfsSource as? RootfsSource.Asset

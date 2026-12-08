@@ -2,8 +2,10 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import java.io.ByteArrayInputStream
 import java.net.ProtocolException
+import java.nio.ByteBuffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,7 +30,7 @@ class ChrootControlChannelTest {
     }
 
     @Test
-    fun controlFramesAreAtMostSixteenBytesAndMatchNativeWire() {
+    fun goHeartbeatStopResizeAndSignalMatchNativeWire() {
         for (type in listOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP)) {
             val bytes = ChrootControlChannel.encodeControl(type, byteArrayOf())
             assertEquals(12, bytes.size)
@@ -40,6 +42,39 @@ class ChrootControlChannelTest {
         assertArrayEquals(size, checkNotNull(ChrootWireProtocol.read(ByteArrayInputStream(bytes))).body)
         for (signal in listOf(1, 2, 15)) {
             assertEquals(13, ChrootControlChannel.encodeControl(ChrootFrameType.SIGNAL, byteArrayOf(signal.toByte())).size)
+        }
+    }
+
+    @Test
+    fun onlyReviewedFileViewControlEncodesOneDecisionForTheExactReviewId() {
+        val id = 0x0102030405060708L
+        for (allowOnce in listOf(false, true)) {
+            val choice: Byte = if (allowOnce) 1 else 0
+            val body = ByteBuffer.allocate(9).putLong(id).put(choice).array()
+            rejects { ChrootControlChannel.encodeControl(ChrootFrameType.WRITE_DECISION, body) }
+            val bytes = ChrootControlChannel.encodeControl(ChrootFrameType.WRITE_DECISION, body, reviewedFileView = true)
+            assertEquals(21, bytes.size)
+            val input = bytes.inputStream()
+            val frame = checkNotNull(ChrootWireProtocol.read(input))
+            assertEquals(ChrootFrameType.WRITE_DECISION, frame.type)
+            assertEquals(9, frame.type.wire)
+            assertArrayEquals(body, frame.body)
+            assertEquals(allowOnce, ChrootWireProtocol.writeDecision(frame.body, expectedId = id).allowOnce)
+            assertNull(ChrootWireProtocol.read(input))
+        }
+    }
+
+    @Test
+    fun controlConnectionRejectsAValidHelperReviewAndMalformedDecisions() {
+        val path = "/fixture/file".toByteArray(Charsets.US_ASCII)
+        val review = ByteBuffer.allocate(21 + path.size).putLong(1).put(1).putLong(8).putInt(4).put(path).array()
+        assertEquals(135, ChrootFrameType.WRITE_REVIEW.wire)
+        for (reviewed in listOf(false, true)) {
+            rejects { ChrootControlChannel.encodeControl(ChrootFrameType.WRITE_REVIEW, review, reviewedFileView = reviewed) }
+        }
+        for (invalid in listOf(ByteArray(8), ByteArray(10), ByteBuffer.allocate(9).putLong(0).put(1).array(),
+            ByteBuffer.allocate(9).putLong(1).put(2).array())) {
+            rejects { ChrootControlChannel.encodeControl(ChrootFrameType.WRITE_DECISION, invalid, reviewedFileView = true) }
         }
     }
 

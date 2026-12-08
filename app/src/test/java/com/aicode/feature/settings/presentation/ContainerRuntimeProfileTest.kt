@@ -65,6 +65,19 @@ class ContainerRuntimeProfileTest {
     }
 
     @Test
+    fun clearingAHostRootRequestKeepsTheInstanceAndSelectedFolder() {
+        val folder = directory("Documents/root", 65)
+        val original = requireNotNull(build(runtime = LocalContainerRuntime.CHROOT, useBundled = true, directories = listOf(folder)))
+        assertFalse(original.shareHostRoot)
+        val draft = original.copy(chrootInstance = instance, shareHostRoot = true)
+        assertNull(build(initial = draft, runtime = LocalContainerRuntime.CHROOT))
+        val repaired = requireNotNull(build(initial = draft, runtime = LocalContainerRuntime.CHROOT, shareHostRoot = false))
+        assertFalse(repaired.shareHostRoot)
+        assertEquals(instance, repaired.chrootInstance)
+        assertEquals(listOf(folder), repaired.chrootHostDirectories)
+    }
+
+    @Test
     fun invalidHostFolderCombinationsDoNotBuildAChrootProfile() {
         val first = directory("Examples/Read", 61)
         for (other in listOf(first, directory("Other/Read", 62), directory("Examples/Read/Child", 63),
@@ -284,11 +297,13 @@ class ContainerRuntimeProfileTest {
         useBundled: Boolean = false,
         pickedUri: String? = null,
         args: List<String> = listOf("--kill-on-exit"),
-        directories: List<ChrootHostDirectory>? = null
+        directories: List<ChrootHostDirectory>? = null,
+        shareHostRoot: Boolean = initial?.shareHostRoot == true
     ) = buildContainerProfile(
         initial = initial, mode = mode, runtime = runtime, useBundledImage = useBundled,
         name = "example", shellPath = "/bin/sh", bindings = listOf("/outside:/mnt/outside"), args = args,
         env = mapOf("EXAMPLE" to "value"), pickedUri = pickedUri, selectedConnId = "existing-channel", remotePath = "/workspace",
-        chrootHostDirectories = directories, hostDirectoryUid = if (directories == null) null else 10_123
+        chrootHostDirectories = directories, hostDirectoryUid = if (directories == null) null else 10_123,
+        shareHostRoot = shareHostRoot
     )
 }

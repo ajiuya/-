@@ -34,7 +34,9 @@ data class ContainerProfile(
     val localRuntime: LocalContainerRuntime = LocalContainerRuntime.PROOT,
     val chrootInstance: ChrootInstance? = null,
     /** Explicit SAF selections for CHROOT only; old profiles expose no additional directories. */
-    val chrootHostDirectories: List<ChrootHostDirectory> = emptyList()
+    val chrootHostDirectories: List<ChrootHostDirectory> = emptyList(),
+    /** A requested host-root share must be cleared before using this profile in the shared runtime. */
+    val shareHostRoot: Boolean = false
 ) {
     val isChroot: Boolean
         get() = mode == ExecutionMode.LOCAL_PROOT && localRuntime == LocalContainerRuntime.CHROOT

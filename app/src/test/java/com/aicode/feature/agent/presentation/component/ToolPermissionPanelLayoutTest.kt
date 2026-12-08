@@ -141,6 +141,17 @@ class ToolPermissionPanelLayoutTest {
     }
 
     @Test(timeout = 30_000)
+    fun inAppOnceReviewOnlyOffersRejectAndAllowOnce() {
+        render(request = request().copy(reviewInAppOnce = true, sessionGrant = null)) {
+            assertTrue(taggedOrNull(SESSION) == null)
+            assertTrue(taggedOrNull("tool_permission_session_unavailable") == null)
+            tap(tagged(REJECT).layoutBounds().center)
+            tap(tagged(ONCE).layoutBounds().center)
+            assertEquals(listOf(PermissionChoice.REJECT, PermissionChoice.ONCE), choices)
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun missingSessionEligibilityKeepsTheDisabledChoiceAndReadableReasonWithoutGrantingOnTouch() {
         val request = request().copy(sessionGrant = null)
         assertFalse(request.canAllowSession)
@@ -465,7 +476,7 @@ class ToolPermissionPanelLayoutTest {
                 }
             }
             activity.setContentView(view)
-            ui.awaitUi("Initial permission layout") { ui.taggedOrNull(SESSION) != null }
+            ui.awaitUi("Initial permission layout") { ui.taggedOrNull(ONCE) != null }
             ui.settle()
             ui.inspect()
         } finally {

@@ -57,7 +57,7 @@ class ChrootHostMountPolicyTest {
     }
 
     @Test fun persistedListRequiresMatchingTreeAndPositiveIdentityAndAtMostEightSelections() {
-        val eight = (1L..8L).map { directory("Notes$it", it, readOnly = it % 2 == 0L) }
+        val eight = (1L..7L).map { directory("Notes$it", it, readOnly = it % 2 == 0L) } + directory("Docs/root", 8)
         policy.validateList(eight, uid)
         assertThrows(IllegalArgumentException::class.java) { policy.validateList(eight + directory("More", 9), uid) }
         val first = eight.first()

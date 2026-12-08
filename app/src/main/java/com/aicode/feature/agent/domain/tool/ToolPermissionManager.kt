@@ -43,8 +43,8 @@ class ToolPermissionManager @Inject constructor(
         try {
             val choice = decision.await()
             val grant = request.sessionGrant
-            if (choice == PermissionChoice.ALWAYS_SESSION && !grant.isNullOrBlank() &&
-                request.sessionId.isNotBlank() && !grant.startsWith(HOST_WRITE_GRANT_PREFIX)
+            if (choice == PermissionChoice.ALWAYS_SESSION && grant != null &&
+                request.canAllowSession && !grant.startsWith(HOST_WRITE_GRANT_PREFIX)
             ) {
                 sessionPermissionGrants.allow(request.sessionId, grant)
             }

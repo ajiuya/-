@@ -83,10 +83,11 @@ data class PendingToolPermission(
     val approvalNote: String? = null,
     val sessionGrant: String? = null,
     /** 发起该授权请求的会话 id。多会话并行时用于在 UI 上区分弹窗归属、点亮侧边栏等待授权指示。 */
-    val sessionId: String = ""
+    val sessionId: String = "",
+    val reviewInAppOnce: Boolean = false
 ) {
     val canAllowSession: Boolean
-        get() = sessionId.isNotBlank() && !sessionGrant.isNullOrBlank() &&
+        get() = !reviewInAppOnce && sessionId.isNotBlank() && !sessionGrant.isNullOrBlank() &&
             (!sessionGrant.startsWith(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX) ||
                 sessionGrant.removePrefix(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX).isNotBlank())
 }

@@ -9,11 +9,39 @@ import java.util.Collections
 
 enum class ChrootIoMode { STDIO, PTY }
 
-enum class ChrootMountKind { DIRECTORY, FILE }
+enum class ChrootMountKind { DIRECTORY, FILE, HOST_ROOT_DIRECTORY }
 
 data class ChrootFileIdentity(val device: Long, val inode: Long) {
     init {
         require(device > 0 && inode > 0)
+    }
+}
+
+data class ChrootReviewedFile(
+    val path: String,
+    val parentIdentity: ChrootFileIdentity,
+    val fileIdentity: ChrootFileIdentity,
+    val readOnly: Boolean
+) {
+    val guestPath: String get() = "/run/ajiu-reviewed/${path.substringAfterLast('/')}"
+
+    internal fun validate(uid: Int) {
+        require(path.length in 2..4095 && path.startsWith('/'))
+        require(parentIdentity.device == fileIdentity.device && parentIdentity.inode != fileIdentity.inode)
+        val components = path.drop(1).split('/')
+        require(components.all { component ->
+            component.length in 1..255 && component != "." && component != ".." &&
+                component.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in " ._-" }
+        })
+        if (path == "/system/etc/hosts") {
+            require(readOnly)
+        } else {
+            require(components.size == 8 && components.take(2) == listOf("data", "user"))
+            require(components[2] == (uid / 100_000).toString())
+            require(components[3] in setOf("com.ajiu", "com.ajiu.debug", "com.ajiu.beta"))
+            require(components[4] == "cache" && components[5] == "chroot-review-fixtures")
+            require(Regex("[0-9a-f]{24}").matches(components[6]))
+        }
     }
 }
 
@@ -64,9 +92,12 @@ class ChrootLaunch private constructor(
     val argv: List<String>,
     val environment: List<String>,
     val mounts: List<ChrootMount>,
+    val reviewedFile: ChrootReviewedFile?,
+    val reviewedHostDirectory: Boolean,
     private val tokenBytes: ByteArray,
     private val payloadBytes: ByteArray
 ) {
+    val reviewedFileView: Boolean get() = reviewedFile != null || reviewedHostDirectory
     val digest: String = MessageDigest.getInstance("SHA-256").digest(payloadBytes)
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
@@ -99,12 +130,23 @@ class ChrootLaunch private constructor(
             cwd: String,
             argv: List<String>,
             environment: List<String>,
-            mounts: List<ChrootMount>
+            mounts: List<ChrootMount>,
+            reviewedFile: ChrootReviewedFile? = null,
+            reviewedHostDirectory: Boolean = false
         ): ChrootLaunch {
             require(nonce.matches(instanceId) && nonce.matches(launchId))
             require(token.size == 32 && token.any { it != 0.toByte() })
             require(ownerIdentity.isNotBlank())
             text(ownerIdentity, 512)
+            require(reviewedFile == null || !reviewedHostDirectory)
+            reviewedFile?.validate(appIdentity.uid)
+            if (reviewedFile != null || reviewedHostDirectory) {
+                require(argv.firstOrNull() != "/run/ajiu-file-worker")
+                require(ioMode == ChrootIoMode.STDIO && ownerIdentity.startsWith("chat:"))
+                val session = ownerIdentity.removePrefix("chat:")
+                require(session.isNotBlank() && session.none(Char::isISOControl))
+                text(session, 384)
+            }
             require(leaseMs in 5_000..60_000)
             require(commandTimeoutMs in 0..1_800_000)
             path(cwd)
@@ -175,11 +217,23 @@ class ChrootLaunch private constructor(
                     string(mount.source)
                     string(mount.target)
                 }
+                if (reviewedFile != null) {
+                    output.writeInt(0x52564631)
+                    output.writeInt(if (reviewedFile.readOnly) 0 else 1)
+                    output.writeLong(reviewedFile.parentIdentity.device)
+                    output.writeLong(reviewedFile.parentIdentity.inode)
+                    output.writeLong(reviewedFile.fileIdentity.device)
+                    output.writeLong(reviewedFile.fileIdentity.inode)
+                    string(reviewedFile.path, 4095)
+                } else if (reviewedHostDirectory) {
+                    output.writeInt(0x48564631)
+                    output.writeInt(1)
+                }
             }
             require(buffer.size() <= MAX_PAYLOAD_BYTES)
             return ChrootLaunch(
                 instanceId, launchId, ownerIdentity, rootfsIdentity, frozenIdentity, ioMode,
-                leaseMs, commandTimeoutMs, cwd, frozenArgv, frozenEnvironment, frozenMounts,
+                leaseMs, commandTimeoutMs, cwd, frozenArgv, frozenEnvironment, frozenMounts, reviewedFile, reviewedHostDirectory,
                 frozenToken, buffer.toByteArray()
             )
         }
@@ -199,7 +253,7 @@ class ChrootLaunch private constructor(
                     relative?.let { it.startsWith("projects/") && it.length > "projects/".length } == true ||
                         mount.source.startsWith("/storage/emulated/$user/")
                 ChrootHostMountPolicy.isHostTarget(mount.target) ->
-                    mount.target == ChrootHostMountPolicy.targetFor(mount.source, uid)
+                    mount.kind == ChrootMountKind.DIRECTORY && mount.target == ChrootHostMountPolicy.targetFor(mount.source, uid)
                 else -> false
             }
         }

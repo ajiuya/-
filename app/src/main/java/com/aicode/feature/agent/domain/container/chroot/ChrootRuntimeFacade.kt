@@ -492,6 +492,17 @@ internal class ChrootRuntimeFacade internal constructor(
         timeoutMs: Long
     ): LocalRuntimeProcess = start(capture, listOf(program) + args, cwd, extraEnv, timeoutMs, ChrootIoMode.STDIO)
 
+    internal suspend fun startReviewedStdio(
+        capture: LocalRuntimeCapture,
+        reviewedFile: ChrootReviewedFile,
+        program: String,
+        args: List<String>,
+        timeoutMs: Long = 0
+    ): LocalRuntimeProcess = start(
+        capture, listOf(program) + args, null, emptyMap(), timeoutMs, ChrootIoMode.STDIO,
+        reviewedFile = reviewedFile
+    )
+
     override suspend fun startPty(
         capture: LocalRuntimeCapture,
         argv: List<String>,
@@ -527,7 +538,9 @@ internal class ChrootRuntimeFacade internal constructor(
         extraEnv: Map<String, String>,
         timeoutMs: Long,
         mode: ChrootIoMode,
-        prepareGradle: Boolean = true
+        prepareGradle: Boolean = true,
+        reviewedFile: ChrootReviewedFile? = null,
+        reviewedHostDirectory: Boolean = false
     ): LocalRuntimeProcess {
         val cancellationOwner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
         var started: ChrootPublicProcess? = null
@@ -548,7 +561,8 @@ internal class ChrootRuntimeFacade internal constructor(
                     instance.id, nonce(), request.owner.identity, ByteArray(32).also(random::nextBytes),
                     ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode, 15_000,
                     if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
-                    cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts
+                    cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts,
+                    reviewedFile = reviewedFile, reviewedHostDirectory = reviewedHostDirectory
                 )
                 suspend fun launchAuthorized(): ChrootLaunchHandle {
                     capture.checkCurrent()
@@ -712,7 +726,9 @@ internal class ChrootRuntimeFacade internal constructor(
     private suspend fun startShell(capture: LocalRuntimeCapture, command: String, cwd: String?, timeoutMs: Long): LocalRuntimeProcess {
         val binding = capture.binding as? Binding ?: throw IOException("CHROOT capture is invalid")
         val shell = binding.request.sources.profile.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"
-        val process = start(capture, listOf(shell, "-c", command), cwd, emptyMap(), timeoutMs, ChrootIoMode.STDIO)
+        val hostView = currentCoroutineContext()[ChrootHostViewInvocation]?.consume(capture) == true
+        val process = start(capture, listOf(shell, "-c", command), cwd, emptyMap(), timeoutMs, ChrootIoMode.STDIO,
+            reviewedHostDirectory = hostView)
         try {
             process.outputStream.close()
             return process

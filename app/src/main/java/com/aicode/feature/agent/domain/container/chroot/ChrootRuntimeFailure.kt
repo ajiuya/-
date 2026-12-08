@@ -99,7 +99,7 @@ internal data class ChrootRuntimeFailure private constructor(
             "pty_initial_size", "pty_input_speed", "pty_output_speed", "pty_slave", "pty_slave_identity", "pty_slave_mode",
             "pty_slave_stat", "pty_slave_uid", "pty_termios", "pty_unlock", "readonly_executable_os", "readonly_os_flags",
             "writable_executable_os", "writable_os_flags",
-            "redrop_dumpable", "remove_empty_cgroup", "remove_empty_view", "required_capabilities", "resource_proof", "role_namespace",
+            "redrop_dumpable", "review_capture", "remove_empty_cgroup", "remove_empty_view", "required_capabilities", "resource_proof", "role_namespace",
             "role_namespace_stable", "root_dumpable", "root_identity", "rootfs_instance", "rootfs_parent", "safe_group",
             "single_bootstrap", "source_channel", "source_fd_identity", "source_package_identity", "source_package_prefix", "static_native_elf",
             "subreaper", "supervision", "supervision_member_stat", "supervision_member_cgroup",

@@ -126,19 +126,19 @@ class HostSystemFileAccessClassifierTest {
         assertTrue(targets("rm -rf /data/local/tmp/build").isEmpty())
     }
 
-    @Test fun selectedPhoneMountsAreHostEvidenceForCommandsAndMappedFileTools() {
-        val shared = setOf("/storage/emulated/0/Documents/Work Notes", "/mnt/host")
+    @Test fun sharedDocumentsAndFolderNamesAreNotAndroidSystemTargets() {
         val guest = Namespace.CHROOT_GUEST
-        fun command(text: String) = HostSystemFileAccessClassifier.assessCommand(text, guest, shared)
-        assertEquals(setOf("WRITE:/mnt/host/Work Notes/log"), command("cd '/mnt/host/Work Notes'; touch log").targets)
-        assertFalse(asks(command("cat '/mnt/host/Work Notes/log'")))
-        assertTrue(asks(command("custom '/mnt/host/Work Notes/log'")))
-        assertFalse(asks(command("touch /mnt/hosted/unrelated")))
-        assertFalse(asks(assess("touch /mnt/host/Notes/log", guest))) // No phone folders configured.
-        val path = "/storage/emulated/0/Documents/Work Notes/note.txt"
-        val args = mapOf("path" to JsonPrimitive(path))
-        assertEquals(setOf("WRITE:$path"), HostSystemFileAccessClassifier.assessFileTool("writeFile", args, guest, shared).targets)
-        assertFalse(asks(HostSystemFileAccessClassifier.assessFileTool("readFile", args, guest, shared)))
+        for (path in listOf("/mnt/host/Work Notes/log", "/mnt/host/root/log", "/mnt/host/system/log",
+            "/storage/emulated/0/Documents/Work Notes/log")) {
+            assertFalse(path, asks(assess("touch '$path'", guest)))
+            assertFalse(path, asks(assess("cat '$path'", guest)))
+            val args = mapOf("path" to JsonPrimitive(path))
+            assertFalse(path, asks(HostSystemFileAccessClassifier.assessFileTool("writeFile", args, guest)))
+        }
+        assertFalse(asks(assess("cd '/mnt/host/Work Notes'; touch log", guest)))
+        val mixed = assess("cp '/mnt/host/Work Notes/log' /system/probe", guest)
+        assertEquals(setOf("WRITE:/system/probe"), mixed.targets)
+        assertTrue(asks(mixed))
     }
 
     @Test fun guestEtcUsrVarAndPackageManagerDifferFromExplicitAndroidHostHints() {

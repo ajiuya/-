@@ -2732,6 +2732,13 @@ fun AIChatPanel(
         }
     }
 
+        navigationScope?.takeIf { it.sessionId == currentSessionId && it.sessionId == currentSession?.id }?.let { scope ->
+            ChrootWriteReviewHost(
+                scope = scope,
+                visible = uiWorkActive,
+                isScopeCurrent = { viewModel.isNavigationScopeCurrent(it) && viewModel.currentSessionState.value?.id == it.sessionId },
+            )
+        }
         legacyAssociation?.takeIf { it.id == workflowSession?.id }?.let {
             AlertDialog(
                 onDismissRequest = viewModel::cancelLegacySessionAssociation,

@@ -35,6 +35,8 @@ import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.tool.AgentTool
+import com.aicode.feature.agent.domain.tool.container.ExecuteCommandTool
+import com.aicode.feature.agent.domain.container.chroot.ChrootHostViewInvocation
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.ToolPermissionManager
@@ -1358,6 +1360,11 @@ class StatefulAgentWorkflow @Inject constructor(
                                     }
                                     prepareToolResult(delegated, toolCall, executionContext)
                                 }
+                                tool is ExecuteCommandTool && execution.localRuntimeCapture != null && context.sessionId != null -> {
+                                    val hostView = ChrootHostViewInvocation.forCall(execution.localRuntimeCapture,
+                                        context.sessionId, execution::checkCurrent)
+                                    withContext(hostView) { runToolStream(tool, toolCall, executionContext, onEvent) }
+                                }
                                 tool is StreamingAgentTool -> runToolStream(tool, toolCall, executionContext, onEvent)
                                 else -> runToolSync(tool, toolCall, executionContext)
                             }
@@ -1896,8 +1903,9 @@ class StatefulAgentWorkflow @Inject constructor(
                     put("callId", callId); put("toolName", tool.name); put("requiresNativeApproval", true)
                 })
                 val base = tool.buildPermissionRequest(callId, arguments, argsPreview)
+                val reviewInAppOnce = eval.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST
                 val sessionGrant = eval.sessionGrant?.takeIf { grant ->
-                    grant.isNotBlank() && !sessionId.isNullOrBlank() &&
+                    !reviewInAppOnce && grant.isNotBlank() && !sessionId.isNullOrBlank() &&
                         (!grant.startsWith(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX) ||
                             grant.removePrefix(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX).isNotBlank())
                 }
@@ -1907,7 +1915,8 @@ class StatefulAgentWorkflow @Inject constructor(
                     title = eval.askTitle ?: base.title,
                     approvalNote = eval.approvalNote,
                     sessionGrant = sessionGrant,
-                    sessionId = sessionId.orEmpty()
+                    sessionId = sessionId.orEmpty(),
+                    reviewInAppOnce = reviewInAppOnce
                 )
                 val rootGeneration = eval.rootGeneration ?: eval.hostWriteRootGeneration
                 val rootAuthorityId = if (eval.rootGeneration != null) eval.rootAuthorityId else eval.hostWriteRootAuthorityId

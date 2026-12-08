@@ -15,7 +15,8 @@ plugins {
 val roomDeviceTest = providers.gradleProperty("roomDeviceTest").map { it == "true" }.getOrElse(false)
 val chrootDeviceTest = providers.gradleProperty("chrootDeviceTest").map { it == "true" }.getOrElse(false)
 val chrootProductDeviceTest = providers.gradleProperty("chrootProductDeviceTest").map { it == "true" }.getOrElse(false)
-require(listOf(roomDeviceTest, chrootDeviceTest, chrootProductDeviceTest).count { it } <= 1) { "Choose one fixed device verification suite" }
+val chrootReviewUiDeviceTest = providers.gradleProperty("chrootReviewUiDeviceTest").map { it == "true" }.getOrElse(false)
+require(listOf(roomDeviceTest, chrootDeviceTest, chrootProductDeviceTest, chrootReviewUiDeviceTest).count { it } <= 1) { "Choose one fixed device verification suite" }
 
 val keystorePropertiesFile = providers.gradleProperty("releaseSigningProperties")
     .map { file(it) }
@@ -133,6 +134,7 @@ android {
             roomDeviceTest -> "com.aicode.testing.RoomVerificationInstrumentation"
             chrootDeviceTest -> "com.aicode.testing.ChrootVerificationInstrumentation"
             chrootProductDeviceTest -> "com.aicode.testing.ChrootProductVerificationInstrumentation"
+            chrootReviewUiDeviceTest -> "com.aicode.testing.ChrootWriteReviewUiInstrumentation"
             else -> "androidx.test.runner.AndroidJUnitRunner"
         }
         vectorDrawables {

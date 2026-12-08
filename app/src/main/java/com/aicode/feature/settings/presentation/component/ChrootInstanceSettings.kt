@@ -144,7 +144,7 @@ internal fun ChrootSettingsDialogs(
                         is RootfsSource.LocalFile -> source.uri
                         is RootfsSource.RemoteSsh -> source.connectionId
                     })
-                    ChrootHostDirectorySummary(confirmation.profile.chrootHostDirectories)
+                    ChrootHostDirectorySummary(confirmation.profile.chrootHostDirectories, confirmation.profile.shareHostRoot)
                     confirmation.profile.chrootInstance?.let { InstanceSummary(it) }
                     RootSummary(confirmation.rootState)
                     Text(stringResource(when (confirmation.action) {
@@ -202,10 +202,11 @@ internal fun ChrootAuthorizationSummary(authorization: LocalRuntimeAuthorization
 }
 
 @Composable
-internal fun ChrootHostDirectorySummary(directories: List<ChrootHostDirectory>) {
+internal fun ChrootHostDirectorySummary(directories: List<ChrootHostDirectory>, shareHostRoot: Boolean = false) {
     val mounts = directories.map { chrootMountLabel(it.sourcePath, it.targetPath, it.readOnly) }
     SummaryField(R.string.container_chroot_host_directories,
         if (mounts.isEmpty()) stringResource(R.string.container_chroot_host_empty) else mounts.joinToString("\n"))
+    if (shareHostRoot) Text(stringResource(R.string.container_chroot_host_root_unavailable))
 }
 
 @Composable

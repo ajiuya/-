@@ -21,7 +21,7 @@ internal enum class ChrootStopReason(val id: Int) {
     }
 }
 
-internal enum class ChrootControlKind(val id: Int) { GO(1), SIGNAL(2), RESIZE(3), HEARTBEAT(4), STOP(5) }
+internal enum class ChrootControlKind(val id: Int) { GO(1), SIGNAL(2), RESIZE(3), HEARTBEAT(4), STOP(5), WRITE_DECISION(6) }
 
 internal enum class ChrootControlSendResult(val id: Int) { NOT_ATTEMPTED(0), SENT(1), REJECTED(2), ERROR(3) }
 

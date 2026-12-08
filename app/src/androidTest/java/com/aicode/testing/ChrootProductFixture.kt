@@ -31,11 +31,12 @@ import com.aicode.feature.agent.domain.container.chroot.ChrootRecoveryRepository
 import com.aicode.feature.agent.domain.container.chroot.ChrootRootBroker
 import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeFacade
 import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeManager
+import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeDiagnostics
 import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeProcessFactory
 import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeSession
 import com.aicode.feature.agent.domain.container.chroot.ChrootRuntimeUnavailable
-import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
-import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
+import com.aicode.feature.agent.domain.container.chroot.ChrootReviewedFile
+import com.aicode.feature.agent.domain.container.chroot.ChrootWriteReviews
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
@@ -102,11 +103,15 @@ internal class ChrootProductFixture(
     val broker = ChrootRootBroker(authority, ::consumeBootstrapPermit)
     val factory = ChrootRuntimeProcessFactory(context, broker)
     val recovery: ChrootRecoveryRepository
+    val writeReviews = ChrootWriteReviews()
+    private val diagnostics = ChrootRuntimeDiagnostics(File(journalDirectory, "runtime-diagnostics.bin"), ::syncDirectory)
     val manager: ChrootRuntimeManager
     val installer: ChrootInstanceInstaller
     val settings: ContainerSettingsRepository
     val facade: ChrootRuntimeFacade
     val commands: LocalRuntimeCommands get() = facade
+    val pythonEnabled: Boolean get() = ChrootProductVerificationInstrumentation.pythonEnabled(this)
+    val hostDirectoryEnabled: Boolean get() = ChrootProductVerificationInstrumentation.hostDirectoryEnabled(this)
     val isolatedContext: Context
     val project: File
     val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "product-$runId")
@@ -180,8 +185,8 @@ internal class ChrootProductFixture(
                 }
             }
             manager = ChrootRuntimeManager(authority, observingFactory, recovery, scope, Dispatchers.IO,
-                { launch -> ChrootControlChannel(launch.token(), AndroidProcess.myUid()) },
-                { System.nanoTime() / 1_000_000L })
+                { launch -> ChrootControlChannel(launch.token(), AndroidProcess.myUid(), launch.reviewedFile, launch.reviewedHostDirectory) },
+                { System.nanoTime() / 1_000_000L }, diagnostics = diagnostics, writeReviews = writeReviews)
             val containers = ContainerInstaller(isolatedContext, ContainerOsDetector(isolatedContext))
             productRequire(containers.ASSET_ROOTFS == "container/arm/alpine-rootfs.bin", "arm_asset_required")
             installer = ChrootInstanceInstaller(
@@ -199,7 +204,16 @@ internal class ChrootProductFixture(
                     factory.startInstaller(id, identity, session).also {
                         wrappers += ObservedWrapper(if (identity == null) WrapperKind.INSTALL else WrapperKind.REMOVE, it)
                     }
-                }
+                },
+                checkRecoverySession = factory::checkSession,
+                startRecoveryBound = { id, identity, session, verify ->
+                    checkCurrent()
+                    factory.checkSession(session)
+                    factory.startRecoveryRemoval(id, identity, session, verify).also {
+                        wrappers += ObservedWrapper(WrapperKind.REMOVE, it)
+                    }
+                },
+                recoveryTimeoutMs = 100_000L
             )
             facade = ChrootRuntimeFacade(authority, manager, recovery, installer, settings, factory,
                 ::captureSources, File(isolatedContext.cacheDir, "files"), scope)
@@ -295,7 +309,8 @@ internal class ChrootProductFixture(
             verifyRootFileEvidenceOutsideGate()
             verifySourcesOutsideGate()
             requireUsable()
-            withTimeout(120_000L) { body() }
+            val timeoutMs = if (case == ChrootProductCase.C_STDIO && pythonEnabled) 240_000L else 120_000L
+            withTimeout(timeoutMs) { body() }
             awaitAllKnownWrappers()
             verifyClosedJournal()
             verifyRootFileEvidenceOutsideGate()
@@ -378,25 +393,14 @@ internal class ChrootProductFixture(
 
     private fun evidencePreparedWithoutTask(): Boolean = wrappers.isEmpty() && recovery.snapshot().isEmpty() && instance == null
 
-    suspend fun pending(owner: RuntimeOwner = this.owner, fingerprint: String = sourceFingerprint,
-                        sourceCheck: () -> Unit = ::checkCurrent): LocalRuntimeAuthorization {
+    suspend fun captureCurrent(owner: RuntimeOwner = this.owner, fingerprint: String = sourceFingerprint,
+                               sourceCheck: () -> Unit = ::checkCurrent): LocalRuntimeCapture {
         requireUsable()
-        val failure = runCatching {
-            facade.capture(installedProfile(), settings.profileConfigurationRevision, project.canonicalPath,
-                owner, fingerprint, sourceCheck)
-        }.exceptionOrNull()
-        productRequire(failure is LocalRuntimeAuthorizationRequired, "capture_requires_real_pending")
-        return facade.pendingAuthorizations.value.single { it.owner == owner && it.sourceFingerprint == fingerprint }
-    }
-
-    suspend fun authorizeFromUser(request: LocalRuntimeAuthorization): LocalRuntimeCapture {
-        requireUsable()
-        val prepared = facade.prepareAuthorization(request)
-        productRequire(factory.bootstrapCount <= 2, "bootstrap_bound")
-        val authorized = facade.authorizeFromUser(prepared)
-        authorized.checkCurrent()
-        capture = authorized
-        return authorized
+        return facade.capture(installedProfile(), settings.profileConfigurationRevision, project.canonicalPath,
+            owner, fingerprint, sourceCheck).also {
+            it.checkCurrent()
+            if (owner == this.owner && fingerprint == sourceFingerprint) capture = it
+        }
     }
 
     fun installedProfile(): ContainerProfile = checkNotNull(profile) { "product_profile_missing" }
@@ -422,6 +426,17 @@ internal class ChrootProductFixture(
         }
     }
 
+    suspend fun startReviewed(reviewedFile: ChrootReviewedFile, argv: List<String>, timeoutMs: Long = 30_000L): LocalRuntimeProcess {
+        verifyRootFileEvidenceOutsideGate()
+        verifySourcesOutsideGate()
+        requireUsable()
+        productRequire(argv.isNotEmpty(), "reviewed_stdio_program_required")
+        return facade.startReviewedStdio(authorizedCapture(), reviewedFile, argv.first(), argv.drop(1), timeoutMs = timeoutMs).also {
+            publicProcesses += it
+            evidence.task(it.launchId, it.taskState.value, it.cleanupState.value)
+        }
+    }
+
     suspend fun startPty(argv: List<String>): LocalRuntimeProcess {
         verifyRootFileEvidenceOutsideGate()
         verifySourcesOutsideGate()
@@ -434,7 +449,7 @@ internal class ChrootProductFixture(
 
     data class Output(val task: LocalRuntimeTaskResult, val stdout: ByteArray, val stderr: ByteArray)
 
-    suspend fun collect(process: LocalRuntimeProcess): Output = withTimeout(30_000L) {
+    suspend fun collect(process: LocalRuntimeProcess, timeoutMs: Long = 30_000L): Output = withTimeout(timeoutMs.coerceIn(1L, 120_000L)) {
         coroutineScope {
             val output = async(Dispatchers.IO) { readBounded(process.inputStream) }
             val error = async(Dispatchers.IO) { readBounded(process.errorStream) }
@@ -508,16 +523,14 @@ internal class ChrootProductFixture(
         evidence.check("idleDisconnectVerified", true)
         productRequire(runCatching { oldCapture.checkCurrent() }.isFailure, "disconnected_capture_rejected")
         val before = factory.bootstrapCount
-        val request = pending()
         productRequire(manager.instanceState(checkNotNull(instance).id).authorizedOwners == 0, "disconnect_revoked_lease")
-        val preparedRequest = facade.prepareAuthorization(request)
         val rejectedExec = runCatching { commands.exec(oldCapture, "exit 99", timeoutMs = 1_000L) }.isFailure
         val rejectedStart = runCatching { factory.start(factory.captureHelper()) }.exceptionOrNull() is ChrootRuntimeUnavailable
         productRequire(rejectedExec && rejectedStart && factory.currentSession.value == null &&
             factory.bootstrapCount == before, "background_operations_do_not_rebootstrap")
         evidence.check("noBackgroundSu", true)
         verifyRootFileEvidenceOutsideGate()
-        val reconnected = withExplicitBootstrap { facade.authorizeFromUser(preparedRequest) }
+        val reconnected = withExplicitBootstrap { captureCurrent() }
         verifyRootFileEvidenceOutsideGate()
         val session = checkNotNull(factory.currentSession.value) { "product_reconnected_session_missing" }
         productRequire(session !== original && session.id != original.id && session.rootState == original.rootState &&
@@ -796,6 +809,11 @@ internal class ChrootProductFixture(
     }
 
     private fun observe() {
+        diagnostics.snapshot().forEach { diagnostic ->
+            val native = diagnostic.nativeFailure
+            if (native != null) evidence.check("native_" + native.nativeStage + "_" + native.errno, true)
+            diagnostic.failure?.let { evidence.check("runtime_" + it.kind.name + "_" + it.stage.name, true) }
+        }
         evidence.journal(recovery.snapshot())
         evidence.count("bootstrapCount", factory.bootstrapCount.toLong())
         evidence.count("explicitUserBootstrapCount", userBootstrapAttempts.get().toLong())

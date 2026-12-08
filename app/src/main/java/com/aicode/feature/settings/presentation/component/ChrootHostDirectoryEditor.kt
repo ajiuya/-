@@ -154,6 +154,20 @@ internal fun ChrootHostDirectoryEditor(draft: ChrootHostDirectoryDraft, enabled:
 }
 
 @Composable
+internal fun ChrootHostRootEditor(checked: Boolean, enabled: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    SettingsGroupHeader(stringResource(R.string.container_chroot_host_root))
+    SettingsGroup {
+        SettingsRow(
+            title = stringResource(R.string.container_chroot_host_root),
+            subtitle = stringResource(R.string.container_chroot_host_root_unavailable),
+            trailing = {
+                AppSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+            }
+        )
+    }
+}
+
+@Composable
 private fun ChrootDirectoryPicker(draft: ChrootHostDirectoryDraft, request: ChrootHostDirectoryDraft.Pick) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

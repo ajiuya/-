@@ -7,6 +7,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ProtocolException
@@ -37,17 +39,20 @@ internal class ChrootRuntimeManager internal constructor(
     private val controlFactory: (ChrootLaunch) -> ChrootControlTransport,
     private val clock: () -> Long,
     private val diagnostics: ChrootRuntimeDiagnostics? = null,
-    private val cleanupTimeoutMs: Long = ChrootRuntimeTimeouts.CLEANUP_TIMEOUT_MS
+    private val cleanupTimeoutMs: Long = ChrootRuntimeTimeouts.CLEANUP_TIMEOUT_MS,
+    private val writeReviews: ChrootWriteReviews = ChrootWriteReviews()
 ) {
     @Inject
     constructor(
         authority: RootAuthorityCoordinator,
         factory: ChrootRuntimeProcessFactory,
         recovery: ChrootRecoveryRepository,
-        diagnostics: ChrootRuntimeDiagnostics
+        diagnostics: ChrootRuntimeDiagnostics,
+        writeReviews: ChrootWriteReviews
     ) : this(
         authority, factory, recovery, CoroutineScope(SupervisorJob() + Dispatchers.IO), Dispatchers.IO,
-        { ChrootControlChannel(it.token(), it.appIdentity.uid) }, { System.nanoTime() / 1_000_000L }, diagnostics
+        { ChrootControlChannel(it.token(), it.appIdentity.uid, it.reviewedFile, it.reviewedHostDirectory) }, { System.nanoTime() / 1_000_000L },
+        diagnostics, writeReviews = writeReviews
     )
 
     private data class Configuration(val revision: Long, val instanceId: String, val rootfs: ChrootFileIdentity)
@@ -84,6 +89,9 @@ internal class ChrootRuntimeManager internal constructor(
         var ready = false
         var controlAuthenticated = false
         var nativeStopReceived = false
+        var lastReviewId = 0L
+        var pendingWrite: ChrootPendingWriteReview? = null
+        var reviewJob: Job? = null
         var stopSent = false
         @Volatile var exitReceived = false
         var cleanupEvidence: ChrootCleanupResult? = null
@@ -378,6 +386,7 @@ internal class ChrootRuntimeManager internal constructor(
                     }
                     authority.withLock {
                         execution.wrapperExited = true
+                        discardWriteReviewLocked(execution)
                         execution.wrapperStatusVerified = wrapperStatus == 0
                     }
                     if (wrapperStatus != 0) requestStop(execution, ChrootStopReason.HELPER_EXIT_FAILED)
@@ -535,6 +544,7 @@ internal class ChrootRuntimeManager internal constructor(
         ChrootFrameType.RESIZE -> ChrootControlKind.RESIZE
         ChrootFrameType.HEARTBEAT -> ChrootControlKind.HEARTBEAT
         ChrootFrameType.STOP -> ChrootControlKind.STOP
+        ChrootFrameType.WRITE_DECISION -> ChrootControlKind.WRITE_DECISION
         else -> throw IllegalArgumentException("Invalid runtime control type")
     }
 
@@ -593,6 +603,68 @@ internal class ChrootRuntimeManager internal constructor(
         }
     }
 
+    private fun discardWriteReviewLocked(execution: Execution) {
+        val request = execution.pendingWrite ?: return
+        execution.pendingWrite = null
+        writeReviews.withdraw(request)
+        execution.reviewJob?.cancel()
+        execution.reviewJob = null
+    }
+
+    private fun reviewingLocked(execution: Execution): Boolean =
+        execution.spec.reviewedFileView && execution.controlAuthenticated && execution.ready && execution.go &&
+            !execution.exitReceived && !execution.nativeStopReceived && !execution.wrapperExited && !execution.stdoutEnded &&
+            canRunLocked(execution)
+
+    private fun beginWriteReviewLocked(execution: Execution, review: ChrootWriteReview): Boolean {
+        if (!reviewingLocked(execution) || execution.pendingWrite != null || review.id <= execution.lastReviewId) return false
+        val owner = execution.lease.owner
+        if (owner != execution.spec.ownerIdentity || !owner.startsWith("chat:")) return false
+        val file = execution.spec.reviewedFile
+        if (execution.spec.reviewedHostDirectory) {
+            if (!ChrootHostViewPolicy.permitsWriteLabel(review.path)) return false
+        } else if (file == null || file.readOnly || review.path != file.path) return false
+        val request = ChrootPendingWriteReview(owner.removePrefix("chat:"), execution.spec.launchId, review)
+        val started = clock()
+        val choice = writeReviews.open(request) ?: return false
+        execution.pendingWrite = request
+        execution.lastReviewId = review.id
+        // The frame reader must keep draining EXIT, STOP_REASON and EOF while the user decides.
+        execution.reviewJob = scope.launch(dispatcher) {
+            try {
+                val allow = withTimeoutOrNull(REVIEW_TIMEOUT_MS) { choice.await() } == true
+                if (allow && !sourceValid(execution.checkMountAccess)) {
+                    requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
+                    return@launch
+                }
+                val failed = authority.withLock {
+                    if (execution.pendingWrite !== request || !reviewingLocked(execution)) return@withLock false
+                    val validTime = clock() - started in 0L until REVIEW_TIMEOUT_MS
+                    val body = ChrootWireProtocol.writeDecision(review.id, allow && validTime)
+                    writeReviews.withdraw(request)
+                    execution.pendingWrite = null
+                    execution.reviewJob = null
+                    (!attemptControl(execution, ChrootFrameType.WRITE_DECISION, body)).also {
+                        if (it) markStopOnlyLocked(execution, ChrootStopReason.CONTROL_SEND_FAILED)
+                    }
+                }
+                if (failed) {
+                    recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.CONTROL_WRITE)
+                    stopExecution(execution)
+                }
+            } finally {
+                authority.withLock {
+                    if (execution.pendingWrite === request) {
+                        execution.pendingWrite = null
+                        execution.reviewJob = null
+                        writeReviews.withdraw(request)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     private suspend fun readFrames(execution: Execution, process: Process) {
         var stage = ChrootRuntimeFailureStage.FRAME_READ
         try {
@@ -632,6 +704,7 @@ internal class ChrootRuntimeManager internal constructor(
                                 true
                             }
                         }
+                        ChrootFrameType.WRITE_REVIEW -> beginWriteReviewLocked(execution, ChrootWireProtocol.writeReview(frame.body))
                         ChrootFrameType.STDOUT, ChrootFrameType.STDERR -> execution.go && !execution.exitReceived &&
                             execution.handle.appendOutput(frame.type == ChrootFrameType.STDERR, frame.body).also {
                                 if (!it) observedFailure = ChrootRuntimeFailure.local(ChrootRuntimeFailureKind.PROTOCOL, ChrootRuntimeFailureStage.OUTPUT_BUFFER)
@@ -643,6 +716,7 @@ internal class ChrootRuntimeManager internal constructor(
                                 val result = ChrootWireProtocol.exit(frame.body)
                                 execution.stopAudit.recordReason(if (result.signal == null) ChrootStopReason.NATURAL_EXIT else ChrootStopReason.TASK_SIGNAL_EXIT)
                                 execution.exitReceived = true
+                                discardWriteReviewLocked(execution)
                                 // The bootstrap can exit after STOP without ever executing the
                                 // requested command. Its exit is not a successful task execution.
                                 execution.handle.completeTask(if (execution.go) ChrootTaskResult.Exited(result)
@@ -667,6 +741,8 @@ internal class ChrootRuntimeManager internal constructor(
                             }
                         }
                         else -> false
+                    }.also { valid ->
+                        if (!valid) markStopOnlyLocked(execution, ChrootStopReason.PROTOCOL_FAILED)
                     }
                 }
                 observedFailure?.let { recordFailure(execution, it) }
@@ -733,6 +809,7 @@ internal class ChrootRuntimeManager internal constructor(
     private fun markStopOnlyLocked(execution: Execution, reason: ChrootStopReason?) {
         reason?.let { execution.stopAudit.recordReason(it) }
         execution.stopOnly = true
+        discardWriteReviewLocked(execution)
         (execution.process as? ChrootBrokerProcess)?.cancelPendingLaunch()
         execution.handle.markStopOnly()
     }
@@ -942,6 +1019,7 @@ internal class ChrootRuntimeManager internal constructor(
 
     private companion object {
         const val START_TIMEOUT_MS = 5_000L
+        const val REVIEW_TIMEOUT_MS = 120_000L
         const val HELPER_EXIT_WAIT_MS = 500L
         val NONCE = Regex("[0-9a-f]{24}")
     }

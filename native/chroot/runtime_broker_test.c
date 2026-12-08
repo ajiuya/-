@@ -2,6 +2,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+
+static pid_t broker_test_fork(void)
+{
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (!child && (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent)) _exit(102);
+    return child;
+}
 
 static bool fake_clock_enabled;
 static unsigned int fake_clock_calls, fake_clock_jump_at;
@@ -67,9 +78,11 @@ static long fixture_syscall(long number, ...)
 #define syscall fixture_syscall
 #endif
 #define clock_gettime broker_test_clock_gettime
+#define fork broker_test_fork
 #define main ajiu_broker_production_main_not_called
 #include "runtime_broker.c"
 #undef main
+#undef fork
 #undef clock_gettime
 #ifdef AJIU_BROKER_TEST_EXEC_FIXTURE
 #undef syscall
@@ -308,7 +321,7 @@ static void check_peer_and_hello(void)
     close_fds(sockets, 2);
     for (unsigned int altered = 0; altered < 5; ++altered) {
         pair_open(sockets);
-        pid_t child = fork(); CHECK(child >= 0);
+        pid_t child = broker_test_fork(); CHECK(child >= 0);
         if (!child) {
             (void)close(sockets[0]);
             struct ajiu_broker_header h; unsigned char b[AJIU_BROKER_MAX_PAYLOAD];
@@ -509,7 +522,7 @@ static void check_failures(void)
 static pid_t loop_fixture(int fd, int other_fd, const struct broker_arguments *a, const struct broker_executable *e)
 {
     int pidfd = pidfd_open_bound((pid_t)a->pid); CHECK(pidfd >= 0);
-    pid_t broker = fork(); CHECK(broker >= 0);
+    pid_t broker = broker_test_fork(); CHECK(broker >= 0);
     if (!broker) {
         (void)close(other_fd);
         int rc = broker_loop(fd, pidfd, a, e, e);
@@ -607,7 +620,7 @@ static void check_app_death(void)
     size_t before = fd_count();
     struct broker_executable e = fixture_executable();
     int relay[2]; pair_open(relay);
-    pid_t app = fork(); CHECK(app >= 0);
+    pid_t app = broker_test_fork(); CHECK(app >= 0);
     if (!app) {
         (void)close(relay[0]);
         int control[2]; pair_open(control);
@@ -630,7 +643,7 @@ static void check_app_death(void)
     struct ajiu_broker_header h; unsigned char b[AJIU_BROKER_MAX_PAYLOAD]; int server[1];
     CHECK(receive_frame(relay[0], &h, b, server, 1, test_deadline()) == 0);
     int app_pidfd = pidfd_open_bound(app); CHECK(app_pidfd >= 0);
-    pid_t broker = fork(); CHECK(broker >= 0);
+    pid_t broker = broker_test_fork(); CHECK(broker >= 0);
     if (!broker) {
         (void)close(relay[0]);
         (void)broker_loop(server[0], app_pidfd, &a, &e, &e);
@@ -711,7 +724,7 @@ static void check_bounded_unknown(void)
     size_t before = fd_count();
     int status_pipe[2], ready[2];
     CHECK(pipe2(status_pipe, O_CLOEXEC) == 0 && pipe2(ready, O_CLOEXEC) == 0);
-    pid_t child = fork(); CHECK(child >= 0);
+    pid_t child = broker_test_fork(); CHECK(child >= 0);
     if (!child) {
         (void)close(status_pipe[0]); (void)close(status_pipe[1]); (void)close(ready[0]);
         if (signal(SIGTERM, SIG_IGN) == SIG_ERR || write(ready[1], "r", 1) != 1) _exit(101);
@@ -720,8 +733,9 @@ static void check_bounded_unknown(void)
     }
     CHECK(close(ready[1]) == 0); ready[1] = -1;
     unsigned char byte; read_pipe_exact(ready[0], &byte, 1); close_fds(ready, 2);
+    int child_pidfd = pidfd_open_bound(child); CHECK(child_pidfd >= 0);
     struct broker_job jobs[AJIU_BROKER_MAX_JOBS]; initialize_jobs(jobs);
-    jobs[0] = (struct broker_job){ .id = 1, .pid = child, .pidfd = pidfd_open_bound(child), .status = status_pipe[1] };
+    jobs[0] = (struct broker_job){ .id = 1, .pid = child, .pidfd = fcntl(child_pidfd, F_DUPFD_CLOEXEC, 3), .status = status_pipe[1] };
     CHECK(jobs[0].pidfd >= 0);
     int64_t begin = broker_now();
     stop_jobs(jobs); status_pipe[1] = -1;
@@ -730,8 +744,9 @@ static void check_bounded_unknown(void)
     uint32_t value = UINT32_MAX;
     CHECK(exit_record(status_pipe[0], &value) == AJIU_BROKER_UNKNOWN);
     int status; CHECK(waitpid(child, &status, WNOHANG) == 0);
-    CHECK(kill(child, SIGKILL) == 0);
+    CHECK(syscall(SYS_pidfd_send_signal, child_pidfd, SIGKILL, NULL, 0) == 0);
     CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(close(child_pidfd) == 0);
     close_fds(status_pipe, 2);
     CHECK(pipe2(status_pipe, O_CLOEXEC) == 0);
     jobs[0] = (struct broker_job){ .id = 2, .pid = getpid(), .pidfd = -1, .status = status_pipe[1] };
@@ -792,7 +807,7 @@ static void check_elf_validation(void)
     CHECK(close(fd) == 0); ++cases;
 }
 
-static void check_trusted_files(void)
+static void check_trusted_files(bool static_fixture)
 {
     const struct { mode_t mode; uid_t uid; gid_t gid; bool directory, trusted; } entries[] = {
         { S_IFDIR | 0755, 0, 0, true, true },
@@ -825,7 +840,8 @@ static void check_trusted_files(void)
         ++cases;
     }
     struct broker_executable e = fixture_executable();
-    CHECK(static_elf(e.fd, &e.identity) < 0);
+    if (static_fixture) CHECK(static_elf(e.fd, &e.identity) == 0);
+    else CHECK(static_elf(e.fd, &e.identity) < 0);
     CHECK(apk_directory() < 0);
     int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC); CHECK(null_fd >= 0);
     CHECK(static_elf(null_fd, &e.identity) < 0); CHECK(close(null_fd) == 0); CHECK(close(e.fd) == 0); ++cases;
@@ -834,6 +850,8 @@ static void check_trusted_files(void)
 static int fixture_main(int argc, char **argv)
 {
     if (getuid() == 0 || geteuid() == 0) return 80;
+    int parent_death_signal = 0;
+    if (prctl(PR_GET_PDEATHSIG, &parent_death_signal) < 0 || parent_death_signal != SIGKILL) return 87;
     DIR *directory = opendir("/proc/self/fd");
     if (!directory) return 81;
     struct dirent *entry;
@@ -871,12 +889,16 @@ static int fixture_main(int argc, char **argv)
 int main(int argc, char **argv)
 {
     if (argc > 1 && (!strcmp(argv[0], AJIU_BROKER_RUNTIME_NAME) || !strcmp(argv[0], AJIU_BROKER_INSTALLER_NAME))) return fixture_main(argc, argv);
+    bool static_fixture = argc == 2 && !strcmp(argv[1], "--static-fixture");
+    CHECK(argc == 1 || static_fixture);
     if (getuid() == 0) {
         CHECK(setgroups(0, NULL) == 0);
         CHECK(setgid(65000) == 0);
         CHECK(setuid(65000) == 0);
     }
     CHECK(getuid() != 0 && geteuid() != 0 && getuid() == getgid());
+    /* Android hidepid otherwise hides this test parent after the UID transition. */
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
     CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
 #ifdef AJIU_BROKER_TEST_EXEC_FIXTURE
     ssize_t length = readlink("/proc/self/exe", test_fixture_path, sizeof(test_fixture_path) - 1);
@@ -885,7 +907,7 @@ int main(int argc, char **argv)
     puts("TEST FIXTURE EXEC ENABLED: real execve of identity-matched test program only; production execveat execution NOT VERIFIED");
 #endif
     check_arguments(); check_requests(); check_wire(); check_peer_and_hello(); check_status_unknown();
-    check_trusted_files(); check_elf_validation(); check_spawn(); check_failures(); check_control_loop();
+    check_trusted_files(static_fixture); check_elf_validation(); check_spawn(); check_failures(); check_control_loop();
     check_actual_capacity(); check_app_death(); check_suspend_clock(); check_bounded_unknown();
     printf("Native broker: %u cases, %u checks; real socket/SCM_RIGHTS/pipe/waitpid; test uid=%lu; production broker main not called\n", cases, checks, (unsigned long)getuid());
     return 0;

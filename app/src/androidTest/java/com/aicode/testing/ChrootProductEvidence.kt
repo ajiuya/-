@@ -137,11 +137,14 @@ internal class ChrootProductEvidence(
         counts["launchCount"] == counts["verifiedCleanupCount"] &&
         counts["launchCount"] == counts["closedJournalCount"] &&
         counts["runtimeWrapperCount"] == counts["launchCount"] &&
-        counts["wrapperCount"] == counts["realWrapperExitZeroCount"]
+        counts["wrapperCount"] == counts["realWrapperExitZeroCount"] &&
+        (checks["pythonInstallUsesNetwork"] != true || PYTHON_CHECKS.all { checks[it] == true })
 
     @Synchronized fun json(): String {
+        val networkUsed = checks["pythonInstallUsesNetwork"] == true
         val result = JSONObject().apply {
-            put("schema", "chroot-product-offline-v1")
+            put("schema", if (networkUsed) "chroot-product-host-python-v1" else "chroot-product-offline-v1")
+            put("networkUsed", networkUsed)
             put("runId", runId)
             put("successful", isSuccessful())
             put("rootSettingsChanged", false)
@@ -238,12 +241,23 @@ internal class ChrootProductEvidence(
     companion object {
         const val MAX_BYTES = 12 * 1024
         private val random = SecureRandom()
+        private val PYTHON_CHECKS = setOf(
+            "pythonInstallUsesNetwork", "pythonInstalledInDedicatedRootfs", "pythonVersionVerified",
+            "hostDirectoryAbsentWithoutInvocation", "hostDirectoryPythonRead", "hostDirectoryPrivateTreesExcluded",
+            "hostDirectoryGuestRootNetworkPreserved", "hostDirectoryNotRetainedAfterInvocation",
+            "pythonReviewedReadWithoutApproval", "pythonReviewedPwriteHeldOriginal",
+            "pythonReviewedDeniedOriginalUnchanged", "pythonReviewedApproveHeldOriginal",
+            "pythonReviewedApprovedExactPrefix", "pythonReviewedControlFileUnchanged"
+        )
         private val REQUIRED_CHECKS = setOf(
             "noSessionStartRejected", "preparedFromUser", "installedApkArtifactsVerified", "rootPeerHandshakeVerified",
             "nativeInstallerVerified", "sourceMountsExactlyThree", "freshProfileState",
-            "createPublishedByCas", "pendingWithoutLease", "prepareWithoutBootstrap", "viewModelCancelWithoutActivation",
-            "exactOwnerAuthorized", "otherOwnerRejected", "otherFingerprintRejected", "guestUidGroups",
-            "guestCapsZero", "guestNoNewPrivs", "guestSystemReadOnly", "guestFixedDnsOffline", "guestHome",
+            "createPublishedByCas", "captureWithoutOwnerPrompt", "captureWithoutTaskLaunch", "cancelledSourceCaptureRejected",
+            "exactOwnerBindingReused", "otherOwnerBindingIsolated", "otherFingerprintBindingIsolated", "guestUidGroups",
+            "guestCapabilitiesScoped", "guestNoNewPrivs", "guestRootWritable", "guestFixedDnsOffline", "guestHome",
+            "reviewedReadWithoutApproval", "reviewedTruncateHeldOriginal", "reviewedWrongSessionRejected",
+            "reviewedDeniedOriginalUnchanged", "reviewedWriteHeldAfterTruncate", "reviewedApprovedOriginalExact",
+            "reviewedControlFileUnchanged", "reviewedFixtureRemovedAfterVerified",
             "stdioExit37", "publicEarliestEof", "ptyResize", "ptyCtrlC", "ptyCtrlD", "fileWorkerStreams",
             "ordinaryFileTransfer", "nonLinkDirectoryTransfer", "appPrivateContentUpload", "noBackgroundSu",
             "idleDisconnectVerified", "oldCaptureRejected", "userReconnected", "revokeOwnerVerified",

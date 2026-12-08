@@ -666,6 +666,9 @@ static int test_host_args(void)
         argv[3] = bad_numbers[i]; CHECK(fw_host_args(ctx, 5, argv) == -1);
     }
     argv[3] = "1"; argv[1] = "--host"; CHECK(fw_host_args(ctx, 5, argv) == -1);
+    argv[1] = "--host-root-rw"; argv[2] = FW_HOST_PREFIX "root";
+    CHECK(fw_host_args(ctx, 5, argv) == -1 && errno == EINVAL);
+    argv[1] = "--host-ro"; CHECK(fw_host_args(ctx, 5, argv) == 0 && ctx->hosts[0].readonly);
     free(ctx); return 0;
 }
 
@@ -709,17 +712,22 @@ static int test_mount_parser_policy(void)
     CHECK(fw_mount_class("/root/.aicode/plugins/child", &ro) == 0);
     CHECK(fw_mount_class("/tmp", &ro) == 0 && fw_mount_class("/data/user/0/com.ajiu", &ro) == 0);
     struct fw_context *ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
-    CHECK(fw_add_boundary(ctx, 1, "/") == 0 && fw_add_boundary(ctx, 2, "/root") == 0);
-    CHECK(fw_add_boundary(ctx, 3, "/root/workspace") == 0);
-    CHECK(fw_add_boundary(ctx, 4, "/root/.aicode/plugins") == 0);
-    CHECK(fw_add_boundary(ctx, 55, "/root/workspace/deep/unapproved-mount") == 0);
+    CHECK(fw_add_boundary(ctx, 1, 99, "/") == 0 && fw_add_boundary(ctx, 2, 1, "/root") == 0);
+    CHECK(fw_add_boundary(ctx, 3, 2, "/root/workspace") == 0);
+    CHECK(fw_add_boundary(ctx, 4, 2, "/root/.aicode/plugins") == 0);
+    CHECK(fw_add_boundary(ctx, 55, 3, "/root/workspace/deep/unapproved-mount") == 0);
+    CHECK(fw_find_boundary(ctx, 55)->parent == 3);
+    CHECK(fw_add_boundary(ctx, 60, 1, FW_HOST_ROOT) == 0);
+    CHECK(fw_add_boundary(ctx, 61, 60, FW_HOST_PREFIX "root") == 0);
+    CHECK(fw_protected(ctx, FW_HOST_PREFIX "root") == -1 && errno == EBUSY);
+    CHECK(fw_protected(ctx, FW_HOST_PREFIX "root/file") == 0);
     CHECK(fw_protected(ctx, "/root/workspace/deep") == -1 && errno == EBUSY);
     CHECK(fw_protected(ctx, "/root/workspace/deep/unapproved-mount") == -1);
     CHECK(fw_protected(ctx, "/root/.aicode") == -1);
     CHECK(fw_protected(ctx, "/root/.aicode/plugins") == -1);
     CHECK(fw_protected(ctx, "/root/.aicode/plugins/file") == 0);
     CHECK(fw_protected(ctx, "/root/workspace/unrelated") == 0);
-    ctx->mount_count = 3;
+    CHECK(fw_new_mount(ctx) && fw_new_mount(ctx) && fw_new_mount(ctx));
     ctx->mounts[0].id = 1; strcpy(ctx->mounts[0].path, "/");
     ctx->mounts[1].id = 2; strcpy(ctx->mounts[1].path, "/root"); ctx->mounts[1].writable = true;
     ctx->mounts[2].id = 4; strcpy(ctx->mounts[2].path, "/root/.aicode/plugins");
@@ -739,7 +747,25 @@ static int test_mount_parser_policy(void)
     CHECK(fw_authorize(ctx, -1, &identity, "/usr/lib/file", true) == -1 && errno == EROFS);
     CHECK(fw_authorize(ctx, -1, &identity, "/run/ajiu-file-worker", false) == -1 && errno == EACCES);
     for (size_t i = 0; i < ctx->boundary_count; ++i) free(ctx->boundaries[i].path);
-    free(ctx->boundaries); free(ctx); return 0;
+    free(ctx->boundaries); free(ctx->mounts); free(ctx); return 0;
+}
+
+static int test_mount_table_growth(void)
+{
+    struct fw_context *ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
+    ctx->root = ctx->proc = ctx->proc_self = ctx->proc_fds = ctx->host_dir = -1;
+    for (size_t i = 0; i < FW_MOUNTS_MAX; ++i) {
+        struct fw_mount *mount = fw_new_mount(ctx);
+        CHECK(mount != NULL && mount->id == 0 && mount->fd == -1 && !mount->writable && !mount->host);
+        mount->id = i + 1;
+    }
+    CHECK(ctx->mount_capacity == FW_MOUNTS_MAX && ctx->mount_count == FW_MOUNTS_MAX);
+    CHECK(!fw_new_mount(ctx) && errno == E2BIG && ctx->mount_count == FW_MOUNTS_MAX);
+    CHECK(fw_find_mount(ctx, 1) == &ctx->mounts[0]);
+    CHECK(fw_find_mount(ctx, 33) == &ctx->mounts[32]);
+    CHECK(fw_find_mount(ctx, FW_MOUNTS_MAX) == &ctx->mounts[FW_MOUNTS_MAX - 1]);
+    CHECK(fw_find_mount(ctx, FW_MOUNTS_MAX + 1U) == NULL);
+    CHECK(fw_cleanup(ctx) == 0); free(ctx); return 0;
 }
 
 static int test_nonroot_credentials_control(void)
@@ -883,12 +909,12 @@ static int test_temporary_files(int dir)
     struct fw_identity identity;
     CHECK(fw_identify(pin, &identity) == 0 && fw_kind(&identity) == 2);
     struct fw_context *policy = calloc(1, sizeof(*policy)); CHECK(policy != NULL);
-    policy->mount_count = 1; policy->mounts[0].id = identity.st.stx_mnt_id;
+    CHECK(fw_new_mount(policy)); policy->mounts[0].id = identity.st.stx_mnt_id;
     policy->mounts[0].writable = true; strcpy(policy->mounts[0].path, "/root/.aicode/plugins");
     CHECK(fw_authorize(policy, pin, &identity, "/root/.aicode/plugins/fixture", true) == 0);
     policy->mounts[0].writable = false;
     CHECK(fw_authorize(policy, pin, &identity, "/root/.aicode/plugins/fixture", true) == -1 && errno == EROFS);
-    free(policy);
+    free(policy->mounts); free(policy);
     CHECK(fw_named_same(dir, "frame", &identity) == 0);
     CHECK(renameat(dir, "frame", dir, "original-frame") == 0);
     fd = openat(dir, "frame", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600); CHECK(fd >= 0);
@@ -931,11 +957,11 @@ static struct fw_context *test_context(int directory)
     ctx->proc = ctx->proc_self = ctx->proc_fds = ctx->host_dir = -1;
     ctx->next_handle = 1; ctx->deadline = fw_now() + FW_WAIT_MS;
     for (size_t i = 0; i < FW_HANDLES; ++i) fw_handle_init(&ctx->handles[i]);
-    ctx->mount_count = 1; ctx->mounts[0].fd = fw_dup(directory); CHECK(ctx->mounts[0].fd >= 0);
+    CHECK(fw_new_mount(ctx)); ctx->mounts[0].fd = fw_dup(directory); CHECK(ctx->mounts[0].fd >= 0);
     CHECK(fw_identify(ctx->root, &ctx->mounts[0].identity) == 0);
     ctx->mounts[0].id = ctx->mounts[0].identity.st.stx_mnt_id;
     ctx->mounts[0].writable = true; strcpy(ctx->mounts[0].path, "/");
-    CHECK(fw_add_boundary(ctx, ctx->mounts[0].id, "/") == 0);
+    CHECK(fw_add_boundary(ctx, ctx->mounts[0].id, 0, "/") == 0);
     CHECK(synthetic_root < 0); synthetic_root = ctx->root;
     return ctx;
 }
@@ -996,7 +1022,7 @@ static int test_list_handler(int temporary)
     for (size_t i = 0; i < sizeof(restricted) / sizeof(*restricted); ++i) test_file(directory, restricted[i]);
     struct fw_context *ctx = test_context(directory);
     uint64_t unknown_mount = ctx->mounts[0].id == UINT64_MAX ? UINT64_MAX - 1 : ctx->mounts[0].id + 1;
-    CHECK(fw_add_boundary(ctx, unknown_mount, "/unapproved") == 0);
+    CHECK(fw_add_boundary(ctx, unknown_mount, ctx->mounts[0].id, "/unapproved") == 0);
     test_reset_faults(); faults.open_name = "synthetic-special"; faults.special = true;
     faults.watch_name = "proc";
     test_list_contents(ctx, allowed, sizeof(allowed) / sizeof(*allowed));
@@ -1301,7 +1327,7 @@ static int test_nofollow_mutations(int temporary)
     test_entry_identity(directory, "readonly-link", &readonly_before);
     test_target_unchanged(directory, target, &target_before, &file_before);
     ctx->mounts[0].writable = true;
-    CHECK(fw_add_boundary(ctx, ctx->mounts[0].id, "/protected-link") == 0);
+    CHECK(fw_add_boundary(ctx, ctx->mounts[0].id, 0, "/protected-link") == 0);
     test_path_error(ctx, FW_DELETE, "/protected-link///", true, 1, EBUSY);
     test_rename_response(ctx, "/protected-link///", "/renamed-protected", 0, EBUSY);
     test_rename_response(ctx, "/readonly-link///", "/protected-link///", 1, EBUSY);
@@ -1395,7 +1421,7 @@ static int test_root_creation_owner_and_metadata_failure(int temporary)
     struct stat home_stat; CHECK(fstat(home, &home_stat) == 0);
     root_mock.virtual_dev = home_stat.st_dev; root_mock.virtual_ino = home_stat.st_ino;
     root_mock.virtual_uid = root_mock.virtual_gid = 10445; root_mock.virtual_mode = 0700;
-    ctx->mount_count = 2; ctx->mounts[1].fd = fw_dup(home); CHECK(ctx->mounts[1].fd >= 0);
+    CHECK(fw_new_mount(ctx)); ctx->mounts[1].fd = fw_dup(home); CHECK(ctx->mounts[1].fd >= 0);
     CHECK(fw_identify(home, &ctx->mounts[1].identity) == 0);
     ctx->mounts[1].id = ctx->mounts[0].id + 100; strcpy(ctx->mounts[1].path, "/root");
     strcpy(ctx->mounts[0].path, "/root/workspace");
@@ -1485,7 +1511,7 @@ static int test_review_regression_mkdir_case(int temporary, unsigned int scenari
     mkdir_race.workspace_dev = workspace_before.st_dev; mkdir_race.workspace_ino = workspace_before.st_ino;
     mkdir_race.foreign_dev = foreign_before.st_dev; mkdir_race.foreign_ino = foreign_before.st_ino;
     mkdir_race.home_mount = ctx->mounts[0].id + 100; mkdir_race.workspace_mount = ctx->mounts[0].id + 101;
-    ctx->mount_count = 3;
+    CHECK(fw_new_mount(ctx) && fw_new_mount(ctx));
     ctx->mounts[1].fd = fw_dup(home); ctx->mounts[1].id = mkdir_race.home_mount; ctx->mounts[1].writable = true;
     strcpy(ctx->mounts[1].path, "/root");
     ctx->mounts[2].fd = fw_dup(workspace); ctx->mounts[2].id = mkdir_race.workspace_mount; ctx->mounts[2].writable = true;
@@ -1493,7 +1519,8 @@ static int test_review_regression_mkdir_case(int temporary, unsigned int scenari
     CHECK(ctx->mounts[1].fd >= 0 && ctx->mounts[2].fd >= 0);
     CHECK(fw_identify(ctx->root, &ctx->mounts[0].identity) == 0 &&
         fw_identify(home, &ctx->mounts[1].identity) == 0 && fw_identify(workspace, &ctx->mounts[2].identity) == 0);
-    CHECK(fw_add_boundary(ctx, mkdir_race.home_mount, "/root") == 0 && fw_add_boundary(ctx, mkdir_race.workspace_mount, "/root/workspace") == 0);
+    CHECK(fw_add_boundary(ctx, mkdir_race.home_mount, ctx->mounts[0].id, "/root") == 0 &&
+        fw_add_boundary(ctx, mkdir_race.workspace_mount, mkdir_race.home_mount, "/root/workspace") == 0);
     struct fw_identity foreign_identity; CHECK(fw_identify(ctx->root, &foreign_identity) == 0);
     if (scenario == 2) {
         int existing = test_directory(workspace, "requested"); struct stat st;
@@ -1580,9 +1607,9 @@ static void test_config_mount(struct fw_context *ctx, int fd, const char *target
     ssize_t size = readlink(number, config_mounts[index].path, FW_PATH);
     CHECK(size > 0 && size < FW_PATH); config_mounts[index].path[size] = 0;
     uint64_t id = ctx->mounts[0].id + 100 + index; config_mounts[index].id = id;
-    CHECK(fw_add_boundary(ctx, id, target) == 0);
+    CHECK(fw_add_boundary(ctx, id, ctx->mounts[0].id, target) == 0);
     if (!allowed) return;
-    struct fw_mount *mount = &ctx->mounts[ctx->mount_count++];
+    struct fw_mount *mount = fw_new_mount(ctx); CHECK(mount != NULL);
     mount->fd = fw_dup(fd); mount->id = id; mount->writable = writable; strcpy(mount->path, target);
     CHECK(mount->fd >= 0 && fw_identify(fd, &mount->identity) == 0);
 }
@@ -2182,7 +2209,8 @@ int main(int argc, char **argv)
     test_reset_faults();
     if (argc == 3) {
         int focused;
-        if (!strcmp(argv[2], "explicitHostMounts")) focused = test_host_args() || test_host_mounts(dir);
+        if (!strcmp(argv[2], "mountTablePolicy")) focused = test_mount_table_growth() || test_mount_parser_policy() || test_host_args();
+        else if (!strcmp(argv[2], "explicitHostMounts")) focused = test_host_args() || test_host_mounts(dir);
         else if (!strcmp(argv[2], "externalUploadDirectories")) focused = test_external_upload_success(dir, true);
         else if (!strcmp(argv[2], "externalUploadFiles")) focused = test_external_upload_success(dir, false);
         else if (!strcmp(argv[2], "externalUploadRejections")) focused = test_external_upload_rejections(dir);
@@ -2206,7 +2234,7 @@ int main(int argc, char **argv)
         if (!focused) printf("AJFW focused checks passed: %s, %lu assertions; pure/static API or synthetic-context owned-temp handlers only, no production main/guard/root/mount.\n", argv[2], checks);
         return focused ? 1 : 0;
     }
-    int rc = test_headers() || test_text_paths() || test_input_paths() || test_payloads() || test_mount_parser_policy() || test_host_args() ||
+    int rc = test_headers() || test_text_paths() || test_input_paths() || test_payloads() || test_mount_table_growth() || test_mount_parser_policy() || test_host_args() ||
         test_nonroot_credentials_control() || test_metadata_handles() || test_root_guard_and_app_control() || test_default_allow_root_guest_credentials() ||
         test_default_allow_root_guest_rootfs_rw_keeps_host_ro();
     if (rc) { close(dir); return 1; }

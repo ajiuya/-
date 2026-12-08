@@ -1,7 +1,7 @@
-gcc (Debian 14.2.0-19) 14.2.0
+gcc-14 (Debian 14.2.0-19) 14.2.0
 Copyright (C) 2024 Free Software Foundation, Inc.
 This is free software; see the source for copying conditions.  There is NO
 warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 
-flags: -std=c11 -Os -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -static-pie -Wl\,-z\,relro\,-z\,now\,-z\,noexecstack\,-z\,max-page-size=16384
+flags: -std=c11 -Os -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -static-pie -Wl,-z,relro,-z,now,-z,noexecstack,-z,max-page-size=16384

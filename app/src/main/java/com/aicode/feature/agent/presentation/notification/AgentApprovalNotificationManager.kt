@@ -117,10 +117,14 @@ class AgentApprovalNotificationManager @Inject constructor(
             val requestId = single.requestId ?: return@let
             when (single.kind) {
                 ApprovalKind.PERMISSION -> {
+                    val request = toolPermissions.pendingById(requestId)?.takeIf { it.sessionId == single.sessionId } ?: return@let
                     builder.addAction(0, context.getString(R.string.notification_approval_action_reject), actionIntent(ApprovalKind.PERMISSION, PermissionChoice.REJECT.name, requestId, 11))
+                    if (request.reviewInAppOnce) {
+                        builder.setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${context.getString(R.string.tool_chroot_review_in_app)}"))
+                        return@let
+                    }
                     builder.addAction(0, context.getString(R.string.notification_approval_action_allow), actionIntent(ApprovalKind.PERMISSION, PermissionChoice.ONCE.name, requestId, 12))
-                    val request = toolPermissions.pendingById(requestId)?.takeIf { it.sessionId == single.sessionId }
-                    if (request?.canAllowSession == true) {
+                    if (request.canAllowSession) {
                         builder.addAction(0, context.getString(R.string.chat_perm_session_allow), actionIntent(ApprovalKind.PERMISSION, PermissionChoice.ALWAYS_SESSION.name, requestId, 13))
                     } else {
                         builder.setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${context.getString(R.string.permission_session_unavailable)}"))

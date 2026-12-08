@@ -32,11 +32,14 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -74,6 +77,11 @@ class ChrootRuntimeManagerTest {
     private val instance = "0123456789abcdef01234567"
     private val rootfs = ChrootFileIdentity(5L, 19L)
     private val owner = "chat:session:call"
+    private val reviewSession = "fixture-session"
+    private val reviewedPath = "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/$instance/file"
+    private val reviewedFixture = ChrootReviewedFile(
+        reviewedPath, ChrootFileIdentity(5, 20), ChrootFileIdentity(5, 21), readOnly = false
+    )
 
     private class BytesPipe(private val onEof: () -> Unit = {}) : InputStream() {
         private val gate = java.lang.Object()
@@ -240,7 +248,11 @@ class ChrootRuntimeManagerTest {
         val authenticated = CompletableDeferred<Unit>()
         val awaiting = CompletableDeferred<Unit>()
         val accepted = CompletableDeferred<Unit>()
-        val sent = Collections.synchronizedList(mutableListOf<ChrootFrameType>())
+        private val frames = Collections.synchronizedList(mutableListOf<ChrootFrame>())
+        val sent get() = synchronized(frames) { frames.map { it.type } }
+        val decisionBodies get() = synchronized(frames) {
+            frames.filter { it.type == ChrootFrameType.WRITE_DECISION }.map { it.body }
+        }
         val closed = AtomicBoolean()
         @Volatile var reject = false
         @Volatile var listenerFailure: IOException? = null
@@ -257,7 +269,7 @@ class ChrootRuntimeManagerTest {
         override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
             if (throwType == type) throw IOException("private_credential_marker")
             if (closed.get() || reject || rejectType == type) return false
-            sent.add(type)
+            frames.add(ChrootFrame(type, body))
             onSend(type)
             return true
         }
@@ -388,7 +400,8 @@ class ChrootRuntimeManagerTest {
         val scope: CoroutineScope,
         val manager: ChrootRuntimeManager,
         val diagnostics: ChrootRuntimeDiagnostics,
-        val diagnosticFile: File
+        val diagnosticFile: File,
+        val writeReviews: ChrootWriteReviews
     ) : AutoCloseable {
         override fun close() {
             synchronized(factory.processes) { factory.processes.toList() }.forEach { it.finish() }
@@ -416,10 +429,11 @@ class ChrootRuntimeManagerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val diagnosticFile = File(temporary.newFolder(), "failures.bin")
         val diagnostics = ChrootRuntimeDiagnostics(diagnosticFile)
+        val writeReviews = ChrootWriteReviews()
         val manager = ChrootRuntimeManager(authority, factory, recovery, scope, Dispatchers.IO, {
             controls.getOrPut(it.launchId) { FakeControl() }.also { channel -> channel.listenerFailure?.let { throw it } }
-        }, { System.nanoTime() / 1_000_000L }, diagnostics, cleanupTimeoutMs = 4_000L)
-        return Fixture(authority, root, recovery, factory, control, controls, scope, manager, diagnostics, diagnosticFile)
+        }, { System.nanoTime() / 1_000_000L }, diagnostics, cleanupTimeoutMs = 4_000L, writeReviews = writeReviews)
+        return Fixture(authority, root, recovery, factory, control, controls, scope, manager, diagnostics, diagnosticFile, writeReviews)
     }
 
     private fun spec(
@@ -429,10 +443,14 @@ class ChrootRuntimeManagerTest {
         root: ChrootFileIdentity = rootfs,
         token: ByteArray = ByteArray(32) { 1 },
         argv: List<String> = listOf("/bin/sh", "-c", "printf done"),
-        identity: ChrootAppIdentity = ChrootAppIdentity(10445, 10445, listOf(3003))
+        identity: ChrootAppIdentity = ChrootAppIdentity(10445, 10445, listOf(3003)),
+        ioMode: ChrootIoMode = ChrootIoMode.STDIO,
+        reviewedFile: ChrootReviewedFile? = null,
+        hostDirectory: Boolean = false
     ) = ChrootLaunch.freeze(
         id, launch, owner, token, root, identity,
-        ChrootIoMode.STDIO, 15_000, 30_000, "/", argv, listOf("HOME=/root"), emptyList()
+        ioMode, 15_000, 30_000, "/", argv, listOf("HOME=/root"), emptyList(),
+        reviewedFile = reviewedFile, reviewedHostDirectory = hostDirectory
     )
 
     private suspend fun Fixture.lease(revision: Long = 1L, profile: String = "profile", owner: String = this@ChrootRuntimeManagerTest.owner): String =
@@ -628,10 +646,10 @@ class ChrootRuntimeManagerTest {
         withTimeout(5_000L) { while (!predicate()) delay(5L) }
     }
 
-    private suspend fun Fixture.start(launchSpec: ChrootLaunch = spec()): ChrootLaunchHandle {
-        val lease = lease()
+    private suspend fun Fixture.start(launchSpec: ChrootLaunch = spec(), checkMountAccess: () -> Unit = {}): ChrootLaunchHandle {
+        val lease = lease(owner = launchSpec.ownerIdentity)
         val permit = manager.authorize(lease, launchSpec, 1L)!!
-        val handle = manager.launch(lease, permit, launchSpec) {}!!
+        val handle = manager.launch(lease, permit, launchSpec, checkMountAccess) {}!!
         eventually { factory.starts.get() == 1 }
         return handle
     }
@@ -640,6 +658,379 @@ class ChrootRuntimeManagerTest {
         factory.process.frame(ChrootFrameType.READY, launchSpec.token())
         control.authenticated.complete(Unit)
         eventually { control.sent.contains(ChrootFrameType.GO) }
+    }
+
+    private fun reviewLaunch(file: ChrootReviewedFile = reviewedFixture) = spec(owner = "chat:$reviewSession", reviewedFile = file)
+
+    private fun hostDirectoryLaunch() = spec(owner = "chat:$reviewSession", hostDirectory = true)
+
+    private fun reviewBody(id: Long, displayPath: String = reviewedPath): ByteArray {
+        val path = displayPath.toByteArray(Charsets.UTF_8)
+        return ByteBuffer.allocate(21 + path.size).putLong(id).put(1).putLong(8).putInt(4).put(path).array()
+    }
+
+    private suspend fun Fixture.requestReview(id: Long, displayPath: String = reviewedPath): ChrootPendingWriteReview {
+        factory.process.frame(ChrootFrameType.WRITE_REVIEW, reviewBody(id, displayPath))
+        return withContext(Dispatchers.IO) {
+            withTimeout(5_000L) { writeReviews.pending.first { it.isNotEmpty() }.single() }
+        }
+    }
+
+    private suspend fun Fixture.finishHelper(handle: ChrootLaunchHandle) {
+        factory.process.exit(0)
+        factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+        factory.process.finish()
+        assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
+    }
+
+    private suspend fun Fixture.assertRejectedReview(handle: ChrootLaunchHandle, id: Long, displayPath: String = reviewedPath) {
+        val previous = writeReviews.pending.value.singleOrNull()
+        // Observe before injection: clearing an invalid prompt on teardown would be too late.
+        val published = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            writeReviews.pending.first { list -> list.any { it !== previous } }
+        }
+        try {
+            factory.process.frame(ChrootFrameType.WRITE_REVIEW, reviewBody(id, displayPath))
+            val failure = awaitFailure(handle)
+            assertEquals(ChrootRuntimeFailureKind.PROTOCOL, failure.kind)
+            assertEquals(ChrootRuntimeFailureStage.FRAME_SEQUENCE, failure.stage)
+            assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
+            assertFalse("Rejected review reached the UI", published.isCompleted)
+            assertTrue(writeReviews.pending.value.isEmpty())
+            assertEquals(listOf(ChrootFrameType.LAUNCH), factory.process.inputFrames())
+        } finally { published.cancel() }
+    }
+
+    @Test
+    fun writeReviewRequiresBothReadyChannelsAndASuccessfulGo() = runTest {
+        for ((spec, path) in listOf(reviewLaunch() to reviewedPath, hostDirectoryLaunch() to "/system/etc/中文")) {
+            for (stage in listOf("native-ready-only", "authenticated-only", "both-before-go")) {
+                fixture().use { fixture ->
+                    val beforeGo = CompletableDeferred<Unit>()
+                    val releaseGo = CountDownLatch(1)
+                    val handle = fixture.start(spec) {
+                        beforeGo.complete(Unit)
+                        check(releaseGo.await(10L, TimeUnit.SECONDS))
+                    }
+                    try {
+                        awaitSignal(fixture.control.awaiting)
+                        if (stage != "authenticated-only") {
+                            val consumed = CompletableDeferred<Unit>()
+                            fixture.factory.process.frame(ChrootFrameType.READY, spec.token()) { consumed.complete(Unit) }
+                            awaitSignal(consumed)
+                        }
+                        if (stage != "native-ready-only") {
+                            fixture.control.authenticated.complete(Unit)
+                            awaitSignal(fixture.control.accepted)
+                        }
+                        if (stage == "both-before-go") awaitSignal(beforeGo)
+                        fixture.assertRejectedReview(handle, 1L, path)
+                        assertFalse(stage, readyResult(handle))
+                        assertFalse(stage, fixture.control.sent.contains(ChrootFrameType.GO))
+                        assertTrue(stage, fixture.control.decisionBodies.isEmpty())
+                    } finally { releaseGo.countDown() }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewsCanOnlyBeEnabledForChatStdioLaunches() {
+        assertThrows(IllegalArgumentException::class.java) { spec(owner = "terminal:$reviewSession", reviewedFile = reviewedFixture) }
+        assertThrows(IllegalArgumentException::class.java) { spec(ioMode = ChrootIoMode.PTY, reviewedFile = reviewedFixture) }
+        assertThrows(IllegalArgumentException::class.java) { spec(owner = "terminal:$reviewSession", hostDirectory = true) }
+        assertThrows(IllegalArgumentException::class.java) { spec(ioMode = ChrootIoMode.PTY, hostDirectory = true) }
+    }
+
+    @Test
+    fun writeReviewsAreRejectedOnUndeclaredViewsAndAfterExit() = runTest {
+        for ((spec, afterExit) in listOf(spec(owner = "chat:$reviewSession") to false,
+            spec(owner = "terminal:$reviewSession") to false, reviewLaunch() to true)) {
+            fixture().use { fixture ->
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                assertTrue(readyResult(handle))
+                if (afterExit) {
+                    fixture.factory.process.exit(37)
+                    eventually { handle.taskState.value == ChrootTaskResult.Exited(ChrootProcessExit(37, null)) }
+                }
+                fixture.assertRejectedReview(handle, 1L)
+                assertTrue(fixture.control.decisionBodies.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewMustNameTheWritableFileFrozenAtLaunch() = runTest {
+        for ((file, label) in listOf(reviewedFixture to "/fixture/other-file", reviewedFixture.copy(readOnly = true) to reviewedPath)) {
+            fixture().use { fixture ->
+                val spec = reviewLaunch(file)
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                fixture.assertRejectedReview(handle, 1L, displayPath = label)
+                assertTrue(fixture.control.decisionBodies.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewNestedInStdoutIsOnlyGuestOutputAndDoesNotConsumeTheId() = runTest {
+        fixture().use { fixture ->
+            val spec = reviewLaunch()
+            val handle = fixture.start(spec)
+            fixture.ready(spec)
+            val nested = ByteArrayOutputStream().also {
+                ChrootWireProtocol.write(it, ChrootFrameType.WRITE_REVIEW, reviewBody(1L))
+            }.toByteArray()
+            val consumed = CompletableDeferred<Unit>()
+            val process = fixture.factory.process
+            process.frame(ChrootFrameType.STDOUT, nested) { consumed.complete(Unit) }
+            awaitSignal(consumed)
+            assertTrue(fixture.writeReviews.pending.value.isEmpty())
+            assertTrue(fixture.control.decisionBodies.isEmpty())
+
+            val pending = fixture.requestReview(1L)
+            assertTrue(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = false))
+            eventually { fixture.control.decisionBodies.isNotEmpty() }
+            fixture.finishHelper(handle)
+            assertArrayEquals(nested, handle.inputStream.readBytes())
+            assertFalse(ChrootWireProtocol.writeDecision(fixture.control.decisionBodies.single(), 1L).allowOnce)
+            assertEquals(listOf(ChrootFrameType.LAUNCH), process.inputFrames())
+        }
+    }
+
+    @Test
+    fun writeReviewCanBeResolvedOnceByItsSessionUsingTheExactPendingObject() = runTest {
+        fixture().use { fixture ->
+            val spec = reviewLaunch()
+            val handle = fixture.start(spec)
+            fixture.ready(spec)
+            for ((index, allow) in listOf(false, true).withIndex()) {
+                val id = index + 1L
+                val pending = fixture.requestReview(id)
+                assertEquals(reviewSession, pending.sessionId)
+                assertEquals(handle.launchId, pending.launchId)
+                assertEquals(ChrootWriteReview(id, ChrootWriteOp.PWRITE, 8L, 4, reviewedPath), pending.review)
+                val reviews = fixture.writeReviews
+                val lookalike = ChrootPendingWriteReview(pending.sessionId, pending.launchId, pending.review)
+                assertFalse(reviews.resolve("other-session", pending, allowOnce = true))
+                assertFalse(reviews.resolve(reviewSession, lookalike, allowOnce = true))
+                assertSame(pending, reviews.pending.value.single())
+                assertEquals(index, fixture.control.decisionBodies.size)
+                assertTrue(reviews.resolve(reviewSession, pending, allowOnce = allow))
+                assertFalse(reviews.resolve(reviewSession, pending, allowOnce = !allow))
+                eventually { fixture.control.decisionBodies.size >= index + 1 }
+                assertEquals(ChrootWriteDecision(id, allow), ChrootWireProtocol.writeDecision(fixture.control.decisionBodies[index], id))
+                assertTrue(reviews.pending.value.isEmpty())
+            }
+            fixture.finishHelper(handle)
+            assertEquals(2, fixture.control.decisionBodies.size)
+            assertEquals(listOf(ChrootFrameType.LAUNCH), fixture.factory.process.inputFrames())
+        }
+    }
+
+    @Test
+    fun hostDirectoryReviewPreservesUtf8LabelAndCanBeApprovedOnceByItsSession() = runTest {
+        fixture().use { fixture ->
+            val spec = hostDirectoryLaunch()
+            val handle = fixture.start(spec)
+            fixture.ready(spec)
+            assertTrue(readyResult(handle))
+            val path = "/system/etc/中文"
+            val pending = fixture.requestReview(1L, path)
+            assertEquals(reviewSession, pending.sessionId)
+            assertEquals(handle.launchId, pending.launchId)
+            assertEquals(ChrootWriteReview(1L, ChrootWriteOp.PWRITE, 8L, 4, path), pending.review)
+            val reviews = fixture.writeReviews
+            val lookalike = ChrootPendingWriteReview(pending.sessionId, pending.launchId, pending.review)
+            assertFalse(reviews.resolve("other-session", pending, allowOnce = true))
+            assertFalse(reviews.resolve(reviewSession, lookalike, allowOnce = true))
+            assertSame(pending, reviews.pending.value.single())
+            assertTrue(fixture.control.decisionBodies.isEmpty())
+            assertTrue(reviews.resolve(reviewSession, pending, allowOnce = true))
+            assertFalse(reviews.resolve(reviewSession, pending, allowOnce = true))
+            eventually { fixture.control.decisionBodies.isNotEmpty() }
+            assertEquals(ChrootWriteDecision(1L, true), ChrootWireProtocol.writeDecision(fixture.control.decisionBodies.single(), 1L))
+            assertTrue(reviews.pending.value.isEmpty())
+            fixture.finishHelper(handle)
+            assertEquals(1, fixture.control.decisionBodies.size)
+            assertEquals(listOf(ChrootFrameType.LAUNCH), fixture.factory.process.inputFrames())
+        }
+    }
+
+    @Test
+    fun hostDirectoryPolicyAllowsOnlyExactOrdinarySystemSubtrees() {
+        for (root in listOf(
+            "/system", "/system_ext", "/vendor", "/product", "/odm", "/oem", "/apex", "/metadata", "/persist",
+            "/data/system", "/data/misc", "/data/property"
+        )) {
+            assertTrue(root, ChrootHostViewPolicy.permitsWriteLabel("$root/etc/中文"))
+            assertFalse(root, ChrootHostViewPolicy.permitsWriteLabel(root))
+            assertFalse(root, ChrootHostViewPolicy.permitsWriteLabel("$root-other/etc/中文"))
+        }
+        for (path in listOf(
+            "/", "/proc/private", "/sys/private", "/dev/private", "/data/user/0/com.ajiu/private",
+            "/data/user_de/0/com.ajiu/private", "/data/adb/private", "/data/local/tmp/private",
+            "/run/ajiu-host/system/etc/中文", "/system/", "/system//etc/中文", "/system/./etc/中文",
+            "/system/../etc/中文", "/system/etc\\中文"
+        )) assertFalse(path, ChrootHostViewPolicy.permitsWriteLabel(path))
+    }
+
+    @Test
+    fun hostDirectoryReviewsRejectGuestAliasesAndPrivatePseudoFiles() = runTest {
+        for (path in listOf("/run/ajiu-host/system/etc/中文", "/proc/private")) {
+            fixture().use { fixture ->
+                val spec = hostDirectoryLaunch()
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                fixture.assertRejectedReview(handle, 1L, path)
+                assertTrue(fixture.control.decisionBodies.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun hostDirectoryReviewsRejectConcurrentReplayedAndDecreasingIds() = runTest {
+        for ((nextId, firstResolved) in listOf(2L to false, 3L to false, 2L to true, 1L to true)) {
+            fixture().use { fixture ->
+                val spec = hostDirectoryLaunch()
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                val pending = fixture.requestReview(2L, "/system/etc/中文")
+                if (firstResolved) {
+                    assertTrue(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                    eventually { fixture.control.decisionBodies.isNotEmpty() }
+                }
+                fixture.assertRejectedReview(handle, nextId, "/vendor/etc/other")
+                assertFalse(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                val decisions = fixture.control.decisionBodies.map { ChrootWireProtocol.writeDecision(it, 2L) }
+                assertEquals(if (firstResolved) listOf(ChrootWriteDecision(2L, true)) else emptyList(), decisions)
+            }
+        }
+    }
+
+    @Test
+    fun hostDirectoryReviewCannotSendApprovalAfterOwnerOrSourceRevocation() = runTest {
+        for (revoked in listOf("owner", "source", "mount")) {
+            fixture().use { fixture ->
+                val spec = hostDirectoryLaunch()
+                val sourceCurrent = AtomicBoolean(true)
+                val mountCurrent = AtomicBoolean(true)
+                val lease = fixture.lease(owner = spec.ownerIdentity)
+                val permit = fixture.manager.authorize(lease, spec, 1L)!!
+                val handle = fixture.manager.launch(lease, permit, spec,
+                    { check(mountCurrent.get()) }, { check(sourceCurrent.get()) })!!
+                eventually { fixture.factory.starts.get() == 1 }
+                fixture.ready(spec)
+                val pending = fixture.requestReview(1L, "/system/etc/中文")
+                when (revoked) {
+                    "owner" -> fixture.manager.revokeOwner(spec.ownerIdentity)
+                    "source" -> sourceCurrent.set(false)
+                    "mount" -> mountCurrent.set(false)
+                }
+                if (revoked == "owner") assertFalse(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                else assertTrue(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                eventually { fixture.writeReviews.pending.value.isEmpty() }
+                assertFalse(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                fixture.finishHelper(handle)
+                assertTrue(fixture.control.decisionBodies.isEmpty())
+                assertEquals(listOf(ChrootFrameType.LAUNCH), fixture.factory.process.inputFrames())
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewDecisionSendFailureStopsWithoutFallingBackToProcessStdin() = runTest {
+        for (allow in listOf(false, true)) {
+            fixture().use { fixture ->
+                val spec = reviewLaunch()
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                val pending = fixture.requestReview(1L)
+                if (allow) fixture.control.rejectType = ChrootFrameType.WRITE_DECISION
+                else fixture.control.throwType = ChrootFrameType.WRITE_DECISION
+                assertTrue(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = allow))
+                assertEquals(ChrootRuntimeFailureStage.CONTROL_WRITE, awaitFailure(handle).stage)
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                fixture.finishHelper(handle)
+                assertTrue(fixture.control.decisionBodies.isEmpty())
+                assertEquals(listOf(ChrootFrameType.LAUNCH), fixture.factory.process.inputFrames())
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewRejectsAnotherPendingRequestAndReplayedOrDecreasingIds() = runTest {
+        for ((nextId, firstResolved) in listOf(2L to false, 3L to false, 2L to true, 1L to true)) {
+            fixture().use { fixture ->
+                val spec = reviewLaunch()
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                val first = fixture.requestReview(2L)
+                if (firstResolved) {
+                    assertTrue(fixture.writeReviews.resolve(reviewSession, first, allowOnce = false))
+                    eventually { fixture.control.decisionBodies.isNotEmpty() }
+                }
+                fixture.assertRejectedReview(handle, nextId)
+                assertFalse(fixture.writeReviews.resolve(reviewSession, first, allowOnce = true))
+                val decisions = fixture.control.decisionBodies.map { ChrootWireProtocol.writeDecision(it, 2L) }
+                assertEquals(if (firstResolved) listOf(ChrootWriteDecision(2L, false)) else emptyList(), decisions)
+            }
+        }
+    }
+
+    @Test
+    fun writeReviewDoesNotBlockHeartbeatOrExitAndIsWithdrawnBeforeCleanup() = runTest {
+        val clock = CleanupClockDispatcher()
+        fixture().withProductionCleanupBudget(clock).use { fixture ->
+            val spec = reviewLaunch()
+            val handle = fixture.start(spec)
+            fixture.ready(spec)
+            val pending = fixture.requestReview(1L)
+            eventually { clock.fiveSecondSchedules.get() >= 2 }
+            clock.advanceBy(5_000L)
+            eventually { fixture.control.sent.contains(ChrootFrameType.HEARTBEAT) }
+            assertSame(pending, fixture.writeReviews.pending.value.single())
+            assertTrue(fixture.control.decisionBodies.isEmpty())
+
+            val process = fixture.factory.process
+            process.exit(37)
+            eventually { handle.taskState.value != null }
+            assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(37, null)), handle.awaitTaskExit())
+            assertNull(handle.cleanupState.value)
+            assertFalse(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+            assertTrue(fixture.writeReviews.pending.value.isEmpty())
+            eventually { clock.hasPendingDelay(20L) }
+            process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+            process.finish()
+            clock.advanceBy(20L)
+            assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
+            assertTrue(fixture.control.decisionBodies.none { ChrootWireProtocol.writeDecision(it, 1L).allowOnce })
+            assertEquals(listOf(ChrootFrameType.LAUNCH), process.inputFrames())
+        }
+    }
+
+    @Test
+    fun writeReviewCannotBeAllowedAfterRootRevocationOrStop() = runTest {
+        for (rootRevoke in listOf(true, false)) {
+            fixture().use { fixture ->
+                val spec = reviewLaunch()
+                val handle = fixture.start(spec)
+                fixture.ready(spec)
+                val pending = fixture.requestReview(1L)
+                val closing = if (rootRevoke) async(Dispatchers.IO) { fixture.authority.setEnabled(false) } else null
+                if (rootRevoke) eventually { fixture.authority.withLock { !it.enabled } } else handle.stop()
+                assertNull(handle.cleanupState.value)
+                assertFalse(fixture.writeReviews.resolve(reviewSession, pending, allowOnce = true))
+                assertTrue(fixture.writeReviews.pending.value.isEmpty())
+                eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
+                fixture.finishHelper(handle)
+                closing?.await()
+                assertTrue(fixture.control.decisionBodies.none { ChrootWireProtocol.writeDecision(it, 1L).allowOnce })
+                assertEquals(listOf(ChrootFrameType.LAUNCH), fixture.factory.process.inputFrames())
+            }
+        }
     }
 
     @Test
@@ -1082,6 +1473,7 @@ class ChrootRuntimeManagerTest {
             assertNull(fixture.manager.activateFromUser(owner, "profile", 1L, instance, rootfs, fixture.root.copy(generation = 99L)))
             val lease = fixture.lease()
             assertNull(fixture.manager.authorize(lease, spec(owner = "terminal:other"), 1L))
+            assertNull(fixture.manager.authorize(lease, hostDirectoryLaunch(), 1L))
             assertNull(fixture.manager.authorize(lease, spec(id = "abcdef0123456789abcdef01"), 1L))
             assertNull(fixture.manager.authorize(lease, spec(root = ChrootFileIdentity(5L, 20L)), 1L))
             assertNull(fixture.manager.authorize(lease, spec(), 2L))
@@ -1101,6 +1493,8 @@ class ChrootRuntimeManagerTest {
             val permit = fixture.manager.authorize(lease, launch, 1L)!!
             for (changed in listOf(
                 spec(argv = listOf("/bin/false")),
+                spec(reviewedFile = reviewedFixture),
+                spec(hostDirectory = true),
                 spec(token = ByteArray(32) { 2 }),
                 spec(identity = ChrootAppIdentity(10445, 10445, listOf(3003, 9997))),
                 spec(identity = ChrootAppIdentity(10446, 10446, listOf(3003)))
@@ -1473,7 +1867,7 @@ class ChrootRuntimeManagerTest {
 
     private fun Fixture.withProductionCleanupBudget(dispatcher: CleanupClockDispatcher): Fixture = copy(
         manager = ChrootRuntimeManager(authority, factory, recovery, scope, dispatcher,
-            { control }, { dispatcher.now }, diagnostics)
+            { control }, { dispatcher.now }, diagnostics, writeReviews = writeReviews)
     )
 
     @Test

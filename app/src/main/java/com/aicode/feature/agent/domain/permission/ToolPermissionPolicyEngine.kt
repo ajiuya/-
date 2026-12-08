@@ -187,9 +187,9 @@ class ToolPermissionPolicyEngine @Inject constructor(
             val namespace = if (source.namespace == PermissionNamespace.HOST) HostSystemFileAccessClassifier.Namespace.HOST
                 else HostSystemFileAccessClassifier.Namespace.CHROOT_GUEST
             val assessment = if (toolName == TERMINAL_TOOL && action in setOf("send", "key"))
-                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace, sourceCapture.sharedFolders)
-            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace, sourceCapture.sharedFolders)
-            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace, sourceCapture.sharedFolders)
+                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace)
+            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
             val targets = immutable(assessment.targets)
             // Host proof contains only review evidence. Preserve ordinary guest uncertainty in
             // a separate diagnostic snapshot so it cannot be mistaken for approval authority.
@@ -215,14 +215,14 @@ class ToolPermissionPolicyEngine @Inject constructor(
             val result = if (!needsReview) EvalResult(Verdict.ALLOW) else {
                 val title = appContext.getString(R.string.tool_host_system_file_confirmation_title)
                 // READ evidence remains in the proof but is never described as needing write approval.
-                val note = if (reviewUncertainties.isEmpty()) {
-                    appContext.getString(R.string.tool_host_system_file_confirmation_reason, writes.joinToString("\n"))
-                } else {
-                    appContext.getString(R.string.tool_host_system_file_uncertain_reason, (writes + reviewUncertainties.sorted()).joinToString("\n"))
+                val noteRes = when {
+                    source.namespace == PermissionNamespace.CHROOT_GUEST -> if (reviewUncertainties.isEmpty())
+                        R.string.tool_chroot_system_write_once else R.string.tool_chroot_system_uncertain_once
+                    reviewUncertainties.isEmpty() -> R.string.tool_host_system_file_confirmation_reason
+                    else -> R.string.tool_host_system_file_uncertain_reason
                 }
-                val grant = hostWriteGrant(toolName, source, rootState ?: hostWriteRoot, shizukuIdentity)
-                if (grant == null) EvalResult(Verdict.ASK, askTitle = title, approvalNote = note)
-                else approval(sessionId, grant, title, note)
+                val note = appContext.getString(noteRes, (writes + reviewUncertainties.sorted()).joinToString("\n"))
+                approval(sessionId, hostWriteGrant(toolName, source, rootState, shizukuIdentity), title, note)
             }
             sourceCapture.checkCurrent()
             // ALLOW still needs native, exact-command, single-use permits. Never manufacture an identity.
@@ -286,8 +286,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
         }.copy(permissionSource = source)
     }
 
-    private data class CapturedPermissionSource(val value: PermissionSource, val checkCurrent: () -> Unit,
-        val sharedFolders: Set<String> = emptySet())
+    private data class CapturedPermissionSource(val value: PermissionSource, val checkCurrent: () -> Unit)
 
     private suspend fun capturePermissionSource(toolName: String, execution: WorkspaceExecutionContext?): CapturedPermissionSource {
         // Explicit host channels are independent of the currently selected guest/workspace.
@@ -346,9 +345,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
                 namespace, mode, revision, profile?.selectedProfileId, profile?.selectionRevision,
                 profile?.configurationRevision, active?.id, active?.localRuntime, active?.chrootInstance,
                 workspaceSelection?.id, workspacePath, remote?.generation?.toString()
-            ), checkCurrent, if (namespace == PermissionNamespace.CHROOT_GUEST && !active?.chrootHostDirectories.isNullOrEmpty()) {
-                immutable(active!!.chrootHostDirectories.map { it.sourcePath } + "/mnt/host")
-            } else emptySet()
+            ), checkCurrent
         )
     }
 
@@ -376,22 +373,10 @@ class ToolPermissionPolicyEngine @Inject constructor(
         root: RootAccessState?,
         shizuku: ShizukuIdentity?
     ): String? {
-        if (source.pluginSourceIdentity != null) return null
-        when (source.namespace) {
-            PermissionNamespace.HOST -> when (toolName) {
-                ROOT_TOOL -> if (root == null || !root.enabled || root.authorityId.isBlank()) return null
-                SHIZUKU_TOOL -> if (shizuku == null) return null
-                else -> return null
-            }
-            PermissionNamespace.CHROOT_GUEST -> {
-                if (modeHolder == null || containerSettings == null || workspaceRepository == null ||
-                    source.mode != ExecutionMode.LOCAL_PROOT || source.modeSelectionRevision == null ||
-                    source.selectedProfileId.isNullOrBlank() || source.profileSelectionRevision == null ||
-                    source.profileConfigurationRevision == null || source.activeProfileId != source.selectedProfileId ||
-                    source.localRuntime != LocalContainerRuntime.CHROOT || source.chrootInstance?.id.isNullOrBlank() ||
-                    source.workspaceSelectionId.isNullOrBlank() || source.workspacePath.isNullOrBlank() ||
-                    root == null || !root.enabled || root.authorityId.isBlank()) return null
-            }
+        if (source.namespace != PermissionNamespace.HOST || source.pluginSourceIdentity != null) return null
+        when (toolName) {
+            ROOT_TOOL -> if (root == null || !root.enabled || root.authorityId.isBlank()) return null
+            SHIZUKU_TOOL -> if (shizuku == null) return null
             else -> return null
         }
         // Length-framed nullable UTF-8 fields avoid delimiter/null collisions. No command, target,

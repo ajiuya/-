@@ -9,6 +9,12 @@
 #define AJIU_MAX_FRAME_BYTES (1024U * 1024U)
 #define AJIU_MAX_DATA_BYTES (64U * 1024U)
 #define AJIU_STOP_REASON_BYTES 16U
+#define AJIU_WRITE_REVIEW_FIXED_BYTES 21U
+#define AJIU_WRITE_PATH_MIN_BYTES 2U
+#define AJIU_WRITE_PATH_MAX_BYTES 4095U
+#define AJIU_WRITE_COMPONENT_MAX_BYTES 255U
+#define AJIU_WRITE_MAX_SIZE 65536U
+#define AJIU_WRITE_DECISION_BYTES 9U
 
 enum ajiu_frame_type {
     AJIU_LAUNCH = 1,
@@ -19,14 +25,45 @@ enum ajiu_frame_type {
     AJIU_SIGNAL = 6,
     AJIU_HEARTBEAT = 7,
     AJIU_STOP = 8,
+    AJIU_WRITE_DECISION = 9,
     AJIU_READY = 128,
     AJIU_STDOUT = 129,
     AJIU_STDERR = 130,
     AJIU_EXIT = 131,
     AJIU_CLEANUP = 132,
     AJIU_ERROR = 133,
-    AJIU_STOP_REASON = 134
+    AJIU_STOP_REASON = 134,
+    AJIU_WRITE_REVIEW = 135
 };
+
+enum ajiu_write_op { AJIU_WRITE_PWRITE = 1, AJIU_WRITE_TRUNCATE = 2 };
+enum ajiu_write_choice { AJIU_WRITE_DENY = 0, AJIU_WRITE_ALLOW_ONCE = 1 };
+
+struct ajiu_write_review {
+    uint64_t id;
+    uint8_t op;
+    uint64_t offset;
+    uint32_t size;
+    /* Strict UTF-8 display label only; never shell input. Decoding borrows body bytes, not NUL-terminated. */
+    const unsigned char *path;
+    size_t path_length;
+};
+
+struct ajiu_write_decision {
+    uint64_t id;
+    uint8_t allow_once;
+};
+
+/* One strict UTF-8 review component; returns 0 on success or -1 with EPROTO. */
+int ajiu_validate_write_component(const unsigned char *component, size_t length);
+int ajiu_encode_write_review(unsigned char *bytes, size_t capacity,
+                             const struct ajiu_write_review *review, size_t *length);
+int ajiu_decode_write_review(const unsigned char *bytes, size_t length, struct ajiu_write_review *review);
+int ajiu_encode_write_decision(unsigned char bytes[AJIU_WRITE_DECISION_BYTES],
+                               const struct ajiu_write_decision *decision);
+/* expected_id must come from the consumer's pending review, not the incoming frame. */
+int ajiu_decode_write_decision(const unsigned char *bytes, size_t length, uint64_t expected_id,
+                               struct ajiu_write_decision *decision);
 
 /* Diagnostic observations only; never task EXIT or cleanup authority. */
 enum ajiu_stop_reason_code {
@@ -68,6 +105,8 @@ struct ajiu_frame_header {
 
 int ajiu_decode_header(const unsigned char *bytes, size_t length, struct ajiu_frame_header *header);
 int ajiu_encode_header(unsigned char bytes[AJIU_HEADER_BYTES], uint16_t type, uint32_t length);
+/* Wire structure only; does not establish direction, phase or a pending review. */
+int ajiu_validate_frame_body(uint16_t type, const unsigned char *body, uint32_t length);
 int ajiu_validate_input(enum ajiu_protocol_phase phase, const struct ajiu_frame_header *header,
                         const unsigned char *body);
 int ajiu_read_frame(int fd, struct ajiu_frame_header *header, unsigned char *body,

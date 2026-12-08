@@ -49,6 +49,9 @@ internal object ChrootHostMountPolicy {
     }
 
     fun validateCombination(mounts: List<ChrootMount>) {
+        require(mounts.none { it.kind == ChrootMountKind.HOST_ROOT_DIRECTORY || it.source == "/" }) {
+            "Shared CHROOT tasks do not accept host root mounts"
+        }
         require(mounts.count { isHostTarget(it.target) } <= MAX_DIRECTORIES)
         for ((i, item) in mounts.withIndex()) {
             for (j in 0 until i) {

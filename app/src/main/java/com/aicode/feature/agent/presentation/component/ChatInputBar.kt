@@ -1124,22 +1124,24 @@ internal fun ToolPermissionPanel(
                             adaptiveHeight = true
                         )
                     }
-                    Spacer(Modifier.height(Spacing.sm))
-                    AgentActionButton(
-                        text = stringResource(R.string.chat_perm_session_allow),
-                        onClick = { onChoice(PermissionChoice.ALWAYS_SESSION) },
-                        modifier = Modifier.fillMaxWidth().testTag("tool_permission_session"),
-                        enabled = request.canAllowSession,
-                        tone = AgentActionTone.Neutral,
-                        adaptiveHeight = true
-                    )
-                    if (!request.canAllowSession) {
-                        Text(
-                            text = stringResource(R.string.permission_session_unavailable),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.testTag("tool_permission_session_unavailable")
+                    if (!request.reviewInAppOnce) {
+                        Spacer(Modifier.height(Spacing.sm))
+                        AgentActionButton(
+                            text = stringResource(R.string.chat_perm_session_allow),
+                            onClick = { onChoice(PermissionChoice.ALWAYS_SESSION) },
+                            modifier = Modifier.fillMaxWidth().testTag("tool_permission_session"),
+                            enabled = request.canAllowSession,
+                            tone = AgentActionTone.Neutral,
+                            adaptiveHeight = true
                         )
+                        if (!request.canAllowSession) {
+                            Text(
+                                text = stringResource(R.string.permission_session_unavailable),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("tool_permission_session_unavailable")
+                            )
+                        }
                     }
                 }
             }

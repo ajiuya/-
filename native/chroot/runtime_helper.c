@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "runtime_launch.h"
+#include "runtime_review_transport.h"
 #include "runtime_guest.h"
 #include "rootfs_manifest.h"
 
@@ -15,9 +16,7 @@
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/openat2.h>
-#include <linux/resource.h>
 #include <linux/securebits.h>
-#include <linux/stat.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -31,8 +30,12 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifndef STATX_TYPE
+#include <linux/stat.h>
+#endif
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -82,12 +85,15 @@ struct shared {
      * enrollment proof was lost. Only the former can be resolved, by a fresh cgroup anchor proof plus a
      * kernel-attested empty unique cgroup (members_resolved). */
     unsigned int resource_unsafe, members_resolved;
+    /* One-way interprocess revocation, independent of the diagnostic first-writer race. */
+    unsigned int review_revoked, review_mounting;
 };
 struct task { pid_t pid; int fd; uint64_t start; };
 struct registry { struct task *tasks; size_t count, capacity; };
 struct identity { uint64_t start; pid_t parent, tgid; uint32_t uid[4], gid[4], groups[32], groupc; uint64_t caps[5]; int nnp; };
 struct runtime {
     const struct ajiu_launch *launch;
+    struct review_bridge *review;
     struct anchor a[ANCHORS];
     struct stat namespace;
     struct shared *shared;
@@ -125,6 +131,7 @@ static bool cleanup_blocked(const struct runtime *r)
 static void remember_stop(struct shared *shared, unsigned int reason, unsigned int sig, int error, unsigned int sender)
 {
     if (!shared || reason < AJIU_STOP_CONTROL_STOP || reason > AJIU_STOP_SUPERVISION_ERROR) return;
+    store(&shared->review_revoked, 1);
     if (sig != 1 && sig != 2 && sig != 15) sig = 0;
     if (error < 0 || error >= 4096) error = EIO;
     if (sender > INT_MAX) sender = 0;
@@ -138,6 +145,7 @@ static void remember_stop(struct shared *shared, unsigned int reason, unsigned i
 static void observe_task_exit(struct shared *shared)
 {
     if (!shared) return;
+    store(&shared->review_revoked, 1);
     unsigned int expected = STOP_UNOBSERVED;
     (void)__atomic_compare_exchange_n(&shared->stop_state, &expected, STOP_TASK_EXITED, false,
         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -1207,6 +1215,9 @@ static int open_storage_path(int root, const char *relative, int flags)
 
 static int open_mount_source(const struct ajiu_launch_mount *m, int storage, const char *relative)
 {
+    if ((m->kind != AJIU_MOUNT_DIRECTORY && m->kind != AJIU_MOUNT_FILE) || !strcmp(m->source_path, "/")) {
+        errno = EPERM; return -1;
+    }
     bool host = ajiu_launch_host_name(m) != NULL;
     if (host && (storage < 0 || !relative || m->kind != AJIU_MOUNT_DIRECTORY)) { errno = EPERM; return -1; }
     int flags = m->kind == AJIU_MOUNT_DIRECTORY ? DF : O_RDONLY;
@@ -1787,7 +1798,7 @@ done: {
 }
 
 static int new_filesystem(int root, const char *target_name, const char *kind, const char *mode,
-                           const char *size, const char *gid)
+                           const char *size, const char *gid, int *pin)
 {
     int target = resolve_target(root, target_name, true);
     if (target < 0) return -1;
@@ -1808,6 +1819,7 @@ static int new_filesystem(int root, const char *target_name, const char *kind, c
         (devpts || !strcmp(target_name, "dev") ? 0 : MOUNT_ATTR_NODEV) | (proc ? MOUNT_ATTR_RDONLY : 0);
     tree = (int)syscall(SYS_fsmount, fs, FSMOUNT_CLOEXEC, attrs);
     if (tree < 0 || syscall(SYS_move_mount, tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) < 0) goto done;
+    if (pin) { *pin = tree; tree = -1; }
     rc = 0;
 done: {
         int saved = errno; close(target); if (tree >= 0) close(tree); if (fs >= 0) close(fs); errno = saved;
@@ -1839,7 +1851,47 @@ done: {
     return rc;
 }
 
-static int mount_namespace(struct runtime *r, int *view)
+static int mount_review(struct runtime *r, int view, int runfd, int *fuse)
+{
+    struct anchor run = { .fd = runfd }, root = { .fd = view }, target = { .fd = -1 }, mounted = { .fd = -1 };
+    int rc = -1;
+    if (*fuse < 0 || r->worker_fd >= 0 || r->launch->io_mode != AJIU_IO_STDIO || load(&r->shared->review_revoked))
+        return review_error(EPERM);
+    if (snapshot(&run) < 0 || snapshot(&root) < 0 || host_flags(runfd, false, true) < 0 ||
+        host_named(view, "run", &run, true) < 0) return -1;
+    if (run.mount_id == root.mount_id || run.st.st_dev == root.st.st_dev || run.st.st_uid || run.st.st_gid ||
+        (run.st.st_mode & 07777) != 0755) return review_error(ESTALE);
+    const char *name = r->launch->review.source == AJIU_SOURCE_HOST_DIRECTORY ? "ajiu-host" : "ajiu-reviewed";
+    if (mkdirat(runfd, name, 0700) < 0) return -1;
+    target.fd = open_at(runfd, name, DF, RESOLVE_BENEATH | RESOLVE_NO_XDEV);
+    if (target.fd < 0 || snapshot(&target) < 0 || empty_directory(target.fd) < 0) goto done;
+    if (target.mount_id != run.mount_id || target.st.st_uid || target.st.st_gid || (target.st.st_mode & 07777) != 0700) {
+        errno = ESTALE; goto done;
+    }
+    char dest[48], opts[128];
+    int n = snprintf(dest, sizeof(dest), "/proc/self/fd/%d", target.fd);
+    int m = snprintf(opts, sizeof(opts), "fd=%d,rootmode=40555,user_id=0,group_id=0,default_permissions,max_read=%u", *fuse, AJIU_WRITE_MAX_SIZE);
+    if (n <= 0 || (size_t)n >= sizeof(dest) || m <= 0 || (size_t)m >= sizeof(opts)) { errno = EOVERFLOW; goto done; }
+    unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | (r->launch->review.mode ? 0 : MS_RDONLY);
+    if (mount(name, dest, "fuse", flags, opts) < 0) goto done;
+    /* No reference here when stat of the mounted root waits for the supervisor. */
+    close(*fuse); *fuse = -1;
+    store(&r->shared->review_mounting, 1);
+    mounted.fd = open_at(runfd, name, O_PATH | O_DIRECTORY, RESOLVE_BENEATH);
+    if (mounted.fd < 0 || snapshot(&mounted) < 0) goto done;
+    if (mounted.mount_id == run.mount_id || mounted.st.st_dev == run.st.st_dev || mounted.st.st_uid || mounted.st.st_gid ||
+        (mounted.st.st_mode & 07777) != 0555) { errno = ESTALE; goto done; }
+    rc = host_named(view, "run", &run, true);
+done: {
+        int saved = errno;
+        if (mounted.fd >= 0) close(mounted.fd);
+        if (target.fd >= 0) close(target.fd);
+        errno = saved;
+    }
+    return rc;
+}
+
+static int mount_namespace(struct runtime *r, int *view, int *fuse)
 {
     TRY("unshare_mount", unshare(CLONE_NEWNS));
     TRY("private_mounts", mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL));
@@ -1880,12 +1932,13 @@ static int mount_namespace(struct runtime *r, int *view)
         NEED("frozen_source", (uint64_t)source.st_dev == m->source_dev && (uint64_t)source.st_ino == m->source_ino &&
             (m->kind == AJIU_MOUNT_DIRECTORY ? S_ISDIR(source.st_mode) : S_ISREG(source.st_mode)));
         if (home && prepare_home_tool_output(r->source[i], r->launch) < 0) return -1;
-        int target = resolve_target(*view, m->target_path, m->kind == AJIU_MOUNT_DIRECTORY);
+        bool directory = m->kind == AJIU_MOUNT_DIRECTORY;
+        int target = resolve_target(*view, m->target_path, directory);
         if (target < 0) return -1;
         struct stat target_st;
         int rc = fstat(target, &target_st);
-        if (!rc && (m->kind == AJIU_MOUNT_DIRECTORY ? !S_ISDIR(target_st.st_mode) : !S_ISREG(target_st.st_mode))) { errno = EPROTO; rc = -1; }
-        if (!rc) rc = attach_tree(r->source[i], target, m->read_only != 0, m->kind == AJIU_MOUNT_DIRECTORY, true);
+        if (!rc && (directory ? !S_ISDIR(target_st.st_mode) : !S_ISREG(target_st.st_mode))) { errno = EPROTO; rc = -1; }
+        if (!rc) rc = attach_tree(r->source[i], target, m->read_only != 0, directory, true);
         int saved = errno; close(target); if (rc < 0) { errno = saved; return -1; }
     }
     if (mount_hosts(r, *view) < 0) return -1;
@@ -1893,9 +1946,15 @@ static int mount_namespace(struct runtime *r, int *view)
         close(r->source[i]); r->source[i] = -1;
     }
     stage = "private_tmpfs";
-    if (new_filesystem(*view, "tmp", "tmpfs", "1777", "256M", NULL) < 0 ||
-        new_filesystem(*view, "run", "tmpfs", "0755", "16M", NULL) < 0 ||
-        new_filesystem(*view, "dev", "tmpfs", "0755", "1M", NULL) < 0) return -1;
+    int run = -1;
+    if (new_filesystem(*view, "tmp", "tmpfs", "1777", "256M", NULL, NULL) < 0 ||
+        new_filesystem(*view, "run", "tmpfs", "0755", "16M", NULL, *fuse >= 0 ? &run : NULL) < 0) return -1;
+    if (r->launch->review.source != AJIU_SOURCE_NONE) {
+        int rc = mount_review(r, *view, run, fuse), saved = errno;
+        if (run >= 0) close(run);
+        if (rc < 0) { errno = saved; return -1; }
+    }
+    if (new_filesystem(*view, "dev", "tmpfs", "0755", "1M", NULL, NULL) < 0) return -1;
     if (mount_file_worker(r, *view) < 0) return -1;
     int dev = resolve_target(*view, "dev", true);
     if (dev < 0) return -1;
@@ -1908,8 +1967,8 @@ static int mount_namespace(struct runtime *r, int *view)
     if (mkdirat(dev, "pts", 0755) < 0 || symlinkat("pts/ptmx", dev, "ptmx") < 0) { int saved = errno; close(dev); errno = saved; return -1; }
     close(dev);
     char gid[16]; (void)snprintf(gid, sizeof(gid), "%u", r->launch->gid);
-    if (new_filesystem(*view, "dev/pts", "devpts", NULL, NULL, gid) < 0 ||
-        new_filesystem(*view, "proc", "proc", NULL, NULL, NULL) < 0) return -1;
+    if (new_filesystem(*view, "dev/pts", "devpts", NULL, NULL, gid, NULL) < 0 ||
+        new_filesystem(*view, "proc", "proc", NULL, NULL, NULL, NULL) < 0) return -1;
     return 0;
 }
 
@@ -2227,7 +2286,7 @@ static void controller_failure(int socket, int error, bool *reported, bool *stop
     if (!*stopped) { *stopped = true; *stop_at = now; }
 }
 
-static void controller(struct runtime *r, int socket, pid_t parent, int parentfd, uint64_t parent_start)
+static void controller(struct runtime *r, int socket, pid_t parent, int parentfd, uint64_t parent_start, int fuse)
 {
     struct runtime original = *r;
     struct controller_io io;
@@ -2247,8 +2306,9 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
         dup2(nullfd, STDIN_FILENO) < 0 || dup2(nullfd, STDOUT_FILENO) < 0 || dup2(nullfd, STDERR_FILENO) < 0) _exit(5);
     if (nullfd > 2) close(nullfd);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 || protected_role(r, parent, parentfd, parent_start) != 0 ||
-        mount_namespace(r, &view) < 0 || prepare_io(r, view, &io) < 0 ||
+        mount_namespace(r, &view, &fuse) < 0 || prepare_io(r, view, &io) < 0 ||
         pipe2(gate, O_CLOEXEC | O_NONBLOCK) < 0 || pipe2(report, O_CLOEXEC | O_NONBLOCK) < 0) error = errno ? errno : EIO;
+    if (fuse >= 0) close(fuse);
     pid_t controller_pid = getpid();
     if (!error) {
         pid = fork();
@@ -2294,6 +2354,9 @@ static void controller(struct runtime *r, int socket, pid_t parent, int parentfd
             else remember_stop(r->shared, AJIU_STOP_COMMAND_TIMEOUT, 0, ETIMEDOUT, 0);
             if (!stopped) { stopped = true; stop_at = now; }
             if (parent_state != 0) peer_dead = true;
+        }
+        if (r->launch->review.source != AJIU_SOURCE_NONE && load(&r->shared->review_revoked) && !stopped) {
+            stopped = true; stop_at = now;
         }
         bool can_receive = controller_input_ready(&io, pending, &pending_used, &pending_offset, stopped);
         if (!peer_dead && can_receive) {
@@ -2558,6 +2621,175 @@ failed:
     return -1;
 }
 
+static bool review_fd_label(int fd, const char *label, size_t length)
+{
+    char link[48], path[AJIU_WRITE_PATH_MAX_BYTES + 1];
+    int n = snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    if (n <= 0 || (size_t)n >= sizeof(link)) return false;
+    ssize_t got = readlink(link, path, sizeof(path));
+    return got == (ssize_t)length && !memcmp(path, label, length);
+}
+
+/* Compare the held regular file to an entry, without opening the entry (even briefly).
+ * Mount IDs are comparable within each namespace, not across the App/su boundary. */
+static int review_named_file(const struct anchor *dir, const struct anchor *file, const char *name)
+{
+    struct statx entry;
+    unsigned int mask = STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID | STATX_NLINK | STATX_INO | STATX_MNT_ID;
+    if (syscall(SYS_statx, dir->fd, name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, mask, &entry) < 0) return -1;
+    return (entry.stx_mask & mask) == mask && entry.stx_mnt_id == dir->mount_id &&
+        entry.stx_dev_major == major(file->st.st_dev) && entry.stx_dev_minor == minor(file->st.st_dev) &&
+        entry.stx_ino == file->st.st_ino && entry.stx_mode == file->st.st_mode && entry.stx_nlink == 1 &&
+        entry.stx_uid == file->st.st_uid && entry.stx_gid == file->st.st_gid ? 0 : review_error(ESTALE);
+}
+
+static int review_file_pair(const struct runtime *r, struct anchor *parent, struct anchor *file, const char *name)
+{
+    const struct ajiu_launch_review *g = &r->launch->review;
+    int directory = fcntl(parent->fd, F_GETFL), flags = fcntl(file->fd, F_GETFL);
+    if (directory < 0 || flags < 0 || snapshot(parent) < 0 || snapshot(file) < 0) return -1;
+    uid_t owner = g->source == AJIU_SOURCE_HOSTS ? 0 : r->launch->uid;
+    if ((directory & (O_PATH | O_ACCMODE)) != O_RDONLY || (flags & (O_PATH | O_APPEND | O_DIRECT | O_ACCMODE)) !=
+            (g->mode ? O_RDWR : O_RDONLY) || !S_ISDIR(parent->st.st_mode) || !S_ISREG(file->st.st_mode) ||
+        parent->st.st_uid != owner || file->st.st_uid != owner || (parent->st.st_mode & 0022) ||
+        (file->st.st_mode & (S_ISUID | S_ISGID | S_ISVTX | 0133)) || file->st.st_nlink != 1 ||
+        !(file->st.st_mode & S_IRUSR) || (g->mode && (g->source != AJIU_SOURCE_FIXTURE || !(file->st.st_mode & S_IWUSR))) ||
+        parent->mount_id != file->mount_id || (uint64_t)parent->st.st_dev != g->parent_dev ||
+        (uint64_t)parent->st.st_ino != g->parent_ino || (uint64_t)file->st.st_dev != g->file_dev ||
+        (uint64_t)file->st.st_ino != g->file_ino) return review_error(EPERM);
+    return review_named_file(parent, file, name);
+}
+
+static bool review_app_directory(const struct stat *st, uint32_t uid, bool cache_group)
+{
+    /* Android's cache is often setgid and writable by this App's dedicated cache GID. */
+    uint32_t app = uid % 100000;
+    return S_ISDIR(st->st_mode) && st->st_uid == uid && !(st->st_mode & S_IWOTH) &&
+        (!(st->st_mode & S_IWGRP) || (cache_group && (st->st_gid == uid ||
+          (app >= 10000 && app <= 19999 && st->st_gid == uid + 10000))));
+}
+
+static int review_directory_current(const struct runtime *r)
+{
+    const struct review_bridge *b = r->review;
+    struct anchor root = { .fd = b->parent };
+    struct stat host, app;
+    uint64_t start, again; pid_t parent;
+    int flags = fcntl(root.fd, F_GETFL), descriptor = fcntl(root.fd, F_GETFD);
+    if (b->launch != r->launch || b->grant != &r->launch->review || b->grant->mode != 1 || b->file >= 0 ||
+        flags < 0 || (flags & (O_PATH | O_DIRECTORY | O_ACCMODE)) != (O_PATH | O_DIRECTORY) ||
+        descriptor < 0 || !(descriptor & FD_CLOEXEC) || r->app_fd < 0 || !b->app_start) return review_error(EPERM);
+    if (snapshot(&root) < 0 || !S_ISDIR(root.st.st_mode) || !same(&root.st, &b->host_root) ||
+        root.mount_id != b->host_mount_id || stat("/proc/self/ns/mnt", &host) < 0 ||
+        !same(&host, &b->host_namespace) || !same(&host, &r->namespace) || pidfd_dead(r->app_fd) != 0 ||
+        proc_start(b->peer.pid, &start, &parent) < 0 || start != b->app_start ||
+        process_namespace(b->peer.pid, &app) < 0 || !same(&app, &b->app_namespace) ||
+        proc_start(b->peer.pid, &again, &parent) < 0 || again != start || pidfd_dead(r->app_fd) != 0)
+        return review_error(ESTALE);
+    return 0;
+}
+
+static int review_source_current(const struct runtime *r)
+{
+    const struct ajiu_launch_review *g = &r->launch->review;
+    if (g->source == AJIU_SOURCE_HOST_DIRECTORY) return review_directory_current(r);
+    struct anchor parent = { .fd = r->review->parent }, file = { .fd = r->review->file };
+    const char *slash = strrchr(g->display_path, '/');
+    bool fixture = g->source == AJIU_SOURCE_FIXTURE;
+    if (!slash || (fixture ? strcmp(g->package, r->package) != 0 :
+        g->source != AJIU_SOURCE_HOSTS || g->mode || strcmp(g->display_path, AJIU_REVIEW_HOSTS_PATH))) return review_error(EPERM);
+    if (!review_fd_label(parent.fd, g->display_path, (size_t)(slash - g->display_path)) ||
+        !review_fd_label(file.fd, g->display_path, strlen(g->display_path))) return review_error(ESTALE);
+    if (review_file_pair(r, &parent, &file, slash + 1) < 0) return -1;
+
+    char user[16]; (void)snprintf(user, sizeof(user), "%u", r->launch->uid / 100000);
+    const char *const app[] = { "data", "user", user, r->package, "cache", AJIU_REVIEW_FIXTURES, g->nonce };
+    const char *const hosts[] = { "system", "etc" };
+    const char *const *parts = fixture ? app : hosts;
+    size_t count = fixture ? sizeof(app) / sizeof(*app) : sizeof(hosts) / sizeof(*hosts);
+    struct anchor dir = { .fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC) };
+    if (dir.fd < 0) return -1;
+    int rc = -1;
+    if (snapshot(&dir) < 0 || !protected_directory(&dir.st)) { errno = EPERM; goto done; }
+    for (size_t i = 0; i < count; ++i) {
+        unsigned int resolve = RESOLVE_BENEATH | ((fixture ? i >= 4 : i >= 1) ? RESOLVE_NO_XDEV : 0);
+        int fd = open_at(dir.fd, parts[i], O_PATH | O_DIRECTORY, resolve);
+        if (fd < 0) goto done;
+        close(dir.fd); dir.fd = fd;
+        if (snapshot(&dir) < 0) goto done;
+        if (fixture && i >= 3 ? !review_app_directory(&dir.st, r->launch->uid, i <= 4) : !protected_directory(&dir.st)) {
+            errno = EPERM; goto done;
+        }
+    }
+    if (!same(&dir.st, &parent.st)) { errno = ESTALE; goto done; }
+    rc = review_named_file(&dir, &file, slash + 1);
+done: {
+        int saved = errno; close(dir.fd); errno = saved;
+    }
+    return rc;
+}
+
+static int review_receive_pair(int control, int appfd, const struct ucred *peer, int pair[2], int64_t deadline)
+{
+    struct pollfd pf[] = { { control, POLLIN | POLLRDHUP, 0 }, { appfd, POLLIN, 0 } };
+    for (;;) {
+        int64_t now = now_ms();
+        if (now < 0 || interrupted || now >= deadline) return review_error(ETIMEDOUT);
+        int rc = poll(pf, 2, (int)(deadline - now));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return -1;
+        if (!rc) return review_error(ETIMEDOUT);
+        if (pf[1].revents || pf[0].revents != POLLIN) return review_error(EPIPE);
+        break;
+    }
+    /* Two bytes of space reject extra bytes from the same stream sendmsg. */
+    unsigned char marker[2];
+    int received[2];
+    ssize_t n = review_recv(control, marker, sizeof(marker), peer, received);
+    if (n < 0) return -1;
+    if (!n) return review_error(EPIPE);
+    if (n != 1 || marker[0] != 0x52) { close(received[0]); close(received[1]); return review_error(EPROTO); }
+    memcpy(pair, received, sizeof(received));
+    return 0;
+}
+
+static int review_capture(struct runtime *r, int fd, const struct ucred *peer)
+{
+    struct review_bridge *b = calloc(1, sizeof(*b));
+    if (!b) return -1;
+    b->parent = b->file = b->fuse = b->bootstrap = -1; b->peer = *peer; b->grant = &r->launch->review;
+    b->launch = r->launch;
+    r->review = b;
+    bool directory = b->grant->source == AJIU_SOURCE_HOST_DIRECTORY;
+    if (directory) {
+        b->parent = open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct anchor root = { .fd = b->parent };
+        pid_t parent;
+        if (b->parent < 0 || snapshot(&root) < 0 || stat("/proc/self/ns/mnt", &b->host_namespace) < 0 ||
+            process_namespace(peer->pid, &b->app_namespace) < 0 || proc_start(peer->pid, &b->app_start, &parent) < 0) goto bad;
+        b->host_root = root.st; b->host_mount_id = root.mount_id;
+    } else {
+        int pair[2];
+        if (review_receive_pair(fd, r->app_fd, peer, pair, now_ms() + 5000) < 0) goto bad;
+        b->parent = pair[0]; b->file = pair[1];
+    }
+    if (review_source_current(r) < 0 || interrupted || pidfd_dead(r->app_fd) != 0) goto bad;
+    const struct ajiu_review_view_io io = { .context = b, .reply = review_kernel_reply, .review = review_notice };
+    const char *path = r->launch->review.display_path;
+    b->view = directory ? ajiu_review_view_create_directory(b->parent, REVIEW_WAIT_MS, &io) :
+        ajiu_review_view_create(b->parent, strrchr(path, '/') + 1, b->file, path, REVIEW_WAIT_MS, &io);
+    if (!b->view) goto bad;
+    b->fuse = open_at(AT_FDCWD, "/dev/fuse", O_RDWR | O_NOCTTY, 0);
+    if (b->fuse < 0) goto bad;
+    struct stat st;
+    if (fstat(b->fuse, &st) < 0) goto bad;
+    if (S_ISCHR(st.st_mode) && st.st_rdev == makedev(10, 229)) return 0;
+    errno = ENODEV;
+bad:
+    review_close(&r->review);
+    return -1;
+}
+
 static int connect_control(struct runtime *r)
 {
     struct sockaddr_un address = { .sun_family = AF_UNIX };
@@ -2606,7 +2838,11 @@ static int connect_control(struct runtime *r)
         }
         if (!valid) error = ESTALE;
     }
+    bool grant = r->launch->review.source != AJIU_SOURCE_NONE;
+    int pass = 1;
+    if (!error && grant && setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &pass, sizeof(pass)) < 0) error = errno;
     if (!error && ajiu_write_frame(fd, AJIU_READY, r->launch->token, 32, FRAME_WAIT) < 0) error = errno;
+    if (!error && grant && review_capture(r, fd, &peer) < 0) { stage = "review_capture"; error = errno ? errno : ESTALE; }
     if (error) { close(fd); errno = error; return -1; }
     return fd;
 }
@@ -2676,6 +2912,145 @@ static int supervision_stop_reason(const struct runtime *r, bool ready, int64_t 
     return 0;
 }
 
+static int review_control_step(struct runtime *r, int fd, struct ajiu_launch_session *s, bool ready,
+                               struct ajiu_frame_header *h, unsigned char *command, int64_t now)
+{
+    struct review_bridge *b = r->review;
+    int rc = review_frame_step(fd, &b->peer, &b->control_in, b->control_bytes, sizeof(b->control_bytes), h, now, FRAME_WAIT);
+    if (rc <= 0) return rc;
+    memcpy(command, b->control_bytes + AJIU_HEADER_BYTES, h->length);
+    if (h->type == AJIU_WRITE_DECISION)
+        return review_stage_decision(b, s, ready, command, h->length, now) < 0 ? -1 : 1;
+    if ((h->type != AJIU_GO && h->type != AJIU_HEARTBEAT && h->type != AJIU_STOP && h->type != AJIU_SIGNAL) ||
+        (h->type == AJIU_GO && !ready) || ajiu_launch_session_accept(s, h, command, NULL) < 0) return review_error(EPROTO);
+    return 1;
+}
+
+static int review_output(struct shared *shared, bool *usable, uint16_t type, const unsigned char *body, uint32_t n)
+{
+    unsigned char header[AJIU_HEADER_BYTES];
+    if (!*usable) return review_error(EPIPE);
+    if (ajiu_encode_header(header, type, n) < 0 || ajiu_validate_frame_body(type, body, n) < 0) return -1;
+    struct iovec iov[] = { { header, sizeof(header) }, { (void *)body, n } };
+    ssize_t wrote = writev(STDOUT_FILENO, iov, 2);
+    if (wrote == (ssize_t)(sizeof(header) + n)) return 0;
+    int error = wrote < 0 ? errno : EIO;
+    *usable = false;
+    remember_stop(shared, AJIU_STOP_OUTPUT_CHANNEL_CLOSED, 0, error, 0);
+    return review_error(error);
+}
+
+static int review_actor(const struct runtime *r, pid_t tid, uint64_t *start)
+{
+    struct stat ns;
+    uint64_t birth, again; pid_t parent;
+    if (tid <= 1 || proc_start(tid, &birth, &parent) < 0 || (*start && birth != *start) ||
+        process_group(tid, r->group_name, true) < 0 || process_namespace(tid, &ns) < 0 ||
+        !guest_namespace_matches(r->shared, &ns) || proc_start(tid, &again, &parent) < 0 || again != birth)
+        return review_error(ESTALE);
+    *start = birth;
+    return 0;
+}
+
+static int review_kernel(struct runtime *r, bool running)
+{
+    struct review_bridge *b = r->review;
+    if (!load(&r->shared->review_mounting)) return 0;
+    ssize_t n = read(b->fuse, b->kernel, sizeof(b->kernel));
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (n < 0) return -1;
+    if (n < (ssize_t)sizeof(struct fuse_in_header)) return review_error(EPROTO);
+    struct fuse_in_header h; memcpy(&h, b->kernel, sizeof(h));
+    uint64_t birth = 0;
+    bool maintenance = h.opcode == FUSE_INIT || h.opcode == FUSE_INTERRUPT || h.opcode == FUSE_FORGET ||
+        h.opcode == FUSE_BATCH_FORGET || h.opcode == FUSE_DESTROY || h.opcode == FUSE_RELEASE || h.opcode == FUSE_RELEASEDIR;
+    bool metadata = h.opcode == FUSE_GETATTR || h.opcode == FUSE_ACCESS || h.opcode == FUSE_LOOKUP;
+    /* The mount creator may trigger a root GETATTR before enrollment. No content/handles before GO. */
+    if (!maintenance && !(metadata && !running)) {
+        if (!running || !b->initialized || h.uid || h.gid || h.pid > INT_MAX || review_actor(r, (pid_t)h.pid, &birth) < 0)
+            return review_error(EPERM);
+    }
+    if (interrupted || load(&r->shared->review_revoked)) return review_error(ECANCELED);
+    uint64_t previous = b->pending;
+    b->opcode = h.opcode;
+    int rc = ajiu_review_view_request(b->view, b->kernel, (size_t)n, now_ms());
+    b->opcode = 0;
+    if (rc < 0 || review_pending_stable(b, now_ms()) < 0) return -1;
+    if (!previous && b->pending) {
+        if (!birth || !running) return review_error(EPERM);
+        b->writer = (pid_t)h.pid; b->writer_start = birth;
+    }
+    return 0;
+}
+
+struct review_watch { int control, ipc, controller, input, output; int64_t start, lease, command; };
+
+/* A fragmented/flooded control stream cannot hide STOP or commit a staged decision.
+ * Drain in bounded steps and re-poll after the source and writer checks. Kernel interrupts
+ * take precedence over the decision; unread frames never get interpreted as the next ID. */
+static int review_quiescent(const struct runtime *r, const struct review_watch *w, bool decide)
+{
+    const struct review_bridge *b = r->review;
+    struct pollfd pf[] = { { w->control, POLLIN | POLLRDHUP, 0 }, { w->ipc, POLLRDHUP, 0 },
+        { r->app_fd, POLLIN, 0 }, { w->controller, POLLIN, 0 }, { b->bootstrap, POLLIN, 0 },
+        { w->input, POLLRDHUP, 0 }, { w->output, POLLRDHUP, 0 },
+        { load(&r->shared->review_mounting) ? b->fuse : -1, POLLIN, 0 } };
+    if (poll(pf, sizeof(pf) / sizeof(*pf), 0) < 0) return -1;
+    if (pf[0].revents & ~POLLIN || pf[1].revents || pf[2].revents || pf[3].revents || pf[4].revents ||
+        pf[5].revents || pf[6].revents || (pf[7].revents & ~POLLIN)) return review_error(EPIPE);
+    if (interrupted || load(&r->shared->review_revoked) || load(&r->shared->unsafe)) return review_error(ECANCELED);
+    int64_t now = now_ms();
+    if (now < 0 || now - w->lease >= r->launch->lease_ms ||
+        (!w->command && now - w->start >= 15000) || (w->command && r->launch->command_timeout_ms &&
+         now - w->command >= r->launch->command_timeout_ms)) return review_error(ETIMEDOUT);
+    if (b->control_in.used || (pf[0].revents & POLLIN)) {
+        if (b->notice_length || b->decision.id || (pf[7].revents & POLLIN)) return review_error(EBUSY);
+        return 0;
+    }
+    return decide && (pf[7].revents & POLLIN) ? 0 : 1;
+}
+
+static int review_drive(struct runtime *r, const struct ajiu_launch_session *s, bool ready, bool *output_ok,
+                        const struct review_watch *watch)
+{
+    struct review_bridge *b = r->review;
+    if (review_pending_stable(b, now_ms()) < 0) return -1;
+    int rc = review_quiescent(r, watch, false);
+    if (rc <= 0) return rc;
+    if (review_source_current(r) < 0) {
+        remember_stop(r->shared, AJIU_STOP_SOURCE_REVOKED, 0, errno, 0);
+        return -1;
+    }
+    bool running = ready && s->go_seen && s->phase == AJIU_PHASE_RUNNING && b->bootstrap >= 0 && load(&r->shared->executing);
+    if (review_kernel(r, running) < 0) return -1;
+    if (!b->pending) return 0;
+    if (!running || !review_writable_source(b->grant)) return review_error(EPERM);
+    if (!b->notice_length && !b->decision.id) return 0;
+    if (review_actor(r, b->writer, &b->writer_start) < 0 || review_source_current(r) < 0 ||
+        (r->instance_locked && removal_receipt_absent(r->instance_lock) < 0)) return -1;
+    rc = review_quiescent(r, watch, b->decision.id != 0);
+    if (rc <= 0) return rc;
+    if (review_pending_stable(b, now_ms()) < 0) return -1;
+    if (b->notice_length) {
+        if (review_publish(b, STDOUT_FILENO) == 0) return 0;
+        int error = errno;
+        *output_ok = false; remember_stop(r->shared, AJIU_STOP_OUTPUT_CHANNEL_CLOSED, 0, error, 0);
+        return review_error(error);
+    }
+    if (interrupted || load(&r->shared->review_revoked)) return review_error(ECANCELED);
+    return review_apply_decision(b, now_ms());
+}
+
+static void review_cancel(struct runtime *r, int control)
+{
+    if (!r->review) return;
+    int saved = errno;
+    store(&r->shared->review_revoked, 1);
+    review_close(&r->review);
+    (void)shutdown(control, SHUT_RDWR);
+    errno = saved;
+}
+
 static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bool *output_ok, unsigned char *body, int control)
 {
     int sockets[2] = {-1, -1}, controllerfd = -1, parentfd = -1;
@@ -2683,17 +3058,26 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     bool ready = false, stopped = false, killed = false, controller_exited = false;
     bool no_children = false, got_exit = false, quiet = false, input_ok = true, controller_ok = true;
     bool enrollment_closed = false, migration_acknowledged = false;
+    const bool reviewed = r->launch->review.source != AJIU_SOURCE_NONE;
+    const unsigned int ipc_wait = reviewed ? 0 : FRAME_WAIT;
     int64_t start = now_ms(), lease_at = start, command_at = 0, stop_at = 0, ping_at = start, guard_at = 0;
     pid_t parent = getpid(), parent_ppid, controller_pid = -1;
     uint64_t parent_start = 0, controller_start = 0;
     stage = "control_channel";
+    if (reviewed && (!r->review || !r->review->view || r->review->fuse < 0)) { errno = EPERM; goto setup_failed; }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) < 0 ||
         (parentfd = (int)syscall(SYS_pidfd_open, parent, 0)) < 0 || proc_start(parent, &parent_start, &parent_ppid) < 0) goto setup_failed;
     controller_pid = fork();
     if (!controller_pid) {
         close(sockets[0]); close(control);
         if (r->app_fd >= 0) { close(r->app_fd); r->app_fd = -1; }
-        controller(r, sockets[1], parent, parentfd, parent_start);
+        int fuse = -1;
+        if (r->review) {
+            fuse = r->review->fuse;
+            r->review->fuse = -1;
+            review_close(&r->review);
+        }
+        controller(r, sockets[1], parent, parentfd, parent_start, fuse);
     }
     if (controller_pid < 0) goto setup_failed;
     close(sockets[1]); sockets[1] = -1; close(parentfd); parentfd = -1;
@@ -2723,29 +3107,50 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 stopped = true; stop_at = now;
             }
         }
-        if (!stopped) {
-            struct pollfd input = { .fd = control, .events = POLLIN | POLLHUP };
-            int rc = poll(&input, 1, 0);
-            if (rc < 0 && errno != EINTR) {
-                error = errno; stopped = true; stop_at = now;
-                remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
-            }
-            if (rc > 0 && input.revents) {
-                struct ajiu_frame_header header;
-                unsigned char command[4];
-                if (read_control(control, session, ready, &header, command, &stopped, now, &stop_at, &error, r->shared)) {
-                    lease_at = now_ms();
-                    if (header.type == AJIU_STOP) { stopped = true; stop_at = now; }
-                    else if (header.type == AJIU_SIGNAL) {
-                        if (signal_members(r, command[0]) < 0) error = errno;
-                    } else {
-                        if (header.type == AJIU_RESIZE && r->launch->io_mode != AJIU_IO_PTY) error = EPROTO;
-                        else if (send_packet(sockets[0], header.type, command, header.length, FRAME_WAIT) < 0) error = errno;
-                        if (!error && header.type == AJIU_GO) command_at = now;
-                    }
+        if (r->review && r->review->bootstrap >= 0 && pidfd_dead(r->review->bootstrap) == 1) observe_task_exit(r->shared);
+        if (r->review && load(&r->shared->review_revoked) && !stopped) { stopped = true; stop_at = now; }
+        for (unsigned int drain = 0; !stopped && !error; ++drain) {
+            struct ajiu_frame_header header;
+            unsigned char command[AJIU_WRITE_DECISION_BYTES];
+            if (reviewed) {
+                struct pollfd p = { control, POLLIN | POLLRDHUP, 0 };
+                int rc = poll(&p, 1, 0);
+                if (rc >= 0 && (p.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
+                    remember_stop(r->shared, AJIU_STOP_CONTROL_EOF, 0, 0, 0);
+                    stopped = true; stop_at = now; break;
                 }
+                if (rc < 0 || (drain == 8 && p.revents)) { error = rc < 0 ? errno : EBUSY; break; }
+                rc = review_control_step(r, control, session, ready, &header, command, now);
+                if (rc < 0) {
+                    if (errno == EPIPE) { remember_stop(r->shared, AJIU_STOP_CONTROL_EOF, 0, 0, 0); stopped = true; stop_at = now; }
+                    else error = errno;
+                }
+                if (rc <= 0) break;
+            } else {
+                struct pollfd p = { control, POLLIN | POLLHUP, 0 };
+                int rc = poll(&p, 1, 0);
+                if (rc < 0 && errno != EINTR) error = errno;
+                if (rc <= 0 || !read_control(control, session, ready, &header, command, &stopped, now, &stop_at, &error, r->shared)) break;
             }
+            lease_at = now_ms();
+            if (header.type == AJIU_STOP) {
+                remember_stop(r->shared, AJIU_STOP_CONTROL_STOP, 0, 0, 0);
+                stopped = true; stop_at = now;
+            } else if (header.type == AJIU_SIGNAL) {
+                if (reviewed) {
+                    remember_stop(r->shared, AJIU_STOP_CONTROL_STOP, command[0], 0, 0);
+                    review_cancel(r, control); stopped = true; stop_at = now;
+                }
+                if (signal_members(r, command[0]) < 0) error = errno;
+            } else if (header.type != AJIU_WRITE_DECISION && !(reviewed && header.type == AJIU_HEARTBEAT)) {
+                if (header.type == AJIU_RESIZE && r->launch->io_mode != AJIU_IO_PTY) error = EPROTO;
+                else if (send_packet(sockets[0], header.type, command, header.length, ipc_wait) < 0) error = errno;
+                if (!error && header.type == AJIU_GO) command_at = now;
+            }
+            if (!reviewed) break;
         }
+        if (error && !stopped) { stopped = true; stop_at = now; }
+        if (stopped) review_cancel(r, control);
         for (size_t drain = 0; controller_ok && drain < 4; ++drain) {
             int rc = receive_controller_packet(r->shared, sockets[0], &packet, quiet);
             if (rc < 0) {
@@ -2757,18 +3162,24 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             if (packet.type == MSG_ENROLL && packet.length == sizeof(struct enrollment) && !ready && !stopped && !enrollment_closed) {
                 enrollment_closed = true;
                 struct enrollment enroll; memcpy(&enroll, packet.body, sizeof(enroll));
-                if (enroll_bootstrap(r, &enroll, controller_pid) < 0 || send_packet(sockets[0], MSG_GATED, NULL, 0, FRAME_WAIT) < 0) error = errno;
+                if (enroll_bootstrap(r, &enroll, controller_pid) < 0 ||
+                    (r->review && (r->review->bootstrap = fcntl(r->registry.tasks[0].fd, F_DUPFD_CLOEXEC, 3)) < 0) ||
+                    send_packet(sockets[0], MSG_GATED, NULL, 0, ipc_wait) < 0) error = errno;
                 else migration_acknowledged = true;
             } else if (packet.type == MSG_PREPARED && !packet.length && !ready && !stopped && load(&r->shared->dropped)) {
-                if (members_guard(r) < 0 || supervised_output_frame(r->shared, output_ok, AJIU_READY, r->launch->token, 32) < 0) error = errno;
+                if (reviewed && (!r->review || !r->review->initialized || load(&r->shared->review_revoked))) error = EPROTO;
+                else if (members_guard(r) < 0 || (reviewed ? review_output : supervised_output_frame)(r->shared, output_ok,
+                    AJIU_READY, r->launch->token, 32) < 0) error = errno;
                 else ready = true;
             } else if ((packet.type == AJIU_STDOUT || packet.type == AJIU_STDERR) && session->go_seen) {
-                if (*output_ok && supervised_output_frame(r->shared, output_ok, (uint16_t)packet.type, packet.body, packet.length) < 0) error = errno;
+                if (*output_ok && (reviewed ? review_output : supervised_output_frame)(r->shared, output_ok,
+                    (uint16_t)packet.type, packet.body, packet.length) < 0) error = errno;
             } else if (packet.type == MSG_EXITED && packet.length == 8 && !got_exit) {
                 if (packet.body[0] || packet.body[1] || packet.body[2] || packet.body[3] > 1 ||
                     packet.body[4] || packet.body[5] || packet.body[6]) error = EPROTO;
                 else {
                     observe_task_exit(r->shared);
+                    review_cancel(r, control);
                     got_exit = true;
                     if (stopped) emit_stop_reason(r->shared, output_ok);
                     if (*output_ok && supervised_output_frame(r->shared, output_ok, AJIU_EXIT, packet.body, packet.length) < 0) error = errno;
@@ -2787,8 +3198,19 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             } else error = EPROTO;
             if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             if (error && !stopped) { stopped = true; stop_at = now; }
+            if (stopped) review_cancel(r, control);
         }
-        if (!stopped && input_ok) {
+        if (!stopped && reviewed) {
+            struct ajiu_frame_header h;
+            int rc = review_frame_step(STDIN_FILENO, NULL, &r->review->data_in, body, AJIU_MAX_FRAME_BYTES, &h, now, FRAME_WAIT);
+            if (rc < 0) {
+                error = errno; remember_stop(r->shared, error == EPIPE ? AJIU_STOP_INPUT_CHANNEL_CLOSED : AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+            } else if (rc == 1) {
+                unsigned char *data = body + AJIU_HEADER_BYTES;
+                if ((h.type != AJIU_STDIN && h.type != AJIU_STDIN_EOF) || ajiu_launch_session_accept(session, &h, data, NULL) < 0) error = EPROTO;
+                else if (send_packet(sockets[0], h.type, data, h.length, ipc_wait) < 0) error = errno;
+            }
+        } else if (!stopped && input_ok) {
             struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN | POLLHUP };
             int rc = poll(&input, 1, 0);
             if (rc < 0 && errno != EINTR) {
@@ -2813,7 +3235,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
         if (error) remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
         if (error && !stopped) { stopped = true; stop_at = now; }
         if (!stopped && controller_ok && now - ping_at >= 500) {
-            if (send_packet(sockets[0], AJIU_HEARTBEAT, NULL, 0, FRAME_WAIT) < 0) {
+            if (send_packet(sockets[0], AJIU_HEARTBEAT, NULL, 0, ipc_wait) < 0) {
                 error = errno; stopped = true; stop_at = now;
                 remember_stop(r->shared, AJIU_STOP_CONTROLLER_LOST, 0, error, 0);
             }
@@ -2827,7 +3249,16 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             }
         }
+        if (!stopped && r->review) {
+            struct review_watch watch = { control, sockets[0], controllerfd, STDIN_FILENO, STDOUT_FILENO, start, lease_at, command_at };
+            if (review_drive(r, session, ready, output_ok, &watch) < 0) {
+                error = errno ? errno : EIO;
+                remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
+                stopped = true; stop_at = now;
+            }
+        }
         if (stopped) {
+            review_cancel(r, control);
             emit_stop_reason(r->shared, output_ok);
             enrollment_closed = true;
             if (!migration_acknowledged && controller_ok &&
@@ -2849,6 +3280,8 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 if (got == controller_pid) { controller_exited = true; controller_status = status; }
                 else if (load(&r->shared->enrolled) && got == r->shared->bootstrap && !got_exit) {
                     bootstrap_reaped = true;
+                    if (r->review && !stopped) { stopped = true; stop_at = now; }
+                    review_cancel(r, control);
                     if (stopped) emit_stop_reason(r->shared, output_ok);
                     unsigned char exit_body[8] = {0};
                     exit_body[3] = WIFSIGNALED(status) ? 1 : 0;
@@ -2872,15 +3305,20 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             else if (populated(r) == 0 && r->registry.count == 0) break;
         }
         if (stopped && now - stop_at >= CLEANUP_WAIT + 1500) break;
-        struct pollfd pf[5] = { { !stopped && input_ok ? STDIN_FILENO : -1, POLLIN | POLLHUP, 0 },
+        if (reviewed && error && !stopped) { stopped = true; stop_at = now; }
+        if (stopped) review_cancel(r, control);
+        struct pollfd pf[] = { { !stopped && input_ok ? STDIN_FILENO : -1, POLLIN | POLLHUP, 0 },
             { !stopped ? control : -1, POLLIN | POLLHUP, 0 }, { !stopped ? r->app_fd : -1, POLLIN, 0 },
-            { controller_ok ? sockets[0] : -1, POLLIN, 0 }, { controller_exited ? -1 : controllerfd, POLLIN, 0 } };
-        if (poll(pf, 5, stopped ? BUSY_WAIT_MS : IDLE_WAIT_MS) < 0 && errno != EINTR) {
+            { controller_ok ? sockets[0] : -1, POLLIN, 0 }, { controller_exited ? -1 : controllerfd, POLLIN, 0 },
+            { r->review && load(&r->shared->review_mounting) ? r->review->fuse : -1, POLLIN, 0 },
+            { r->review ? r->review->bootstrap : -1, POLLIN, 0 } };
+        if (poll(pf, sizeof(pf) / sizeof(*pf), stopped ? BUSY_WAIT_MS : IDLE_WAIT_MS) < 0 && errno != EINTR) {
             if (!error) error = errno;
             remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
             if (!stopped) { stopped = true; stop_at = now; }
         }
     }
+    review_cancel(r, control);
     if (!controller_exited || !no_children || cleanup_blocked(r) || members_guard(r) < 0 ||
         populated(r) != 0 || r->registry.count || !load(&r->shared->namespace_closed) ||
         !WIFEXITED(controller_status) || WEXITSTATUS(controller_status)) {
@@ -2897,6 +3335,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     return error ? -1 : 0;
 setup_failed:
     error = errno ? errno : EIO;
+    review_cancel(r, control);
     remember_stop(r->shared, AJIU_STOP_SUPERVISION_ERROR, 0, error, 0);
     emit_stop_reason(r->shared, output_ok);
     if (parentfd >= 0) close(parentfd);
@@ -2970,6 +3409,7 @@ int main(int argc, char **argv)
     }
     if (!result) result = prepare(&r);
     if (!result) { supervised = true; result = supervisor(&r, &session, &output_ok, body, control); }
+    review_close(&r.review);
     if (result < 0 && !supervised) {
         observe_interruption(r.shared);
         remember_stop(r.shared, !strcmp(stage, "removal_receipt") && errno == EBUSY ?

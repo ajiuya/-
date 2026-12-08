@@ -13,10 +13,10 @@ output_dir="$project_root/app/build/reports/chroot-runtime/runtime"
 objects="$output_dir/objects"
 mkdir -p "$objects" "$output_dir/licenses"
 flags=(-std=c11 -Os -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -static-pie -Wl,-z,relro,-z,now,-z,noexecstack,-z,max-page-size=16384)
-for name in runtime_helper runtime_launch runtime_protocol runtime_protocol_io rootfs_install file_worker; do
+for name in runtime_helper runtime_launch runtime_protocol runtime_protocol_io runtime_review_view runtime_host_view runtime_write_review rootfs_install file_worker; do
     "$compiler" "${flags[@]}" -c "native/chroot/$name.c" -o "$objects/$name.o"
 done
-"$compiler" "${flags[@]}" "$objects/runtime_helper.o" "$objects/runtime_launch.o" "$objects/runtime_protocol.o" "$objects/runtime_protocol_io.o" -o "$output_dir/libajiu_chroot_runtime.so"
+"$compiler" "${flags[@]}" "$objects/runtime_helper.o" "$objects/runtime_launch.o" "$objects/runtime_protocol.o" "$objects/runtime_protocol_io.o" "$objects/runtime_review_view.o" "$objects/runtime_host_view.o" "$objects/runtime_write_review.o" -o "$output_dir/libajiu_chroot_runtime.so"
 "$compiler" "${flags[@]}" "$objects/rootfs_install.o" -o "$output_dir/libajiu_chroot_installer.so"
 "$compiler" "${flags[@]}" "$objects/file_worker.o" -o "$output_dir/libajiu_file_worker.so"
 "$compiler" "${flags[@]}" -Wpedantic -c native/chroot/runtime_broker.c -o "$objects/runtime_broker.o"
@@ -36,32 +36,50 @@ esac
 "$output_dir/runtime-launch-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_diagnostics_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-diagnostics-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-diagnostics-test"
 "$output_dir/runtime-diagnostics-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_namespace_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-namespace-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-namespace-test"
 "$output_dir/runtime-namespace-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_home_target_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-home-target-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-home-target-test"
 "$output_dir/runtime-home-target-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_guest_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-guest-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-guest-test"
 "$output_dir/runtime-guest-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_control_eof_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-control-eof-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-control-eof-test"
 "$output_dir/runtime-control-eof-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_supervision_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-supervision-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-supervision-test"
 "$output_dir/runtime-supervision-test"
 "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
     native/chroot/runtime_stop_evidence_test.c native/chroot/runtime_launch.c native/chroot/runtime_protocol.c \
-    native/chroot/runtime_protocol_io.c -o "$output_dir/runtime-stop-evidence-test"
+    native/chroot/runtime_protocol_io.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c -o "$output_dir/runtime-stop-evidence-test"
 "$output_dir/runtime-stop-evidence-test"
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
+    native/chroot/runtime_review_view_test.c native/chroot/runtime_review_view.c native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c \
+    native/chroot/runtime_protocol.c -o "$output_dir/runtime-review-view-test"
+"$output_dir/runtime-review-view-test"
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
+    -DAJIU_HOST_VIEW_TEST_WRAPPERS native/chroot/runtime_host_view_test.c native/chroot/runtime_review_view.c \
+    native/chroot/runtime_host_view.c native/chroot/runtime_write_review.c native/chroot/runtime_protocol.c \
+    -Wl,--wrap=syscall,--wrap=fstatfs,--wrap=fstatfs64 -o "$output_dir/runtime-host-view-test"
+"$output_dir/runtime-host-view-test"
+"$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
+    native/chroot/runtime_write_review_test.c native/chroot/runtime_write_review.c native/chroot/runtime_protocol.c -o "$output_dir/runtime-write-review-test"
+python3 - "$output_dir/runtime-write-review-test" <<'PY'
+import subprocess
+import sys
+import tempfile
+with tempfile.TemporaryDirectory(prefix='ajiu-review-offline-') as temporary:
+    subprocess.run([sys.argv[1], temporary], check=True)
+PY
 for name in file_worker rootfs_install; do
     "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
         "native/chroot/${name}_test.c" -o "$output_dir/$name-test"

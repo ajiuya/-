@@ -46,6 +46,18 @@ class AgentApprovalActionReceiverTest {
         }
     }
 
+    @Test fun inAppReviewAcceptsOnlyRejectionFromNotifications() = runTest {
+        val request = request("chroot").copy(reviewInAppOnce = true)
+        assertFalse(request.canAllowSession)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(request) }
+        send(request.id, PermissionChoice.ONCE.name)
+        send(request.id, PermissionChoice.ALWAYS_SESSION.name)
+        assertSame(request, permissions.pendingById(request.id))
+        send(request.id, PermissionChoice.REJECT.name)
+        assertEquals(PermissionChoice.REJECT, pending.await())
+        assertFalse(grants.isAllowed(request.sessionId, requireNotNull(request.sessionGrant)))
+    }
+
     @Test fun staleNotificationCannotAuthorizeReplacementRequest() = runTest {
         val original = request("old")
         val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(original) }

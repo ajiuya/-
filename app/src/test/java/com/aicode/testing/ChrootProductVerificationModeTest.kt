@@ -6,33 +6,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChrootProductVerificationModeTest {
-    private fun arguments() = mapOf(
+    private fun arguments(mode: String = ChrootProductVerificationMode.MODE, scope: String = ChrootProductVerificationMode.SCOPE) = mapOf(
         "class" to ChrootProductVerificationMode.SUITE,
-        "mode" to ChrootProductVerificationMode.MODE,
-        "confirmedScope" to ChrootProductVerificationMode.SCOPE
+        "mode" to mode,
+        "confirmedScope" to scope
     )
 
-    @Test fun onlyTheExactOfflineSuiteAndScopeAreAccepted() {
-        ChrootProductVerificationMode.checkArguments(arguments())
-        for (key in arguments().keys) {
-            assertThrows(IllegalArgumentException::class.java) { ChrootProductVerificationMode.checkArguments(arguments() - key) }
-            for (value in listOf(null, "", "full", "startup-eof", "../other", arguments().getValue(key) + "extra")) {
-                assertThrows(IllegalArgumentException::class.java) {
-                    ChrootProductVerificationMode.checkArguments(arguments() + (key to value))
+    private fun acceptedArguments() = listOf(
+        arguments(),
+        arguments(ChrootProductVerificationMode.PYTHON_MODE, ChrootProductVerificationMode.PYTHON_SCOPE)
+    )
+
+    @Test fun onlyTheExactOfflineAndPythonSuiteScopePairsAreAccepted() {
+        for (arguments in acceptedArguments()) {
+            ChrootProductVerificationMode.checkArguments(arguments)
+            for (key in arguments.keys) {
+                assertThrows(IllegalArgumentException::class.java) { ChrootProductVerificationMode.checkArguments(arguments - key) }
+                for (value in listOf(null, "", "full", "startup-eof", "../other", arguments.getValue(key) + "extra")) {
+                    assertThrows(IllegalArgumentException::class.java) {
+                        ChrootProductVerificationMode.checkArguments(arguments + (key to value))
+                    }
                 }
             }
         }
     }
 
-    @Test fun ExtraClassesMethodsPathsAndInstrumentationParametersDoNotExpandAuthorization() {
-        for (key in listOf("package", "method", "debug", "path", "command", "numShards", "elevate")) {
-            assertThrows(IllegalArgumentException::class.java) {
-                ChrootProductVerificationMode.checkArguments(arguments() + (key to "value"))
-            }
+    @Test fun offlineAndPythonScopesCannotBeInterchanged() {
+        for (arguments in listOf(
+            arguments(ChrootProductVerificationMode.MODE, ChrootProductVerificationMode.PYTHON_SCOPE),
+            arguments(ChrootProductVerificationMode.PYTHON_MODE, ChrootProductVerificationMode.SCOPE)
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { ChrootProductVerificationMode.checkArguments(arguments) }
         }
-        for (suffix in listOf("#method", ",other.Class", ".*")) {
-            assertThrows(IllegalArgumentException::class.java) {
-                ChrootProductVerificationMode.checkArguments(arguments() + ("class" to ChrootProductVerificationMode.SUITE + suffix))
+    }
+
+    @Test fun ExtraClassesMethodsPathsAndInstrumentationParametersDoNotExpandAuthorization() {
+        for (arguments in acceptedArguments()) {
+            for (key in listOf("package", "method", "debug", "path", "command", "numShards", "elevate", "pythonEnabled", "hostDirectoryEnabled")) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    ChrootProductVerificationMode.checkArguments(arguments + (key to "value"))
+                }
+            }
+            for (suffix in listOf("#method", ",other.Class", ".*")) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    ChrootProductVerificationMode.checkArguments(arguments + ("class" to ChrootProductVerificationMode.SUITE + suffix))
+                }
             }
         }
     }

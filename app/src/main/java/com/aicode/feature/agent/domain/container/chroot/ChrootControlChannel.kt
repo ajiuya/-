@@ -10,6 +10,7 @@ import android.system.OsConstants
 import android.system.StructPollfd
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FileDescriptor
 import java.io.IOException
 import java.net.InetAddress
 import java.nio.ByteBuffer
@@ -24,16 +25,29 @@ internal interface ChrootControlTransport : AutoCloseable {
     fun trySend(type: ChrootFrameType, body: ByteArray = byteArrayOf()): Boolean
 }
 
-internal class ChrootControlChannel(token: ByteArray, appUid: Int) : ChrootControlTransport {
+internal class ChrootControlChannel(
+    token: ByteArray,
+    appUid: Int,
+    private val reviewedFile: ChrootReviewedFile? = null,
+    private val reviewedHostDirectory: Boolean = false
+) : ChrootControlTransport {
     private val expectedToken = token.copyOf()
     private val closed = AtomicBoolean()
     private val sendLock = ReentrantLock()
     private val server: LocalServerSocket
+    private val reviewedDescriptors: ReviewedDescriptors?
     @Volatile private var socket: LocalSocket? = null
 
     init {
         require(appUid == AndroidProcess.myUid() && appUid >= 10_000)
+        require(reviewedFile == null || !reviewedHostDirectory)
         server = LocalServerSocket(nameFor(expectedToken))
+        try {
+            reviewedDescriptors = reviewedFile?.let { ReviewedDescriptors.open(it, appUid) }
+        } catch (failure: Exception) {
+            server.close()
+            throw failure
+        }
     }
 
     override suspend fun awaitHelper() = withContext(Dispatchers.IO) {
@@ -81,10 +95,14 @@ internal class ChrootControlChannel(token: ByteArray, appUid: Int) : ChrootContr
             if (hello?.type != ChrootFrameType.READY || !MessageDigest.isEqual(expectedToken, hello.body)) {
                 throw IOException("Runtime control handshake does not match the launch")
             }
+            val connection = checkNotNull(accepted)
             sendLock.lock()
             try {
                 if (closed.get() || socket != null) throw IOException("Runtime control capture expired")
-                socket = accepted
+                reviewedDescriptors?.send(connection)
+                socket = connection
+                // close() can revoke the channel while the handshake still owns the accepted socket.
+                if (closed.get()) throw IOException("Runtime control capture expired")
                 accepted = null
             } finally {
                 sendLock.unlock()
@@ -99,7 +117,7 @@ internal class ChrootControlChannel(token: ByteArray, appUid: Int) : ChrootContr
     }
 
     override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
-        val encoded = encodeControl(type, body)
+        val encoded = encodeControl(type, body, reviewedFile != null || reviewedHostDirectory)
         if (!sendLock.tryLock()) return false
         try {
             val connected = socket ?: return false
@@ -126,6 +144,60 @@ internal class ChrootControlChannel(token: ByteArray, appUid: Int) : ChrootContr
         if (closed.compareAndSet(false, true)) {
             runCatching { socket?.close() }
             runCatching { server.close() }
+            reviewedDescriptors?.close()
+        }
+    }
+
+    private class ReviewedDescriptors(private val parent: FileDescriptor, private val file: FileDescriptor) : AutoCloseable {
+        private var closed = false
+
+        @Synchronized
+        fun send(connection: LocalSocket) {
+            if (closed) throw IOException("Reviewed file descriptors expired")
+            connection.setFileDescriptorsForSend(arrayOf(parent, file))
+            try {
+                connection.outputStream.write(0x52)
+            } finally {
+                connection.setFileDescriptorsForSend(null)
+                close()
+            }
+        }
+
+        @Synchronized
+        override fun close() {
+            if (!closed) {
+                closed = true
+                runCatching { Os.close(file) }
+                runCatching { Os.close(parent) }
+            }
+        }
+
+        companion object {
+            fun open(spec: ChrootReviewedFile, uid: Int): ReviewedDescriptors {
+                spec.validate(uid)
+                val flags = OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+                val parent = Os.open(spec.path.substringBeforeLast('/'), flags or OsConstants.O_RDONLY, 0)
+                var file: FileDescriptor? = null
+                try {
+                    val opened = Os.open(spec.path, flags or if (spec.readOnly) OsConstants.O_RDONLY else OsConstants.O_RDWR, 0)
+                    file = opened
+                    val directory = Os.fstat(parent)
+                    val original = Os.fstat(opened)
+                    if (!OsConstants.S_ISDIR(directory.st_mode) || !OsConstants.S_ISREG(original.st_mode) || original.st_nlink != 1L ||
+                        directory.st_mode and (OsConstants.S_IWGRP or OsConstants.S_IWOTH) != 0 ||
+                        original.st_mode and (OsConstants.S_ISUID or OsConstants.S_ISGID) != 0 ||
+                        directory.st_dev != spec.parentIdentity.device || directory.st_ino != spec.parentIdentity.inode ||
+                        original.st_dev != spec.fileIdentity.device || original.st_ino != spec.fileIdentity.inode ||
+                        (spec.path != "/system/etc/hosts" && (directory.st_uid != uid || original.st_uid != uid))) {
+                        throw IOException("Reviewed file identity no longer matches the launch")
+                    }
+                    return ReviewedDescriptors(parent, opened)
+                } catch (failure: Exception) {
+                    runCatching { file?.let(Os::close) }
+                    runCatching { Os.close(parent) }
+                    throw failure
+                }
+            }
         }
     }
 
@@ -139,15 +211,16 @@ internal class ChrootControlChannel(token: ByteArray, appUid: Int) : ChrootContr
             return "ajiu-chroot-control-" + token.joinToString("") { "%02x".format(it.toInt() and 0xff) }
         }
 
-        internal fun encodeControl(type: ChrootFrameType, body: ByteArray): ByteArray {
-            require(type in setOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP, ChrootFrameType.SIGNAL, ChrootFrameType.RESIZE))
+        internal fun encodeControl(type: ChrootFrameType, body: ByteArray, reviewedFileView: Boolean = false): ByteArray {
+            require(type in setOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP, ChrootFrameType.SIGNAL, ChrootFrameType.RESIZE) ||
+                (reviewedFileView && type == ChrootFrameType.WRITE_DECISION))
             if (type == ChrootFrameType.SIGNAL) require(body.size == 1 && body[0].toInt() in setOf(1, 2, 15))
             if (type == ChrootFrameType.RESIZE) {
                 require(body.size == 4)
                 val size = ByteBuffer.wrap(body)
                 require((size.short.toInt() and 0xffff) in 1..4096 && (size.short.toInt() and 0xffff) in 1..4096)
             }
-            return ByteArrayOutputStream(16).also { ChrootWireProtocol.write(it, type, body) }.toByteArray()
+            return ByteArrayOutputStream(21).also { ChrootWireProtocol.write(it, type, body) }.toByteArray()
         }
     }
 }

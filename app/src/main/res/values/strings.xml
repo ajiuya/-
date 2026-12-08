@@ -1233,6 +1233,10 @@
     <string name="plugin_approval_run_session">本次插件运行始终允许</string>
     <string name="chat_perm_allow_once">仅本次允许</string>
     <string name="chat_perm_session_label">会话「%1$s」</string>
+    <string name="chat_chroot_write_review_title">确认本次文件修改</string>
+    <string name="chat_chroot_write_review_target">目标路径（运行时标签）</string>
+    <string name="chat_chroot_write_review_pwrite">写入偏移（字节）：%1$d\n写入字节数：%2$d</string>
+    <string name="chat_chroot_write_review_truncate">调整后的文件长度（字节）：%1$d</string>
 
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">检查点与撤销</string>
@@ -2690,7 +2694,9 @@
     <string name="container_runtime_proot">PRoot（默认）</string>
     <string name="container_runtime_chroot">CHROOT（Root）</string>
     <string name="container_runtime_locked">运行时创建后锁定；更换运行时请新建独立容器，不转换旧 rootfs，也不共享 home。</string>
-    <string name="container_chroot_limits">CHROOT 需要手机已有 Root，以容器 root 运行，镜像系统目录可写，可使用发行版包管理器；不运行原 PRoot 初始化菜单，不支持 systemd/init。容器内的文件、上传、软件安装、脚本及终端操作默认放行，无需来源授权。可识别的 Android 宿主系统或共享内核路径写入，以及涉及这些路径但行为不明确的操作，仍需审批；可仅本次允许或本聊天会话允许同一工具、同一来源及身份的后续操作。容器自己的 /etc、/usr、/var 写入不等于宿主修改。直接使用 Root／Shizuku 时，宿主修改及无法确认只读的操作仍先审批。与宿主共享内核且无 PID 隔离，静态识别有限，不是安全沙箱。导入展开文件总量最多 512 MiB，单文件 128 MiB，最多 65536 项。</string>
+    <string name="container_chroot_limits">CHROOT 需要手机已有 Root，以容器 root 运行，镜像系统目录可写，可使用发行版包管理器；不运行原 PRoot 初始化菜单，不支持 systemd/init。容器内的文件、上传、软件安装、脚本及终端操作默认放行，无需来源授权。可识别的 Android 宿主系统或共享内核路径写入，以及涉及这些路径但行为不明确的操作，在工具启动前仅可批准本次调用。只读操作和已授权可写的普通文档不需此审批。容器自己的 /etc、/usr、/var 写入不等于宿主修改。直接使用 Root／Shizuku 时，宿主修改及无法确认只读的操作仍先审批。与宿主共享内核且无 PID 隔离，静态识别有限，不是安全沙箱。导入展开文件总量最多 512 MiB，单文件 128 MiB，最多 65536 项。</string>
+    <string name="container_chroot_host_root">共享宿主根目录</string>
+    <string name="container_chroot_host_root_unavailable">此配置请求共享手机的根目录 /。当前 CHROOT 不支持这项权限；请在编辑页关闭此项并保存，再启动容器。</string>
     <string name="container_chroot_host_directories">共享手机目录</string>
     <string name="container_chroot_host_empty">未共享手机目录</string>
     <string name="container_chroot_host_add">选择手机目录</string>
@@ -2785,6 +2791,9 @@
     <string name="git_execution_workspace_required">Git 操作需要实际工作区，请先打开项目。</string>
     <string name="local_runtime_authorization_required">当前容器工作区暂不可用，请确认容器状态与 Root 连接后重试。</string>
     <string name="tool_host_system_file_confirmation_title">确认宿主系统文件修改或不确定操作</string>
+    <string name="tool_chroot_system_write_once">本次 CHROOT 工具调用可能修改手机系统文件：\n%1$s\n批准仅对这次调用有效，不会在脚本运行中逐文件询问。</string>
+    <string name="tool_chroot_system_uncertain_once">无法确认本次 CHROOT 工具调用是否只读。涉及手机系统的操作：\n%1$s\n请核对完整操作。批准仅对这次调用有效。</string>
+    <string name="tool_chroot_review_in_app">请打开应用，核对本次 CHROOT 操作后批准。</string>
     <string name="tool_host_system_file_confirmation_reason">识别到以下宿主系统文件修改：%1$s。请核对完整操作。可仅本次允许，或选择「本会话始终允许」：允许本聊天会话中同一工具、同一来源及身份的全部后续宿主修改与无法确认是否只读的操作，包含不同命令和目标，不限当前命令。来源、身份、Root 代际、配置内容或选择、实例变化后需重审；此会话授权仅存内存，进程重启清除。静态识别有限，不是安全隔离；显式禁止、Root 总开关和真实系统授权仍有效。</string>
     <string name="tool_host_system_file_uncertain_reason">无法确认以下行为是否只读：%1$s。它可能修改宿主系统文件；实际只读的脚本也可能需要审批。请核对完整操作，可仅本次允许，或选择「本会话始终允许」：允许本聊天会话中同一工具、同一来源及身份的全部后续宿主修改与不确定操作，包含不同命令和目标，不限当前命令。来源、身份、Root 代际、配置内容或选择、实例变化后需重审；此会话授权仅存内存，进程重启清除。静态识别不执行或打开脚本判定，不是运行时拦截或安全隔离；显式禁止、Root 总开关和真实系统授权仍有效。</string>
     <string name="tool_execution_source_changed">执行来源、参数或宿主系统文件目标已变化，本次审批请求和单次执行凭证不再适用；本轮已停止，请核对后重新发起。有效会话授权可覆盖同一来源及身份下的新命令或目标，但不会复用旧执行凭证。</string>
