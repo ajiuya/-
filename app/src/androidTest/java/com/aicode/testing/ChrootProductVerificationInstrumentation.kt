@@ -62,7 +62,7 @@ class ChrootProductVerificationInstrumentation : Instrumentation() {
             validated = true
             selectedMode = checkNotNull(args.getString("mode"))
             check(activeFixture == null && !pythonEnabled && !hostDirectoryEnabled)
-            check(targetContext.packageName == "com.ajiu.debug")
+            check(targetContext.packageName == "com.moli.debug")
             pythonEnabled = selectedMode == ChrootProductVerificationMode.PYTHON_MODE
             hostDirectoryEnabled = pythonEnabled
             networkUsed = pythonEnabled

@@ -356,7 +356,7 @@ class ChrootWriteReviewUiInstrumentation : Instrumentation() {
             require(args.keySet() == setOf("class", "mode", "confirmedScope")) { "Only fixed UI verification arguments are allowed" }
             require(args.getString("class") == TEST_CLASS && args.getString("mode") == MODE &&
                 args.getString("confirmedScope") == SCOPE) { "Fixed UI verification class, mode and scope are required" }
-            check(targetContext.packageName == "com.ajiu.debug")
+            check(targetContext.packageName == "com.moli.debug")
             check(targetContext.applicationContext.javaClass == Application::class.java)
             check(active == null)
             active = this

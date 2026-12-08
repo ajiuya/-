@@ -106,7 +106,7 @@ class FileBrowseViewModelScopeTest {
         val viewModel = fixture.viewModel
         viewModel.setWorkspace("/work")
         viewModel.selectSession(PARENT)
-        val uri = android.net.Uri.parse("content://com.ajiu.fileprovider/camera.jpg")
+        val uri = android.net.Uri.parse("content://com.moli.fileprovider/camera.jpg")
         viewModel.beginAttachmentSelection(uri)
 
         // A recreated UI consumes the same ViewModel record instead of a new Compose lambda.

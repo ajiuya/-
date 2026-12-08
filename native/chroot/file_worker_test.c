@@ -710,7 +710,7 @@ static int test_mount_parser_policy(void)
     }
     CHECK(fw_mount_class("/root/.aicode/credentials", &ro) == 0);
     CHECK(fw_mount_class("/root/.aicode/plugins/child", &ro) == 0);
-    CHECK(fw_mount_class("/tmp", &ro) == 0 && fw_mount_class("/data/user/0/com.ajiu", &ro) == 0);
+    CHECK(fw_mount_class("/tmp", &ro) == 0 && fw_mount_class("/data/user/0/com.moli", &ro) == 0);
     struct fw_context *ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
     CHECK(fw_add_boundary(ctx, 1, 99, "/") == 0 && fw_add_boundary(ctx, 2, 1, "/root") == 0);
     CHECK(fw_add_boundary(ctx, 3, 2, "/root/workspace") == 0);

@@ -16,7 +16,7 @@ import org.robolectric.annotation.ConscryptMode
 class ApkInstallerTest {
     @Test
     fun installIntentUsesPackageArchiveMimeAndReadGrant() {
-        val uri = Uri.parse("content://com.ajiu.fileprovider/cache/artifact.apk")
+        val uri = Uri.parse("content://com.moli.fileprovider/cache/artifact.apk")
 
         val intent = ApkInstaller.installIntent(uri)
 

@@ -746,7 +746,7 @@ class TerminalChrootSessionManagerTest {
         check: () -> Unit = {}
     ): WorkspaceExecutionContext {
         val capture = LocalRuntimeCapture(owner, profile.id, 1, requireNotNull(profile.chrootInstance),
-            "/data/user/0/com.ajiu/files/projects/fixture", "/root", "fixture-digest", Any()) { check(); runtimeCheck() }
+            "/data/user/0/com.moli/files/projects/fixture", "/root", "fixture-digest", Any()) { check(); runtimeCheck() }
         val snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 1, 1, Any())
         return WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "fixture", mockk(), null, null,
             runtimeOwner = owner, localRuntimeCapture = capture, profileSnapshot = snapshot,

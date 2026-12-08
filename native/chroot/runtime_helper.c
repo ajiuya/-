@@ -377,7 +377,7 @@ static int trusted_executable(struct runtime *r)
     char *install = strrchr(path, '/');
     NEED("apk_package_directory", install != NULL);
     ++install;
-    static const char *const packages[] = { "com.ajiu.debug", "com.ajiu.beta", "com.ajiu" };
+    static const char *const packages[] = { "com.moli.debug", "com.moli.beta", "com.moli" };
     bool matched = false;
     for (size_t i = 0; i < sizeof(packages) / sizeof(*packages); ++i) {
         size_t size = strlen(packages[i]);

@@ -270,7 +270,7 @@ class ChrootProductRuntimeDeviceTest {
                 verifyClosedJournal()
             }
             requireUsable()
-            productRequire(context.cacheDir.path == "/data/user/0/com.ajiu.debug/cache" &&
+            productRequire(context.cacheDir.path == "/data/user/0/com.moli.debug/cache" &&
                 runId.matches(Regex("[0-9a-f]{24}")), "reviewed_real_cache_path")
             val cacheStat = Os.lstat(context.cacheDir.path)
             productRequire(OsConstants.S_ISDIR(cacheStat.st_mode) && cacheStat.st_uid == AndroidIdentity.uid(), "reviewed_real_cache_directory")
@@ -389,7 +389,7 @@ class ChrootProductRuntimeDeviceTest {
                 checkFiles(originalBytes)
                 val reviewed = ChrootReviewedFile(original.path, ChrootFileIdentity(directoryStat.st_dev, directoryStat.st_ino),
                     checkNotNull(ownedFiles[original]), readOnly = false)
-                productRequire(reviewed.path == "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/$runId/original.txt" &&
+                productRequire(reviewed.path == "/data/user/0/com.moli.debug/cache/chroot-review-fixtures/$runId/original.txt" &&
                     reviewed.guestPath == "/run/ajiu-reviewed/original.txt" && authorizedCapture().owner == owner &&
                     owner.kind == RuntimeOwnerKind.AGENT && owner.scopeId == "product-$runId" && writeReviews.pending.value.isEmpty(),
                     "reviewed_exact_host_path_and_owner")

@@ -525,8 +525,8 @@ static void check_directory_notices(void)
         CHECK(review_notice(&b, &request, 100) == -1);
         ++request.id;
     }
-    static const char *const denied[] = { "/proc/self/mem", "/sys/kernel/item", "/dev/null", "/data/user/0/com.ajiu/item",
-        "/data/user_de/0/com.ajiu/item", "/data/data/com.ajiu/item", "/data/adb/item", "/data/app/item", "/data/item",
+    static const char *const denied[] = { "/proc/self/mem", "/sys/kernel/item", "/dev/null", "/data/user/0/com.moli/item",
+        "/data/user_de/0/com.moli/item", "/data/data/com.moli/item", "/data/adb/item", "/data/app/item", "/data/item",
         "/storage/emulated/0/item", "/systematic/item", "/data/system_other/item", "/data/miscs/item",
         "/data/property_backup/item", "/run/ajiu-host/system/etc/hosts", "/system/../proc/item", "/system//item",
         "/system/./item", "/system/item/", "/system/etc/a\\b", "/system/etc/a\nb", "/system", "/" };
@@ -602,10 +602,10 @@ static void check_review_bridge(void)
     struct stat parent, st; CHECK(fstat(file, &st) == 0 && fstat(dir, &parent) == 0);
     struct ajiu_launch l = { .uid = st.st_uid, .lease_ms = 5000, .review = { .source = AJIU_SOURCE_FIXTURE, .mode = 1,
         .parent_dev = parent.st_dev, .parent_ino = parent.st_ino, .file_dev = st.st_dev, .file_ino = st.st_ino,
-        .display_path = "/data/user/0/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef01234567/item", .package = "com.ajiu" } };
+        .display_path = "/data/user/0/com.moli/cache/chroot-review-fixtures/0123456789abcdef01234567/item", .package = "com.moli" } };
     check_file_pair(dir, file, &l);
     struct review_bridge b = { .parent = dir, .file = file };
-    struct runtime r = { .launch = &l, .review = &b, .package = "com.ajiu.debug" };
+    struct runtime r = { .launch = &l, .review = &b, .package = "com.moli.debug" };
     CHECK(review_source_current(&r) == -1 && errno == EPERM);
     check_review_decisions(dir, file, &l);
     check_directory_source(dir);

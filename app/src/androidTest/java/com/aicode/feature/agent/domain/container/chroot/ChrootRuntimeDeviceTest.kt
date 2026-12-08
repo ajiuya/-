@@ -352,7 +352,7 @@ class ChrootRuntimeDeviceTest {
         val sourceIdentity get() = "device:$runId:${instance?.id ?: "uninstalled"}:$REVISION"
 
         init {
-            requireTrue(context.packageName == "com.ajiu.debug", "debug_target_required")
+            requireTrue(context.packageName == "com.moli.debug", "debug_target_required")
             requireTrue(Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a", "arm64_device_required")
             createOwnedDirectories(journalDirectory)
             ChrootVerificationInstrumentation.attachJournal(runId, journalDirectory)
