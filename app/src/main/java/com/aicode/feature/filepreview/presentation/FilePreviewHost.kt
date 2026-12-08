@@ -211,10 +211,6 @@ internal fun FilePreviewHost(
             })
         }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                if (source != null && !source.relatedFilesAvailable) {
-                    PreviewNotice(R.string.file_preview_cached)
-                    if (request.path.isNotBlank()) TextButton(onClick = { reload = true }) { Text(stringResource(R.string.file_preview_reload)) }
-                }
                 if (kind == PreviewKind.HTML) PreviewNotice(R.string.file_preview_local_only)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (val current = load) {

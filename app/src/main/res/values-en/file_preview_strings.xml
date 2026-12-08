@@ -6,7 +6,6 @@
     <string name="file_preview_environment_changed">The file environment has changed. Close the preview and reopen it in the correct workspace or connection.</string>
     <string name="file_preview_page">Page %1$d of %2$d</string>
     <string name="file_preview_truncated">Only part of the content is shown. You can still share, save, or open the complete file externally.</string>
-    <string name="file_preview_cached">Viewing an attachment cache. Related files are unavailable. Confirm the current environment before reloading.</string>
     <string name="file_preview_reload">Read from current environment</string>
     <string name="file_preview_reload_title">Confirm file environment</string>
     <string name="file_preview_reload_message">Older attachments do not record the full server and container identity. “%1$s” will be read from the current workspace or connection. Confirm that it is the correct environment.</string>

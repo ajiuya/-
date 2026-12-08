@@ -6,6 +6,7 @@ import android.webkit.WebResourceResponse
 import com.aicode.feature.filepreview.domain.PreviewLimits
 import com.aicode.feature.filepreview.domain.PreviewTypes
 import com.aicode.feature.filepreview.domain.readPreviewText
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -120,9 +121,9 @@ internal class PreviewWebAssets(
                 if (!markdown || mainFrame) return failure(403)
                 try {
                     source.checkCurrent()
-                    val bytes = readBounded(assets.open("markdown/${route.name}"), PreviewLimits.RESOURCE_BYTES)
+                    val bytes = readBounded(assets.open("markdown/${route.name}"), PreviewLimits.RESOURCE_BYTES, checkSource = false)
                     source.checkCurrent()
-                    response(assetMime(route.name), bytes)
+                    response(assetMime(route.name), bytes, checkSource = false)
                 } catch (_: Exception) {
                     reportError()
                     failure(404)
@@ -152,9 +153,10 @@ internal class PreviewWebAssets(
             source.checkCurrent()
             if (!isAvailable()) return failure(410)
             if (mainFrame && markdown) {
-                val template = readBounded(assets.open("markdown/preview.html"), PreviewLimits.TEXT_BYTES)
+                val template = readBounded(assets.open("markdown/preview.html"), PreviewLimits.TEXT_BYTES, checkSource = false)
                     .toString(Charsets.UTF_8)
-                val text = readPreviewText(ByteArrayInputStream(bytes)).text
+                source.checkCurrent()
+                val text = readPreviewText(ByteArrayInputStream(bytes), bytes.size).text
                 val html = markdownHtml(template, text, assetBase, dark)
                 response("text/html", html.toByteArray(Charsets.UTF_8))
             } else {
@@ -169,8 +171,8 @@ internal class PreviewWebAssets(
         }
     }
 
-    private fun readBounded(input: InputStream, limit: Int): ByteArray {
-        return track(input).use { stream ->
+    private fun readBounded(input: InputStream, limit: Int, checkSource: Boolean = true): ByteArray {
+        return track(input, checkSource).use { stream ->
             val output = ByteArrayOutputStream(minOf(limit, 16 * 1024))
             val buffer = ByteArray(16 * 1024)
             while (true) {
@@ -184,7 +186,7 @@ internal class PreviewWebAssets(
         }
     }
 
-    private fun response(mime: String, bytes: ByteArray): WebResourceResponse {
+    private fun response(mime: String, bytes: ByteArray, checkSource: Boolean = true): WebResourceResponse {
         if (!isAvailable()) return failure(410)
         return WebResourceResponse(
             mime,
@@ -192,37 +194,37 @@ internal class PreviewWebAssets(
             200,
             "OK",
             RESPONSE_HEADERS,
-            track(ByteArrayInputStream(bytes)),
+            track(ByteArrayInputStream(bytes), checkSource),
         )
     }
 
-    private fun track(input: InputStream): InputStream {
+    private fun track(input: InputStream, checkSource: Boolean): InputStream {
         val stream = object : InputStream() {
             private val streamClosed = AtomicBoolean(false)
             private fun checkOpen() {
                 if (streamClosed.get() || !isAvailable()) throw IOException("Preview closed")
-                source.checkCurrent()
+                if (checkSource) source.checkCurrent()
             }
-            override fun read(): Int {
+            private fun <T> readChecked(read: () -> T): T = try {
                 checkOpen()
-                return input.read().also { checkOpen() }
+                read().also { checkOpen() }
+            } catch (cancelled: CancellationException) {
+                // Chromium handles IOException from response streams, but cancellation escaping JNI is fatal.
+                throw IOException("Preview read cancelled", cancelled)
             }
-            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                checkOpen()
-                return input.read(buffer, offset, length).also { checkOpen() }
-            }
-            override fun skip(count: Long): Long {
-                checkOpen()
-                return input.skip(count).also { checkOpen() }
-            }
-            override fun available(): Int {
-                checkOpen()
-                return input.available()
-            }
+            override fun read(): Int = readChecked { input.read() }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                readChecked { input.read(buffer, offset, length) }
+            override fun skip(count: Long): Long = readChecked { input.skip(count) }
+            override fun available(): Int = readChecked { input.available() }
             override fun close() {
                 if (streamClosed.compareAndSet(false, true)) {
                     streams.remove(this)
-                    input.close()
+                    try {
+                        input.close()
+                    } catch (cancelled: CancellationException) {
+                        throw IOException("Preview read cancelled", cancelled)
+                    }
                 }
             }
         }

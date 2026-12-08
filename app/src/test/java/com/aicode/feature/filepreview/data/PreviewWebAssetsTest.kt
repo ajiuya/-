@@ -8,12 +8,16 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.*
@@ -224,6 +228,73 @@ class PreviewWebAssetsTest {
         verify(exactly = 0) { source.close() }
     }
 
+    @Test fun cancelledSourceIsReportedAsIoFailureByEveryWebViewStreamOperation() {
+        val web = session()
+        every { source.openRead(any()) } answers { ByteArrayInputStream("<html>local</html>".toByteArray()) }
+        val response = web.intercept(web.entryUrl, mainFrame = true)
+        assertEquals(200, response.statusCode)
+        every { source.checkCurrent() } throws CancellationException("Preview operation cancelled")
+        listOf<() -> Unit>(
+            { response.data.read(); Unit },
+            { response.data.read(ByteArray(16)); Unit },
+            { response.data.skip(1); Unit },
+            { response.data.available(); Unit },
+        ).forEach { operation ->
+            val failure = assertThrows(IOException::class.java) { operation() }
+            assertTrue(failure.cause is CancellationException)
+        }
+        response.data.close()
+        assertEquals(0, errors)
+    }
+
+    @Test fun cancellationDuringResponseReadIsAlsoConvertedAfterTheRead() {
+        val web = session()
+        every { source.openRead(any()) } answers { ByteArrayInputStream("<html>local</html>".toByteArray()) }
+        val response = web.intercept(web.entryUrl, mainFrame = true)
+        var checks = 0
+        every { source.checkCurrent() } answers {
+            if (++checks == 2) throw CancellationException("Source changed during read")
+        }
+        val failure = assertThrows(IOException::class.java) { response.data.read(ByteArray(16)) }
+        assertTrue(failure.cause is CancellationException)
+        assertEquals(2, checks)
+        response.data.close()
+    }
+
+    @Test fun repeatedOpeningAndCancellingRealSourceJobsNeverLeaksCancellationToWebView() {
+        val cache = context.cacheDir.canonicalFile
+        val cached = File.createTempFile("preview_cancel_", ".md", cache).apply { writeText("# local\n") }
+        try {
+            repeat(30) {
+                val owner = Job()
+                val actual = PreviewSource(PreviewPaths.entry("/root/workspace/site/report.md"), cached.length(),
+                    owner, null, null, cached, cache) {}
+                actual.use {
+                    val web = PreviewWebAssets(actual, actual.entryPath, true, context.assets, false) { errors++ }
+                        .also { sessions += it }
+                    web.use {
+                        val response = web.intercept(web.entryUrl, mainFrame = true)
+                        assertEquals(200, response.statusCode)
+                        owner.cancel()
+                        val failure = assertThrows(IOException::class.java) { response.data.read(ByteArray(16)) }
+                        assertTrue(failure.cause is CancellationException)
+                        response.data.close()
+                    }
+                }
+            }
+            assertEquals(0, errors)
+        } finally {
+            cached.delete()
+        }
+    }
+
+    @Test fun cancelledSourceRequestReturnsFailureWithoutEscapingTheCallback() {
+        val web = session()
+        every { source.checkCurrent() } throws CancellationException("Preview operation cancelled")
+        assertEquals(404, web.intercept(web.entryUrl, mainFrame = true).statusCode)
+        verify(exactly = 0) { source.openRead(any()) }
+    }
+
     @Test fun closingSessionCancelsAnInFlightRead() {
         val web = session()
         val entered = CountDownLatch(1)
@@ -264,6 +335,65 @@ class PreviewWebAssetsTest {
         assertEquals(403, web.intercept(base + "marked.min.js", mainFrame = true).statusCode)
         val html = session()
         assertEquals(403, html.intercept(html.entryUrl.substringBeforeLast('/').replace("/files", "/markdown") + "/marked.min.js").statusCode)
+    }
+
+    @Test fun bundledMarkdownAssetsOnlyCheckWorkspaceAtRequestBoundaries() {
+        val web = session(markdown = true)
+        val base = web.entryUrl.substringBeforeLast('/').replace("/files", "/markdown") + "/"
+        val response = web.intercept(base + "highlight.min.js")
+        assertEquals(200, response.statusCode)
+        verify(exactly = 2) { source.checkCurrent() }
+        assertTrue(response.data.available() > 16 * 1024)
+        repeat(32) { assertTrue(response.data.read() >= 0) }
+        assertEquals(16L, response.data.skip(16))
+        assertTrue(response.data.readBytes().isNotEmpty())
+        verify(exactly = 2) { source.checkCurrent() }
+        verify(exactly = 0) { source.openRead(any()) }
+        valid.value = false
+        assertThrows(IOException::class.java) { response.data.read() }
+        response.data.close()
+    }
+
+    @Test fun bundledAssetResponsesCloseWithTheirSessionAndCannotCrossOrigins() {
+        val web = session(markdown = true)
+        val base = web.entryUrl.substringBeforeLast('/').replace("/files", "/markdown") + "/"
+        val response = web.intercept(base + "marked.min.js")
+        assertEquals(200, response.statusCode)
+        web.close()
+        assertThrows(IOException::class.java) { response.data.read() }
+        assertEquals(410, web.intercept(base + "marked.min.js").statusCode)
+        val another = session(markdown = true)
+        assertEquals(403, another.intercept(base + "marked.min.js").statusCode)
+    }
+
+    @Test fun workspaceScriptsStillValidateTheirSourceOnEveryResponseRead() {
+        val web = session()
+        val url = web.entryUrl.substringBeforeLast('/') + "/highlight.min.js"
+        every { source.openRead(any()) } answers { ByteArrayInputStream("workspace script".toByteArray()) }
+        val response = web.intercept(url)
+        assertEquals(200, response.statusCode)
+        every { source.checkCurrent() } throws CancellationException("Workspace source revoked")
+        val failure = assertThrows(IOException::class.java) { response.data.read() }
+        assertTrue(failure.cause is CancellationException)
+    }
+
+    @Test fun markdownUsesExactInputSizeForEmptyAndBomEncodedDocuments() {
+        val web = session(path = "/root/workspace/site/README.md", markdown = true)
+        val text = "# 中文 🙂\n"
+        listOf(
+            byteArrayOf() to "",
+            text.toByteArray(Charsets.UTF_8) to text,
+            byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte()) + text.toByteArray(Charsets.UTF_8) to text,
+            byteArrayOf(0xff.toByte(), 0xfe.toByte()) + text.toByteArray(Charsets.UTF_16LE) to text,
+            byteArrayOf(0xfe.toByte(), 0xff.toByte()) + text.toByteArray(Charsets.UTF_16BE) to text,
+        ).forEach { (bytes, expected) ->
+            every { source.openRead(any()) } answers { ByteArrayInputStream(bytes) }
+            val response = web.intercept(web.entryUrl, mainFrame = true)
+            assertEquals(200, response.statusCode)
+            val html = response.data.bufferedReader().use { it.readText() }
+            val base64 = html.substringAfter("<script id=\"md-source\" type=\"text/plain\">").substringBefore("</script>")
+            assertEquals(expected, String(Base64.getDecoder().decode(base64), Charsets.UTF_8))
+        }
     }
 
     @Test fun markdownTemplateKeepsUntrustedTextInBase64AndPurifiesRenderedHtml() {

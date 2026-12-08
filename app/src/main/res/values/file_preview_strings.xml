@@ -6,7 +6,6 @@
     <string name="file_preview_environment_changed">文件环境已变化。请关闭预览，在正确的工作区或连接中重新打开。</string>
     <string name="file_preview_page">第 %1$d 页，共 %2$d 页</string>
     <string name="file_preview_truncated">当前仅显示部分内容，完整文件仍可分享、另存或外部打开。</string>
-    <string name="file_preview_cached">当前查看附件缓存，关联文件不可用。需要重新加载时，请先确认当前环境。</string>
     <string name="file_preview_reload">从当前环境读取</string>
     <string name="file_preview_reload_title">确认文件环境</string>
     <string name="file_preview_reload_message">历史附件未记录完整的服务器与容器身份。将从当前工作区或连接读取“%1$s”，请确认这正是文件所属的环境。</string>
