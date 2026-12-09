@@ -258,7 +258,7 @@ class PluginIndexClient @Inject constructor(
     companion object {
         private const val GITHUB_API = "https://api.github.com"
         private const val MAX_API_BYTES = 4L * 1024 * 1024
-        const val MAX_ARCHIVE_BYTES = 16L * 1024 * 1024
+        const val MAX_ARCHIVE_BYTES = 64L * 1024 * 1024
         private const val MAX_LOGO_BYTES = 5L * 1024 * 1024
         private const val MAX_LOGO_URL_LENGTH = 4096
         private const val MAX_LOGO_EDGE = 8192

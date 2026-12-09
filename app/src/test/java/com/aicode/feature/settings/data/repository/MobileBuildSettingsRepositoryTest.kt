@@ -47,7 +47,7 @@ class MobileBuildSettingsRepositoryTest {
 
         assertEquals(expected, MobileBuildSettings())
         assertEquals(expected, MobileBuildSettingsRepository(context).settings.value)
-        assertEquals(listOf(2048, 2560, 3072), MobileBuildSettings.GRADLE_HEAP_OPTIONS)
+        assertEquals(listOf(2048, 2560, 3072, 3584, 4096, 4608, 5120), MobileBuildSettings.GRADLE_HEAP_OPTIONS)
         assertEquals(listOf(1, 2, 3, 4), MobileBuildSettings.WORKER_OPTIONS)
         assertEquals(listOf(512, 768, 1024, 1536, 2048), MobileBuildSettings.TEST_HEAP_OPTIONS)
         assertTrue(preferences.all.isEmpty())
@@ -57,7 +57,7 @@ class MobileBuildSettingsRepositoryTest {
     fun everyPresetAndBooleanCombinationPersistsAndRestoresAcrossRepositories() {
         val repository = MobileBuildSettingsRepository(context)
 
-        for (heap in listOf(2048, 2560, 3072)) {
+        for (heap in MobileBuildSettings.GRADLE_HEAP_OPTIONS) {
             for (workers in 1..4) {
                 for (testHeap in listOf(512, 768, 1024, 1536, 2048)) {
                     for (flags in 0..7) {
@@ -115,7 +115,7 @@ class MobileBuildSettingsRepositoryTest {
         repository.save(selected)
         val stored = preferences.all.toMap()
         val invalid = buildList {
-            listOf(Int.MIN_VALUE, -1, 0, 2049, 2500, 4096, Int.MAX_VALUE).forEach {
+            listOf(Int.MIN_VALUE, -1, 0, 2049, 2500, 5121, Int.MAX_VALUE).forEach {
                 add(selected.copy(gradleHeapMb = it))
             }
             listOf(Int.MIN_VALUE, -1, 0, 5, Int.MAX_VALUE).forEach {
@@ -139,7 +139,7 @@ class MobileBuildSettingsRepositoryTest {
         assertTrue(
             preferences.edit()
                 .putBoolean("enabled", true)
-                .putInt("gradle_heap_mb", 2500)
+                .putInt("gradle_heap_mb", 3000)
                 .putBoolean("daemon_enabled", true)
                 .putBoolean("parallel_enabled", true)
                 .putInt("max_workers", 0)
@@ -151,9 +151,9 @@ class MobileBuildSettingsRepositoryTest {
             MobileBuildSettings(enabled = true, daemonEnabled = true, parallelEnabled = true),
             MobileBuildSettingsRepository(context).settings.value
         )
-        assertTrue(preferences.edit().putInt("gradle_heap_mb", 2048).putInt("max_workers", 4).commit())
+        assertTrue(preferences.edit().putInt("gradle_heap_mb", 4096).putInt("max_workers", 4).commit())
         assertEquals(
-            MobileBuildSettings(enabled = true, gradleHeapMb = 2048, daemonEnabled = true, parallelEnabled = true, maxWorkers = 4),
+            MobileBuildSettings(enabled = true, gradleHeapMb = 4096, daemonEnabled = true, parallelEnabled = true, maxWorkers = 4),
             MobileBuildSettingsRepository(context).settings.value
         )
     }

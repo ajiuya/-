@@ -18,9 +18,6 @@ import java.security.MessageDigest
 import java.util.Locale
 
 internal object PluginFiles {
-    private const val MAX_ENTRY = 4L * 1024 * 1024
-    private const val MAX_TOTAL = 32L * 1024 * 1024
-
     fun ensureDirectory(directory: File) {
         val path = directory.absoluteFile.toPath().normalize()
         var current = path.root
@@ -74,7 +71,7 @@ internal object PluginFiles {
             output.write(buffer, 0, size)
         }
     }
-    fun hashTree(root: File): Map<String, String> {
+    fun hashTree(root: File, limits: PluginPackageReader.Limits = PluginPackageReader.Limits()): Map<String, String> {
         checkDirectoryChain(root.absoluteFile.toPath().normalize())
         val hashes = sortedMapOf<String, String>()
         val seen = HashSet<String>()
@@ -87,7 +84,7 @@ internal object PluginFiles {
                 if (!PluginManifestParser.isSafeRelativePath(relative) || !seen.add(relative.lowercase(Locale.ROOT))) {
                     throw IOException("unsafe tree path")
                 }
-                if (++entries > 512 * PluginManifestParser.MAX_PATH_DEPTH) throw IOException("tree entries limit")
+                if (++entries > limits.maxEntries.toLong() * PluginManifestParser.MAX_PATH_DEPTH) throw IOException("tree entries limit")
             }
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (dir != root.toPath()) validate(dir)
@@ -97,12 +94,30 @@ internal object PluginFiles {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 validate(file)
                 if (!attrs.isRegularFile || attrs.isSymbolicLink) throw IOException("unsafe tree file")
-                if (++files > 512) throw IOException("tree file limit")
+                if (++files > limits.maxEntries) throw IOException("tree file limit")
                 val relative = root.toPath().relativize(file).joinToString("/")
-                val bytes = readRegular(root, relative, MAX_ENTRY.toInt())
-                total += bytes.size
-                if (total > MAX_TOTAL) throw IOException("tree bytes limit")
-                hashes[relative] = sha256(bytes)
+                val source = checkedFile(root, relative).toPath()
+                val before = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                val digest = MessageDigest.getInstance("SHA-256")
+                var written = 0L
+                Files.newInputStream(source, READ, NOFOLLOW_LINKS).use { input ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (count == 0) throw IOException("zero progress")
+                        written += count
+                        total += count
+                        if (written > limits.maxEntryBytes) throw IOException("read limit")
+                        if (total > limits.maxTotalBytes) throw IOException("tree bytes limit")
+                        digest.update(buffer, 0, count)
+                    }
+                }
+                checkedFile(root, relative)
+                val after = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                if (before.fileKey() != after.fileKey() || before.size() != after.size() ||
+                    before.lastModifiedTime() != after.lastModifiedTime()) throw IOException("file replaced")
+                hashes[relative] = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
                 return FileVisitResult.CONTINUE
             }
         })

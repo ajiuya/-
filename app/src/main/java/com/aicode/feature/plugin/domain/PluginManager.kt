@@ -193,7 +193,7 @@ class PluginManager internal constructor(
         previewPackage(input, source, expected, PluginPackageReader.Limits(), false)
 
     internal suspend fun previewForBackup(input: InputStream): PluginPreviewResult =
-        previewPackage(input, PluginInstallOrigin(), null, PluginPackageReader.Limits(maxArchiveBytes = BACKUP_MAX_ARCHIVE_BYTES), true)
+        previewPackage(input, PluginInstallOrigin(), null, BACKUP_PACKAGE_LIMITS, true)
 
     private suspend fun previewPackage(input: InputStream, source: PluginInstallOrigin, expected: PluginPackageExpectation?, limits: PluginPackageReader.Limits, backupOnly: Boolean): PluginPreviewResult = withContext(Dispatchers.IO) {
         operationMutex.withLock {
@@ -783,6 +783,12 @@ class PluginManager internal constructor(
         }
         // Repacked packages may approach the extracted 32 MiB limit; 2 MiB bounds ZIP headers, names and deflate overhead.
         internal const val BACKUP_MAX_ARCHIVE_BYTES = 34L * 1024 * 1024
+        internal val BACKUP_PACKAGE_LIMITS = PluginPackageReader.Limits(
+            maxArchiveBytes = BACKUP_MAX_ARCHIVE_BYTES,
+            maxEntries = 512,
+            maxEntryBytes = 4L * 1024 * 1024,
+            maxTotalBytes = 32L * 1024 * 1024
+        )
         const val CLEANUP_TTL = 5 * 1000L
         const val PREVIEW_TTL = 10 * 60 * 1000L
         const val TRUST_TTL = 2 * 60 * 1000L

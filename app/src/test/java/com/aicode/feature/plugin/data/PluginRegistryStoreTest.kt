@@ -29,6 +29,23 @@ class PluginRegistryStoreTest {
         val contentHash = PluginFiles.contentHash(hashes)
         return (0 until 12).map { base.copy(id = "sample.plugin$it", fileHashes = hashes, contentHash = contentHash) }
     }
+    @Test fun packageFileHashesAccept2000AndReject2001WithoutReplacingTheRegistry() {
+        val store = PluginRegistryStore(file())
+        val base = record()
+        val hashes = LinkedHashMap(base.fileHashes)
+        repeat(1999) { index -> hashes["assets/$index.bin"] = "b".repeat(64) }
+        val accepted = base.copy(fileHashes = hashes.toMap(), contentHash = PluginFiles.contentHash(hashes))
+        store.save(listOf(accepted))
+        assertEquals(listOf(accepted), store.load())
+        assertFalse(store.loadFailed)
+        assertEquals(2000, store.load().single().fileHashes.size)
+        val before = file().readBytes()
+        hashes["assets/overflow.bin"] = "b".repeat(64)
+        val rejected = base.copy(fileHashes = hashes, contentHash = PluginFiles.contentHash(hashes))
+        assertThrows(IllegalArgumentException::class.java) { store.save(listOf(rejected)) }
+        assertArrayEquals(before, file().readBytes())
+        assertEquals(listOf(accepted), store.load())
+    }
     @Test fun missingRegistryIsEmptyWithoutFailure() {
         val store = PluginRegistryStore(file())
         assertTrue(store.load().isEmpty())

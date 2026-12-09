@@ -40,6 +40,7 @@ object HostSystemFileAccessClassifier {
         "hexdump", "od", "strings", "cmp", "diff", "sha256sum", "sha1sum", "md5sum", "getfattr"
     )
     private val ordinary = setOf("id", "echo", "printf", "true", "false", ":", "pwd", "uname", "ps", "whoami", "groups", "uptime", "sleep", "getprop")
+    private val chrootReadOnlyCommands = setOf("pgrep")
     private val writers = setOf("touch", "rm", "rmdir", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee", "restorecon", "setfattr")
     private val transfers = setOf("cp", "mv", "ln", "install")
     private val shells = setOf("sh", "bash", "dash", "ash", "zsh", "ksh", "su")
@@ -228,7 +229,11 @@ object HostSystemFileAccessClassifier {
         fun visit(command: String, initialDirectory: String?, initialUncertain: Boolean, depth: Int) {
             if (depth > 32) { unknown("analysis-depth", hasHostHint(command)); return }
             val analysis = ShellCommandParser.analyze(command)
-            if (analysis.blockers.any { it.kind in syntaxBlockers }) unknown("unsupported-shell-syntax", hasHostHint(command))
+            val readOnlyForLoop = namespace == Namespace.CHROOT_GUEST && supportsStaticForLoop(command, analysis.commandSegments)
+            if (analysis.blockers.any {
+                    it.kind in syntaxBlockers && !(readOnlyForLoop && it.kind == ShellCommandParser.BlockerKind.COMPOUND_COMMAND)
+                }
+            ) unknown("unsupported-shell-syntax", hasHostHint(command))
             val dynamicWords = analysis.blockers.filter { it.kind == ShellCommandParser.BlockerKind.DYNAMIC_ARGUMENT }.mapNotNull { it.detail }.toSet()
             // The parser does not expose control-flow edges. Only a simple && cd chain proves cwd.
             val uncertainFlow = command.any { it == ';' || it == '\n' || it == '|' } || Regex("(?<!&)&(?!&)").containsMatchIn(command)
@@ -252,7 +257,13 @@ object HostSystemFileAccessClassifier {
                 val environment = segment.tokens.takeWhile { assignment.matches(it) }
                 val startup = environment.filter { it.substringBefore('=') in startupVariables }
                 if (startup.isNotEmpty()) unknown("startup-environment", startup.any(::hasHostHint))
-                val effective = ShellCommandParser.effectiveTokens(segment.tokens)
+                val tokens = when {
+                    readOnlyForLoop && segment.tokens.firstOrNull() == "for" -> continue
+                    readOnlyForLoop && segment.tokens.firstOrNull() == "done" -> continue
+                    readOnlyForLoop && segment.tokens.firstOrNull() == "do" -> segment.tokens.drop(1)
+                    else -> segment.tokens
+                }
+                val effective = ShellCommandParser.effectiveTokens(tokens)
                 val executable = effective.firstOrNull() ?: continue
                 if (program(executable) == null) {
                     withHostHints(effective + environment, cwd) { unknown("untrusted-executable-path") }
@@ -317,12 +328,16 @@ object HostSystemFileAccessClassifier {
                                 uncertainCwd = cwd == null || (namespace == Namespace.CHROOT_GUEST && dynamicPath(cwd.orEmpty())) || uncertainFlow || (path?.startsWith('/') != true && uncertainCwd)
                             }
                         }
-                        name in ordinary -> Unit // Printed strings are not file operands.
+                        name in ordinary || (namespace == Namespace.CHROOT_GUEST && name in chrootReadOnlyCommands) -> Unit // Printed strings are not file operands.
                         name in shells -> shell(name, args, dynamicWords, childDirectory, childUncertain)
                         name in codePrograms -> {
-                            unknown("opaque-code")
-                            if (name !in setOf("awk", "gawk", "mawk", "less", "more") && args.firstOrNull()?.startsWith('-') == false)
-                                record(args.first(), Access.READ, childDirectory, childUncertain)
+                            if (namespace == Namespace.CHROOT_GUEST && name in setOf("awk", "gawk", "mawk") && isStaticReadOnlyAwk(args)) {
+                                record(args.last(), Access.READ, childDirectory, childUncertain)
+                            } else {
+                                unknown("opaque-code")
+                                if (name !in setOf("awk", "gawk", "mawk", "less", "more") && args.firstOrNull()?.startsWith('-') == false)
+                                    record(args.first(), Access.READ, childDirectory, childUncertain)
+                            }
                         }
                         name == "dd" -> args.forEach { arg ->
                             if (dynamicPath(arg)) unknown("dynamic-write-operands")
@@ -359,6 +374,49 @@ object HostSystemFileAccessClassifier {
             ShellCommandParser.inlineCommands(command).forEach {
                 visit(it, if (sameDirectory) initialDirectory else null, if (sameDirectory) initialUncertain else true, depth + 1)
             }
+        }
+
+        private fun supportsStaticForLoop(command: String, segments: List<ShellCommandParser.CommandSegment>): Boolean {
+            if (!Regex("""^\s*for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\b""").containsMatchIn(command) ||
+                !Regex(""";\s*do(?:\s|;)""").containsMatchIn(command) ||
+                !Regex(""";\s*done\s*$""").containsMatchIn(command)
+            ) return false
+            val headers = segments.indices.filter { segments[it].tokens.firstOrNull() == "for" }
+            val bodies = segments.indices.filter { segments[it].tokens.firstOrNull() == "do" }
+            val endings = segments.indices.filter { segments[it].tokens.firstOrNull() == "done" }
+            if (headers.size != 1 || bodies.size != 1 || endings.size != 1) return false
+            val headerIndex = headers.single()
+            val bodyIndex = bodies.single()
+            val endingIndex = endings.single()
+            val header = segments[headerIndex]
+            return headerIndex == 0 && bodyIndex > headerIndex && endingIndex > bodyIndex &&
+                header.redirections.isEmpty() && segments[endingIndex].tokens.size == 1 &&
+                header.tokens.size >= 4 && header.tokens[1].matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) &&
+                header.tokens[2] == "in" && header.tokens.drop(3).all(::safeForValue) &&
+                segments.indices.filter { it !in setOf(headerIndex, bodyIndex, endingIndex) }
+                    .none { segments[it].tokens.firstOrNull() in setOf("for", "select", "while", "until", "case", "if") }
+        }
+
+        private fun safeForValue(value: String): Boolean {
+            if (!dynamicPath(value)) return true
+            val prefix = "\$" + "("
+            if (!value.startsWith(prefix) || !value.endsWith(")")) return false
+            val command = value.substring(prefix.length, value.length - 1)
+            val tokens = ShellCommandParser.analyze(command).commandSegments.singleOrNull()?.tokens ?: return false
+            val pattern = when {
+                tokens.size == 2 && tokens[0] == "pgrep" -> tokens[1]
+                tokens.size == 3 && tokens[0] == "pgrep" && tokens[1] == "-f" -> tokens[2]
+                else -> return false
+            }
+            return pattern.isNotEmpty() && pattern.all { it.isLetterOrDigit() || it in "_./-[]" }
+        }
+
+        private fun isStaticReadOnlyAwk(args: List<String>): Boolean {
+            if (args.size != 2) return false
+            val script = args[0]
+            return script == "{print}" || script.matches(
+                Regex("""\s*\$[0-9]+\s*==\s*(['"])[A-Za-z0-9_./-]*\1\s*\{\s*print\s*}\s*""")
+            )
         }
 
         private fun options(program: String, args: List<String>, leadingOnly: Boolean = false): Set<String> {

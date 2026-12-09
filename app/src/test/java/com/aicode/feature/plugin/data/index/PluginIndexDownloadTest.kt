@@ -36,6 +36,8 @@ import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.ForwardingSource
+import okio.Source
+import okio.Timeout
 import okio.buffer
 import org.junit.Assert.*
 import org.junit.Before
@@ -58,6 +60,33 @@ class PluginIndexDownloadTest {
         every { context.packageName } returns "com.aicode.test"
         every { packageManager.getPackageInfo("com.aicode.test", 0) } returns PackageInfo().apply { versionName = "1.13.0" }
         every { settings.downloadMirror } returns flowOf("")
+    }
+
+    @Test fun downloadAcceptsExactly64MiBButRejectsAdvertisedOrStreamedOverflow(): Unit = runBlocking {
+        val maximum = 64L * 1024 * 1024
+        assertEquals(maximum, PluginIndexClient.MAX_ARCHIVE_BYTES)
+        val exactClient = client { generatedBody(maximum) }
+        exactClient.download(asset(maximum)).use { downloaded ->
+            assertEquals(maximum, downloaded.file.length())
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            downloaded.file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            assertEquals(digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }, downloaded.archiveSha256)
+        }
+        val advertised = runCatching { exactClient.download(asset(maximum + 1)) }.exceptionOrNull()
+        assertTrue(advertised is IOException)
+        assertEquals("archive size limit", advertised?.message)
+        val oversized = client { generatedBody(maximum + 1) }
+        val streamed = runCatching { oversized.download(asset(maximum)) }.exceptionOrNull()
+        assertTrue(streamed is IOException)
+        assertEquals("response byte limit", streamed?.message)
+        assertTrue(cache.listFiles()!!.isEmpty())
     }
 
     @Test fun progressIsMonotonicWhileStreamingUnknownLengthAndDigestMatchesFile(): Unit = runBlocking {
@@ -213,6 +242,24 @@ class PluginIndexDownloadTest {
             override fun close() {
                 try { super.close() } finally { closed?.countDown() }
             }
+        }.buffer()
+        override fun contentType() = "application/zip".toMediaType()
+        override fun contentLength(): Long = -1
+        override fun source() = input
+    }
+    private fun generatedBody(size: Long): ResponseBody = object : ResponseBody() {
+        private val input = object : Source {
+            private var remaining = size
+            private val zeros = ByteArray(64 * 1024)
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (remaining == 0L) return -1
+                val count = minOf(remaining, byteCount, zeros.size.toLong()).toInt()
+                sink.write(zeros, 0, count)
+                remaining -= count
+                return count.toLong()
+            }
+            override fun timeout() = Timeout.NONE
+            override fun close() = Unit
         }.buffer()
         override fun contentType() = "application/zip".toMediaType()
         override fun contentLength(): Long = -1

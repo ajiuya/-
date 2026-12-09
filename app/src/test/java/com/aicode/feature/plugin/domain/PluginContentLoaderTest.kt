@@ -225,6 +225,56 @@ class PluginContentLoaderTest {
             PluginContentLoader.load(directory, manifest)
         })
     }
+    @Test fun allHtmlContributionsHaveAnIndependentExact2MiBBudget() {
+        assertEquals(2 * 1024 * 1024, PluginContentLoader.MAX_PAGE_BYTES)
+        val cases = listOf(
+            """"configPage":"page.html"""" to "configPage",
+            """"workspaceTools":[{"id":"work","title":"Work","pageFile":"page.html"}]""" to "workspaceTools.work.pageFile",
+            """"uiEntries":[{"id":"settings","slot":"settings.general","title":"Settings","page":"page.html"}]""" to "uiEntries.settings.page",
+            """"overlay":{"purpose":"Fixture overlay","surfaces":[{"id":"panel","page":"page.html"}]}""" to "overlay.surfaces.panel.page"
+        )
+        val html = "<html>" + "x".repeat(2 * 1024 * 1024 - 13) + "</html>"
+        assertEquals(2 * 1024 * 1024, html.toByteArray(Charsets.UTF_8).size)
+        cases.forEach { (contributions, field) ->
+            val manifest = PluginCoreFixtures.manifest(contributions)
+            assertTrue(field, content(manifest, mapOf("page.html" to html)) is ContentLoadResult.Ok)
+            val failure = content(manifest, mapOf("page.html" to html + "x")) as ContentLoadResult.Failed
+            assertEquals(PluginErrorCode.CONTENT_INVALID, failure.errors.single().code)
+            assertEquals("$field:page.html unreadable_file", failure.errors.single().detail)
+        }
+    }
+    @Test fun skillsAndAgentsRetainTheExact512KiBBudget() {
+        assertEquals(512 * 1024, PluginContentLoader.MAX_CONTENT_BYTES)
+        val skill = "x".repeat(512 * 1024)
+        assertTrue(content(files = mapOf("skills/hello.md" to skill)) is ContentLoadResult.Ok)
+        val skillFailure = content(files = mapOf("skills/hello.md" to skill + "x")) as ContentLoadResult.Failed
+        assertEquals("skills.hello.file:skills/hello.md unreadable_file", skillFailure.errors.single().detail)
+        val manifest = PluginCoreFixtures.manifest(""""agents":[{"id":"worker","file":"agent.md"}]""")
+        val header = "---\nname: worker\n---\n"
+        val agent = header + "x".repeat(512 * 1024 - header.length)
+        assertTrue(content(manifest, mapOf("agent.md" to agent)) is ContentLoadResult.Ok)
+        val agentFailure = content(manifest, mapOf("agent.md" to agent + "x")) as ContentLoadResult.Failed
+        assertEquals("agents.worker.file:agent.md unreadable_file", agentFailure.errors.single().detail)
+    }
+    @Test fun dependencyDeclarationsKeepTheirIndependent4MiBBudget() {
+        for ((tool, type, path) in listOf(Triple("npm", "javascript", "package.json"), Triple("pip", "python", "requirements.txt"))) {
+            val entry = if (tool == "npm") "main.js" else "main.py"
+            val manifest = PluginCoreFixtures.manifest(runtime = """{"type":"$type","entry":"$entry","dependencies":{"tool":"$tool","file":"$path"}}""")
+            val text = if (tool == "npm") "{}" + " ".repeat(4 * 1024 * 1024 - 2) else "x".repeat(4 * 1024 * 1024)
+            val accepted = content(manifest, mapOf(entry to "never execute", path to text)) as ContentLoadResult.Ok
+            assertEquals(4L * 1024 * 1024, accepted.content.runtime!!.dependencies!!.file.length())
+            val rejected = content(manifest, mapOf(entry to "never execute", path to text + "x")) as ContentLoadResult.Failed
+            assertEquals("runtime.dependencies.file:$path unreadable_file", rejected.errors.single().detail)
+        }
+    }
+    @Test fun runtimeEntryKeepsItsExact4MiBBudgetInsteadOfUsingThePageBudget() {
+        val manifest = PluginCoreFixtures.manifest(runtime = """{"type":"javascript","entry":"main.js"}""")
+        val script = " ".repeat(4 * 1024 * 1024)
+        val accepted = content(manifest, mapOf("main.js" to script)) as ContentLoadResult.Ok
+        assertEquals(4L * 1024 * 1024, accepted.content.runtime!!.entryFile.length())
+        val rejected = content(manifest, mapOf("main.js" to script + "x")) as ContentLoadResult.Failed
+        assertEquals("runtime.entry:main.js unreadable_file", rejected.errors.single().detail)
+    }
     @Test fun configWorkspaceAndSlotPagesAreAllStaticHtmlContributions() {
         val manifest = PluginCoreFixtures.manifest(""""configPage":"config.html","workspaceTools":[{"id":"work","title":"Work","pageFile":"work.html"}],"uiEntries":[{"id":"settings","slot":"settings.general","title":"Settings","page":"settings.html"}]""")
         val result = content(manifest, mapOf("config.html" to "<html>config</html>", "work.html" to "<html>work</html>", "settings.html" to "<html>settings</html>")) as ContentLoadResult.Ok

@@ -66,7 +66,7 @@ class MobileBuildSettingsUiTest {
         val rootTitle = hostText(R.string.settings_root_access)
         val mobileTitle = hostText(R.string.mobile_build_title)
         assertTrue(mobileTitle.positionInRoot.y > rootTitle.positionInRoot.y)
-        assertEquals(2, hostNodes().count { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch })
+        assertEquals(3, hostNodes().count { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch })
         assertToggle(hostToggle(R.string.mobile_build_enable), false)
         assertTrue(label(R.string.mobile_build_scope_hint) in hostTexts())
         assertTrue(submitted.isEmpty())
@@ -77,7 +77,8 @@ class MobileBuildSettingsUiTest {
     fun allOptionsHaveTheExpectedDefaultsAndEditingWhileOffOnlyCommitsOnSave(): Unit = render {
         showPanel()
         assertDefaultOptions()
-        assertEquals(12, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
+        assertEquals(9, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
+        assertGradleHeapSlider(3f)
         selectDraft()
         assertEquals(MobileBuildSettings(), settings)
         assertTrue(submitted.isEmpty())
@@ -93,6 +94,22 @@ class MobileBuildSettingsUiTest {
         assertFalse(settings.enabled)
         showPanel()
         assertDraftOptions()
+    }
+
+    @Test(timeout = 90_000)
+    fun gradleHeapSliderSelectsAndSavesHalfGigabyteSteps(): Unit = render {
+        showPanel()
+        assertGradleHeapSlider(3f)
+        setGradleHeap(4.5f)
+        assertGradleHeapSlider(4.5f)
+        assertTrue(submitted.isEmpty())
+
+        clickPanelText(R.string.common_save)
+
+        assertEquals(listOf(MobileBuildSettings(gradleHeapMb = 4608)), submitted)
+        finishSave(success = true)
+        awaitPanelClosed()
+        assertEquals(4608, settings.gradleHeapMb)
     }
 
     @Test(timeout = 90_000)
@@ -144,9 +161,10 @@ class MobileBuildSettingsUiTest {
         await("Saving controls") { label(R.string.mobile_build_saving) in panelTexts() }
         val controls = panelNodes().filter { node ->
             node.config.contains(SemanticsProperties.Selected) ||
-                node.config.getOrNull(SemanticsProperties.Role) == Role.Switch
+                node.config.getOrNull(SemanticsProperties.Role) == Role.Switch ||
+                node.config.contains(SemanticsProperties.ProgressBarRangeInfo)
         }
-        assertEquals(14, controls.size)
+        assertEquals(12, controls.size)
         assertTrue(controls.all { it.config.contains(SemanticsProperties.Disabled) })
         assertTrue(actionForText(panelNodes(), R.string.mobile_build_saving).config.contains(SemanticsProperties.Disabled))
         assertTrue(actionForText(panelNodes(), R.string.common_cancel).config.contains(SemanticsProperties.Disabled))
@@ -326,6 +344,22 @@ class MobileBuildSettingsUiTest {
 
         fun selectOption(title: Int, value: Int) = click(option(title, label(value)))
 
+        fun gradleHeapSlider(): SemanticsNode = panelNodes().single {
+            it.config.contains(SemanticsProperties.ProgressBarRangeInfo)
+        }
+
+        fun setGradleHeap(value: Float) {
+            assertTrue(requireNotNull(gradleHeapSlider().config.getOrNull(SemanticsActions.SetProgress)?.action).invoke(value))
+            pump(8)
+        }
+
+        fun assertGradleHeapSlider(value: Float) {
+            val info = gradleHeapSlider().config[SemanticsProperties.ProgressBarRangeInfo]
+            assertEquals(2f..5f, info.range)
+            assertEquals(5, info.steps)
+            assertEquals(value, info.current)
+        }
+
         private fun assertOption(title: Int, value: Int) {
             assertEquals(true, option(title, label(value)).config.getOrNull(SemanticsProperties.Selected))
         }
@@ -336,13 +370,11 @@ class MobileBuildSettingsUiTest {
         }
 
         fun assertDefaultOptions() {
-            listOf(R.string.mobile_build_heap_2_gb, R.string.mobile_build_heap_2_5_gb, R.string.mobile_build_heap_3_gb)
-                .forEach { option(R.string.mobile_build_gradle_heap, label(it)) }
+            assertGradleHeapSlider(3f)
             listOf(R.string.mobile_build_heap_512_mb, R.string.mobile_build_heap_768_mb, R.string.mobile_build_heap_1_gb,
                 R.string.mobile_build_heap_1_5_gb, R.string.mobile_build_heap_2_gb)
                 .forEach { option(R.string.mobile_build_test_heap, label(it)) }
             (1..4).forEach { option(R.string.mobile_build_workers, label(R.string.mobile_build_worker_option, it)) }
-            assertOption(R.string.mobile_build_gradle_heap, R.string.mobile_build_heap_3_gb)
             assertOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_gb)
             assertWorker(1)
             assertToggle(panelToggle(R.string.mobile_build_daemon), false)
@@ -350,7 +382,7 @@ class MobileBuildSettingsUiTest {
         }
 
         fun selectDraft() {
-            selectOption(R.string.mobile_build_gradle_heap, R.string.mobile_build_heap_2_5_gb)
+            setGradleHeap(2.5f)
             selectOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_5_gb)
             click(option(R.string.mobile_build_workers, label(R.string.mobile_build_worker_option, 3)))
             click(panelToggle(R.string.mobile_build_daemon))
@@ -359,7 +391,7 @@ class MobileBuildSettingsUiTest {
         }
 
         fun assertDraftOptions() {
-            assertOption(R.string.mobile_build_gradle_heap, R.string.mobile_build_heap_2_5_gb)
+            assertGradleHeapSlider(2.5f)
             assertOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_5_gb)
             assertWorker(3)
             assertToggle(panelToggle(R.string.mobile_build_daemon), true)

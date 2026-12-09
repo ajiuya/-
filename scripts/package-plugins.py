@@ -27,10 +27,10 @@ SAMPLES_DIR = ROOT / "plugins/samples"
 OUTPUT_DIR = ROOT / "plugin-packages"
 
 # 与宿主安装器保持同一量级的上限，避免打出必然被拒绝的包。
-MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
-MAX_ENTRIES = 512
-MAX_ENTRY_BYTES = 4 * 1024 * 1024
-MAX_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ENTRIES = 2000
+MAX_ENTRY_BYTES = 32 * 1024 * 1024
+MAX_TOTAL_BYTES = 128 * 1024 * 1024
 
 SKIPPED_DIRS = {".git", ".gradle", "node_modules", ".venv", "__pycache__", ".idea", "test"}
 SKIPPED_NAMES = {".DS_Store", "Thumbs.db"}
@@ -72,7 +72,7 @@ def iter_package_files(sample_dir: Path):
         if any(part in SKIPPED_DIRS for part in relative.parts):
             continue
         if path.stat().st_size > MAX_ENTRY_BYTES:
-            fail(f"单文件超过 4 MiB: {relative}")
+            fail(f"单文件超过 32 MiB: {relative}")
         yield path, relative.as_posix()
 
 
@@ -119,10 +119,10 @@ def package_sample(sample_dir: Path, output_dir: Path) -> Path:
             for path, name in files:
                 total_bytes += path.stat().st_size
                 if total_bytes > MAX_TOTAL_BYTES:
-                    fail(f"{sample_dir} 解压总量超过 32 MiB")
+                    fail(f"{sample_dir} 解压总量超过 128 MiB")
                 archive.write(path, name)
         if temp.stat().st_size > MAX_ARCHIVE_BYTES:
-            fail(f"{target.name} 超过 16 MiB")
+            fail(f"{target.name} 超过 64 MiB")
         temp.replace(target)
     finally:
         if temp.exists():

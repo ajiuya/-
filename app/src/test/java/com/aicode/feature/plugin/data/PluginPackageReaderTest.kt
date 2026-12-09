@@ -23,6 +23,67 @@ class PluginPackageReaderTest {
         assertFalse("owned stage must be cleaned", dir.exists())
         return result.error.code
     }
+    @Test fun defaultsMatchTheDownloadAndPackageContract() {
+        val limits = PluginPackageReader.Limits()
+        assertEquals(64L * 1024 * 1024, limits.maxArchiveBytes)
+        assertEquals(2000, limits.maxEntries)
+        assertEquals(32L * 1024 * 1024, limits.maxEntryBytes)
+        assertEquals(128L * 1024 * 1024, limits.maxTotalBytes)
+    }
+    @Test fun defaultArchiveLimitAcceptsExactly64MiBAndRejectsOneAdditionalByte() {
+        val archive = temporary.newFile("archive-limit.zip")
+        val entryBytes = 32L * 1024 * 1024
+        PluginPackageLimitFixtures.archive(archive, listOf("a.bin" to 0L, "b.bin" to 0L), stored = true)
+        val overhead = archive.length()
+        PluginPackageLimitFixtures.archive(archive, listOf("a.bin" to entryBytes, "b.bin" to entryBytes - overhead), stored = true)
+        assertEquals(64L * 1024 * 1024, archive.length())
+        val target = File(temporary.newFolder(), "package")
+        val accepted = archive.inputStream().use { PluginPackageReader().read(it, target) }
+        assertTrue("Archive at the exact limit must load: $accepted", accepted is PackageReadResult.Ok)
+        archive.appendBytes(byteArrayOf(0))
+        val rejected = archive.inputStream().use { PluginPackageReader().read(it, destination()) } as PackageReadResult.Failed
+        assertEquals(PluginErrorCode.ARCHIVE_TOO_LARGE, rejected.error.code)
+        assertFalse(destination().exists())
+    }
+    @Test fun defaultEntryLimitAcceptsExactly32MiBAndRejectsOneAdditionalByte() {
+        val archive = temporary.newFile("entry-limit.zip")
+        val maximum = 32L * 1024 * 1024
+        PluginPackageLimitFixtures.archive(archive, listOf("large.bin" to maximum))
+        val accepted = archive.inputStream().use { PluginPackageReader().read(it, File(temporary.newFolder(), "package")) }
+        assertTrue("Entry at the exact limit must load: $accepted", accepted is PackageReadResult.Ok)
+        assertEquals(maximum, File((accepted as PackageReadResult.Ok).pkg.dir, "large.bin").length())
+        PluginPackageLimitFixtures.archive(archive, listOf("large.bin" to maximum + 1))
+        val rejected = archive.inputStream().use { PluginPackageReader().read(it, destination()) } as PackageReadResult.Failed
+        assertEquals(PluginErrorCode.ARCHIVE_ENTRY_TOO_LARGE, rejected.error.code)
+        assertFalse(destination().exists())
+    }
+    @Test fun defaultTotalLimitAcceptsExactly128MiBAndRejectsOneAdditionalByte() {
+        val archive = temporary.newFile("total-limit.zip")
+        val manifest = PluginCoreFixtures.manifest(contributions = "")
+        val chunk = 32L * 1024 * 1024
+        val files = listOf("a.bin" to chunk, "b.bin" to chunk, "c.bin" to chunk,
+            "d.bin" to chunk - manifest.toByteArray(Charsets.UTF_8).size)
+        PluginPackageLimitFixtures.archive(archive, files, manifest)
+        val accepted = archive.inputStream().use { PluginPackageReader().read(it, File(temporary.newFolder(), "package")) }
+        assertTrue("Extracted bytes at the exact limit must load: $accepted", accepted is PackageReadResult.Ok)
+        assertEquals(128L * 1024 * 1024, (accepted as PackageReadResult.Ok).pkg.dir.walkTopDown().filter { it.isFile }.sumOf { it.length() })
+        PluginPackageLimitFixtures.archive(archive, files.dropLast(1) + ("d.bin" to files.last().second + 1), manifest)
+        val rejected = archive.inputStream().use { PluginPackageReader().read(it, destination()) } as PackageReadResult.Failed
+        assertEquals(PluginErrorCode.ARCHIVE_TOO_LARGE, rejected.error.code)
+        assertFalse(destination().exists())
+    }
+    @Test fun defaultEntryCountAccepts2000AndRejects2001IncludingTheManifest() {
+        val archive = temporary.newFile("count-limit.zip")
+        val files = (1..1999).map { "assets/$it.bin" to 1L }
+        PluginPackageLimitFixtures.archive(archive, files)
+        val accepted = archive.inputStream().use { PluginPackageReader().read(it, File(temporary.newFolder(), "package")) }
+        assertTrue("2000 entries must load: $accepted", accepted is PackageReadResult.Ok)
+        assertEquals(2000, (accepted as PackageReadResult.Ok).pkg.fileHashes.size)
+        PluginPackageLimitFixtures.archive(archive, files + ("assets/2000.bin" to 1L))
+        val rejected = archive.inputStream().use { PluginPackageReader().read(it, destination()) } as PackageReadResult.Failed
+        assertEquals(PluginErrorCode.ARCHIVE_TOO_MANY_ENTRIES, rejected.error.code)
+        assertFalse(destination().exists())
+    }
     @Test fun extractsAndHashesEveryFileNotOnlyManifest() {
         val archive = PluginCoreFixtures.archive(extra = listOf("assets/extra.bin" to byteArrayOf(0, 1, 2)))
         val result = PluginPackageReader().read(archive.inputStream(), destination()) as PackageReadResult.Ok

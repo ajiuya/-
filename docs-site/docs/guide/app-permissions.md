@@ -12,7 +12,7 @@
 
 | 参数 | 可选值 | 手机档默认值 |
 | --- | --- | --- |
-| Gradle 最大堆内存 | 2 GB、2.5 GB、3 GB | 3 GB |
+| Gradle 最大堆内存 | 2–5 GiB，按 0.5 GiB 调节 | 3 GiB |
 | 常驻 Gradle 进程 | 开启 / 关闭 | 关闭 |
 | 并行构建 | 开启 / 关闭 | 关闭 |
 | Gradle worker 上限 | 1、2、3、4 | 1 |
@@ -26,7 +26,7 @@
 堆上限不是构建的总内存上限。Gradle、测试 JVM、原生工具和系统各自占用内存；增加 worker、开启并行或常驻都会增加占用。常驻开关只控制 Gradle 的复用偏好，不能保证 PRoot 退出或 Android 系统回收后进程仍然存在。关闭常驻时仍可能出现本次构建专用、构建结束后退出的 JVM，也不会自动停止已有 daemon。
 :::
 
-本仓库的 `scripts/gradle-mobile.sh` 会显式指定构建堆与 worker 数。面板开启时，测试任务仍可读取面板的测试堆。要完整使用面板设置，请运行普通的 `./gradlew`。详见 [编译 Android 应用](/advanced/build-android-app)。
+本仓库不再提供独立手机构建脚本。开启面板后请运行普通的 `./gradlew` 或 `gradle`，构建会读取面板保存的参数；显式命令行参数和自定义 Gradle 用户目录仍优先。详见 [编译 Android 应用](/advanced/build-android-app)。
 
 ## 安装未知应用
 

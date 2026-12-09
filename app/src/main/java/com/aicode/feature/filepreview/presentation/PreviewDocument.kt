@@ -199,15 +199,45 @@ internal fun PreviewMetadata(label: String, value: String) {
     }
 }
 
-internal fun previewTextRows(text: String): List<String> = buildList {
-    for (line in text.split('\n')) {
-        if (line.isEmpty()) add("")
-        var start = 0
-        while (start < line.length) {
-            var end = minOf(start + 4096, line.length)
-            if (end < line.length && line[end - 1].isHighSurrogate() && line[end].isLowSurrogate()) end--
-            add(line.substring(start, end))
-            start = end
+internal fun previewTextRows(text: String): List<String> = PreviewTextRows(text)
+
+internal class PreviewTextRows(private val text: String) : AbstractList<String>() {
+    private val starts = IntArray(countRows()).also { rows ->
+        var index = 0
+        forEachRowStart { rows[index++] = it }
+    }
+
+    override val size: Int get() = starts.size
+
+    override fun get(index: Int): String {
+        val start = starts[index]
+        val nextStart = starts.getOrNull(index + 1)
+        val end = nextStart?.let { if (text[it - 1] == '\n') it - 1 else it } ?: text.length
+        return text.substring(start, end)
+    }
+
+    private fun countRows(): Int {
+        var count = 0
+        forEachRowStart { count++ }
+        return count
+    }
+
+    private inline fun forEachRowStart(action: (Int) -> Unit) {
+        var lineStart = 0
+        while (true) {
+            val lineEnd = text.indexOf('\n', lineStart).takeIf { it >= 0 } ?: text.length
+            if (lineStart == lineEnd) action(lineStart)
+            else {
+                var start = lineStart
+                while (start < lineEnd) {
+                    action(start)
+                    var end = minOf(start + 4096, lineEnd)
+                    if (end < lineEnd && text[end - 1].isHighSurrogate() && text[end].isLowSurrogate()) end--
+                    start = end
+                }
+            }
+            if (lineEnd == text.length) return
+            lineStart = lineEnd + 1
         }
     }
 }

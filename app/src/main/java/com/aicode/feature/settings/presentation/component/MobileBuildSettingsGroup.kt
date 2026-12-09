@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -15,6 +16,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -28,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -40,6 +43,7 @@ import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Cpu
 import compose.icons.feathericons.Sliders
+import kotlin.math.roundToInt
 
 @Composable
 internal fun MobileBuildSettingsGroup(
@@ -185,15 +189,49 @@ internal fun MobileBuildOptionsForm(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         SettingsGroup {
-            MobileBuildOptionChoices(
-                title = stringResource(R.string.mobile_build_gradle_heap),
-                hint = stringResource(R.string.mobile_build_gradle_heap_hint),
-                options = MobileBuildSettings.GRADLE_HEAP_OPTIONS,
-                selected = gradleHeapMb,
-                enabled = !saving,
-                label = { mobileBuildHeapLabel(it) },
-                onSelect = { gradleHeapMb = it }
+            val gradleHeapTitle = stringResource(R.string.mobile_build_gradle_heap)
+            SettingsRow(
+                title = gradleHeapTitle,
+                subtitle = stringResource(R.string.mobile_build_gradle_heap_hint),
+                trailing = {
+                    Text(
+                        text = mobileBuildHeapLabel(gradleHeapMb),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             )
+            Slider(
+                value = gradleHeapMb / 1024f,
+                onValueChange = { gradleHeapMb = (it * 1024f).roundToInt() },
+                valueRange = MobileBuildSettings.GRADLE_HEAP_OPTIONS.first() / 1024f..
+                    MobileBuildSettings.GRADLE_HEAP_OPTIONS.last() / 1024f,
+                steps = MobileBuildSettings.GRADLE_HEAP_OPTIONS.size - 2,
+                enabled = !saving,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg)
+                    .semantics { contentDescription = gradleHeapTitle }
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg)
+                    .padding(bottom = Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = mobileBuildHeapLabel(MobileBuildSettings.GRADLE_HEAP_OPTIONS.first()),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = mobileBuildHeapLabel(MobileBuildSettings.GRADLE_HEAP_OPTIONS.last()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             SettingsDivider()
             val daemonTitle = stringResource(R.string.mobile_build_daemon)
             SettingsRow(
@@ -327,5 +365,9 @@ private fun mobileBuildHeapLabel(heapMb: Int): String = when (heapMb) {
     2048 -> stringResource(R.string.mobile_build_heap_2_gb)
     2560 -> stringResource(R.string.mobile_build_heap_2_5_gb)
     3072 -> stringResource(R.string.mobile_build_heap_3_gb)
+    3584 -> stringResource(R.string.mobile_build_heap_3_5_gb)
+    4096 -> stringResource(R.string.mobile_build_heap_4_gb)
+    4608 -> stringResource(R.string.mobile_build_heap_4_5_gb)
+    5120 -> stringResource(R.string.mobile_build_heap_5_gb)
     else -> stringResource(R.string.mobile_build_heap_mb, heapMb)
 }
