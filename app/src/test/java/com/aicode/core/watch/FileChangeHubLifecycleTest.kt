@@ -2,6 +2,7 @@ package com.aicode.core.watch
 
 import android.app.Application
 import android.os.FileObserver
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -20,7 +21,9 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.spyk
+import io.mockk.unmockkObject
 import io.mockk.verify
 import java.io.File
 import java.nio.file.Files
@@ -29,6 +32,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +42,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -90,9 +97,21 @@ class FileChangeHubLifecycleTest {
     private var scans = 0
     private var snapshotEntries: Map<String, String> = emptyMap()
     private var snapshotComplete = true
+    private val backgroundErrors = mutableListOf<Throwable?>()
 
-    @Before fun setUp() = RecordingFileObserver.reset()
-    @After fun tearDown() = RecordingFileObserver.reset()
+    @Before fun setUp() {
+        RecordingFileObserver.reset()
+        mockkObject(FileLogger)
+        every { FileLogger.e("FileChangeHub", any(), any()) } answers {
+            backgroundErrors += thirdArg<Throwable?>()
+        }
+        every { FileLogger.d("FileChangeHub", any()) } returns Unit
+    }
+
+    @After fun tearDown() {
+        RecordingFileObserver.reset()
+        unmockkObject(FileLogger)
+    }
 
     private fun TestScope.hub(
         mainDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScheduler),
@@ -123,6 +142,17 @@ class FileChangeHubLifecycleTest {
 
     private fun TestScope.collect(flow: Flow<FileChangeBatch>, received: MutableList<FileChangeBatch> = mutableListOf()): Job =
         backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) { flow.toList(received) }
+
+    private fun Any.field(name: String): Any = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+
+    private fun FileChangeHub.subscription(root: File): Any {
+        val watch = (field("dirWatches") as Map<*, *>)[root.path]!!
+        return (watch.field("subscribers") as Set<*>).single()!!
+    }
+
+    private fun Any.stopSubscription() {
+        javaClass.getDeclaredMethod("stop").apply { isAccessible = true }.invoke(this)
+    }
 
     @Test
     fun watchWorkspaceColdChrootWithoutInstanceOrAuthorizationDoesNotMapHostOrFreezeExecution() = runTest {
@@ -1274,6 +1304,251 @@ class FileChangeHubLifecycleTest {
         collector.cancelAndJoin()
         runCurrent()
         assertTrue(RecordingFileObserver.active.isEmpty())
+    }
+
+    @Test
+    fun stoppingIdleSubscriptionClosesChannelsBeforeCancellationAndObserverStop() = runTest {
+        val root = temporary.newFolder("stop-order")
+        val observerDispatcher = QueuedObserverDispatcher()
+        val hub = hub(mainDispatcher = observerDispatcher, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val collector = collect(hub.watch(root, poll = true))
+        runCurrent()
+        observerDispatcher.runAll()
+        val subscription = hub.subscription(root)
+        val subscriptionJob = subscription.field("subscriptionJob") as Job
+        val mergeJob = subscriptionJob.children.single()
+        val events = subscription.field("events") as PendingFileChanges
+        val batches = subscription.field("batchesChannel") as Channel<*>
+        var closedBeforeCancellation = false
+        events.wakeup.invokeOnClose { cause ->
+            assertSame(null, cause)
+            assertTrue(subscriptionJob.isActive)
+            assertFalse(batches.isClosedForSend)
+            assertEquals(false, subscription.javaClass.getDeclaredMethod("isCurrent").apply { isAccessible = true }.invoke(subscription))
+            closedBeforeCancellation = true
+        }
+        var stopChecked = false
+        RecordingFileObserver.beforeStop = {
+            assertTrue(events.wakeup.isClosedForSend)
+            assertTrue(batches.isClosedForSend)
+            assertTrue(subscriptionJob.isCancelled)
+            stopChecked = true
+        }
+        subscription.stopSubscription()
+        runCurrent()
+        collector.join()
+        observerDispatcher.runAll()
+        assertTrue(closedBeforeCancellation)
+        assertTrue(stopChecked)
+        assertTrue(mergeJob.isCompleted)
+        assertFalse(mergeJob.isCancelled)
+        assertFalse(collector.isCancelled)
+        assertEquals(1, RecordingFileObserver.stopped.size)
+        assertTrue(RecordingFileObserver.active.isEmpty())
+        val stoppedScans = scans
+        advanceTimeBy(6000)
+        runCurrent()
+        assertEquals(stoppedScans, scans)
+        assertTrue(backgroundErrors.isEmpty())
+        verify(exactly = 1) { FileLogger.d("FileChangeHub", any()) }
+    }
+
+    @Test
+    fun stoppingBetweenBatchMappingAndSendDoesNotPublishOrLogAnError() = runTest {
+        val root = temporary.newFolder("stop-before-send")
+        val hub = hub()
+        val received = mutableListOf<FileChangeBatch>()
+        val collector = collect(hub.watchHostDir(root, filter = LOCAL_FILTER, fallbackPoll = false, batchWindowMs = 0), received)
+        runCurrent()
+        val subscription = hub.subscription(root)
+        val observer = RecordingFileObserver.active.getValue(root.path)
+        every { mapper.toContainerPath(any()) } answers {
+            subscription.stopSubscription()
+            "/container/blocked.txt"
+        }
+        observer.onEvent(FileObserver.CLOSE_WRITE, "blocked.txt")
+        runCurrent()
+        collector.join()
+        observer.onEvent(FileObserver.CLOSE_WRITE, "late.txt")
+        observer.onEvent(IN_IGNORED, null)
+        runCurrent()
+        assertFalse(collector.isCancelled)
+        assertTrue(received.isEmpty())
+        assertTrue(backgroundErrors.isEmpty())
+        assertEquals(listOf(observer), RecordingFileObserver.stopped.map { it.second })
+        assertTrue(RecordingFileObserver.active.isEmpty())
+        verify(exactly = 1) { mapper.toContainerPath(any()) }
+    }
+
+    @Test
+    fun mergeLoopRethrowsCancellationWithItsOriginalCauseWithoutErrorLogging() = runTest {
+        val root = temporary.newFolder("cancel-cause")
+        val cause = IllegalStateException("original cancellation cause")
+        val cancellation = CancellationException("mapping cancelled").apply { initCause(cause) }
+        every { mapper.toContainerPath(any()) } throws cancellation
+        val hub = hub()
+        val received = mutableListOf<FileChangeBatch>()
+        val collector = collect(hub.watchHostDir(root, filter = LOCAL_FILTER, fallbackPoll = false, batchWindowMs = 0), received)
+        runCurrent()
+        val subscription = hub.subscription(root)
+        val mergeJob = (subscription.field("subscriptionJob") as Job).children.single()
+        var completionCause: Throwable? = null
+        mergeJob.invokeOnCompletion { completionCause = it }
+        RecordingFileObserver.active.getValue(root.path).onEvent(FileObserver.CLOSE_WRITE, "cancelled.txt")
+        runCurrent()
+        assertTrue(mergeJob.isCancelled)
+        assertSame(cancellation, completionCause)
+        assertSame(cause, completionCause?.cause)
+        assertTrue(received.isEmpty())
+        assertTrue(backgroundErrors.isEmpty())
+        assertTrue(collector.isActive)
+        collector.cancelAndJoin()
+        runCurrent()
+        assertTrue(RecordingFileObserver.active.isEmpty())
+    }
+
+    @Test
+    fun takeOneBatchCompletesNormallyAndStopsItsObserverAndPolling() = runTest {
+        val root = temporary.newFolder("take-one")
+        val hub = hub()
+        val received = mutableListOf<FileChangeBatch>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            hub.watch(root, poll = true).take(1).toList(received)
+        }
+        runCurrent()
+        val observer = RecordingFileObserver.active.getValue(root.path)
+        observer.onEvent(FileObserver.CLOSE_WRITE, "first.txt")
+        runCurrent()
+        collector.join()
+        assertTrue(collector.isCompleted)
+        assertFalse(collector.isCancelled)
+        observer.onEvent(FileObserver.CLOSE_WRITE, "late.txt")
+        observer.onEvent(IN_IGNORED, null)
+        snapshotEntries = mapOf("late-poll.txt" to "f:1:1")
+        advanceTimeBy(6000)
+        runCurrent()
+        assertEquals(listOf("/container/first.txt"), received.flatMap { it.changes }.map { it.containerPath })
+        assertEquals(1, scans)
+        assertEquals(listOf(observer), RecordingFileObserver.stopped.map { it.second })
+        assertTrue(RecordingFileObserver.active.isEmpty())
+        assertTrue(backgroundErrors.isEmpty())
+    }
+
+    @Test
+    fun cancellingSlowConsumerWithSaturatedBatchQueueDoesNotWaitForReleaseOrLoseCancellationCause() = runTest {
+        val root = temporary.newFolder("saturated-stop")
+        val hub = hub()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val received = mutableListOf<FileChangeBatch>()
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            hub.watch(root, poll = true).collect { batch ->
+                received += batch
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        runCurrent()
+        val subscription = hub.subscription(root)
+        val mergeJob = (subscription.field("subscriptionJob") as Job).children.single()
+        var completionCause: Throwable? = null
+        mergeJob.invokeOnCompletion { completionCause = it }
+        val observer = RecordingFileObserver.active.getValue(root.path)
+        observer.onEvent(FileObserver.CLOSE_WRITE, "first.txt")
+        entered.await()
+        repeat(257) { index ->
+            observer.onEvent(FileObserver.CLOSE_WRITE, "queued-$index")
+            runCurrent()
+        }
+        assertTrue(mergeJob.isActive)
+        assertEquals(1, received.size)
+        val cause = IllegalStateException("consumer stopped")
+        val cancellation = CancellationException("cancel saturated watch").apply { initCause(cause) }
+        collector.cancel(cancellation)
+        collector.join()
+        runCurrent()
+        assertSame(cancellation, completionCause)
+        assertSame(cause, completionCause?.cause)
+        assertFalse(release.isCompleted)
+        assertEquals(1, received.size)
+        assertTrue((subscription.field("events") as PendingFileChanges).wakeup.isClosedForSend)
+        assertTrue((subscription.field("batchesChannel") as Channel<*>).isClosedForSend)
+        assertEquals(listOf(observer), RecordingFileObserver.stopped.map { it.second })
+        assertTrue(RecordingFileObserver.active.isEmpty())
+        observer.onEvent(FileObserver.CLOSE_WRITE, "late.txt")
+        observer.onEvent(IN_IGNORED, null)
+        advanceTimeBy(6000)
+        runCurrent()
+        assertEquals(1, scans)
+        assertEquals(1, received.size)
+        assertEquals(1, RecordingFileObserver.started.size)
+        assertTrue(backgroundErrors.isEmpty())
+    }
+
+    @Test
+    fun failuresOutsideStopKeepTheirOriginalThrowableAndDoNotRestartMergeLoop() = runTest {
+        val cause = IllegalArgumentException("original failure cause")
+        val failures = listOf(
+            ClosedReceiveChannelException("unexpected event channel closure"),
+            ClosedSendChannelException("unexpected batch channel closure"),
+            IllegalStateException("mapping failed", cause)
+        )
+        failures.forEachIndexed { index, failure ->
+            val root = temporary.newFolder("active-failure-$index")
+            var attempts = 0
+            every { mapper.toContainerPath(any()) } answers { attempts++; throw failure }
+            val hub = hub()
+            val received = mutableListOf<FileChangeBatch>()
+            val collector = collect(hub.watchHostDir(root, filter = LOCAL_FILTER, fallbackPoll = false, batchWindowMs = 0), received)
+            runCurrent()
+            val mergeJob = (hub.subscription(root).field("subscriptionJob") as Job).children.single()
+            var completionCause: Throwable? = null
+            mergeJob.invokeOnCompletion { completionCause = it }
+            val observer = RecordingFileObserver.active.getValue(root.path)
+            observer.onEvent(FileObserver.CLOSE_WRITE, "failed.txt")
+            runCurrent()
+            assertSame(failure, completionCause)
+            assertSame(failure, backgroundErrors.last())
+            assertEquals(index + 1, backgroundErrors.size)
+            observer.onEvent(FileObserver.CLOSE_WRITE, "not-retried.txt")
+            advanceTimeBy(2000)
+            runCurrent()
+            assertEquals(1, attempts)
+            assertEquals(index + 1, backgroundErrors.size)
+            assertTrue(received.isEmpty())
+            assertTrue(collector.isActive)
+            collector.cancelAndJoin()
+            runCurrent()
+        }
+        assertSame(cause, backgroundErrors.last()?.cause)
+        verify(exactly = 0) { FileLogger.d("FileChangeHub", any()) }
+        assertTrue(RecordingFileObserver.active.isEmpty())
+    }
+
+    @Test
+    fun unexpectedFailureRacingWithStopIsStillLoggedWithItsOriginalCause() = runTest {
+        val root = temporary.newFolder("stopped-failure")
+        val hub = hub()
+        val received = mutableListOf<FileChangeBatch>()
+        val collector = collect(hub.watchHostDir(root, filter = LOCAL_FILTER, fallbackPoll = false, batchWindowMs = 0), received)
+        runCurrent()
+        val subscription = hub.subscription(root)
+        val cause = IllegalArgumentException("underlying mapping failure")
+        val failure = IllegalStateException("mapping failed after stop", cause)
+        every { mapper.toContainerPath(any()) } answers {
+            subscription.stopSubscription()
+            throw failure
+        }
+        RecordingFileObserver.active.getValue(root.path).onEvent(FileObserver.CLOSE_WRITE, "failed.txt")
+        runCurrent()
+        collector.join()
+        assertEquals(1, backgroundErrors.size)
+        assertSame(failure, backgroundErrors.single())
+        assertSame(cause, backgroundErrors.single()?.cause)
+        assertTrue(received.isEmpty())
+        assertFalse(collector.isCancelled)
+        assertTrue(RecordingFileObserver.active.isEmpty())
+        verify(exactly = 0) { FileLogger.d("FileChangeHub", any()) }
     }
 
     private class QueuedObserverDispatcher : CoroutineDispatcher() {

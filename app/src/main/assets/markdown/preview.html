@@ -17,18 +17,14 @@
 </head>
 <body>
 <article class="markdown-body" id="content"></article>
-<script id="md-source" type="text/plain">__MD_B64__</script>
+<script id="md-source" type="application/json">__MD_JSON__</script>
 <script src="__ASSET_BASE__marked.min.js"></script>
 <script src="__ASSET_BASE__purify.min.js"></script>
-<script src="__ASSET_BASE__highlight.min.js"></script>
+__HIGHLIGHT_SCRIPT__
 <script>
 (function () {
   try {
-    var b64 = document.getElementById('md-source').textContent.trim();
-    var bin = atob(b64);
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    var md = new TextDecoder('utf-8').decode(bytes);
+    var md = JSON.parse(document.getElementById('md-source').textContent);
 
     marked.setOptions({ gfm: true, breaks: false });
     var raw = marked.parse(md);
@@ -38,9 +34,11 @@
     var content = document.getElementById('content');
     content.innerHTML = clean;
 
-    content.querySelectorAll('pre code').forEach(function (el) {
-      try { hljs.highlightElement(el); } catch (e) {}
-    });
+    if (__HIGHLIGHT_ENABLED__) {
+      content.querySelectorAll('pre code').forEach(function (el) {
+        try { hljs.highlightElement(el); } catch (e) {}
+      });
+    }
     // 加载失败的图片（网络不通 / 文件不存在）直接隐藏，不留破图
     content.querySelectorAll('img').forEach(function (img) {
       img.addEventListener('error', function () { img.style.display = 'none'; });

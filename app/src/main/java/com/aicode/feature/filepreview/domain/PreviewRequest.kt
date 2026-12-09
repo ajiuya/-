@@ -13,6 +13,7 @@ data class PreviewRequest(
 
 internal object PreviewLimits {
     const val TEXT_BYTES = 2 * 1024 * 1024
+    const val MARKDOWN_HIGHLIGHT_BYTES = 256 * 1024
     const val FILE_BYTES = 100L * 1024 * 1024
     const val RESOURCE_BYTES = 8 * 1024 * 1024
     const val CSV_ROWS = 200

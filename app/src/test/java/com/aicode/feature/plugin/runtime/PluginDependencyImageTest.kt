@@ -21,6 +21,32 @@ class PluginDependencyImageTest {
     private fun generation(capture: PluginCapture) = fixture.selection(capture).python.parentFile
     private fun image(capture: PluginCapture) = fixture.selection(capture).image
 
+    @Test fun enlargedPackagesPrepareImagesWithMoreThan1024DirectoryNodesAndOldByteLimits() = runBlocking<Unit> {
+        val payload = "x".repeat(4 * 1024 * 1024 + 1)
+        val extra = (0 until 600).associate { index -> "assets/d$index/a/b/c/d/e/file.bin" to "x" } +
+            (0 until 8).associate { index -> "payload/$index.bin" to payload }
+        val capture = fixture.install(extra = extra)
+        assertTrue(capture.record.fileHashes.size > 512)
+        assertTrue(capture.installDir.walkTopDown().count() > 1024)
+        val result = fixture.prepare(capture)
+        assertTrue("Large dependency image must prepare: $result", result is PluginDependencyResult.Ready)
+        assertTrue(fixture.manager.areDependenciesPrepared(capture))
+        val image = PluginDependencyImage.verify(capture, directory(capture))
+        assertEquals(4L * 1024 * 1024 + 1, File(image, "payload/0.bin").length())
+        assertTrue(image.walkTopDown().filter { it.isFile }.sumOf { it.length() } > 32L * 1024 * 1024)
+        PluginDependencyImage.checkFiles(capture, image, allowNpmOutput = false)
+        File(image, "undeclared.bin").writeText("must not be accepted")
+        val changed = assertThrows(PluginProcessException::class.java) { PluginDependencyImage.checkFiles(capture, image) }
+        assertEquals("PLUGIN_IMAGE_CHANGED", changed.code)
+    }
+
+    @Test fun dependencyLockInputKeeps4MiBLimitEvenWhenTheBundleCanHoldALargerFile() = runBlocking<Unit> {
+        val capture = fixture.install(lock = true, extra = mapOf("package-lock.json" to " ".repeat(4 * 1024 * 1024 + 1)))
+        val failure = assertThrows(java.io.IOException::class.java) { PluginDependencyImage.inputs(capture) }
+        assertEquals("read limit", failure.message)
+        assertTrue(fixture.launches.isEmpty())
+    }
+
     @Test fun npmCopiesBothCommonJsAndEsModulesIntoThePrivateExecutionImage() = runBlocking<Unit> {
         val capture = fixture.install()
         val before = tree(capture.installDir)

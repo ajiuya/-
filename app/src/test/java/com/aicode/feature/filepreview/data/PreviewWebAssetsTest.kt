@@ -12,7 +12,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
-import java.util.Base64
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -391,12 +392,12 @@ class PreviewWebAssetsTest {
             val response = web.intercept(web.entryUrl, mainFrame = true)
             assertEquals(200, response.statusCode)
             val html = response.data.bufferedReader().use { it.readText() }
-            val base64 = html.substringAfter("<script id=\"md-source\" type=\"text/plain\">").substringBefore("</script>")
-            assertEquals(expected, String(Base64.getDecoder().decode(base64), Charsets.UTF_8))
+            val payload = html.substringAfter("<script id=\"md-source\" type=\"application/json\">").substringBefore("</script>")
+            assertEquals(expected, Json.parseToJsonElement(payload).jsonPrimitive.content)
         }
     }
 
-    @Test fun markdownTemplateKeepsUntrustedTextInBase64AndPurifiesRenderedHtml() {
+    @Test fun markdownTemplateKeepsUntrustedTextInJsonAndPurifiesRenderedHtml() {
         val web = session(path = "/root/workspace/site/README.md", markdown = true)
         val text = "# 预览\n</script><script>window.nativeBridge.pwn()</script>\n<img src=x onerror=alert(1)>"
         every { source.openRead(any()) } answers { ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)) }
@@ -404,15 +405,37 @@ class PreviewWebAssetsTest {
         assertEquals(200, response.statusCode)
         assertEquals("text/html", response.mimeType)
         val html = response.data.bufferedReader().use { it.readText() }
-        assertFalse(html.contains("window.nativeBridge"))
-        val base64 = html.substringAfter("<script id=\"md-source\" type=\"text/plain\">").substringBefore("</script>")
-        assertEquals(text, String(Base64.getDecoder().decode(base64), Charsets.UTF_8))
+        assertFalse(html.contains("<script>window.nativeBridge"))
+        val payload = html.substringAfter("<script id=\"md-source\" type=\"application/json\">").substringBefore("</script>")
+        assertFalse(payload.contains("</script>"))
+        assertEquals(text, Json.parseToJsonElement(payload).jsonPrimitive.content)
         assertTrue(html.contains("DOMPurify.sanitize(raw"))
         assertTrue(html.contains("purify.min.js"))
         assertTrue(html.contains("marked.min.js"))
         assertTrue(html.contains("highlight.min.js"))
-        assertFalse(html.contains("__MD_B64__"))
+        assertFalse(html.contains("__MD_JSON__"))
+        assertFalse(html.contains("__HIGHLIGHT_SCRIPT__"))
+        assertFalse(html.contains("__HIGHLIGHT_ENABLED__"))
         assertFalse(html.contains("__ASSET_BASE__"))
+    }
+
+    @Test fun markdownSkipsHighlightLibraryForLargeDocuments() {
+        val web = session(path = "/root/workspace/site/README.md", markdown = true)
+        every { source.openRead(any()) } answers {
+            ByteArrayInputStream(ByteArray(PreviewLimits.MARKDOWN_HIGHLIGHT_BYTES + 1) { 'x'.code.toByte() })
+        }
+        val large = web.intercept(web.entryUrl, mainFrame = true)
+        assertEquals(200, large.statusCode)
+        val largeHtml = large.data.bufferedReader().use { it.readText() }
+        assertFalse(largeHtml.contains("highlight.min.js"))
+        assertTrue(largeHtml.contains("if (false)"))
+
+        every { source.openRead(any()) } answers { ByteArrayInputStream("```kotlin\nval x = 1\n```".toByteArray()) }
+        val small = web.intercept(web.entryUrl, mainFrame = true)
+        assertEquals(200, small.statusCode)
+        val smallHtml = small.data.bufferedReader().use { it.readText() }
+        assertTrue(smallHtml.contains("highlight.min.js"))
+        assertTrue(smallHtml.contains("if (true)"))
     }
 
     @Test fun markdownRejectsBinaryDataInsteadOfReplacingInvalidText() {

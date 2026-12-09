@@ -25,4 +25,14 @@ class PreviewTextRowsTest {
         assertTrue(rows.none { it.firstOrNull()?.isLowSurrogate() == true || it.lastOrNull()?.isHighSurrogate() == true })
         assertEquals(text, rows.joinToString(""))
     }
+
+    @Test fun largeDocumentsIndexRowsWithoutMaterializingEveryRow() {
+        val text = ("line\n").repeat(300_000)
+        val rows = previewTextRows(text)
+        assertTrue(rows is PreviewTextRows)
+        assertEquals(300_001, rows.size)
+        assertEquals("line", rows[0])
+        assertEquals("line", rows[299_999])
+        assertEquals("", rows[300_000])
+    }
 }

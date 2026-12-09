@@ -5,6 +5,7 @@ import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.data.PluginInstallTransaction
 import com.aicode.feature.plugin.data.PluginRecord
+import com.aicode.feature.plugin.data.PluginPackageLimitFixtures
 import com.aicode.feature.plugin.data.PluginRegistryStore
 import com.aicode.feature.plugin.runtime.PluginDependencyStore
 import com.aicode.feature.plugin.runtime.PluginDependencyImage
@@ -117,6 +118,32 @@ class PluginManagerTest {
         assertEquals("{broken registry", registry().readText())
     }
 
+    @Test fun packagesAboveTheOldFileEntryAndTotalLimitsInstallEnableAndReload() = runBlocking<Unit> {
+        val archive = temporary.newFile("large-package.zip")
+        val manifest = PluginCoreFixtures.manifest(contributions = "\"shizuku\":{\"purpose\":\"Package limit fixture\"}")
+        val files = (0 until 8).map { "assets/large$it.bin" to 4L * 1024 * 1024 + 1 } +
+            (0 until 592).map { "assets/small$it.bin" to 1L }
+        PluginPackageLimitFixtures.archive(archive, files, manifest)
+        val manager = manager()
+        val previewResult = archive.inputStream().use { manager.preview(it) }
+        assertTrue("Large package preview must succeed: $previewResult", previewResult is PluginPreviewResult.Success)
+        val preview = (previewResult as PluginPreviewResult.Success).preview
+        val installed = manager.install(preview.token)
+        assertTrue("Large package install must succeed: $installed", installed is PluginInstallResult.Success)
+        assertEquals(601, (installed as PluginInstallResult.Success).plugin.record.fileHashes.size)
+        val active = PluginCoreFixtures.activate(manager)
+        active.checkCurrent()
+        val restored = manager()
+        restored.ensureLoaded()
+        assertTrue(restored.snapshot.value.errors.isEmpty())
+        val capture = requireNotNull(restored.capture(active.id))
+        assertEquals(active.record.fileHashes, capture.record.fileHashes)
+        assertEquals(active.contentHash, capture.contentHash)
+        assertEquals(4L * 1024 * 1024 + 1, File(capture.installDir, "assets/large0.bin").length())
+        capture.checkCurrent()
+        restored.refresh()
+        assertTrue(restored.plugins.value.single().isActive)
+    }
     @Test fun installStartsDisabledAndPreviewNeverExecutesContent() = runBlocking<Unit> {
         val manager = manager()
         val installed = PluginCoreFixtures.install(manager)

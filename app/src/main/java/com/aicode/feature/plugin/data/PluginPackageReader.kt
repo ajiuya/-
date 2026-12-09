@@ -27,10 +27,10 @@ sealed interface PackageReadResult {
 }
 class PluginPackageReader(private val limits: Limits = Limits()) {
     data class Limits(
-        val maxArchiveBytes: Long = 16L * 1024 * 1024,
-        val maxEntries: Int = 512,
-        val maxEntryBytes: Long = 4L * 1024 * 1024,
-        val maxTotalBytes: Long = 32L * 1024 * 1024
+        val maxArchiveBytes: Long = 64L * 1024 * 1024,
+        val maxEntries: Int = 2000,
+        val maxEntryBytes: Long = 32L * 1024 * 1024,
+        val maxTotalBytes: Long = 128L * 1024 * 1024
     )
     private class Rejected(val error: PluginError) : IOException()
     private fun reject(code: PluginErrorCode, detail: String = ""): Nothing = throw Rejected(PluginError(code, detail))
@@ -50,7 +50,7 @@ class PluginPackageReader(private val limits: Limits = Limits()) {
             if (!Files.isRegularFile(manifest.toPath(), NOFOLLOW_LINKS)) reject(PluginErrorCode.MANIFEST_MISSING)
             if (manifest.length() > PluginManifestParser.MAX_MANIFEST_BYTES) reject(PluginErrorCode.MANIFEST_TOO_LARGE)
             val bytes = PluginFiles.readRegular(targetDir, MANIFEST_FILE, PluginManifestParser.MAX_MANIFEST_BYTES)
-            val hashes = PluginFiles.hashTree(targetDir)
+            val hashes = PluginFiles.hashTree(targetDir, limits)
             PackageReadResult.Ok(ExtractedPackage(targetDir, PluginFiles.utf8(bytes), archiveHash,
                 sha256Hex(bytes), hashes, PluginFiles.contentHash(hashes)))
         } catch (e: Exception) {

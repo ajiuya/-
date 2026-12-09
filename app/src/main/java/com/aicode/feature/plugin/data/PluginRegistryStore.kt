@@ -100,7 +100,7 @@ internal class PluginRegistryStore(private val file: File) {
             require(listOf(r.archiveSha256, r.manifestSha256, r.contentHash).all(::isHash))
             require(r.trustHash == null || r.trustHash == r.contentHash)
             require(!r.enabled || r.trustHash == r.contentHash)
-            require(r.fileHashes.isNotEmpty() && r.fileHashes.size <= 512)
+            require(r.fileHashes.isNotEmpty() && r.fileHashes.size <= PluginPackageReader.Limits().maxEntries)
             require(r.fileHashes.all { (path, hash) -> PluginManifestParser.isSafeRelativePath(path) && isHash(hash) })
             require(r.fileHashes["plugin.json"] == r.manifestSha256)
             require(PluginFiles.contentHash(r.fileHashes) == r.contentHash)

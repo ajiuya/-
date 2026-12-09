@@ -18,6 +18,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -319,16 +322,19 @@ class FileChangeHub internal constructor(
 
         private val lifecycleLock = Any()
         private val subscriptionJob = SupervisorJob(parentJob)
-        private val scope = CoroutineScope(subscriptionJob + ioDispatcher)
+        private val scope = CoroutineScope(subscriptionJob + ioDispatcher + CoroutineExceptionHandler { _, error ->
+            FileLogger.e(TAG, "文件变更订阅后台任务异常: ${rootDir.absolutePath}", error)
+        })
         private val myDirs = HashMap<String, DirWatch>()
 
         @Volatile
         private var rules: IgnoreRules = IgnoreRules.of(filter, emptyList())
         private var pollLease: Closeable? = null
         private var attachJob: Job? = null
+        @Volatile
         private var stopped = false
 
-        fun isCurrent(): Boolean = subscriptionJob.isActive && isCurrentScope()
+        fun isCurrent(): Boolean = !stopped && subscriptionJob.isActive && isCurrentScope()
 
         private fun ensureCurrent() {
             subscriptionJob.ensureActive()
@@ -361,10 +367,10 @@ class FileChangeHub internal constructor(
                     myDirs.values.mapNotNull { it.unsubscribe(this) }
                 }.also { myDirs.clear() }
             }
+            events.wakeup.close()
+            batchesChannel.close()
             subscriptionJob.cancel()
             stops.forEach { it.start() }
-            events.wakeup.cancel()
-            batchesChannel.close()
         }
 
         private fun attachTree() {
@@ -531,31 +537,39 @@ class FileChangeHub internal constructor(
         }
 
         private suspend fun mergeLoop() {
-            while (true) {
-                events.wakeup.receive()
-                delay(windowMs.toLong())
-                val (merged, truncated) = events.drain(MAX_BATCH_SIZE)
-                if (filter.followGitignore && File(rootDir, ".gitignore").absolutePath in merged) {
-                    val updated = IgnoreRules.of(filter, readGitignorePatterns(rootDir))
-                    val changed = synchronized(lifecycleLock) {
-                        if (rules == updated || stopped || !subscriptionJob.isActive) false else {
-                            rules = updated
-                            pollLease?.close()
-                            pollLease = null
-                            events.invalidate()
-                            true
+            try {
+                while (true) {
+                    events.wakeup.receive()
+                    delay(windowMs.toLong())
+                    val (merged, truncated) = events.drain(MAX_BATCH_SIZE)
+                    if (filter.followGitignore && File(rootDir, ".gitignore").absolutePath in merged) {
+                        val updated = IgnoreRules.of(filter, readGitignorePatterns(rootDir))
+                        val changed = synchronized(lifecycleLock) {
+                            if (rules == updated || stopped || !subscriptionJob.isActive) false else {
+                                rules = updated
+                                pollLease?.close()
+                                pollLease = null
+                                events.invalidate()
+                                true
+                            }
+                        }
+                        if (changed) {
+                            startPolling()
+                            registerTree(rootDir, reportNew = true)
                         }
                     }
-                    if (changed) {
-                        startPolling()
-                        registerTree(rootDir, reportNew = true)
+                    if (!isCurrent() || (merged.isEmpty() && !truncated)) continue
+                    val changes = merged.map { (path, kind) ->
+                        FileChange(rootKind, path, containerPathOf(path), kind)
                     }
+                    batchesChannel.send(FileChangeBatch(changes, truncated))
                 }
-                if (!isCurrent() || (merged.isEmpty() && !truncated)) continue
-                val changes = merged.map { (path, kind) ->
-                    FileChange(rootKind, path, containerPathOf(path), kind)
-                }
-                batchesChannel.send(FileChangeBatch(changes, truncated))
+            } catch (error: ClosedReceiveChannelException) {
+                if (!stopped) throw error
+                FileLogger.d(TAG, "文件变更订阅已停止，事件通道关闭: ${rootDir.absolutePath}")
+            } catch (error: ClosedSendChannelException) {
+                if (!stopped) throw error
+                FileLogger.d(TAG, "文件变更订阅已停止，批次通道关闭: ${rootDir.absolutePath}")
             }
         }
     }

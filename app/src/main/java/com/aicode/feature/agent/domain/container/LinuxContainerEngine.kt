@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -79,6 +80,18 @@ data class ProotInvocation(
     val ptyEnvArray: Array<String>
         get() = (System.getenv() + env).map { "${it.key}=${it.value}" }.toTypedArray()
 }
+
+@OptIn(InternalCoroutinesApi::class)
+internal fun Job.terminateCommandOnCancellation(process: Process) =
+    invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+        if (cause is CancellationException) {
+            // Process.destroyForcibly() 可能等待管道锁，不能占住发起取消的线程。
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { process.destroyForcibly() }
+                runCatching { process.inputStream.close() }
+            }
+        }
+    }
 
 @Singleton
 class LinuxContainerEngine @Inject constructor(
@@ -273,20 +286,14 @@ class LinuxContainerEngine @Inject constructor(
         // Job 与 flow 收集者不一致会触发「Flow invariant is violated」。这里仅用它在超时时杀进程。
         val watchScope = CoroutineScope(Dispatchers.IO + Job())
         val watchdog = launchKillWatchdog(watchScope, process, effectiveTimeout, timedOut, command)
-        val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause is CancellationException && process.isAlive) {
-                FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
-                runCatching { process.destroy() }
-                runCatching { process.destroyForcibly() }
-            }
-        }
+        val cancellationHook = currentCoroutineContext()[Job]?.terminateCommandOnCancellation(process)
         val reader = BoundedLineReader(InputStreamReader(process.inputStream))
         try {
             while (true) {
-                val line = reader.readLine() ?: break
+                val line = runInterruptible { reader.readLine() } ?: break
                 emit(CommandEvent.Line(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text))
             }
-            val exitCode = process.waitFor()
+            val exitCode = runInterruptible { process.waitFor() }
             watchdog.cancel()
             if (timedOut.get()) {
                 FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
@@ -300,6 +307,7 @@ class LinuxContainerEngine @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             // 看门狗超时 destroy 进程会关闭 stdout 管道，使阻塞中的 readLine 抛 IOException
             //（而非返回 null）。若不在此吸收，异常会让 flow 异常终止、CommandEvent.Exit 不再 emit，
             // 上层 executeStream 的 collect 随即中断，已逐行展示给用户的输出在最终 ToolResult 里丢失。
@@ -412,16 +420,7 @@ class LinuxContainerEngine @Inject constructor(
             FileLogger.d(TAG, "执行命令(同步) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
             val process = startContainerProcess(command, projectPath, profile ?: executionProfile())
             val timedOut = AtomicBoolean(false)
-            val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion(
-                onCancelling = unbounded, invokeImmediately = true
-            ) { cause ->
-                if (cause is CancellationException && (unbounded || process.isAlive)) {
-                    FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
-                    runCatching { process.destroy() }
-                    runCatching { process.destroyForcibly() }
-                    if (unbounded) runCatching { process.inputStream.close() }
-                }
-            }
+            val cancellationHook = currentCoroutineContext()[Job]?.terminateCommandOnCancellation(process)
 
             // 限幅累积：超大输出只保留开头+结尾，避免撑爆内存与模型上下文。
             // 不限幅模式（unbounded）保留连续开头、到 MAX_UNBOUNDED_CHARS 为止，
@@ -436,18 +435,20 @@ class LinuxContainerEngine @Inject constructor(
                     try {
                         if (unbounded) {
                             val readingContext = currentCoroutineContext()
-                            readCommandOutputChunks(process.inputStream) { chunk ->
-                                readingContext.ensureActive()
-                                output.append(chunk)
+                            runInterruptible {
+                                readCommandOutputChunks(process.inputStream) { chunk ->
+                                    readingContext.ensureActive()
+                                    output.append(chunk)
+                                }
                             }
                         } else {
                             while (true) {
-                                val line = reader?.readLine() ?: break
+                                val line = runInterruptible { reader?.readLine() } ?: break
                                 output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
                                 output.append("\n")
                             }
                         }
-                        exitCode = process.waitFor()
+                        exitCode = runInterruptible { process.waitFor() }
                     } finally {
                         watchdog.cancel()
                         runCatching { reader?.close() }
@@ -472,6 +473,7 @@ class LinuxContainerEngine @Inject constructor(
         } catch (e: ContainerNotInitializedException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             FileLogger.e(TAG, "执行命令异常: ${sanitizeCommandForLog(command)}", e)
             ExecResult("Error: ${e.message}", null)
         }

@@ -12,7 +12,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
-import java.util.Base64
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -157,7 +157,10 @@ internal class PreviewWebAssets(
                     .toString(Charsets.UTF_8)
                 source.checkCurrent()
                 val text = readPreviewText(ByteArrayInputStream(bytes), bytes.size).text
-                val html = markdownHtml(template, text, assetBase, dark)
+                val html = markdownHtml(
+                    template, text, assetBase, dark,
+                    highlightCode = bytes.size <= PreviewLimits.MARKDOWN_HIGHLIGHT_BYTES,
+                )
                 response("text/html", html.toByteArray(Charsets.UTF_8))
             } else {
                 response(mime, bytes)
@@ -277,14 +280,25 @@ internal class PreviewWebAssets(
             "Cross-Origin-Resource-Policy" to "same-origin",
         )
 
-        internal fun markdownHtml(template: String, text: String, assetBase: String, dark: Boolean): String {
-            val base64 = Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
+        internal fun markdownHtml(
+            template: String,
+            text: String,
+            assetBase: String,
+            dark: Boolean,
+            highlightCode: Boolean = true,
+        ): String {
+            val source = JsonPrimitive(text).toString()
+                .replace("<", "\\u003c")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
             return template
                 .replace("__ASSET_BASE__", assetBase)
                 .replace("__MD_CSS__", if (dark) "github-markdown-dark.css" else "github-markdown-light.css")
                 .replace("__HL_CSS__", if (dark) "highlight-github-dark.min.css" else "highlight-github.min.css")
+                .replace("__HIGHLIGHT_SCRIPT__", if (highlightCode) "<script src=\"${assetBase}highlight.min.js\"></script>" else "")
+                .replace("__HIGHLIGHT_ENABLED__", highlightCode.toString())
                 .replace("__BG__", if (dark) "#0d1117" else "#ffffff")
-                .replace("__MD_B64__", base64)
+                .replace("__MD_JSON__", source)
         }
 
         private fun assetMime(name: String): String =

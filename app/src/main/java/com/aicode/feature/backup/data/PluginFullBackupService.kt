@@ -244,14 +244,24 @@ internal class PluginFullBackupService internal constructor(
 
     private fun writePackage(source: PluginManager.InstallSnapshot, destination: File) {
         source.checkCurrent()
+        val limits = PluginManager.BACKUP_PACKAGE_LIMITS
+        require(source.record.fileHashes.size <= limits.maxEntries) { "plugin backup package file limit" }
+        var planned = 0L
+        source.record.fileHashes.keys.forEach { path ->
+            val attributes = regular(PluginFiles.checkedFile(source.installDirectory, path), limits.maxEntryBytes)
+            require(planned <= limits.maxTotalBytes - attributes.size()) { "plugin backup package byte limit" }
+            planned += attributes.size()
+        }
+        var total = 0L
         Files.newOutputStream(destination.toPath(), CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { output ->
-            ZipOutputStream(LimitedOutput(output, PluginManager.BACKUP_MAX_ARCHIVE_BYTES)).use { zip ->
+            ZipOutputStream(LimitedOutput(output, limits.maxArchiveBytes)).use { zip ->
                 source.record.fileHashes.toSortedMap().forEach { (path, expectedHash) ->
                     val file = PluginFiles.checkedFile(source.installDirectory, path)
-                    val attributes = regular(file, 4L * 1024 * 1024)
+                    val attributes = regular(file, limits.maxEntryBytes)
                     zip.putNextEntry(ZipEntry(path))
-                    val copied = copyRegular(file, zip, attributes.size())
+                    val copied = copyRegular(file, zip, minOf(limits.maxEntryBytes, limits.maxTotalBytes - total, attributes.size()))
                     require(copied.sha256 == expectedHash) { "plugin backup source changed" }
+                    total += copied.bytes
                     zip.closeEntry()
                 }
             }

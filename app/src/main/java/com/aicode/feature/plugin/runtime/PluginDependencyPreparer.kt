@@ -4,8 +4,10 @@ import com.aicode.feature.agent.domain.container.ContainerNotInitializedExceptio
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
 import com.aicode.feature.plugin.data.PluginFiles
+import com.aicode.feature.plugin.data.PluginPackageReader
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.plugin.domain.PluginManifestParser
 import com.aicode.feature.plugin.domain.PluginOperationResult
 import com.aicode.feature.plugin.domain.PluginJson
 import kotlinx.serialization.json.JsonObject
@@ -200,6 +202,7 @@ class PluginDependencyPreparer internal constructor(
 }
 
 internal object PluginDependencyImage {
+    private val packageLimits = PluginPackageReader.Limits()
     data class Inputs(val digest: String, val tool: String, val relativeFile: String, val hasLock: Boolean, val shared: Boolean)
 
     fun inputs(capture: PluginCapture): Inputs {
@@ -280,12 +283,12 @@ internal object PluginDependencyImage {
     fun copyFiles(capture: PluginCapture, image: File): File {
         PluginFiles.checkDirectoryChain(image.absoluteFile.toPath().normalize())
         var total = 0L
-        if (capture.record.fileHashes.size > 512) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
+        if (capture.record.fileHashes.size > packageLimits.maxEntries) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
         capture.record.fileHashes.forEach { (relative, expected) ->
             capture.checkActive()
-            val bytes = PluginFiles.readRegular(capture.installDir, relative, 4 * 1024 * 1024)
+            val bytes = PluginFiles.readRegular(capture.installDir, relative, packageLimits.maxEntryBytes.toInt())
             total += bytes.size
-            if (total > 32L * 1024 * 1024 || PluginFiles.sha256(bytes) != expected) {
+            if (total > packageLimits.maxTotalBytes || PluginFiles.sha256(bytes) != expected) {
                 throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Plugin image source changed or exceeded the byte limit")
             }
             val target = File(image, relative)
@@ -307,22 +310,24 @@ internal object PluginDependencyImage {
     fun checkFiles(capture: PluginCapture, image: File, allowNpmOutput: Boolean = true) {
         PluginFiles.checkDirectoryChain(image.absoluteFile.toPath().normalize())
         var total = 0L
+        if (capture.record.fileHashes.size > packageLimits.maxEntries) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
         capture.record.fileHashes.forEach { (relative, expected) ->
             capture.checkActive()
-            val bytes = PluginFiles.readRegular(image, relative, 4 * 1024 * 1024)
+            val bytes = PluginFiles.readRegular(image, relative, packageLimits.maxEntryBytes.toInt())
             total += bytes.size
-            if (total > 32L * 1024 * 1024 || PluginFiles.sha256(bytes) != expected) {
+            if (total > packageLimits.maxTotalBytes || PluginFiles.sha256(bytes) != expected) {
                 throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Plugin image file changed; reinstall the plugin")
             }
         }
         val expected = capture.record.fileHashes.keys
         val npm = allowNpmOutput && capture.content.runtime?.dependencies?.tool == "npm"
         var entries = 0
+        val maximumNodes = packageLimits.maxEntries * PluginManifestParser.MAX_PATH_DEPTH + 2
         Files.walkFileTree(image.toPath(), object : SimpleFileVisitor<Path>() {
             private fun relative(path: Path) = image.toPath().relativize(path).joinToString("/")
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 capture.checkActive()
-                if (++entries > 1024) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
+                if (++entries > maximumNodes) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
                 if (dir == image.toPath()) return FileVisitResult.CONTINUE
                 val name = relative(dir)
                 if (npm && name == "node_modules") return FileVisitResult.SKIP_SUBTREE
@@ -333,7 +338,7 @@ internal object PluginDependencyImage {
             }
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 capture.checkActive()
-                if (++entries > 1024) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
+                if (++entries > maximumNodes) throw PluginProcessException("PLUGIN_IMAGE_LIMIT", "Plugin image entry limit reached")
                 val name = relative(file)
                 if (name !in expected || attrs.isSymbolicLink || !attrs.isRegularFile) {
                     throw PluginProcessException("PLUGIN_IMAGE_CHANGED", "Plugin image contains an undeclared file")

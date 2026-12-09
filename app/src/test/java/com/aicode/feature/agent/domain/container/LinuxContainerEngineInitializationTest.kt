@@ -29,6 +29,9 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,11 +49,13 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -631,11 +636,137 @@ class LinuxContainerEngineInitializationTest {
             }
         }
         val call = async(Dispatchers.IO) { engine.runCommandSyncUnbounded("silent", null, 10_000) }
-        withTimeout(3_000) { entered.await() }
-        withTimeout(3_000) { call.cancelAndJoin() }
-        assertTrue(call.isCancelled)
-        assertEquals(0L, released.count)
-        assertEquals(1, starts.get())
+        try {
+            withTimeout(3_000) { entered.await() }
+            withTimeout(3_000) { call.cancelAndJoin() }
+            assertTrue(call.isCancelled)
+            assertEquals(0L, released.count)
+            assertEquals(1, starts.get())
+        } finally {
+            released.countDown()
+            withContext(NonCancellable) { withTimeout(3_000) { call.cancelAndJoin() } }
+        }
+    }
+
+    @Test fun cancellingOrdinarySyncInterruptsSilentReadAndPreservesTheCancellationCause() = runBlocking {
+        val selected = profile("cancel-sync")
+        select(selected)
+        installed += selected
+        val running = CancellableProcess()
+        val starts = AtomicInteger()
+        process = { command, captured ->
+            assertEquals("silent-sync", command)
+            assertEquals(selected, captured)
+            starts.incrementAndGet()
+            running
+        }
+        val observed = CompletableDeferred<Throwable?>()
+        val cause = SyntheticCancellation("ordinary sync cancelled").apply { initCause(IOException("fixture cause")) }
+        val call = launch(Dispatchers.IO) {
+            observed.complete(runCatching { engine.runCommandSync("silent-sync", null, 10_000) }.exceptionOrNull())
+        }
+        try {
+            withTimeout(3_000) { running.readEntered.await() }
+            call.cancel(cause)
+            withTimeout(3_000) { call.join() }
+            assertSame(cause, withTimeout(3_000) { observed.await() })
+            withTimeout(3_000) {
+                running.readInterrupted.await()
+                running.forciblyDestroyed.await()
+                running.inputClosed.await()
+            }
+            assertEquals(1, starts.get())
+            assertTrue(allRequests.isEmpty())
+        } finally {
+            running.release.countDown()
+            withContext(NonCancellable) { withTimeout(3_000) { call.cancelAndJoin() } }
+        }
+    }
+
+    @Test fun cancellingStreamInterruptsIdleReadWithoutAnExitOrAnErrorEvent() = runBlocking {
+        val selected = profile("cancel-stream")
+        select(selected)
+        installed += selected
+        val running = CancellableProcess(prefix = "ready\n")
+        val starts = AtomicInteger()
+        process = { _, captured ->
+            assertEquals(selected, captured)
+            starts.incrementAndGet()
+            running
+        }
+        val events = CopyOnWriteArrayList<CommandEvent>()
+        val ready = CompletableDeferred<Unit>()
+        val observed = CompletableDeferred<Throwable?>()
+        val cause = SyntheticCancellation("stream cancelled").apply { initCause(IOException("fixture stream cause")) }
+        val call = launch(Dispatchers.IO) {
+            observed.complete(runCatching {
+                engine.runCommandStream("silent-stream", null, 10_000).collect {
+                    events += it
+                    if (it == CommandEvent.Line("ready")) ready.complete(Unit)
+                }
+            }.exceptionOrNull())
+        }
+        try {
+            withTimeout(3_000) { ready.await(); running.readEntered.await() }
+            call.cancel(cause)
+            withTimeout(3_000) { call.join() }
+            assertSame(cause, withTimeout(3_000) { observed.await() })
+            withTimeout(3_000) {
+                running.readInterrupted.await()
+                running.forciblyDestroyed.await()
+                running.inputClosed.await()
+            }
+            assertEquals(listOf(CommandEvent.Line("ready")), events.toList())
+            assertTrue(events.none { it is CommandEvent.Exit })
+            assertEquals(1, starts.get())
+            assertTrue(allRequests.isEmpty())
+        } finally {
+            running.release.countDown()
+            withContext(NonCancellable) { withTimeout(3_000) { call.cancelAndJoin() } }
+        }
+    }
+
+    @Test fun cancellingSyncAndStreamAfterEofInterruptsWaitForWithoutPublishingSuccess() = runBlocking {
+        val selected = profile("cancel-wait")
+        select(selected)
+        installed += selected
+        val starts = AtomicInteger()
+        for (stream in listOf(false, true)) {
+            val running = CancellableProcess(blockWaitFor = true)
+            process = { _, captured ->
+                assertEquals(selected, captured)
+                starts.incrementAndGet()
+                running
+            }
+            val events = CopyOnWriteArrayList<CommandEvent>()
+            val observed = CompletableDeferred<Throwable?>()
+            val cause = SyntheticCancellation("waitFor cancelled: stream=$stream")
+                .apply { initCause(IOException("fixture waitFor cause")) }
+            val call = launch(Dispatchers.IO) {
+                observed.complete(runCatching {
+                    if (stream) engine.runCommandStream("wait-for", null, 10_000).collect { events += it }
+                    else engine.runCommandSyncWithExit("wait-for", null, 10_000)
+                }.exceptionOrNull())
+            }
+            try {
+                withTimeout(3_000) { running.waitEntered.await() }
+                call.cancel(cause)
+                withTimeout(3_000) { call.join() }
+                assertSame(cause, withTimeout(3_000) { observed.await() })
+                withTimeout(3_000) {
+                    running.waitInterrupted.await()
+                    running.forciblyDestroyed.await()
+                    running.inputClosed.await()
+                }
+                assertTrue(events.none { it is CommandEvent.Exit })
+                assertTrue(events.isEmpty())
+            } finally {
+                running.release.countDown()
+                withContext(NonCancellable) { withTimeout(3_000) { call.cancelAndJoin() } }
+            }
+        }
+        assertEquals(2, starts.get())
+        assertTrue(allRequests.isEmpty())
     }
 
     private suspend fun trackCollector() {
@@ -671,6 +802,55 @@ class LinuxContainerEngineInitializationTest {
 
     private class SyntheticCancellation(message: String) : CancellationException(message) {
         private val fixtureIdentity = Any()
+    }
+
+    private class CancellableProcess(
+        private val blockWaitFor: Boolean = false,
+        prefix: String = ""
+    ) : Process() {
+        val readEntered = CompletableDeferred<Unit>()
+        val waitEntered = CompletableDeferred<Unit>()
+        val readInterrupted = CompletableDeferred<Unit>()
+        val waitInterrupted = CompletableDeferred<Unit>()
+        val forciblyDestroyed = CompletableDeferred<Unit>()
+        val inputClosed = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        private val prefixInput = ByteArrayInputStream(prefix.toByteArray())
+        private val input = object : InputStream() {
+            override fun read(): Int {
+                if (prefixInput.available() > 0) return prefixInput.read()
+                if (!blockWaitFor) block(readEntered, readInterrupted)
+                return -1
+            }
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                if (prefixInput.available() > 0) return prefixInput.read(bytes, offset, length)
+                return read()
+            }
+            override fun close() { inputClosed.complete(Unit) }
+        }
+        private fun block(entered: CompletableDeferred<Unit>, interrupted: CompletableDeferred<Unit>) {
+            entered.complete(Unit)
+            try {
+                check(release.await(10, TimeUnit.SECONDS)) { "blocking process operation was not released" }
+            } catch (failure: InterruptedException) {
+                interrupted.complete(Unit)
+                throw IOException("interrupted process operation", failure)
+            }
+        }
+        override fun getInputStream(): InputStream = input
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun waitFor(): Int {
+            if (blockWaitFor) block(waitEntered, waitInterrupted)
+            return 0
+        }
+        override fun exitValue(): Int = 0
+        override fun isAlive(): Boolean = !forciblyDestroyed.isCompleted
+        override fun destroy() = Unit
+        override fun destroyForcibly(): Process {
+            forciblyDestroyed.complete(Unit)
+            return this
+        }
     }
 
     private class OutputGate {

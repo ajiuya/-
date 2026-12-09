@@ -627,10 +627,33 @@ class HostSystemFileAccessClassifierTest {
         assertTrue(asks(suffix))
     }
 
+    @Test fun chrootPolicy_readOnlyLoopAndAwkQueriesDoNotAskForHostReview() {
+        val loop = "for p in \$(pgrep -f '[p]ython'); do grep -E '^(State|VmRSS|VmSize|Threads):' \"/proc/\$p/status\"; cat /proc/\$p/wchan; echo; done"
+        val awk = "awk '\$5==\"/root\" {print}' /proc/self/mountinfo"
+        for (command in listOf(loop, awk, "awk '{print}' /proc/self/mountinfo")) {
+            val result = assess(command, Namespace.CHROOT_GUEST)
+            assertTrue(command, result.hostLinkedUncertainties.isEmpty())
+            assertFalse(command, asks(result))
+        }
+        for (command in listOf(
+            "awk 'BEGIN {print 1 > \"/proc/sys/kernel/probe\"}' /proc/self/mountinfo",
+            "awk 'BEGIN {system(\"touch /system/probe\")}' /proc/self/mountinfo",
+            "awk '\$5==\"/root\" {print > \"/proc/sys/probe\"}' /proc/self/mountinfo",
+            "for p in /system/\$NAME; do touch \"\$p\"; done"
+        )) assertTrue(command, asks(assess(command, Namespace.CHROOT_GUEST)))
+        assertTrue(asks(assess("printf x >/proc/sys/kernel/probe", Namespace.CHROOT_GUEST)))
+        assertTrue(asks(assess("touch /system/probe", Namespace.CHROOT_GUEST)))
+        assertTrue(asks(assess("echo x >/sys/kernel/probe", Namespace.CHROOT_GUEST)))
+        assertFalse(asks(assess("stat /root/.gradle/caches", Namespace.CHROOT_GUEST)))
+        assertFalse(asks(assess("cat /proc/self/mountinfo", Namespace.CHROOT_GUEST)))
+        assertTrue(asks(assess("for p in 12345; do grep x /proc/\$p/status; done", Namespace.HOST)))
+        assertTrue(asks(assess("awk '{print}' /proc/self/mountinfo", Namespace.HOST)))
+    }
+
     @Test fun chrootPolicy_ordinaryUnknownsKeepDiagnosticsWithoutHostReview() {
         for (command in listOf(
             "apt update", "npm install", "git status", "./gradlew test", "make all", "./build-script",
-            "python3 -c 'print(1)'", "node build.js", "awk '{print}' input", "sh /root/opaque.sh",
+            "python3 -c 'print(1)'", "node build.js", "awk 'BEGIN {system(\"id\")}' input", "sh /root/opaque.sh",
             "touch relative", "echo x >\"\$TARGET\"", "cd \"\$DIRECTORY\" && touch relative",
             "python3 -c 'open(\"/dev/null\", \"w\").write(\"x\")'", "unknown-program /etc/guest /usr/guest /var/guest",
             "unknown-program /systematic/x /syslog/x /tmp/system/x", "echo /system; npm install",

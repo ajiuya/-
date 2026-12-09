@@ -7,7 +7,10 @@ import com.aicode.feature.backup.domain.BackupContentKind
 import com.aicode.feature.backup.domain.BackupContentLocation
 import com.aicode.feature.backup.domain.BackupContentRestoreSelection
 import com.aicode.feature.backup.domain.BackupContentRestoreStatus
+import com.aicode.feature.plugin.data.PluginPackageLimitFixtures
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
+import com.aicode.feature.plugin.domain.PluginInstallResult
+import com.aicode.feature.plugin.domain.PluginPreviewResult
 import com.aicode.feature.plugin.domain.PluginInstallOriginKind
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.runtime.PluginSecretStore
@@ -50,6 +53,71 @@ class PluginFullBackupServiceTest {
         BackupContentLocation.PLUGIN, section.metadata.label, section.directory).copy(pluginId = section.metadata.pluginId,
         pluginVersion = section.metadata.pluginVersion, pluginContentHash = section.metadata.pluginContentHash)
     private fun put(root: File, relative: String, value: String) = File(root, relative).apply { parentFile.mkdirs(); writeText(value) }
+
+    @Test fun exactBackupPackageFileEntryAndTotalBudgetsExportAndRestoreWithoutTruncation() = runBlocking<Unit> {
+        val source = host()
+        val manifest = PluginCoreFixtures.manifest(contributions = "\"shizuku\":{\"purpose\":\"Package limit fixture\"}")
+        val chunk = 4L * 1024 * 1024
+        val files = (1..7).map { "payload/$it.bin" to chunk } +
+            ("payload/8.bin" to chunk - manifest.toByteArray(Charsets.UTF_8).size) +
+            (1..503).map { "small/$it.bin" to 0L }
+        val archive = PluginPackageLimitFixtures.archive(temporary.newFile(), files, manifest)
+        val preview = archive.inputStream().use { source.manager.preview(it) } as PluginPreviewResult.Success
+        assertTrue(source.manager.install(preview.preview.token) is PluginInstallResult.Success)
+        val sections = source.service.prepareExport()
+        try {
+            val section = sections.single()
+            val names = arrayListOf<String>()
+            var total = 0L
+            var largest = 0L
+            ZipInputStream(File(section.directory, "package.zip").inputStream()).use { zip ->
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    names += entry.name
+                    var bytes = 0L
+                    while (true) {
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        bytes += count
+                    }
+                    total += bytes
+                    largest = maxOf(largest, bytes)
+                }
+            }
+            assertEquals(512, names.size)
+            assertEquals(source.manager.plugins.value.single().record.fileHashes.keys, names.toSet())
+            assertEquals(32L * 1024 * 1024, total)
+            assertEquals(4L * 1024 * 1024, largest)
+            val target = host()
+            assertEquals(BackupContentRestoreStatus.RESTORED,
+                target.service.restore(section.metadata, section.directory, false).status)
+            assertEquals(512, target.manager.plugins.value.single().record.fileHashes.size)
+        } finally { source.service.cleanup(sections) }
+    }
+
+    @Test fun anyPackageAboveBackupBudgetFailsTheWholeExportAndCleansEveryPreparedStage() = runBlocking<Unit> {
+        val cases = listOf(
+            (1..512).map { "assets/$it.bin" to 0L } to "plugin backup package file limit",
+            listOf("large.bin" to 4L * 1024 * 1024 + 1) to "unsafe plugin backup file",
+            (1..9).map { "assets/$it.bin" to 4L * 1024 * 1024 } to "plugin backup package byte limit"
+        )
+        cases.forEach { (files, expectedMessage) ->
+            val source = host()
+            PluginCoreFixtures.install(source.manager, PluginCoreFixtures.archive(PluginCoreFixtures.manifest(id = "first.plugin")))
+            val archive = PluginPackageLimitFixtures.archive(temporary.newFile(), files)
+            val preview = archive.inputStream().use { source.manager.preview(it) } as PluginPreviewResult.Success
+            assertTrue(source.manager.install(preview.preview.token) is PluginInstallResult.Success)
+            val before = source.manager.snapshot.value
+            val failure = runCatching { source.service.prepareExport() }.exceptionOrNull()
+            assertTrue("Export must fail for $expectedMessage: $failure", failure is IllegalArgumentException)
+            assertEquals(expectedMessage, failure?.message)
+            assertSame(before, source.manager.snapshot.value)
+            assertEquals(2, source.manager.plugins.value.size)
+            assertTrue("No partial successful backup may remain", source.cache.listFiles()!!.isEmpty())
+            assertFalse(source.data().exists())
+        }
+    }
 
     @Test fun exportsDisabledAndEnabledWithoutEnablingOrCreatingPrivateData() = runBlocking<Unit> {
         val host = host()

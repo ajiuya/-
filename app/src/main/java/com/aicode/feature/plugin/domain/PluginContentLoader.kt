@@ -20,6 +20,7 @@ import org.yaml.snakeyaml.constructor.SafeConstructor
 object PluginContentLoader {
     const val MAX_CONTENT_BYTES = 512 * 1024
     const val MAX_SCHEMA_BYTES = 256 * 1024
+    const val MAX_PAGE_BYTES = 2 * 1024 * 1024
 
     fun load(dir: File, manifest: PluginManifest): ContentLoadResult = try {
         fun read(path: String, maximum: Int = MAX_CONTENT_BYTES, field: String): String {
@@ -103,7 +104,7 @@ object PluginContentLoader {
         }
         val overlay = manifest.overlay?.let { ref ->
             PluginOverlayDefinition(manifest.id, ref.purpose, pluginImmutableList(ref.surfaces.map { surface ->
-                checked(surface.page, field = "overlay.surfaces.${surface.id}.page")
+                checked(surface.page, MAX_PAGE_BYTES, "overlay.surfaces.${surface.id}.page")
                 PluginOverlaySurface(manifest.id, surface.id, surface.page, dir, manifest.version.toString(),
                     surface.width, surface.height, surface.draggable, surface.snap)
             }))
@@ -116,7 +117,7 @@ object PluginContentLoader {
             PluginTool(manifest.id, ref.id, ref.title, ref.description, schema, ref.handler, requireNotNull(runtime))
         }
         fun page(id: String, title: LocalizedText, slot: String?, file: String, icon: String, field: String): PluginPage {
-            checked(file, field = field)
+            checked(file, MAX_PAGE_BYTES, field)
             return PluginPage(manifest.id, id, title, slot, file, icon, dir, manifest.version.toString())
         }
         val uiEntries = manifest.uiEntries.map { ref ->
@@ -124,7 +125,7 @@ object PluginContentLoader {
                 ref.page?.let { page(ref.id, ref.title, ref.slot, it, ref.icon, "uiEntries.${ref.id}.page") }, ref.handler, ref.confirm)
         }
         val workspaceTools = manifest.workspaceTools.map { ref ->
-            checked(ref.pageFile, field = "workspaceTools.${ref.id}.pageFile")
+            checked(ref.pageFile, MAX_PAGE_BYTES, "workspaceTools.${ref.id}.pageFile")
             PluginWorkspaceTool(manifest.id, ref.id, ref.title, ref.description, ref.icon, ref.category,
                 ref.pageFile, dir, manifest.version.toString())
         }

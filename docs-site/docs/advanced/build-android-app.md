@@ -186,55 +186,28 @@ unzip gradle.zip -d /workspace/tools
 
 ### 设置中启用手机构建
 
-在「设置 → 软件权限 → 手机构建」开启开关后，使用项目原有的 `./gradlew` 或 `gradle` 命令即可默认读取手机档，不需要每个项目都添加脚本。可在「构建参数」面板选择 Gradle 堆 2 GB / 2.5 GB / 3 GB，并调整常驻进程、并行、worker 和单元测试堆；保存后下一次本地构建生效。
+在「设置 → 软件权限 → 手机构建」开启开关后，使用项目原有的普通 `./gradlew` 或 `gradle` 命令即可读取手机构建参数。打开「构建参数」面板后，Gradle 最大堆可在 **2–5 GiB** 间按 **0.5 GiB** 调节，也可以调整常驻进程、并行、worker 和单元测试堆；保存后下一次本地构建生效。
 
-关闭开关会恢复项目与原有用户级默认配置，保留参数选择，不影响 SSH 或 CI；用户主动指定其他 Gradle 用户目录或命令行覆盖时仍以显式配置为准。堆上限不是总内存上限，常驻也不保证进程不被 PRoot 或系统清理。完整范围见 [手机构建](/guide/app-permissions#手机构建)。
+关闭开关会恢复项目与原有用户级默认配置，并保留面板中的选择；不影响 SSH 或 CI。用户主动指定其他 Gradle 用户目录或命令行参数时仍以显式配置为准。堆上限不是总内存上限，常驻也不保证进程不被 PRoot 或系统清理。完整范围见 [手机构建](/guide/app-permissions#手机构建)。
 
-### 本仓库：使用手机低内存档
-
-在本仓库根目录（以下假设为 `/workspace`）运行：
+本仓库不再提供独立手机构建脚本。构建示例：
 
 ```bash
 cd /workspace
 JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 \
 ANDROID_HOME=/root/android/sdk \
-./scripts/gradle-mobile.sh :app:assembleUniversalDebug
+./gradlew :app:assembleUniversalDebug
 ```
 
-以下脚本固定手机档只影响本次命令，不修改项目或全局 `gradle.properties`；脚本自身不会改变普通 `./gradlew` 和 CI 的默认配置。脚本显式指定的 Gradle 选项覆盖对应面板选择，但已开启面板的测试堆可能被托管初始化脚本后置设置。严格按固定脚本的测试堆验证时，在本次命令加 `-PaicodeMobileBuild=false`，不需要关闭面板或修改全局文件；希望使用面板参数时，改用普通 `./gradlew`：
-
-| 项目 | 手机档默认值 |
-| --- | --- |
-| Gradle 最大堆 | `3g` |
-| Gradle 最大元空间 | `512m` |
-| Gradle worker | `1` |
-| 并行、常驻 daemon、配置缓存 | `--no-parallel --no-daemon --no-configuration-cache` |
-| Kotlin 编译 | 保持 `in-process`，不另开 Kotlin 编译 daemon |
-| 本仓库 app JVM 单测 | 每个测试进程最大堆 `1g`，最多同时运行 `1` 个测试进程，每处理 20 个测试类重启 worker |
-
-例如，只运行通用 debug 变体的单元测试：
+需要运行单元测试时，仍使用普通 wrapper 和面板保存的单测堆设置：
 
 ```bash
-./scripts/gradle-mobile.sh -PaicodeMobileBuild=false :app:testUniversalDebugUnitTest
+./gradlew :app:testUniversalDebugUnitTest
 ```
-
-脚本以 `-PmobileBuild=true` 启用 app 单测的手机档；未传该属性或其值不是 `true` 时，不设置这些测试限制。脚本不指定应用版本，版本仍由 tag / 提交推导，或由调用方显式传入 `-PappVersionName` 与 `-PappVersionCode`。
-
-如果设备资源允许，可仅为一次命令调整 Gradle 或测试堆大小：
-
-```bash
-MOBILE_GRADLE_HEAP=2560m MOBILE_TEST_HEAP=768m \
-./scripts/gradle-mobile.sh -PaicodeMobileBuild=false :app:testUniversalDebugUnitTest \
-  --tests 'com.aicode.feature.agent.domain.provider.GeminiAdapterTest'
-```
-
-两个变量均只接受**无空格、无前导零的正整数加 `m` 或 `g`**（单位不区分大小写），例如 `3072m`、`3g`；空值、`0g`、小数、裸数字或附带 JVM 参数都会被拒绝。只想调整其中一个时可省略另一个。脚本会原样转发任务及参数，包括引号包住的含空格参数；内存只能通过上述环境变量调整，不能另传 JVM / worker / 手机档属性覆盖。与手机档冲突的 daemon、并行、配置缓存参数，以及停止 daemon、重定向项目或受保护选项的缩写也会被明确拒绝。
 
 ::: warning 内存与进程边界
-`--no-daemon` 不代表绝不创建新的 JVM：Gradle 为匹配 JVM 参数仍可能启动本次构建专用、结束后退出的 single-use daemon。脚本不会停止、重配或清理已经运行的其他 Gradle daemon。旧 daemon、其他构建、测试 JVM、原生工具与系统自身仍会占用内存；`3g` / `1g` 只是各自的堆上限，不是总内存上限，也不能保证 Android 不回收构建进程。避免同时启动多次构建，按设备余量选择堆大小；出现 Java 堆不足时再评估是否上调。
+Gradle 最大堆只是 Gradle JVM 的堆上限，不是总内存上限；测试 JVM、原生工具和系统自身仍会额外占用内存。增加 worker、开启并行或常驻都会增加占用，请按设备余量选择参数，避免同时启动多次构建。
 :::
-
-其他 Android 项目没有本仓库的手机脚本时，使用各自的 wrapper 和任务；不要直接假定支持 `mobileBuild` 或上述脚本。
 
 ### 本仓库的测试运行环境
 

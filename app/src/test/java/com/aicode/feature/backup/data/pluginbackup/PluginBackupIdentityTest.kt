@@ -1,5 +1,6 @@
 package com.aicode.feature.backup.data.pluginbackup
 
+import com.aicode.feature.plugin.data.PluginPackageLimitFixtures
 import com.aicode.feature.plugin.domain.PluginCaptureException
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginErrorCode
@@ -139,7 +140,7 @@ class PluginBackupIdentityTest {
         assertTrue(manager.prepareTrust(installed.record.id).errors.isEmpty())
     }
 
-    @Test fun backupReaderAllowsBoundedRepackedZipAboveExternalLimitWithoutRelaxingNormalPreview() = runBlocking<Unit> {
+    @Test fun backupReaderAcceptsRepackedZipAboveTheOld16MiBArchiveBudget() = runBlocking<Unit> {
         val manager = manager()
         val random = Random(42)
         val bytes = PluginCoreFixtures.archive(extra = (1..6).map { index ->
@@ -147,8 +148,8 @@ class PluginBackupIdentityTest {
         })
         assertTrue(bytes.size > 16 * 1024 * 1024)
         assertTrue(bytes.size < PluginManager.BACKUP_MAX_ARCHIVE_BYTES)
-        val regular = manager.preview(bytes.inputStream()) as PluginPreviewResult.Failure
-        assertEquals(PluginErrorCode.ARCHIVE_TOO_LARGE, regular.errors.single().code)
+        val regular = manager.preview(bytes.inputStream()) as PluginPreviewResult.Success
+        manager.discardPreview(regular.preview.token)
         val backup = (manager.previewForBackup(bytes.inputStream()) as PluginPreviewResult.Success).preview
         manager.withBackupRestoreFence(backup.manifest.id, null) { fence ->
             assertTrue(manager.installForBackup(backup.token, fence) is PluginInstallResult.Success)
@@ -156,7 +157,32 @@ class PluginBackupIdentityTest {
         assertFalse(manager.plugins.value.single().isActive)
     }
 
-    @Test fun backupReaderRetainsOrdinaryEntryAndPathLimits() = runBlocking<Unit> {
+    @Test fun backupReaderKeepsExplicit512File4MiBEntry32MiBTotalAnd34MiBZipLimits() = runBlocking<Unit> {
+        val limits = PluginManager.BACKUP_PACKAGE_LIMITS
+        assertEquals(512, limits.maxEntries)
+        assertEquals(4L * 1024 * 1024, limits.maxEntryBytes)
+        assertEquals(32L * 1024 * 1024, limits.maxTotalBytes)
+        assertEquals(34L * 1024 * 1024, limits.maxArchiveBytes)
+        val manager = manager()
+        val archive = temporary.newFile("backup-limits.zip")
+        val cases = listOf(
+            (1..512).map { "assets/$it.bin" to 0L } to PluginErrorCode.ARCHIVE_TOO_MANY_ENTRIES,
+            listOf("large.bin" to 4L * 1024 * 1024 + 1) to PluginErrorCode.ARCHIVE_ENTRY_TOO_LARGE,
+            (1..9).map { "assets/$it.bin" to 4L * 1024 * 1024 } to PluginErrorCode.ARCHIVE_TOO_LARGE
+        )
+        cases.forEach { (files, expected) ->
+            PluginPackageLimitFixtures.archive(archive, files)
+            val regular = archive.inputStream().use { manager.preview(it) }
+            assertTrue("Ordinary package should load above backup budget: $expected", regular is PluginPreviewResult.Success)
+            manager.discardPreview((regular as PluginPreviewResult.Success).preview.token)
+            val backup = archive.inputStream().use { manager.previewForBackup(it) } as PluginPreviewResult.Failure
+            assertEquals(expected, backup.errors.single().code)
+            assertTrue(manager.plugins.value.isEmpty())
+            assertTrue(File(temporary.root, "plugins/staging").listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test fun backupReaderRetainsItsIndependentEntryAndPathLimits() = runBlocking<Unit> {
         val manager = manager()
         for (bytes in listOf(
             PluginCoreFixtures.archive(extra = listOf("large.bin" to ByteArray(4 * 1024 * 1024 + 1))),

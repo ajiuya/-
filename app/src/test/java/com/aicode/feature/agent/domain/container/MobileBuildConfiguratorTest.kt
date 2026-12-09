@@ -63,6 +63,24 @@ class MobileBuildConfiguratorTest {
     }
 
     @Test
+    fun everySupportedGradleHeapCanBeAppliedAndPersisted() = runTest {
+        val profile = localProfile("local")
+        val rootfs = temporary.newFolder("rootfs")
+        val fixture = Fixture(listOf(profile), mapOf(profile.id to rootfs))
+
+        MobileBuildSettings.GRADLE_HEAP_OPTIONS.forEach { heap ->
+            val selected = enabled.copy(gradleHeapMb = heap)
+            fixture.configurator.update { selected }
+
+            assertEquals(selected, fixture.state.value)
+            assertTrue(
+                loadProperties(propertiesFile(rootfs).readText()).getProperty("org.gradle.jvmargs")
+                    .startsWith("-Xmx${heap}m ")
+            )
+        }
+    }
+
+    @Test
     fun twoAndAHalfGiBIsWrittenAs2560Megabytes() {
         val parsed = loadProperties(MobileBuildGradleFiles.properties("", enabled.copy(gradleHeapMb = 2560)))
 
@@ -553,7 +571,9 @@ class MobileBuildConfiguratorTest {
         val before = fileSnapshot(rootfs)
         val invalid = listOf(
             enabled.copy(gradleHeapMb = 2500),
+            enabled.copy(gradleHeapMb = 3000),
             enabled.copy(gradleHeapMb = 0),
+            enabled.copy(gradleHeapMb = 5121),
             enabled.copy(maxWorkers = 0),
             enabled.copy(maxWorkers = 5),
             enabled.copy(testHeapMb = -1),

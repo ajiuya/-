@@ -6,27 +6,24 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import net.schmizz.sshj.connection.channel.direct.Session
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.InternalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 private const val TAG = "RemoteSshEngine"
@@ -66,65 +63,69 @@ class RemoteSshEngine @Inject constructor(
         command: String,
         projectPath: String?,
         timeoutMs: Long
-    ): Flow<CommandEvent> = flow {
+    ): Flow<CommandEvent> = channelFlow {
         val effectiveTimeout = timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS)
         FileLogger.d(TAG, "执行命令(远程流式) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
         val session = acquireSshResource(close = { it: Session.Command -> it.close() }) {
             startExecSession(buildCdCommand(command, projectPath))
         }
         val resources = SshCommandResources(session)
-        val timedOut = AtomicBoolean(false)
-        val watchScope = CoroutineScope(Dispatchers.IO + Job())
-        val watchdog = watchScope.launch {
-            delay(effectiveTimeout)
-            timedOut.set(true)
-            FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
-            resources.close()
-        }
         val execution = WorkspaceExecutionContext.current()
-        val sourceCancellation = execution?.onCancellation(resources::close)
-        val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion(
+        val commandJob = currentCoroutineContext()[Job]
+        val sourceCancellation = execution?.onSourceCancellation { cause ->
+            resources.close()
+            commandJob?.cancel(CancellationException("SSH command source changed").apply { initCause(cause) })
+        }
+        val cancellationHook = commandJob?.invokeOnCompletion(
             onCancelling = true, invokeImmediately = true
         ) { cause -> if (cause != null) resources.close() }
+        var completed = false
+        var exitCode: Int? = null
+        var failure: Exception? = null
+        var cleanupComplete = false
         try {
-            drainSshOutput(resources).collect { line ->
+            completed = withTimeoutOrNull(effectiveTimeout) {
+                drainSshOutput(resources).collect { line ->
+                    execution?.checkCurrent()
+                    send(CommandEvent.Line(line))
+                }
+                // EOF 不代表 exit-status 已到达，执行期限必须覆盖 join。
+                runSshCommandIo { session.join() }
+                currentCoroutineContext().ensureActive()
                 execution?.checkCurrent()
-                emit(CommandEvent.Line(line))
-            }
-            // EOF 不代表 exit-status 已到达，超时保护必须覆盖 join。
-            session.join()
-            currentCoroutineContext().ensureActive()
-            execution?.checkCurrent()
-            val exitCode = session.exitStatus
-            watchdog.cancel()
-            if (timedOut.get()) {
-                emit(CommandEvent.Line("[命令执行超时：超过 ${effectiveTimeout}ms 已被强制终止]"))
-                emit(CommandEvent.Exit(null))
-            } else {
-                if (exitCode != 0) FileLogger.w(TAG, "命令退出码=$exitCode: ${sanitizeCommandForLog(command)}")
-                else FileLogger.v(TAG, "命令完成(退出码 0): ${sanitizeCommandForLog(command)}")
-                emit(CommandEvent.Exit(exitCode))
-            }
+                exitCode = session.exitStatus
+                true
+            } ?: false
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             execution?.checkCurrent()
-            watchdog.cancel()
-            if (timedOut.get()) {
-                emit(CommandEvent.Line("[命令执行超时：超过 ${effectiveTimeout}ms 已被强制终止]"))
-                emit(CommandEvent.Exit(null))
-            } else {
-                FileLogger.e(TAG, "命令读输出异常(已保留此前输出): ${sanitizeCommandForLog(command)}", e)
-                emit(CommandEvent.Line("[命令执行异常：${e.message}]"))
-                emit(CommandEvent.Exit(null))
-            }
+            failure = e
         } finally {
             sourceCancellation?.dispose()
             cancellationHook?.dispose()
-            watchdog.cancel()
-            watchScope.cancel()
-            resources.close()
+            cleanupComplete = resources.closeAndAwait(terminate = !completed)
+        }
+        currentCoroutineContext().ensureActive()
+        execution?.checkCurrent()
+        when {
+            failure != null -> {
+                FileLogger.e(TAG, "命令读输出异常(已保留此前输出): ${sanitizeCommandForLog(command)}", failure)
+                send(CommandEvent.Line("[命令执行异常：${failure.message}]"))
+                send(CommandEvent.Exit(null))
+            }
+            !completed -> {
+                FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms): ${sanitizeCommandForLog(command)}")
+                send(CommandEvent.Line("[命令执行超时：超过 ${effectiveTimeout}ms]"))
+                send(CommandEvent.Exit(null))
+            }
+            else -> {
+                val code = exitCode.takeIf { cleanupComplete }
+                if (code != 0) FileLogger.w(TAG, "命令退出码=$code: ${sanitizeCommandForLog(command)}")
+                else FileLogger.v(TAG, "命令完成(退出码 0): ${sanitizeCommandForLog(command)}")
+                send(CommandEvent.Exit(code))
+            }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -188,49 +189,49 @@ class RemoteSshEngine @Inject constructor(
         }
         val output = if (unbounded) BoundedOutput.hardCapped(MAX_UNBOUNDED_CHARS) else BoundedOutput()
         val resources = SshCommandResources(session)
-        val timedOut = AtomicBoolean(false)
-        val watchScope = CoroutineScope(Dispatchers.IO + Job())
-        val watchdog = watchScope.launch {
-            delay(effectiveTimeout)
-            timedOut.set(true)
-            FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
-            resources.close()
-        }
         var exitCode: Int? = null
+        var completed = false
+        var cleanupComplete = false
         val execution = WorkspaceExecutionContext.current()
-        val sourceCancellation = execution?.onCancellation(resources::close)
-        val cancellationHook = currentCoroutineContext()[Job]?.invokeOnCompletion(
+        val commandJob = currentCoroutineContext()[Job]
+        val sourceCancellation = execution?.onSourceCancellation { cause ->
+            resources.close()
+            commandJob?.cancel(CancellationException("SSH command source changed").apply { initCause(cause) })
+        }
+        val cancellationHook = commandJob?.invokeOnCompletion(
             onCancelling = true, invokeImmediately = true
         ) { cause -> if (cause != null) resources.close() }
         try {
-            val chunks = if (unbounded) drainSshOutputUnbounded(resources) else drainSshOutput(resources)
-            chunks.collect { text ->
+            completed = withTimeoutOrNull(effectiveTimeout) {
+                val chunks = if (unbounded) drainSshOutputUnbounded(resources) else drainSshOutput(resources)
+                chunks.collect { text ->
+                    execution?.checkCurrent()
+                    output.append(if (unbounded) text else text + "\n")
+                }
+                runSshCommandIo { session.join() }
+                currentCoroutineContext().ensureActive()
                 execution?.checkCurrent()
-                output.append(if (unbounded) text else text + "\n")
-            }
-            session.join()
-            currentCoroutineContext().ensureActive()
-            execution?.checkCurrent()
-            exitCode = session.exitStatus
+                exitCode = session.exitStatus
+                true
+            } ?: false
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             execution?.checkCurrent()
-            if (!timedOut.get()) throw failure
+            throw failure
         } finally {
             sourceCancellation?.dispose()
             cancellationHook?.dispose()
-            watchdog.cancel()
-            watchScope.cancel()
-            resources.close()
+            cleanupComplete = resources.closeAndAwait(terminate = !completed)
         }
         currentCoroutineContext().ensureActive()
         execution?.checkCurrent()
-        if (timedOut.get()) {
-            output.append("[命令执行超时：超过 ${effectiveTimeout}ms 已被强制终止]\n")
+        if (!completed) {
+            output.append("[命令执行超时：超过 ${effectiveTimeout}ms]\n")
             exitCode = null
         }
+        if (!cleanupComplete) exitCode = null
         FileLogger.v(TAG, "命令完成(远程, 退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
         CommandResult(output.build(), exitCode, output.truncated)
     }

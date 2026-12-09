@@ -117,6 +117,12 @@ class WorkspaceExecutionContext internal constructor(
             if (cause is CancellationException) runCatching(close)
         }
 
+    @OptIn(InternalCoroutinesApi::class)
+    internal fun onSourceCancellation(close: (Throwable) -> Unit): DisposableHandle? =
+        cancellationJob?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if (cause != null) runCatching { close(cause) }
+        }
+
     internal fun protectRead(input: InputStream): InputStream {
         val job = operationJob() ?: cancellationJob
         val check = { job?.ensureActive(); checkCurrent() }
