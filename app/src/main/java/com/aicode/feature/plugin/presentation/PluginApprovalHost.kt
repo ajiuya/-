@@ -67,7 +67,8 @@ internal fun PluginApprovalDialog(request: PluginHostApproval, onDecision: (Stri
     }
     AlertDialog(
         onDismissRequest = { decide(PluginApprovalChoice.REJECT) },
-        title = { Text(stringResource(R.string.plugin_approval_title)) },
+        title = { Text(stringResource(if (request.canAlwaysAllow)
+            R.string.plugin_approval_title else R.string.plugin_safety_approval_title)) },
         text = {
             Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
                 Text(stringResource(R.string.plugin_approval_identity, request.pluginName, request.pluginId))
@@ -77,16 +78,19 @@ internal fun PluginApprovalDialog(request: PluginHostApproval, onDecision: (Stri
                     Text(stringResource(R.string.plugin_approval_scope), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = Spacing.md))
                     Text(request.scopeSummary)
                 }
-                Text(stringResource(R.string.plugin_approval_warning), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = Spacing.md))
+                Text(stringResource(if (request.canAlwaysAllow)
+                    R.string.plugin_approval_warning else R.string.plugin_safety_approval_warning),
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = Spacing.md))
+                if (!request.canAllowSession) Text(stringResource(R.string.permission_session_unavailable),
+                    style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
             Column {
                 Button(onClick = { decide(PluginApprovalChoice.ONCE) }, enabled = !decided) { Text(stringResource(R.string.plugin_approval_allow_once)) }
-                TextButton(onClick = { decide(PluginApprovalChoice.ALWAYS_SESSION) }, enabled = !decided && request.canAllowSession) {
+                TextButton(onClick = { decide(PluginApprovalChoice.ALWAYS_SESSION) }, enabled = request.canAllowSession && !decided) {
                     Text(stringResource(if (request.pluginRunSession) R.string.plugin_approval_run_session else R.string.chat_perm_session_allow))
                 }
-                if (!request.canAllowSession) Text(stringResource(R.string.permission_session_unavailable), style = MaterialTheme.typography.bodySmall)
                 if (request.canAlwaysAllow) TextButton(onClick = { decide(PluginApprovalChoice.ALWAYS) }, enabled = !decided) { Text(stringResource(R.string.plugin_approval_always)) }
             }
         },

@@ -13,6 +13,7 @@ import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentMessage
@@ -179,6 +180,8 @@ class WorkflowToolTimingTest {
     private val hooks = mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true)
     private var beforeFreeze: suspend () -> Unit = {}
     private var permissionProfileSnapshot: ContainerProfileSnapshot? = null
+    private val chrootInstance = ChrootInstance("0123456789abcdef01234567", 1, 2, 3)
+    private var permissionWorkspaceIdentity = ChrootFileIdentity(101, 202)
     private val permissionWorkspace = MutableStateFlow(WorkspaceRepository.Selection(Workspace("project", "/project")))
     private val capturedExecutions = java.util.concurrent.CopyOnWriteArrayList<WorkspaceExecutionContext>()
     private val workflow = StatefulAgentWorkflow(
@@ -1275,7 +1278,7 @@ class WorkflowToolTimingTest {
                 assertEquals(JsonObject(args), Json.parseToJsonElement(request.argsPreview))
                 assertFalse(tool.entered.isCompleted)
                 assertTrue(events.none { it is AgentEvent.ToolExecutionStarted || it is AgentEvent.ToolCallFinished })
-                assertFalse(request.reviewInAppOnce)
+                assertFalse(request.reviewInApp)
                 assertTrue(request.canAllowSession)
                 assertEquals(
                     "Non-empty host write targets must not hide the evaluated session approval choice",
@@ -2000,7 +2003,8 @@ class WorkflowToolTimingTest {
         actual: ToolPermissionPolicyEngine.EvalResult,
         choice: PermissionChoice = PermissionChoice.ONCE
     ) {
-        val tool = GatedTool("proof-dependent")
+        val chroot = initial.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST
+        val tool = GatedTool(if (chroot) "Bash" else "proof-dependent")
         register(tool)
         val args = mapOf("command" to JsonPrimitive("cat /system/etc/hosts"))
         val checkedCaptures = mutableListOf<WorkspaceExecutionContext?>()
@@ -2014,8 +2018,9 @@ class WorkflowToolTimingTest {
             }
         }
         coEvery { permissions.awaitApproval(any()) } answers {
-            if (initial.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST) {
-                assertChrootOnceRequest(firstArg())
+            if (chroot) {
+                if (initial.sessionGrant == null) assertChrootOnceRequest(firstArg())
+                else assertEquals(initial.sessionGrant, chrootSessionGrant(firstArg()))
             }
             choice
         }
@@ -2039,7 +2044,12 @@ class WorkflowToolTimingTest {
             permissions.confirmHostWriteSessionGrant(any(), any())
         }
         if (immediateConfirmation) {
-            assertEquals(ToolPermissionPolicyEngine.PermissionNamespace.HOST, initial.permissionSource?.namespace)
+            if (chroot) {
+                assertNull(initial.rootGeneration)
+                assertNotNull(initial.hostWriteRootGeneration)
+                coVerify(exactly = 0) { rootManager.authorize(any(), any(), any(), any()) }
+                verify(exactly = 0) { shizukuManager.authorize(any(), any(), any()) }
+            } else assertEquals(ToolPermissionPolicyEngine.PermissionNamespace.HOST, initial.permissionSource?.namespace)
             val grant = requireNotNull(initial.sessionGrant)
             coVerify(exactly = 1) { permissions.confirmHostWriteSessionGrant(context.sessionId, grant) }
         }
@@ -2132,7 +2142,7 @@ class WorkflowToolTimingTest {
             }
         }
         val request = requests.single()
-        assertEquals(chroot, request.reviewInAppOnce)
+        assertEquals(chroot, request.reviewInApp)
         assertFalse(request.canAllowSession)
         assertNull(request.sessionGrant)
         assertTrue(capturedExecutions.isEmpty())
@@ -2153,11 +2163,13 @@ class WorkflowToolTimingTest {
     }
 
     @Test
-    fun chrootOnce_mockStaleGrantCannotOfferOrSaveAnAlwaysChoice() = runBlocking {
+    fun chrootInvalidOrUnboundGrantCannotOfferOrSaveAnAlwaysChoice() = runBlocking {
         withTimeout(10_000) {
-            for (grant in listOf(null, "host-write-session-v1:stale-chroot-scope")) {
+            val prefix = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX
+            for (grant in listOf(null, "", "  ", prefix, "$prefix  ", "command-session-v1:guest-scope")) {
                 assertInvalidHostWriteSessionChoice(grant, "session", mockChrootWriteAsk())
             }
+            assertInvalidHostWriteSessionChoice("${prefix}bound-scope", null, mockChrootWriteAsk())
         }
     }
 
@@ -2212,7 +2224,7 @@ class WorkflowToolTimingTest {
         withTimeout(10_000) {
             val tool = GatedTool("Bash")
             register(tool)
-            val grants = mockk<SessionPermissionGrantRepository>()
+            val grants = mockk<SessionPermissionGrantRepository> { coEvery { isAllowed(any(), any()) } returns false }
             val engine = realChrootPolicy(grants)
             val args = mapOf("command" to JsonPrimitive("touch /system/probe"))
             val initialSelection = permissionWorkspace.value
@@ -2231,7 +2243,8 @@ class WorkflowToolTimingTest {
             val job = async { collect(listOf(tool), events) }
             try {
                 val request = requested.await()
-                assertChrootOnceRequest(request)
+                val reviewedGrant = chrootSessionGrant(request)
+                assertEquals(reviewedGrant, checks.single().sessionGrant)
                 assertEquals(initialSelection.id, checks.single().permissionSource?.workspaceSelectionId)
                 permissionWorkspace.value = WorkspaceRepository.Selection(initialSelection.workspace)
                 decision.complete(PermissionChoice.ONCE)
@@ -2241,9 +2254,15 @@ class WorkflowToolTimingTest {
                 assertTrue(checks.first().permissionSource != checks.last().permissionSource)
                 assertEquals(setOf("WRITE:/system/probe"), checks.first().hostSystemTargets)
                 assertEquals(checks.first().hostSystemTargets, checks.last().hostSystemTargets)
-                assertTrue(checks.all { it.verdict == ToolPermissionPolicyEngine.Verdict.ASK && it.sessionGrant == null })
+                assertTrue(checks.all { it.verdict == ToolPermissionPolicyEngine.Verdict.ASK })
+                val newGrant = requireNotNull(checks.last().sessionGrant)
+                assertTrue(newGrant.startsWith(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX))
+                assertFalse(reviewedGrant == newGrant)
                 coVerify(exactly = 1) { policy.evaluate(tool.name, args, context.sessionId, match { it === capturedExecutions.single() }) }
-                coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+                coVerify(exactly = 1) { grants.isAllowed(context.sessionId, reviewedGrant) }
+                coVerify(exactly = 1) { grants.isAllowed(context.sessionId, newGrant) }
+                coVerify(exactly = 2) { grants.isAllowed(any(), any()) }
+                coVerify(exactly = 0) { grants.allow(any(), any()) }
                 assertFalse(tool.entered.isCompleted)
                 assertTrue(events.none { it is AgentEvent.ToolExecutionStarted || it is AgentEvent.ToolCallFinished })
                 assertEquals("EXECUTION_SOURCE_CHANGED", events.filterIsInstance<AgentEvent.Failed>().single().reasonCode)
@@ -2257,18 +2276,24 @@ class WorkflowToolTimingTest {
         }
     }
 
-    private suspend fun assertImmediateHostWriteRecheckRejects(current: ToolPermissionPolicyEngine.EvalResult) {
-        val tool = GatedTool("Root")
+    private suspend fun assertImmediateHostWriteRecheckRejects(
+        current: ToolPermissionPolicyEngine.EvalResult,
+        reviewed: ToolPermissionPolicyEngine.EvalResult = mockRootWriteAsk()
+    ) {
+        val chroot = reviewed.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST
+        val tool = GatedTool(if (chroot) "Bash" else "Root")
         register(tool)
-        val reviewed = mockRootWriteAsk()
         val checks = AtomicInteger()
         coEvery { policy.evaluate(tool.name, any(), context.sessionId, any()) } answers {
             assertNull(arg<WorkspaceExecutionContext?>(3))
             if (checks.incrementAndGet() == 1) reviewed else current
         }
-        coEvery { permissions.awaitApproval(any()) } returns PermissionChoice.ALWAYS_SESSION
+        coEvery { permissions.awaitApproval(any()) } answers {
+            if (chroot) assertEquals(reviewed.sessionGrant, chrootSessionGrant(firstArg()))
+            PermissionChoice.ALWAYS_SESSION
+        }
         val args = mapOf("command" to JsonPrimitive("touch /system/etc/hosts"))
-        responses(AIResponse("Root write", listOf(ToolCall("immediate-recheck", tool.name, args))), AIResponse("denial handled"))
+        responses(AIResponse("Host write", listOf(ToolCall("immediate-recheck", tool.name, args))), AIResponse("denial handled"))
         val events = mutableListOf<AgentEvent>()
         collect(listOf(tool), events)
         assertEquals(2, checks.get())
@@ -2292,6 +2317,23 @@ class WorkflowToolTimingTest {
     fun hostWriteSessionRegression_immediateExplicitDenyCannotSaveWideGrant() = runBlocking {
         withTimeout(10_000) {
             assertImmediateHostWriteRecheckRejects(mockRootWriteAsk().copy(verdict = ToolPermissionPolicyEngine.Verdict.DENY))
+        }
+    }
+
+    @Test
+    fun chrootAlwaysChangedScopeDuringImmediateRecheckCannotSaveOrStartExecution() = runBlocking {
+        withTimeout(10_000) {
+            val prefix = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX
+            val reviewed = mockChrootWriteAsk().copy(sessionGrant = "${prefix}reviewed")
+            assertImmediateHostWriteRecheckRejects(reviewed.copy(sessionGrant = "${prefix}changed"), reviewed)
+        }
+    }
+
+    @Test
+    fun chrootAlwaysNewExplicitDenyDuringImmediateRecheckCannotSaveOrStartExecution() = runBlocking {
+        withTimeout(10_000) {
+            val reviewed = mockChrootWriteAsk().copy(sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "reviewed")
+            assertImmediateHostWriteRecheckRejects(reviewed.copy(verdict = ToolPermissionPolicyEngine.Verdict.DENY), reviewed)
         }
     }
 
@@ -2358,16 +2400,26 @@ class WorkflowToolTimingTest {
     )
 
     private fun assertChrootOnceRequest(request: PendingToolPermission) {
-        assertTrue(request.reviewInAppOnce)
+        assertTrue(request.reviewInApp)
         assertNull(request.sessionGrant)
         assertFalse(request.canAllowSession)
+    }
+
+    private fun chrootSessionGrant(request: PendingToolPermission): String {
+        assertTrue(request.reviewInApp)
+        assertTrue(request.canAllowSession)
+        val prefix = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX
+        return requireNotNull(request.sessionGrant).also { grant ->
+            assertTrue(grant.startsWith(prefix) && grant.removePrefix(prefix).isNotBlank())
+        }
     }
 
     private fun mockChrootWriteAsk() = ToolPermissionPolicyEngine.EvalResult(
         verdict = ToolPermissionPolicyEngine.Verdict.ASK,
         permissionSource = permissionSource("chroot-profile").copy(
             namespace = ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST, localRuntime = LocalContainerRuntime.CHROOT,
-            chrootInstance = ChrootInstance("instance", 1, 2, 3), workspaceSelectionId = "original-selection", workspacePath = "/project"
+            chrootInstance = chrootInstance, workspaceSelectionId = "original-selection", workspacePath = "/project",
+            workspaceIdentity = permissionWorkspaceIdentity
         ),
         hostSystemUncertainties = setOf("opaque-shell-input"),
         hostWriteRootGeneration = 42,
@@ -2403,6 +2455,17 @@ class WorkflowToolTimingTest {
         }
     }
 
+    @Test
+    fun chrootAlwaysChangedWorkspaceAfterImmediateConfirmationAbortsAtExecutionCapture() = runBlocking {
+        withTimeout(10_000) {
+            val initial = mockChrootWriteAsk().copy(sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "reviewed")
+            assertProofChangeAborts(initial, initial.copy(
+                permissionSource = initial.permissionSource!!.copy(workspaceSelectionId = "replacement-selection"),
+                sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "replacement"
+            ), PermissionChoice.ALWAYS_SESSION)
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun hostWriteSessionRegression_chrootPendingRootChangesRejectAndCancelRevocationGuard() = runTest(timeout = 10.seconds) {
@@ -2416,7 +2479,8 @@ class WorkflowToolTimingTest {
             rootState.value = RootAccessState(true, 42, "root-authority")
             val tool = GatedTool("Bash")
             register(tool)
-            coEvery { policy.evaluate(tool.name, any(), context.sessionId, any()) } returns mockChrootWriteAsk()
+            val reviewed = mockChrootWriteAsk().copy(sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "pending-scope")
+            coEvery { policy.evaluate(tool.name, any(), context.sessionId, any()) } returns reviewed
             val requested = CompletableDeferred<PendingToolPermission>()
             val decision = CompletableDeferred<PermissionChoice>()
             coEvery { permissions.awaitApproval(any()) } coAnswers {
@@ -2433,12 +2497,13 @@ class WorkflowToolTimingTest {
             val job = async { collect(listOf(tool), events) }
             try {
                 val request = requested.await()
-                assertChrootOnceRequest(request)
+                assertEquals(reviewed.sessionGrant, chrootSessionGrant(request))
                 assertFalse(tool.entered.isCompleted)
                 rootState.value = changed
                 job.await()
                 assertEquals(request.id, resolved.last())
                 assertFalse("A late ONCE must not replace revocation", decision.complete(PermissionChoice.ONCE))
+                assertFalse("A late ALWAYS must not replace revocation", decision.complete(PermissionChoice.ALWAYS_SESSION))
                 assertTrue(events.filterIsInstance<AgentEvent.ToolCallFinished>().single().result.contains("USER_REJECTED"))
                 assertTrue(events.none { it is AgentEvent.ToolExecutionStarted })
                 assertFalse(tool.entered.isCompleted)
@@ -2500,11 +2565,12 @@ class WorkflowToolTimingTest {
     private fun realChrootPolicy(
         grants: SessionPermissionGrantRepository,
         directories: List<ChrootHostDirectory> = emptyList(),
+        instance: ChrootInstance? = chrootInstance,
         effectiveRules: () -> List<PermissionRule> = { emptyList() }
     ): ToolPermissionPolicyEngine {
         val profile = ContainerProfile.BUILTIN_ALPINE.copy(
             id = "chroot-policy", isBuiltin = false, localRuntime = LocalContainerRuntime.CHROOT,
-            chrootInstance = ChrootInstance("instance", 1, 2, 3), chrootHostDirectories = directories
+            chrootInstance = instance, chrootHostDirectories = directories
         )
         val snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 1, 1, Any())
         permissionProfileSnapshot = snapshot
@@ -2518,7 +2584,104 @@ class WorkflowToolTimingTest {
         return ToolPermissionPolicyEngine(rules, grants, mockk {
             every { getString(any()) } answers { "resource:${firstArg<Int>()}" }
             every { getString(any(), *anyVararg()) } answers { secondArg<Array<Any?>>().joinToString() }
-        }, rootManager, shizukuManager, ExecutionModeHolder(), settings, workspaces)
+        }, rootManager, shizukuManager, ExecutionModeHolder(), settings, workspaces,
+            workspaceIdentityReader = mockk { coEvery { read("/project") } answers { permissionWorkspaceIdentity } })
+    }
+
+    @Test
+    fun chrootAlwaysSamePathDirectoryReplacementDuringReviewCannotSaveOrExecute() = runBlocking {
+        withTimeout(10_000) {
+            val tool = GatedTool("Bash")
+            register(tool)
+            val grants = SessionPermissionGrantRepository(mockk())
+            val engine = realChrootPolicy(grants)
+            val oldIdentity = permissionWorkspaceIdentity
+            val newIdentity = ChrootFileIdentity(oldIdentity.device, oldIdentity.inode + 1)
+            val args = mapOf("command" to JsonPrimitive("touch /system/probe"))
+            val checks = mutableListOf<ToolPermissionPolicyEngine.EvalResult>()
+            coEvery { policy.evaluate(tool.name, args, context.sessionId, any()) } coAnswers {
+                engine.evaluate(tool.name, args, context.sessionId, arg(3)).also { checks += it }
+            }
+            lateinit var reviewedGrant: String
+            coEvery { permissions.awaitApproval(any()) } answers {
+                reviewedGrant = chrootSessionGrant(firstArg())
+                permissionWorkspaceIdentity = newIdentity
+                PermissionChoice.ALWAYS_SESSION
+            }
+            responses(AIResponse("CHROOT write", listOf(ToolCall("same-path-replacement", tool.name, args))), AIResponse("must not be requested"))
+            val events = mutableListOf<AgentEvent>()
+            collect(listOf(tool), events)
+            assertEquals(2, checks.size)
+            val source = requireNotNull(checks.first().permissionSource)
+            assertEquals(oldIdentity, source.workspaceIdentity)
+            assertEquals(source.copy(workspaceIdentity = newIdentity), checks.last().permissionSource)
+            assertEquals(reviewedGrant, checks.first().sessionGrant)
+            val newGrant = requireNotNull(checks.last().sessionGrant)
+            assertFalse(reviewedGrant == newGrant)
+            assertFalse(grants.isAllowed(context.sessionId, reviewedGrant))
+            assertFalse(grants.isAllowed(context.sessionId, newGrant))
+            coVerify(exactly = 0) { permissions.confirmHostWriteSessionGrant(any(), any()) }
+            coVerify(exactly = 0) { rootManager.authorize(any(), any(), any(), any()) }
+            assertTrue(capturedExecutions.isEmpty())
+            assertFalse(tool.entered.isCompleted)
+            assertTrue(events.none { it is AgentEvent.ToolCallStarted || it is AgentEvent.ToolExecutionStarted || it is AgentEvent.ToolCallFinished })
+            assertEquals("EXECUTION_SOURCE_CHANGED", events.filterIsInstance<AgentEvent.Failed>().single().reasonCode)
+            assertEquals(1, modelRequests.size)
+            assertTrue(events.last() is AgentEvent.Completed)
+        }
+    }
+
+    @Test
+    fun chrootWithoutAnInstanceOrSessionCanApproveOnlyTheCurrentCall() = runBlocking {
+        withTimeout(10_000) {
+            val grants = mockk<SessionPermissionGrantRepository>()
+            val manager = ToolPermissionManager(grants)
+            coEvery { permissions.awaitApproval(any()) } coAnswers { manager.awaitApproval(firstArg()) }
+            val args = mapOf("command" to JsonPrimitive("touch /system/probe"))
+            for (session in listOf(context.sessionId, null)) {
+                val tool = GatedTool("Bash")
+                register(tool)
+                tool.release.complete(Unit)
+                val instance = if (session == null) chrootInstance else null
+                val engine = realChrootPolicy(grants, instance = instance)
+                val checks = mutableListOf<ToolPermissionPolicyEngine.EvalResult>()
+                coEvery { policy.evaluate(tool.name, args, session, any()) } coAnswers {
+                    engine.evaluate(tool.name, args, session, arg(3)).also { checks += it }
+                }
+                responses(AIResponse("Unbound CHROOT write", listOf(ToolCall("unbound", tool.name, args))), AIResponse("done"))
+                val events = mutableListOf<AgentEvent>()
+                val job = async {
+                    workflow.executeEvents("test", context.copy(sessionId = session), listOf(tool)).collect { event ->
+                        events += event
+                        when (event) {
+                            is AgentEvent.AssistantText -> event.persisted?.complete(Unit)
+                            is AgentEvent.ToolCallFinished -> event.persisted?.complete(Unit)
+                            else -> Unit
+                        }
+                    }
+                }
+                try {
+                    val request = manager.pendingRequest.filterNotNull().first()
+                    assertChrootOnceRequest(request)
+                    assertEquals(session.orEmpty(), request.sessionId)
+                    manager.resolve(request.id, PermissionChoice.ONCE)
+                    job.await()
+                    assertEquals(2, checks.size)
+                    assertTrue(checks.all { it.verdict == ToolPermissionPolicyEngine.Verdict.ASK && it.sessionGrant == null })
+                    assertEquals(args, tool.entered.await())
+                    assertNull(tool.executionContexts.single().rootApprovalId)
+                    assertFalse(events.filterIsInstance<AgentEvent.ToolCallFinished>().single().isError)
+                    assertTrue(events.none { it is AgentEvent.Failed })
+                    assertTrue(events.last() is AgentEvent.Completed)
+                } finally { job.cancelAndJoin() }
+            }
+            coVerify(exactly = 2) { permissions.awaitApproval(any()) }
+            coVerify(exactly = 0) { permissions.confirmHostWriteSessionGrant(any(), any()) }
+            coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+            coVerify(exactly = 0) { grants.allow(any(), any()) }
+            coVerify(exactly = 0) { rootManager.authorize(any(), any(), any(), any()) }
+            verify(exactly = 0) { shizukuManager.authorize(any(), any(), any()) }
+        }
     }
 
     @Test
@@ -2528,15 +2691,16 @@ class WorkflowToolTimingTest {
             register(tool)
             tool.release.complete(Unit)
             var rules = emptyList<PermissionRule>()
-            val grants = mockk<SessionPermissionGrantRepository>()
+            val grants = mockk<SessionPermissionGrantRepository> { coEvery { isAllowed(any(), any()) } returns false }
             val engine = realChrootPolicy(grants) { rules }
             val args = mapOf("command" to JsonPrimitive("touch /system/probe"))
             val verdicts = mutableListOf<ToolPermissionPolicyEngine.Verdict>()
             coEvery { policy.evaluate(tool.name, args, context.sessionId, any()) } coAnswers {
                 engine.evaluate(tool.name, args, context.sessionId, arg(3)).also { verdicts += it.verdict }
             }
+            lateinit var reviewedGrant: String
             coEvery { permissions.awaitApproval(any()) } answers {
-                assertChrootOnceRequest(firstArg())
+                reviewedGrant = chrootSessionGrant(firstArg())
                 rules = listOf(PermissionRule(tool.name, "touch", PermissionDecision.DENY))
                 PermissionChoice.ONCE
             }
@@ -2550,7 +2714,9 @@ class WorkflowToolTimingTest {
             assertEquals("SYSTEM_DENIED", Json.parseToJsonElement(finished.result).jsonObject.getValue("code").jsonPrimitive.content)
             coVerify(exactly = 1) { permissions.awaitApproval(any()) }
             coVerify(exactly = 0) { permissions.confirmHostWriteSessionGrant(any(), any()) }
-            coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+            coVerify(exactly = 1) { grants.isAllowed(context.sessionId, reviewedGrant) }
+            coVerify(exactly = 1) { grants.isAllowed(any(), any()) }
+            coVerify(exactly = 0) { grants.allow(any(), any()) }
         }
     }
 
@@ -2561,7 +2727,7 @@ class WorkflowToolTimingTest {
                 "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FNotes",
                 "/storage/emulated/0/Documents/Notes", 7, 11, readOnly = false
             )
-            val grants = mockk<SessionPermissionGrantRepository> { coEvery { isAllowed(any(), any()) } returns true }
+            val grants = mockk<SessionPermissionGrantRepository> { coEvery { isAllowed(any(), any()) } returns false }
             val engine = realChrootPolicy(grants, listOf(selected))
             val manager = ToolPermissionManager(grants)
             coEvery { permissions.awaitApproval(any()) } coAnswers { manager.awaitApproval(firstArg()) }
@@ -2582,20 +2748,25 @@ class WorkflowToolTimingTest {
             ))
             val mixed = ToolCall("android-first", terminal.name, phoneTerminal.arguments + ("command" to JsonPrimitive("$phoneCommand /system/probe")))
             val calls = listOf(phoneFile, phoneTerminal, mixed, mixed.copy(id = "android-second"))
+            val scopedGrants = mutableListOf<String>()
             coEvery { policy.evaluate(any(), any(), context.sessionId, any()) } coAnswers {
                 val args = secondArg<Map<String, JsonElement>>()
                 engine.evaluate(firstArg(), args, context.sessionId, arg(3)).also { result ->
                     assertEquals(ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST, result.permissionSource?.namespace)
                     assertEquals(permissionWorkspace.value.id, result.permissionSource?.workspaceSelectionId)
-                    assertNull(result.sessionGrant)
                     assertTrue(result.hostSystemUncertainties.isEmpty())
+                    assertNull(result.rootGeneration)
+                    assertNull(result.rootAuthorityId)
+                    assertNull(result.shizukuIdentity)
                     if (args["command"] == mixed.arguments["command"]) {
+                        scopedGrants += requireNotNull(result.sessionGrant)
                         assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, result.verdict)
                         assertEquals(setOf("WRITE:/system/probe"), result.hostSystemTargets)
                         assertEquals(42L, result.hostWriteRootGeneration)
                         assertEquals("root-authority", result.hostWriteRootAuthorityId)
                     } else {
                         assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, result.verdict)
+                        assertNull(result.sessionGrant)
                         assertTrue(result.hostSystemTargets.isEmpty())
                         assertNull(result.hostWriteRootGeneration)
                         assertNull(result.hostWriteRootAuthorityId)
@@ -2607,9 +2778,9 @@ class WorkflowToolTimingTest {
             val job = async { collect(listOf(file, terminal), events) }
             try {
                 var previousId: String? = null
-                repeat(2) {
+                repeat(2) { index ->
                     val request = manager.pendingRequest.filterNotNull().first { it.id != previousId }
-                    assertChrootOnceRequest(request)
+                    assertEquals(scopedGrants[index], chrootSessionGrant(request))
                     assertEquals(terminal.name, request.toolName)
                     assertEquals(JsonObject(mixed.arguments), Json.parseToJsonElement(request.argsPreview))
                     assertEquals("WRITE:/system/probe", request.approvalNote)
@@ -2631,10 +2802,83 @@ class WorkflowToolTimingTest {
                 coVerify(exactly = calls.size) { policy.evaluate(any(), any(), context.sessionId, match { it in capturedExecutions }) }
                 coVerify(exactly = 2) { permissions.awaitApproval(any()) }
                 coVerify(exactly = 0) { permissions.confirmHostWriteSessionGrant(any(), any()) }
-                coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+                val expectedGrant = scopedGrants.first()
+                assertEquals(List(4) { expectedGrant }, scopedGrants)
+                coVerify(exactly = 4) { grants.isAllowed(context.sessionId, expectedGrant) }
+                coVerify(exactly = 4) { grants.isAllowed(any(), any()) }
                 coVerify(exactly = 0) { grants.allow(any(), any()) }
                 coVerify(exactly = 0) { rootManager.authorize(any(), any(), any(), any()) }
                 verify(exactly = 0) { shizukuManager.authorize(any(), any(), any()) }
+            } finally { job.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun chrootAlwaysRechecksThenReusesTheGrantForADifferentWriteWithoutNativePermits() = runBlocking {
+        withTimeout(10_000) {
+            val tool = GatedTool("Bash")
+            register(tool)
+            tool.release.complete(Unit)
+            val grants = SessionPermissionGrantRepository(mockk())
+            val manager = ToolPermissionManager(grants)
+            val engine = realChrootPolicy(grants)
+            val targets = listOf("/system/probe-a", "/system/probe-b")
+            val calls = targets.mapIndexed { index, target ->
+                ToolCall("write-$index", tool.name, mapOf("command" to JsonPrimitive("touch $target")))
+            }
+            val checks = mutableListOf<Pair<Map<String, JsonElement>, ToolPermissionPolicyEngine.EvalResult>>()
+            coEvery { policy.evaluate(tool.name, any(), context.sessionId, any()) } coAnswers {
+                val args = secondArg<Map<String, JsonElement>>()
+                engine.evaluate(tool.name, args, context.sessionId, arg(3)).also { checks += args to it }
+            }
+            coEvery { permissions.awaitApproval(any()) } coAnswers { manager.awaitApproval(firstArg()) }
+            coEvery { permissions.confirmHostWriteSessionGrant(any(), any()) } coAnswers {
+                val grant = secondArg<String>()
+                assertEquals(context.sessionId, firstArg<String?>())
+                assertEquals(listOf(calls.first().arguments, calls.first().arguments), checks.map { it.first })
+                assertEquals(listOf(grant, grant), checks.map { it.second.sessionGrant })
+                assertTrue(checks.all { it.second.verdict == ToolPermissionPolicyEngine.Verdict.ASK })
+                assertTrue(capturedExecutions.isEmpty())
+                assertFalse(tool.entered.isCompleted)
+                assertFalse(grants.isAllowed(context.sessionId, grant))
+                manager.confirmHostWriteSessionGrant(context.sessionId, grant)
+            }
+            responses(AIResponse("CHROOT writes", calls), AIResponse("done"))
+            val events = mutableListOf<AgentEvent>()
+            val job = async { collect(listOf(tool), events) }
+            try {
+                val request = manager.pendingRequest.filterNotNull().first()
+                val grant = chrootSessionGrant(request)
+                assertEquals(context.sessionId, request.sessionId)
+                assertEquals(JsonObject(calls.first().arguments), Json.parseToJsonElement(request.argsPreview))
+                assertEquals(grant, checks.single().second.sessionGrant)
+                assertFalse(grants.isAllowed(context.sessionId, grant))
+                manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
+                job.await()
+
+                assertTrue(grants.isAllowed(context.sessionId, grant))
+                assertFalse(grants.isAllowed("other-session", grant))
+                assertNull(manager.pendingRequest.value)
+                coVerify(exactly = 1) { permissions.awaitApproval(any()) }
+                coVerify(exactly = 1) { permissions.confirmHostWriteSessionGrant(context.sessionId, grant) }
+                for ((index, call) in calls.withIndex()) {
+                    val results = checks.filter { it.first == call.arguments }.map { it.second }
+                    val ask = ToolPermissionPolicyEngine.Verdict.ASK
+                    val allow = ToolPermissionPolicyEngine.Verdict.ALLOW
+                    assertEquals(if (index == 0) listOf(ask, ask, allow) else listOf(allow, allow), results.map { it.verdict })
+                    assertTrue(results.all { it.hostSystemTargets == setOf("WRITE:${targets[index]}") })
+                    coVerify(exactly = 1) { policy.evaluate(tool.name, call.arguments, context.sessionId, match { it in capturedExecutions }) }
+                }
+                assertEquals(calls.size, capturedExecutions.size)
+                assertEquals(calls.size, tool.executionContexts.size)
+                assertTrue(tool.executionContexts.all { it.rootApprovalId == null && it.shizukuApprovalId == null })
+                coVerify(exactly = 0) { rootManager.authorize(any(), any(), any(), any()) }
+                verify(exactly = 0) { shizukuManager.authorize(any(), any(), any()) }
+                val finished = events.filterIsInstance<AgentEvent.ToolCallFinished>()
+                assertEquals(calls.map { it.id }.sorted(), finished.map { it.id }.sorted())
+                assertTrue(finished.none { it.isError })
+                assertTrue(events.none { it is AgentEvent.Failed })
+                assertTrue(events.last() is AgentEvent.Completed)
             } finally { job.cancelAndJoin() }
         }
     }

@@ -2,7 +2,10 @@ package com.aicode.feature.agent.domain.permission
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -880,6 +883,37 @@ class ToolPermissionPolicyEngineTest {
             assertCommandGrant(result, command)
         }
         assertEquals(Verdict.ASK, evaluator.evaluate("Bash", commandArgs("sudo id"), "s2").verdict)
+    }
+
+    @Test
+    fun chrootHostWriteGrantCannotAuthorizeProotCommandsAndIsRevokedWithItsSession() = runTest {
+        val repository = mockk<PermissionRulesRepository> { coEvery { loadEffectiveForCurrentProject() } returns emptyList() }
+        val stored = SessionPermissionGrantRepository(context)
+        val reader = mockk<ChrootWorkspaceIdentityReader> { coEvery { read("/work") } returns ChrootFileIdentity(101, 202) }
+        val evaluator = ToolPermissionPolicyEngine(repository, stored, context, rootManager, shizukuManager, modes, profiles, workspaces,
+            workspaceIdentityReader = reader)
+        val chroot = ContainerProfile.BUILTIN_ALPINE.copy(id = "chroot", isBuiltin = false,
+            localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = ChrootInstance("0123456789abcdef01234567", 1, 2, 3))
+        var profile = chroot
+        val owner = Any()
+        coEvery { profiles.captureProfileSnapshot() } answers { ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 1, 1, owner) }
+        coEvery { rootManager.accessSnapshot() } returns RootAccessState(true, 42, "root-authority")
+        val command = "sudo touch /sys/probe"
+        val request = evaluator.evaluate("Bash", commandArgs(command), "s1")
+        assertHostWriteReview(request)
+        stored.allow("s1", requireNotNull(request.sessionGrant))
+        assertEquals(Verdict.ALLOW, evaluator.evaluate("Bash", commandArgs("touch /sys/next"), "s1").verdict)
+        assertHostWriteReview(evaluator.evaluate("Bash", commandArgs(command), "s2"))
+
+        profile = ContainerProfile.BUILTIN_ALPINE
+        val proot = evaluator.evaluate("Bash", commandArgs(command), "s1")
+        assertEquals(Verdict.ASK, proot.verdict)
+        assertCommandGrant(proot, command)
+        assertNull(proot.hostWriteRootGeneration)
+
+        stored.revokeSession("s1")
+        profile = chroot
+        assertEquals(request, evaluator.evaluate("Bash", commandArgs(command), "s1"))
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.aicode.R
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
 import com.aicode.feature.agent.domain.permission.ShellCommandParser.BlockerKind
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootCommandManager
@@ -16,6 +17,7 @@ import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
@@ -39,7 +41,8 @@ class ToolPermissionPolicyEngine @Inject constructor(
     private val modeHolder: ExecutionModeHolder? = null,
     private val containerSettings: ContainerSettingsRepository? = null,
     private val workspaceRepository: WorkspaceRepository? = null,
-    private val remoteConnection: RemoteSshConnection? = null
+    private val remoteConnection: RemoteSshConnection? = null,
+    private val workspaceIdentityReader: ChrootWorkspaceIdentityReader = ChrootWorkspaceIdentityReader()
 ) {
     private companion object {
         const val SHIZUKU_TOOL = "Shizuku"
@@ -80,7 +83,8 @@ class ToolPermissionPolicyEngine @Inject constructor(
         val remoteConnectionGeneration: String? = null,
         val pluginWorkspaceRef: WorkspaceRef? = null,
         val pluginSourceIdentity: Any? = null,
-        val pluginGlobalOnly: Boolean = false
+        val pluginGlobalOnly: Boolean = false,
+        val workspaceIdentity: ChrootFileIdentity? = null
     )
 
     data class EvalResult(
@@ -212,8 +216,14 @@ class ToolPermissionPolicyEngine @Inject constructor(
                     channelUnavailable = true
                 )
             }
+            val workspacePath = if (hostWriteRoot != null) verifiedChrootWorkspacePath(source) else null
+            val workspaceIdentity = workspacePath?.let { workspaceIdentityReader.read(it) }
+            val reviewedSource = if (workspaceIdentity == null) source else source.copy(workspaceIdentity = workspaceIdentity)
             val result = if (!needsReview) EvalResult(Verdict.ALLOW) else {
-                val title = appContext.getString(R.string.tool_host_system_file_confirmation_title)
+                val title = appContext.getString(
+                    if (writes.isEmpty()) R.string.tool_host_system_file_uncertain_title
+                    else R.string.tool_host_system_file_confirmation_title
+                )
                 // READ evidence remains in the proof but is never described as needing write approval.
                 val noteRes = when {
                     source.namespace == PermissionNamespace.CHROOT_GUEST -> if (reviewUncertainties.isEmpty())
@@ -222,13 +232,17 @@ class ToolPermissionPolicyEngine @Inject constructor(
                     else -> R.string.tool_host_system_file_uncertain_reason
                 }
                 val note = appContext.getString(noteRes, (writes + reviewUncertainties.sorted()).joinToString("\n"))
-                approval(sessionId, hostWriteGrant(toolName, source, rootState, shizukuIdentity), title, note)
+                val grant = hostWriteGrant(toolName, sessionId, reviewedSource, rootState ?: hostWriteRoot, shizukuIdentity)
+                approval(sessionId, grant, title, note)
+            }
+            if (workspaceIdentity != null && workspaceIdentityReader.read(requireNotNull(workspacePath)) != workspaceIdentity) {
+                throw CancellationException("CHROOT workspace directory changed during permission review")
             }
             sourceCapture.checkCurrent()
             // ALLOW still needs native, exact-command, single-use permits. Never manufacture an identity.
             return result.copy(
                 rootGeneration = rootState?.generation, rootAuthorityId = rootState?.authorityId,
-                shizukuIdentity = shizukuIdentity, permissionSource = source, hostSystemTargets = targets,
+                shizukuIdentity = shizukuIdentity, permissionSource = reviewedSource, hostSystemTargets = targets,
                 hostSystemUncertainties = reviewUncertainties, hostWriteRootGeneration = hostWriteRoot?.generation,
                 hostWriteRootAuthorityId = hostWriteRoot?.authorityId, ordinaryGuestUncertainties = guestUncertainties
             )
@@ -349,13 +363,25 @@ class ToolPermissionPolicyEngine @Inject constructor(
         )
     }
 
+    private fun hasCompleteWorkspaceSource(source: PermissionSource): Boolean =
+        modeHolder != null && containerSettings != null && workspaceRepository != null &&
+            source.mode != null && source.modeSelectionRevision != null && !source.selectedProfileId.isNullOrBlank() &&
+            source.profileSelectionRevision != null && source.profileConfigurationRevision != null &&
+            source.activeProfileId == source.selectedProfileId && !source.workspaceSelectionId.isNullOrBlank() &&
+            !source.workspacePath.isNullOrBlank() && workspaceRepository.selection.value.workspace?.available == true
+
+    private fun verifiedChrootWorkspacePath(source: PermissionSource): String? {
+        if (!hasCompleteWorkspaceSource(source) || source.mode != ExecutionMode.LOCAL_PROOT ||
+            source.localRuntime != LocalContainerRuntime.CHROOT || source.chrootInstance?.hasValidIdentity() != true) return null
+        val selection = workspaceRepository?.selection?.value ?: return null
+        val workspace = selection.workspace ?: return null
+        if (selection.id != source.workspaceSelectionId || workspace.path != source.workspacePath ||
+            (workspace.type != WorkspaceType.INTERNAL && workspace.type != WorkspaceType.EXTERNAL_LOCAL)) return null
+        return source.workspacePath
+    }
+
     private fun commandGrant(toolName: String, kind: String, command: String, source: PermissionSource): String? {
-        if (source.pluginSourceIdentity != null) return null
-        if (modeHolder == null || containerSettings == null || workspaceRepository == null ||
-            source.mode == null || source.modeSelectionRevision == null || source.selectedProfileId.isNullOrBlank() ||
-            source.profileSelectionRevision == null || source.profileConfigurationRevision == null ||
-            source.activeProfileId != source.selectedProfileId || source.workspaceSelectionId.isNullOrBlank() ||
-            source.workspacePath.isNullOrBlank() || workspaceRepository.selection.value.workspace?.available != true ||
+        if (source.pluginSourceIdentity != null || !hasCompleteWorkspaceSource(source) ||
             source.namespace == PermissionNamespace.REMOTE && (remoteConnection == null || source.remoteConnectionGeneration.isNullOrBlank())) return null
         return "command-session-v1:" + hashFields(listOf(
             toolName, kind, command, source.namespace.name, source.mode?.name, source.modeSelectionRevision?.toString(),
@@ -369,14 +395,20 @@ class ToolPermissionPolicyEngine @Inject constructor(
     /** A missing source component permits one-shot review only, never an unbound broad grant. */
     private fun hostWriteGrant(
         toolName: String,
+        sessionId: String?,
         source: PermissionSource,
         root: RootAccessState?,
         shizuku: ShizukuIdentity?
     ): String? {
-        if (source.namespace != PermissionNamespace.HOST || source.pluginSourceIdentity != null) return null
-        when (toolName) {
-            ROOT_TOOL -> if (root == null || !root.enabled || root.authorityId.isBlank()) return null
-            SHIZUKU_TOOL -> if (shizuku == null) return null
+        if (sessionId.isNullOrBlank() || source.pluginSourceIdentity != null) return null
+        when (source.namespace) {
+            PermissionNamespace.HOST -> when (toolName) {
+                ROOT_TOOL -> if (root == null || !root.enabled || root.authorityId.isBlank()) return null
+                SHIZUKU_TOOL -> if (shizuku == null) return null
+                else -> return null
+            }
+            PermissionNamespace.CHROOT_GUEST -> if (source.workspaceIdentity == null ||
+                root == null || !root.enabled || root.authorityId.isBlank()) return null
             else -> return null
         }
         // Length-framed nullable UTF-8 fields avoid delimiter/null collisions. No command, target,
@@ -389,7 +421,11 @@ class ToolPermissionPolicyEngine @Inject constructor(
             source.workspaceSelectionId, source.workspacePath, root?.authorityId, root?.generation?.toString(),
             shizuku?.uid?.toString(), shizuku?.connectionId
         )
-        return SessionPermissionGrantRepository.HOST_WRITE_GRANT_PREFIX + hashFields(material)
+        val scope = if (source.namespace == PermissionNamespace.CHROOT_GUEST) {
+            val directory = requireNotNull(source.workspaceIdentity)
+            material + listOf(sessionId, directory.device.toString(), directory.inode.toString())
+        } else material
+        return SessionPermissionGrantRepository.HOST_WRITE_GRANT_PREFIX + hashFields(scope)
     }
 
     private fun hashFields(material: List<String?>): String {

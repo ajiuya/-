@@ -50,6 +50,9 @@ import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.LocalizedText
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginContent
+import com.aicode.feature.plugin.domain.PluginError
+import com.aicode.feature.plugin.domain.PluginErrorCode
+import com.aicode.feature.plugin.domain.PluginOverlayRef
 import com.aicode.feature.plugin.domain.PluginInstallOrigin
 import com.aicode.feature.plugin.domain.PluginManifest
 import com.aicode.feature.plugin.domain.PluginNativeCapabilityChallenge
@@ -208,7 +211,7 @@ class PluginVisualLayoutTest {
         assertEquals(listOf(ID to page()), opened)
         click("plugin-detail-$ID")
         assertEquals(listOf(ID), selected)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(disabled.isEmpty())
         recordGeometry("installed", "plugin-header-$ID", "plugin-name-$ID", "plugin-icon-$ID", "plugin-switch-$ID",
             "plugin-footer-$ID", "plugin-configure-$ID", "plugin-detail-$ID")
@@ -234,7 +237,7 @@ class PluginVisualLayoutTest {
         assertEquals(ToggleableState.On, tag("plugin-detail-switch-$ID").config[SemanticsProperties.ToggleableState])
         click("plugin-page-configuration")
         assertEquals(listOf(ID to page()), opened)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(disabled.isEmpty())
         recordGeometry("detail", "plugin-detail-identity-card", "plugin-detail-identity", "plugin-detail-enable-row",
             "plugin-detail-switch-$ID", "plugin-page-configuration")
@@ -250,56 +253,55 @@ class PluginVisualLayoutTest {
         assertTrue(requestedUninstall.isEmpty())
         assertTrue(clearedGrants.isEmpty())
         click("plugin-detail-maintenance")
-        listOf(R.string.plugin_uninstall, R.string.plugin_replace_zip, R.string.plugin_operation_grants_clear)
-            .forEach { assertTrue(hasText(label(it))) }
-        clickLabel(R.string.plugin_operation_grants_clear)
-        assertEquals(listOf(ID), clearedGrants)
+        listOf(R.string.plugin_uninstall, R.string.plugin_replace_zip).forEach { assertTrue(hasText(label(it))) }
+        assertFalse(hasText(label(R.string.plugin_operation_grants_clear)))
+        assertTrue(clearedGrants.isEmpty())
         assertTrue(requestedUninstall.isEmpty())
         click("plugin-detail-maintenance")
         assertFalse(hasText(label(R.string.plugin_uninstall)))
         click("plugin-detail-safety")
         assertTrue(hasText(label(R.string.plugin_process_warning)))
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun permissionStatusRowsRequestTheExistingNativeChallengeWithoutGranting(): Unit = render {
+    fun activeDeclarationsShowDefaultGrantedStatusWithoutLegacyGrantsClicksOrChevrons(): Unit = render {
         showCapabilities(pluginWithAutostart())
         pump(18)
         settle()
         val row = tag("plugin-capability-AUTOSTART")
         val status = tag("plugin-capability-status-AUTOSTART")
-        assertEquals(label(R.string.plugin_visual_not_granted), status.config[SemanticsProperties.Text].single().text)
+        assertEquals(label(R.string.plugin_capability_default_granted), status.config[SemanticsProperties.Text].single().text)
+        assertTrue(hasText("Launch on app startup"))
+        assertTrue(hasText(label(R.string.plugin_capability_default_hint)))
+        assertFalse(row.config.contains(SemanticsActions.OnClick))
         assertFalse(row.config.contains(SemanticsProperties.ToggleableState))
         assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch })
         assertDescendant(status, row)
         assertContained(status, row)
         val layout = layoutChildren(row.layoutInfo)
-        assertEquals("Permission row keeps icon, identity, status, spacing and native chevron", 6, layout.size)
-        assertTrue("Chevron remains after the status", layout.last().width > 0 && layout.last().height > 0)
-        click("plugin-capability-AUTOSTART")
-        assertEquals(listOf(ID to PluginCapability.AUTOSTART), requestedCapabilities)
+        assertEquals("Read-only row keeps icon, spacing, declaration and status without a chevron", 4, layout.size)
+        assertEquals(status.layoutInfo.semanticsId, layout.last().semanticsId)
+        assertTrue(requestedCapabilities.isEmpty())
         assertTrue(revokedCapabilities.isEmpty())
-        assertEquals(label(R.string.plugin_visual_not_granted), tag("plugin-capability-status-AUTOSTART").config[SemanticsProperties.Text].single().text)
+        assertTrue(checkedCapabilities.isEmpty())
         assertFalse(hasTag("plugin-capability-acknowledge"))
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun grantedPermissionOpensDetailsAndRevokesOnlyAfterItsExplicitNativeButton(): Unit = render {
+    fun legacyStoredGrantsCannotExposePermissionDetailsOrRevokeActions(): Unit = render {
         showCapabilities(pluginWithAutostart(), granted = true)
         pump(18)
         settle()
-        assertEquals(label(R.string.plugin_visual_granted), tag("plugin-capability-status-AUTOSTART").config[SemanticsProperties.Text].single().text)
-        click("plugin-capability-AUTOSTART")
-        assertTrue(hasTag("plugin-capability-detail-AUTOSTART"))
+        assertEquals(label(R.string.plugin_capability_default_granted), tag("plugin-capability-status-AUTOSTART").config[SemanticsProperties.Text].single().text)
+        assertFalse(tag("plugin-capability-AUTOSTART").config.contains(SemanticsActions.OnClick))
+        assertFalse(hasTag("plugin-capability-detail-AUTOSTART"))
+        assertFalse(hasTag("plugin-capability-revoke-AUTOSTART"))
         assertTrue(revokedCapabilities.isEmpty())
         assertTrue(requestedCapabilities.isEmpty())
-        assertTrue(requestedTrust.isEmpty())
-        click("plugin-capability-revoke-AUTOSTART")
-        assertEquals(listOf(ID to PluginCapability.AUTOSTART), revokedCapabilities)
-        assertTrue(requestedCapabilities.isEmpty())
-        assertFalse(hasTag("plugin-capability-detail-AUTOSTART"))
+        assertTrue(checkedCapabilities.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
@@ -314,14 +316,79 @@ class PluginVisualLayoutTest {
             assertTrue(row.config.contains(SemanticsProperties.Disabled))
             assertFalse(row.config.contains(SemanticsActions.OnClick))
             assertFalse(row.config.contains(SemanticsProperties.ToggleableState))
+            assertEquals(label(if (active) R.string.plugin_capability_default_granted else R.string.plugin_capability_default_inactive),
+                tag("plugin-capability-status-AUTOSTART").config[SemanticsProperties.Text].single().text)
         }
+        assertTrue(checkedCapabilities.isEmpty())
         assertTrue(requestedCapabilities.isEmpty())
         assertTrue(revokedCapabilities.isEmpty())
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun nativeCapabilityDialogStillRequiresAcknowledgementAndTheExactChallengeToken(): Unit = render {
+    fun untrustedInvalidAndErroredPluginsNeverDisplayDefaultGrantedStatus(): Unit = render {
+        val plugin = pluginWithAutostart()
+        val inactive = listOf(
+            plugin.copy(record = plugin.record.copy(trustHash = null)),
+            plugin.copy(status = PluginStatus.INVALID),
+            plugin.copy(errors = listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
+        )
+        for (value in inactive) {
+            showCapabilities(value, granted = true)
+            pump(18)
+            settle()
+            assertTrue(tag("plugin-capability-AUTOSTART").config.contains(SemanticsProperties.Disabled))
+            assertFalse(tag("plugin-capability-AUTOSTART").config.contains(SemanticsActions.OnClick))
+            assertEquals(label(R.string.plugin_capability_default_inactive),
+                tag("plugin-capability-status-AUTOSTART").config[SemanticsProperties.Text].single().text)
+            assertFalse(hasText(label(R.string.plugin_capability_default_granted)))
+        }
+        assertTrue(checkedCapabilities.isEmpty())
+        assertTrue(requestedCapabilities.isEmpty())
+        assertTrue(revokedCapabilities.isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun declaredOverlayKeepsAndroidSystemSettingsIndependentOfPluginCapabilityGrants(): Unit = render {
+        val plugin = plugin(active = false).let {
+            it.copy(manifest = requireNotNull(it.manifest).copy(overlay = PluginOverlayRef("Show the desktop companion")))
+        }
+        showCapabilities(plugin)
+        pump(18)
+        settle()
+        assertFalse(tag("plugin-capability-OVERLAY").config.contains(SemanticsActions.OnClick))
+        assertEquals(label(R.string.plugin_capability_default_inactive),
+            tag("plugin-capability-status-OVERLAY").config[SemanticsProperties.Text].single().text)
+        click("plugin-capability-system-overlay")
+        val intent = shadowOf(activity).nextStartedActivity
+        assertEquals(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, intent.action)
+        assertEquals("package:${activity.packageName}", intent.dataString)
+        assertTrue(requestedCapabilities.isEmpty())
+        assertTrue(revokedCapabilities.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    @Config(qualifiers = "w320dp-h640dp")
+    fun narrowLargeFontDeclarationKeepsPurposeAndDefaultStatusInsideTheReadOnlyRow(): Unit = render(
+        width = 320, height = 640, fontScale = 1.5f, darkTheme = true
+    ) {
+        showCapabilities(pluginWithAutostart())
+        pump(18)
+        settle()
+        val row = tag("plugin-capability-AUTOSTART")
+        val status = tag("plugin-capability-status-AUTOSTART")
+        assertContained(status, row)
+        assertVisible(row)
+        assertVisible(status)
+        assertTrue(hasText("Launch on app startup"))
+        assertEquals(label(R.string.plugin_capability_default_granted), status.config[SemanticsProperties.Text].single().text)
+        assertFalse(row.config.contains(SemanticsActions.OnClick))
+        assertFalse(row.config.contains(SemanticsProperties.ToggleableState))
+    }
+
+    @Test(timeout = 30_000)
+    fun legacyStandaloneCapabilityDialogRequiresAcknowledgementAndTheExactChallengeToken(): Unit = render {
         val confirmed = mutableListOf<String>()
         val challenge = PluginNativeCapabilityChallenge("visual-native-challenge", ID, "visual-revision", HASH, 0,
             PluginCapability.AUTOSTART, "Launch on app startup", PluginInstallOrigin(), Long.MAX_VALUE)
@@ -335,7 +402,7 @@ class PluginVisualLayoutTest {
         click("plugin-capability-acknowledge")
         clickLabel(R.string.plugin_capability_confirm)
         assertEquals(listOf("visual-native-challenge"), confirmed)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
@@ -385,7 +452,7 @@ class PluginVisualLayoutTest {
         assertVisible(tag("plugin-page-configuration"))
         reveal("plugin-detail-switch-$ID")
         assertVisible(tag("plugin-detail-switch-$ID"))
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(disabled.isEmpty())
         recordGeometry("detail-narrow-large", "plugin-detail-identity-card", "plugin-detail-identity", "plugin-detail-enable-row",
             "plugin-detail-switch-$ID", "plugin-page-configuration")
@@ -408,7 +475,7 @@ class PluginVisualLayoutTest {
 
     private class Ui(val activity: ComponentActivity, val view: ComposeView, val pump: (Int) -> Unit) {
         var screen by mutableStateOf<@Composable () -> Unit>({})
-        val requestedTrust = mutableListOf<String>()
+        val requestedEnable = mutableListOf<String>()
         val disabled = mutableListOf<String>()
         val opened = mutableListOf<Pair<String, PluginPage>>()
         val selected = mutableListOf<String>()
@@ -416,6 +483,7 @@ class PluginVisualLayoutTest {
         val clearedGrants = mutableListOf<String>()
         val requestedCapabilities = mutableListOf<Pair<String, PluginCapability>>()
         val revokedCapabilities = mutableListOf<Pair<String, PluginCapability>>()
+        val checkedCapabilities = mutableListOf<Pair<String, PluginCapability>>()
         fun showCenter() {
             val native = mockk<NativePluginViewModel>()
             val store = mockk<PluginStoreViewModel>()
@@ -428,14 +496,14 @@ class PluginVisualLayoutTest {
         }
         fun showList(value: InstalledPlugin) {
             screen = { PluginListContent(PluginSnapshot(plugins = listOf(value)), "en", false, {}, {}, { selected += it },
-                onEnable = { requestedTrust += it }, onDisable = { disabled += it },
+                onEnable = { requestedEnable += it }, onDisable = { disabled += it },
                 onOpenPage = { id, page -> opened += id to page }) }
         }
         fun showStore(item: PluginStoreItem = storeItem()) {
             screen = { PluginStoreContent(PluginStoreUiState(loading = false, items = listOf(item)), "en", {}, {}, {}) }
         }
         fun showDetail(value: InstalledPlugin) {
-            screen = { PluginDetailContent(value, "en", false, { requestedTrust += it }, { disabled += it },
+            screen = { PluginDetailContent(value, "en", false, { requestedEnable += it }, { disabled += it },
                 { requestedUninstall += it }, {}, { id, page -> opened += id to page }, { _, _ -> }, {},
                 onClearOperationGrants = { clearedGrants += value.record.id }) }
         }
@@ -443,7 +511,8 @@ class PluginVisualLayoutTest {
             screen = {
                 Column {
                     PluginCapabilityRows(value, if (granted) setOf("$ID:AUTOSTART") else emptySet(), busy,
-                        isGranted = { _, _ -> granted }, prepare = { id, capability -> requestedCapabilities += id to capability },
+                        isGranted = { id, capability -> checkedCapabilities += id to capability; granted },
+                        prepare = { id, capability -> requestedCapabilities += id to capability },
                         revoke = { id, capability -> revokedCapabilities += id to capability })
                 }
             }

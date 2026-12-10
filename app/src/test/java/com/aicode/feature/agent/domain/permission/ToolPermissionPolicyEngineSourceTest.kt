@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.permission
 
 import android.content.Context
+import com.aicode.R
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -19,10 +20,12 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +89,101 @@ class ToolPermissionPolicyEngineSourceTest {
         coVerify(exactly = 1) { fixture.settings.captureProfileSnapshot() }
     }
 
+    @Test fun pythonReadOnlyHeredocRegression_initialAndActualHaveEqualFrozenGuestSources() = runTest {
+        val fixture = Fixture()
+        val cases = listOf(
+            "Bash" to commandArgs(PythonReadOnlyDiagnosticFixtures.procScan),
+            "terminal" to (commandArgs(PythonReadOnlyDiagnosticFixtures.fixedPid) + ("action" to JsonPrimitive("start"))),
+            "terminal" to mapOf(
+                "action" to JsonPrimitive("send"), "input" to JsonPrimitive(PythonReadOnlyDiagnosticFixtures.procScan),
+                "command" to JsonPrimitive("touch /system/ignored"), "tab_id" to JsonPrimitive("term-1")
+            )
+        )
+        for ((tool, args) in cases) {
+            val initial = fixture.engine.evaluate(tool, args, "s1")
+            val actual = fixture.engine.evaluate(tool, args, "s1", fixture.execution())
+            assertEquals(tool, Verdict.ALLOW, initial.verdict)
+            assertEquals(tool, initial, actual)
+            assertEquals(PermissionNamespace.CHROOT_GUEST, initial.permissionSource?.namespace)
+            assertEquals(fixture.profile.id, initial.permissionSource?.activeProfileId)
+            assertEquals(fixture.profile.chrootInstance, initial.permissionSource?.chrootInstance)
+            assertTrue(initial.hostSystemUncertainties.isEmpty())
+            assertNull(initial.hostWriteRootGeneration)
+            assertNull(initial.hostWriteRootAuthorityId)
+            assertNull(initial.rootGeneration)
+            assertNull(initial.rootAuthorityId)
+            assertNull(initial.shizukuIdentity)
+            assertNull(initial.sessionGrant)
+        }
+        coVerify(exactly = 0) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 3) { fixture.settings.captureProfileSnapshot() }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_ambiguousBoundariesKeepFrozenHostReview() = runTest {
+        val fixture = Fixture()
+        for ((label, command) in PythonReadOnlyDiagnosticFixtures.ambiguousBoundaries) {
+            val args = commandArgs(command)
+            val initial = fixture.engine.evaluate("Bash", args, "s1")
+            val actual = fixture.engine.evaluate("Bash", args, "s1", fixture.execution())
+            assertEquals(label, Verdict.ASK, initial.verdict)
+            assertEquals(label, initial, actual)
+            assertEquals(PermissionNamespace.CHROOT_GUEST, initial.permissionSource?.namespace)
+            assertTrue(initial.hostSystemUncertainties.isNotEmpty())
+            assertEquals(42L, initial.hostWriteRootGeneration)
+            assertNull(initial.sessionGrant)
+        }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_frozenDiagnosticDoesNotFollowLiveProfileChanges() = runTest {
+        val fixture = Fixture()
+        val execution = fixture.execution()
+        val args = commandArgs(PythonReadOnlyDiagnosticFixtures.procScan)
+        val captured = fixture.engine.evaluate("Bash", args, "s1", execution)
+        assertEquals(Verdict.ALLOW, captured.verdict)
+        fixture.configuration++
+        fixture.profile = ContainerProfile.BUILTIN_ALPINE
+        assertEquals(1L, captured.permissionSource?.profileConfigurationRevision)
+        assertEquals("chroot", captured.permissionSource?.activeProfileId)
+        assertEquals(PermissionNamespace.CHROOT_GUEST, captured.permissionSource?.namespace)
+        assertTrue(runCatching {
+            fixture.engine.evaluate("Bash", args, "s1", execution)
+        }.exceptionOrNull() is CancellationException)
+        coVerify(exactly = 0) { fixture.settings.captureProfileSnapshot() }
+        coVerify(exactly = 0) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_pluginDiagnosticNeverAcquiresNativeGuestAuthority() = runTest {
+        val fixture = Fixture()
+        val identity = Any()
+        val checkSource = {}
+        coEvery { fixture.rules.loadEffectiveForPlugin(null, null, identity, checkSource, true) } returns emptyList()
+        val result = fixture.engine.evaluatePlugin(
+            "Bash", JsonObject(commandArgs(PythonReadOnlyDiagnosticFixtures.procScan)),
+            "s1", null, identity, checkSource, true
+        )
+        assertEquals(Verdict.ALLOW, result.verdict)
+        assertEquals(PermissionNamespace.PLUGIN, result.permissionSource?.namespace)
+        assertTrue(result.permissionSource?.pluginSourceIdentity === identity)
+        assertNull(result.permissionSource?.localRuntime)
+        assertNull(result.permissionSource?.chrootInstance)
+        assertTrue(result.hostSystemTargets.isEmpty())
+        assertTrue(result.hostSystemUncertainties.isEmpty())
+        assertTrue(result.ordinaryGuestUncertainties.isEmpty())
+        assertNull(result.hostWriteRootGeneration)
+        assertNull(result.hostWriteRootAuthorityId)
+        assertNull(result.rootGeneration)
+        assertNull(result.rootAuthorityId)
+        assertNull(result.shizukuIdentity)
+        assertNull(result.sessionGrant)
+        coVerify(exactly = 0) { fixture.settings.captureProfileSnapshot() }
+        verify(exactly = 0) { fixture.settings.checkProfileSnapshot(any()) }
+        coVerify(exactly = 0) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
     @Test fun guestPathsScriptsAndHostReadsAllowWhileHostLinkedWritesAndScriptsNeedReview() = runTest {
         val fixture = Fixture()
         for (tool in listOf("Bash", "terminal")) {
@@ -146,6 +244,31 @@ class ToolPermissionPolicyEngineSourceTest {
         ), "s1", fixture.execution())
         assertEquals(Verdict.ALLOW, guest.verdict)
         assertTrue(guest.hostSystemTargets.isEmpty())
+    }
+
+    @Test fun readTargetWithUncertainOperationUsesUncertainTitle() = runTest {
+        val result = Fixture().engine.evaluate("Bash", commandArgs("cat /system/build.prop; sh /root/opaque.sh /system/probe"))
+        assertEquals(Verdict.ASK, result.verdict)
+        assertEquals(setOf("READ:/system/build.prop"), result.hostSystemTargets)
+        assertTrue(result.hostSystemUncertainties.isNotEmpty())
+        assertEquals("resource:${R.string.tool_host_system_file_uncertain_title}", result.askTitle)
+    }
+
+    @Test fun readWriteTargetUsesModificationTitle() = runTest {
+        val result = Fixture().engine.evaluate("Shizuku", commandArgs("id 3<>/system/probe"))
+        assertEquals(Verdict.ASK, result.verdict)
+        assertEquals(setOf("READ_WRITE:/system/probe"), result.hostSystemTargets)
+        assertTrue(result.hostSystemUncertainties.isEmpty())
+        assertEquals("resource:${R.string.tool_host_system_file_confirmation_title}", result.askTitle)
+    }
+
+    @Test fun writeTakesTitlePrecedenceOverUncertainty() = runTest {
+        val result = Fixture().engine.evaluate("Root", commandArgs("touch /sys/probe; sh /root/opaque.sh"))
+        assertEquals(Verdict.ASK, result.verdict)
+        assertEquals(setOf("WRITE:/sys/probe"), result.hostSystemTargets)
+        assertTrue(result.hostSystemUncertainties.isNotEmpty())
+        assertEquals("resource:${R.string.tool_host_system_file_confirmation_title}", result.askTitle)
+        assertEquals("resource:${R.string.tool_host_system_file_uncertain_reason}", result.approvalNote)
     }
 
     @Test fun explicitDenyWinsForCommandsAndTypedFileToolsEvenInChroot() = runTest {

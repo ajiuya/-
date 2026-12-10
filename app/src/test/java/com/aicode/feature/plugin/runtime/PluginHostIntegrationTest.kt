@@ -1,10 +1,12 @@
 package com.aicode.feature.plugin.runtime
 
 import android.app.Application
+import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandResult
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -20,6 +22,13 @@ import com.aicode.feature.agent.domain.permission.PermissionRule
 import com.aicode.feature.agent.domain.permission.PermissionRulesRepository
 import com.aicode.feature.agent.domain.permission.SessionPermissionGrantRepository
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
+import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.EvalResult
+import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.PermissionNamespace
+import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.PermissionSource
+import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.Verdict
+import com.aicode.feature.agent.domain.shizuku.ShizukuCommandResult
+import com.aicode.feature.agent.domain.shizuku.ShizukuIdentity
+import com.aicode.feature.agent.domain.shizuku.ShizukuManager
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolParameter
@@ -30,6 +39,7 @@ import com.aicode.feature.agent.domain.tool.forInvocation
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginOperationResult
+import com.aicode.feature.plugin.domain.PluginErrorCode
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.data.PluginOperationGrantRepository
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
@@ -99,11 +109,12 @@ class PluginHostIntegrationTest {
     private var execution = WorkspaceExecutionContext(modes.currentMode(), "work", mockk(),
         WorkspacePathMapper.ExecutionMapping(ContainerProfile.BUILTIN_ALPINE, File("/work"), File("/fixture/rootfs"), File("/fixture/global"), "/root"), null) {}
     private val commands = mockk<CommandEngine>()
+    private val shizuku = mockk<ShizukuManager>()
     private val workspaces = mockk<WorkspaceRepository>()
     private val registry = ToolRegistry()
     private val approvals = PluginApprovalCoordinator()
     private val rules = AtomicReference(emptyList<PermissionRule>())
-    private val grants = mockk<SessionPermissionGrantRepository>()
+    private val grants = spyk(SessionPermissionGrantRepository(app))
     private val chatApprovals = ToolPermissionManager(grants)
     private val factory = PluginFakeProcessFactory()
     private val extensions = linkedSetOf<PluginHostApi>()
@@ -115,6 +126,8 @@ class PluginHostIntegrationTest {
     private lateinit var capture: PluginCapture
     private lateinit var gateway: PluginHostGateway
     private lateinit var capabilities: PluginCapabilityRepository
+    private lateinit var operationGrants: PluginOperationGrantRepository
+    private lateinit var policy: ToolPermissionPolicyEngine
     private lateinit var runtime: PluginRuntimeManager
     private lateinit var publication: PluginToolPublication
 
@@ -147,12 +160,13 @@ class PluginHostIntegrationTest {
         coEvery { folders.awaitReady() } returns Unit
         val repo = mockk<PermissionRulesRepository>()
         coEvery { repo.loadEffectiveForCurrentProject() } answers { rules.get() }
-        val policy = ToolPermissionPolicyEngine(repo, grants, app, mockk(), mockk())
+        policy = spyk(ToolPermissionPolicyEngine(repo, grants, app, mockk(), shizuku))
         capabilities = PluginCapabilityRepository(File(temporary.root, "capabilities.enc"), manager, { it }, { it })
+        operationGrants = spyk(PluginOperationGrantRepository(File(temporary.root, "operations.enc"),
+            { "AICODEENC1:$it" }, { it.removePrefix("AICODEENC1:") }))
         gateway = PluginHostGateway(app, manager, workspaces, contexts, modes, settings, ssh, folders,
             PluginFileBridge(FileBackendRouting()), commands, policy, registry, approvals,
-            capabilities,
-            PluginOperationGrantRepository(File(temporary.root, "operations.enc"), { "AICODEENC1:$it" }, { it.removePrefix("AICODEENC1:") }), extensions)
+            capabilities, operationGrants, extensions)
         runtime = PluginRuntimeManager(manager, factory)
         publication = PluginToolPublication(app, manager, registry, gateway, runtime)
         every { commands.notReadyHint() } returns null
@@ -170,8 +184,44 @@ class PluginHostIntegrationTest {
     private suspend fun error(block: suspend () -> Any?): String = try { block(); throw AssertionError("Expected denial") }
         catch (failure: PluginHostException) { failure.code }
     private suspend fun visibleApproval() = withTimeout(5000) { approvals.pending.filterNotNull().first() }
-    private suspend fun chatApproval() = withTimeout(5000) { chatApprovals.pendingRequest.filterNotNull().first() }
     private val shellArgs = buildJsonObject { put("command", "pwd"); put("timeout", 3) }
+
+    private suspend fun chatContext(chat: AgentContext = session) =
+        gateway.captureContext(capture, chat.sessionId, chat.projectRoot, chat)
+
+    private fun assertExactSessionChoice(request: PluginHostApproval, run: Boolean) {
+        assertTrue(request.canAllowSession)
+        assertEquals(run, request.pluginRunSession)
+        assertFalse(request.canAlwaysAllow)
+    }
+
+    private fun assertNoPrivateDetails(request: PluginHostApproval, vararg privateValues: String) {
+        for (value in privateValues) {
+            assertFalse(request.details.contains(value))
+            assertFalse(request.scopeSummary.contains(value))
+        }
+    }
+
+    private fun nativeAsk(source: PluginInvocationContext, toolName: String = "Bash"): EvalResult {
+        val reviewed = EvalResult(Verdict.ASK,
+            askTitle = "Review host-linked operation",
+            approvalNote = "Native host-wide grant fixture, not plugin scope",
+            permissionSource = PermissionSource(PermissionNamespace.CHROOT_GUEST,
+                mode = ExecutionMode.LOCAL_PROOT, modeSelectionRevision = modes.modeSelectionRevision,
+                selectedProfileId = ContainerProfile.BUILTIN_ID, profileSelectionRevision = 0L,
+                profileConfigurationRevision = 0L, activeProfileId = ContainerProfile.BUILTIN_ID,
+                localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = ChrootInstance("0123456789abcdef01234567", 10, 20, 30),
+                workspaceSelectionId = selection.value.id,
+                workspacePath = source.workspacePath, pluginSourceIdentity = source.sourceIdentity,
+                workspaceIdentity = ChrootFileIdentity(101, 202)),
+            hostSystemTargets = setOf("WRITE:/fixture-host/settings"),
+            hostWriteRootGeneration = 1L, hostWriteRootAuthorityId = "fixture-host-authority")
+        coEvery { policy.evaluate(toolName, any(), any(), any()) } coAnswers {
+            val current = callOriginal() as EvalResult
+            if (current.verdict == Verdict.DENY) current else reviewed
+        }
+        return reviewed
+    }
 
     private fun extension(supported: Set<String>, respond: suspend (PluginInvocationContext, String, JsonObject) -> JsonElement) =
         object : PluginHostApi {
@@ -293,47 +343,53 @@ class PluginHostIntegrationTest {
         assertEquals("TOOL_NOT_ALLOWED", error { gateway.call(source, "bash", shellArgs) })
         rules.set(listOf(PermissionRule.fromCompact("Bash(pwd)", PermissionDecision.DENY)))
         assertEquals("SYSTEM_DENIED", error { gateway.call(gateway.captureContext(capture), "host.bash", shellArgs) })
+        rules.set(emptyList())
+        val protectedArgs = buildJsonObject { put("command", "rm -rf /tmp"); put("timeout", 3) }
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(chatContext(), "host.bash", protectedArgs) } })
         assertNull(approvals.pending.value)
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
-    @Test fun commandRequiresNativeOnceDespitePolicyAllowAndUsesFrozenBackend() = runBlocking<Unit> {
+    @Test fun policyAllowedCommandsUseFrozenBackendWithoutApprovalEvenWhenArgumentsChange() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
-        val result = async { gateway.call(source, "host.bash", shellArgs) }
-        val request = visibleApproval()
-        assertEquals(capture.id, request.pluginId)
-        assertTrue(request.details.contains("/work")); assertTrue(request.details.contains("pwd"))
-        approvals.resolve("wrong-ticket", true)
-        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
-        approvals.resolve(request.id, true)
-        val value = result.await().jsonObject
+        coEvery { commands.runCommandSyncUnbounded("printf second", "/work", 4_000) } coAnswers {
+            assertSame(source.execution, WorkspaceExecutionContext.current())
+            CommandResult("second", 0)
+        }
+        val value = withTimeout(5000) { gateway.call(source, "host.bash", shellArgs) }.jsonObject
         assertEquals(JsonPrimitive(0), value["exitCode"])
         assertEquals(JsonPrimitive("/work"), value["output"])
+        assertNull(approvals.pending.value)
+        val changed = withTimeout(5000) { gateway.call(source, "bash", buildJsonObject {
+            put("command", "printf second"); put("timeout", 4)
+        }) }.jsonObject
+        assertEquals(JsonPrimitive(0), changed["exitCode"])
+        assertEquals(JsonPrimitive("second"), changed["output"])
+        assertNull(approvals.pending.value)
         coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("printf second", "/work", 4000) }
     }
 
-    @Test fun commandReturnsCompleteLongUtf8TextAndItsNonzeroExitAfterApproval() = runBlocking<Unit> {
+    @Test fun policyAllowedCommandReturnsCompleteLongUtf8TextAndItsNonzeroExitWithoutApproval() = runBlocking<Unit> {
         val output = "前".repeat(70_000) + "middle-marker\r\n" + "尾".repeat(30_000) + "without-final-newline"
         coEvery { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) } returns CommandResult(output, 7)
         val source = gateway.captureContext(capture)
-        val call = async { gateway.call(source, "host.bash", shellArgs) }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-
-        val value = call.await().jsonObject
+        val value = withTimeout(5000) { gateway.call(source, "host.bash", shellArgs) }.jsonObject
 
         assertEquals(JsonPrimitive(output), value["output"])
         assertEquals(JsonPrimitive(7), value["exitCode"])
         assertEquals(JsonPrimitive(false), value["truncated"])
+        assertNull(approvals.pending.value)
         coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) }
         coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
     }
 
     @Test fun commandHardLimitRejectsPartialOutputWithoutRetryingAnotherEnginePath() = runBlocking<Unit> {
         coEvery { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) } returns CommandResult("partial", 0, outputTruncated = true)
-        val call = async { error { gateway.call(gateway.captureContext(capture), "host.bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+        val failure = withTimeout(5000) { error { gateway.call(gateway.captureContext(capture), "host.bash", shellArgs) } }
 
-        assertEquals("OUTPUT_TOO_LARGE", call.await())
+        assertEquals("OUTPUT_TOO_LARGE", failure)
+        assertNull(approvals.pending.value)
         coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3_000) }
         coVerify(exactly = 0) { commands.runCommandSyncWithExit(any(), any(), any()) }
     }
@@ -342,9 +398,8 @@ class PluginHostIntegrationTest {
         every { commands.notReadyHint() } returns "Container needs initialization"
         every { commands.isContainerInstalled() } returns false
         val source = gateway.captureContext(capture)
-        val call = async { runCatching { gateway.call(source, "host.bash", shellArgs) }.exceptionOrNull() }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-        val failure = call.await() as PluginHostException
+        val failure = withTimeout(5000) { runCatching { gateway.call(source, "host.bash", shellArgs) }.exceptionOrNull() } as PluginHostException
+        assertNull(approvals.pending.value)
         assertEquals("CONTAINER_NOT_INITIALIZED", failure.code)
         assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), failure.message)
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
@@ -353,18 +408,18 @@ class PluginHostIntegrationTest {
 
     @Test fun missingRootfsDuringExecutionAlsoKeepsItsTypedHostCode() = runBlocking<Unit> {
         coEvery { commands.runCommandSyncUnbounded(any(), any(), any()) } throws ContainerNotInitializedException()
-        val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-        assertEquals("CONTAINER_NOT_INITIALIZED", call.await())
+        val failure = withTimeout(5000) { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
+        assertEquals("CONTAINER_NOT_INITIALIZED", failure)
+        assertNull(approvals.pending.value)
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
 
     @Test fun runtimeUnavailableWithInstalledRootfsKeepsTheExistingErrorCode() = runBlocking<Unit> {
         every { commands.notReadyHint() } returns "Runtime is unavailable"
         every { commands.isContainerInstalled() } returns true
-        val call = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-        assertEquals("RUNTIME_UNAVAILABLE", call.await())
+        val failure = withTimeout(5000) { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
+        assertEquals("RUNTIME_UNAVAILABLE", failure)
+        assertNull(approvals.pending.value)
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         coVerify(exactly = 0) { commands.ensureInstalled() }
     }
@@ -382,9 +437,9 @@ class PluginHostIntegrationTest {
             val frozen = WorkspaceExecutionContext(mode, "unavailable", mockk(), mapping, null, runtimeOwner = owner) {}
             val source = PluginInvocationContext(capture, frozen, "/work", null, manager.dataDirectory(capture.id),
                 kotlinx.coroutines.flow.emptyFlow(), sourceIdentity = "unavailable", runtimeOwner = owner) {}
-            val call = async { error { gateway.call(source, "bash", shellArgs) } }
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-            assertEquals("RUNTIME_UNAVAILABLE", call.await())
+            val failure = withTimeout(5000) { error { gateway.call(source, "bash", shellArgs) } }
+            assertEquals("RUNTIME_UNAVAILABLE", failure)
+            assertNull(approvals.pending.value)
         }
         io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
@@ -394,9 +449,10 @@ class PluginHostIntegrationTest {
     @Test fun commandCancellationAndNetworkFailureRemainDistinctFromInitialization() = runBlocking<Unit> {
         for (failure in listOf(CancellationException("Source changed or Root closed"), java.io.IOException("SSH disconnected"))) {
             coEvery { commands.runCommandSyncUnbounded(any(), any(), any()) } throws failure
-            val call = async { runCatching { gateway.call(gateway.captureContext(capture), "bash", shellArgs) }.exceptionOrNull() }
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-            val actual = requireNotNull(call.await())
+            val actual = requireNotNull(withTimeout(5000) {
+                runCatching { gateway.call(gateway.captureContext(capture), "bash", shellArgs) }.exceptionOrNull()
+            })
+            assertNull(approvals.pending.value)
             assertEquals(failure.javaClass, actual.javaClass)
             assertEquals(failure.message, actual.message)
         }
@@ -409,9 +465,9 @@ class PluginHostIntegrationTest {
             "Container is unavailable"
         }
         val source = gateway.captureContext(capture)
-        val call = async { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-        assertTrue(call.await() is CancellationException)
+        val failure = withTimeout(5000) { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
+        assertTrue(failure is CancellationException)
+        assertNull(approvals.pending.value)
         io.mockk.verify(exactly = 0) { commands.isContainerInstalled() }
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
@@ -420,12 +476,12 @@ class PluginHostIntegrationTest {
         every { commands.notReadyHint() } returns "Container needs initialization"
         every { commands.isContainerInstalled() } returns false
         val call = async { tool().executeWithContext(payload, session) }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
         val process = withTimeout(5000) { factory.started.receive() }
+        assertNull(approvals.pending.value)
         val rpc = process.message()
         process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", "nested-bash"); put("method", "host.bash"); put("params", shellArgs) })
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-        val error = process.message().getValue("error").jsonObject
+        val error = withTimeout(5000) { process.message() }.getValue("error").jsonObject
+        assertNull(approvals.pending.value)
         assertEquals(JsonPrimitive("CONTAINER_NOT_INITIALIZED"), error["code"])
         process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", rpc.getValue("id")); put("error", error) })
         val result = call.await() as ToolResult.Error
@@ -441,9 +497,14 @@ class PluginHostIntegrationTest {
         val failedRuntime = PluginRuntimeManager(manager, failedFactory)
         try {
             val actualTool = PluginAgentTool(app, manager.tools().single(), gateway, failedRuntime)
+            val source = chatContext()
+            nativeAsk(source, name)
             val call = async { actualTool.executeWithContext(payload, session) }
             assertNull(approvals.pending.value)
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
+            val request = visibleApproval()
+            assertExactSessionChoice(request, run = false)
+            coVerify(exactly = 0) { failedFactory.start(any()) }
+            approvals.resolve(request.id, PluginApprovalChoice.ONCE)
             val result = call.await() as ToolResult.Error
             assertEquals("CONTAINER_NOT_INITIALIZED", result.code)
             assertEquals(app.getString(com.aicode.R.string.common_container_not_initialized), result.message)
@@ -462,9 +523,8 @@ class PluginHostIntegrationTest {
             val failedRuntime = PluginRuntimeManager(manager, failedFactory)
             try {
                 val actualTool = PluginAgentTool(app, manager.tools().single(), gateway, failedRuntime)
-                val call = async { actualTool.executeWithContext(payload, session) }
-                approvals.resolve(visibleApproval().id, PluginApprovalChoice.ONCE)
-                val result = call.await() as ToolResult.Error
+                val result = withTimeout(5000) { actualTool.executeWithContext(payload, session) } as ToolResult.Error
+                assertNull(approvals.pending.value)
                 assertEquals(expected, result.code)
                 val resource = if (expected == "CONTAINER_NOT_INITIALIZED") com.aicode.R.string.common_container_not_initialized
                     else com.aicode.R.string.plugin_error_runtime
@@ -475,8 +535,8 @@ class PluginHostIntegrationTest {
         }
     }
 
-    @Test fun sessionFileApprovalIncludesActualTextBinaryAndAppendContents() = runBlocking<Unit> {
-        val source = gateway.captureContext(capture, "chat-A")
+    @Test fun allowedFileWritesNeedNoPromptWhileSessionApprovalBindsPrivateBytesAndPath() = runBlocking<Unit> {
+        val source = chatContext()
         for (method in listOf("fs.write", "fs.append", "fs.writeBinary")) {
             val path = "${method.substringAfter('.')}.txt"
             val file = File(manager.dataDirectory(capture.id), path).apply { writeText("start") }
@@ -485,127 +545,337 @@ class PluginHostIntegrationTest {
                 if (method == "fs.writeBinary") put("base64", java.util.Base64.getEncoder().encodeToString(content.toByteArray()))
                 else put("content", content)
             }
-            val first = async { gateway.call(source, method, params("alpha")) }
+            var expected = "start"
+            for (content in listOf("alpha", "alpha", "bravo")) {
+                assertEquals(JsonPrimitive(true), withTimeout(5000) {
+                    gateway.call(source, method, params(content))
+                }.jsonObject["ok"])
+                expected = if (method == "fs.append") expected + content else content
+                assertArrayEquals(expected.toByteArray(), file.readBytes())
+                assertNull(approvals.pending.value)
+            }
+            val read = withTimeout(5000) { gateway.call(source, "fs.read", buildJsonObject { put("path", "data://$path") }) }
+            assertEquals(JsonPrimitive(expected), read.jsonObject["content"])
+            assertNull(approvals.pending.value)
+            nativeAsk(source, "writeFile")
+            val approved = "private-a"
+            val changed = "private-b"
+            val first = async { gateway.call(source, method, params(approved)) }
             val request = visibleApproval()
-            assertFalse(request.details.contains("alpha"))
+            assertExactSessionChoice(request, run = false)
+            assertNoPrivateDetails(request, approved, java.util.Base64.getEncoder().encodeToString(approved.toByteArray()))
+            assertArrayEquals(expected.toByteArray(), file.readBytes())
             approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
-            first.await()
-            withTimeout(5000) { gateway.call(source, method, params("alpha")) }
-            val before = file.readBytes()
-            val changed = async { error { gateway.call(source, method, params("bravo")) } }
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-            assertEquals("USER_REJECTED", changed.await())
-            assertArrayEquals(before, file.readBytes())
+            assertEquals(JsonPrimitive(true), withTimeout(5000) { first.await() }.jsonObject["ok"])
+            assertEquals(JsonPrimitive(true), withTimeout(5000) { gateway.call(source, method, params(approved)) }.jsonObject["ok"])
+            expected = if (method == "fs.append") expected + approved + approved else approved
+            assertArrayEquals(expected.toByteArray(), file.readBytes())
+            val other = File(file.parentFile, "other-$path").apply { writeText(expected) }
+            for (arguments in listOf(params(changed), JsonObject(params(approved) + ("path" to JsonPrimitive("data://${other.name}"))))) {
+                val rejected = async { error { gateway.call(source, method, arguments) } }
+                val next = visibleApproval()
+                assertNotEquals(request.id, next.id)
+                assertExactSessionChoice(next, run = false)
+                assertNoPrivateDetails(next, approved, changed, java.util.Base64.getEncoder().encodeToString(changed.toByteArray()))
+                approvals.resolve(next.id, PluginApprovalChoice.REJECT)
+                assertEquals("USER_REJECTED", withTimeout(5000) { rejected.await() })
+                assertArrayEquals(expected.toByteArray(), file.readBytes())
+                assertArrayEquals(expected.toByteArray(), other.readBytes())
+            }
+            coEvery { policy.evaluate("writeFile", any(), any(), any()) } coAnswers { callOriginal() as EvalResult }
         }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun clipboardSessionApprovalNeverMatchesDifferentTextWithTheSameLength() = runBlocking<Unit> {
+    @Test fun allowedClipboardWritesNeedNoPromptWhileSessionApprovalBindsPrivateText() = runBlocking<Unit> {
         Dispatchers.setMain(Dispatchers.Unconfined)
         try {
             val api = PluginSystemHostApi(app, javax.inject.Provider { gateway }, mockk(), mockk(), mockk())
-            val source = gateway.captureContext(capture, "chat-A")
+            val source = chatContext()
             fun params(text: String) = buildJsonObject { put("text", text) }
+            for (text in listOf("alpha", "alpha", "bravo")) {
+                assertEquals(JsonPrimitive(true), withTimeout(5000) {
+                    api.call(source, "clipboard.write", params(text))
+                }.jsonObject["ok"])
+                assertEquals(text, app.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString())
+                assertEquals(JsonPrimitive(text), withTimeout(5000) { api.call(source, "clipboard.read", empty) }.jsonObject["text"])
+                assertNull(approvals.pending.value)
+            }
+            nativeAsk(source, "clipboard.write")
             val first = async { api.call(source, "clipboard.write", params("alpha")) }
             val request = visibleApproval()
-            assertFalse(request.details.contains("alpha"))
+            assertExactSessionChoice(request, run = false)
+            assertNoPrivateDetails(request, "alpha")
+            assertEquals("bravo", app.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString())
             approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
-            first.await()
-            withTimeout(5000) { api.call(source, "clipboard.write", params("alpha")) }
-            val changed = async { error { api.call(source, "clipboard.write", params("bravo")) } }
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-            assertEquals("USER_REJECTED", changed.await())
+            assertEquals(JsonPrimitive(true), withTimeout(5000) { first.await() }.jsonObject["ok"])
+            assertEquals(JsonPrimitive(true), withTimeout(5000) { api.call(source, "clipboard.write", params("alpha")) }.jsonObject["ok"])
+            val rejected = async { error { api.call(source, "clipboard.write", params("bravo")) } }
+            val next = visibleApproval()
+            assertNotEquals(request.id, next.id)
+            assertExactSessionChoice(next, run = false)
+            assertNoPrivateDetails(next, "bravo")
+            approvals.resolve(next.id, PluginApprovalChoice.REJECT)
+            assertEquals("USER_REJECTED", withTimeout(5000) { rejected.await() })
             assertEquals("alpha", app.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString())
         } finally { Dispatchers.resetMain() }
     }
 
-    @Test fun httpSessionApprovalIncludesBodyAndHeaderValuesWithoutDisplayingThem() = runBlocking<Unit> {
+    @Test fun allowedHttpNeedsNoPromptWhileSessionApprovalBindsPrivateBodyAndHeaderValues() = runBlocking<Unit> {
         val http = spyk(PluginHttpService(okhttp3.OkHttpClient()))
-        coEvery { http.execute(any(), any()) } returns buildJsonObject { put("status", 200) }
+        val received = mutableListOf<PluginHttpRequest>()
+        coEvery { http.execute(any(), any()) } coAnswers {
+            received += secondArg<PluginHttpRequest>()
+            buildJsonObject { put("status", 200) }
+        }
         val api = PluginSystemHostApi(app, javax.inject.Provider { gateway }, mockk(), http, mockk())
-        val source = gateway.captureContext(capture, "chat-A")
+        val source = chatContext()
         fun params(body: String = "alpha", token: String = "token-a") = buildJsonObject {
             put("url", "https://example.com/test"); put("method", "POST"); put("body", body)
             put("headers", buildJsonObject { put("Authorization", token) })
         }
-        val first = async { api.call(source, "http.request", params()) }
-        val request = visibleApproval()
-        assertFalse(request.details.contains("alpha")); assertFalse(request.details.contains("token-a"))
-        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
-        first.await()
-        withTimeout(5000) { api.call(source, "http.request", params()) }
-        for (changedParams in listOf(params(body = "bravo"), params(token = "token-b"))) {
-            val changed = async { error { api.call(source, "http.request", changedParams) } }
-            approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-            assertEquals("USER_REJECTED", changed.await())
+        for (arguments in listOf(params(), params(), params(body = "bravo"), params(token = "token-b"))) {
+            assertEquals(JsonPrimitive(200), withTimeout(5000) { api.call(source, "http.request", arguments) }.jsonObject["status"])
+            assertNull(approvals.pending.value)
         }
-        coVerify(exactly = 2) { http.execute(any(), any()) }
+        assertEquals(listOf("alpha", "alpha", "bravo", "alpha"), received.map { it.body })
+        assertEquals(listOf("token-a", "token-a", "token-a", "token-b"), received.map { it.headers["Authorization"] })
+        assertTrue(received.all { it.method == "POST" && it.url.toString() == "https://example.com/test" })
+        nativeAsk(source, "http.request")
+        val first = async { api.call(source, "http.request", params()) }
+        val ticket = visibleApproval()
+        assertExactSessionChoice(ticket, run = false)
+        assertNoPrivateDetails(ticket, "alpha", "token-a")
+        coVerify(exactly = 4) { http.execute(any(), any()) }
+        approvals.resolve(ticket.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive(200), withTimeout(5000) { first.await() }.jsonObject["status"])
+        assertEquals(JsonPrimitive(200), withTimeout(5000) { api.call(source, "http.request", params()) }.jsonObject["status"])
+        for (arguments in listOf(params(body = "bravo"), params(token = "token-b"))) {
+            val rejected = async { error { api.call(source, "http.request", arguments) } }
+            val request = visibleApproval()
+            assertNotEquals(ticket.id, request.id)
+            assertExactSessionChoice(request, run = false)
+            assertNoPrivateDetails(request, "alpha", "bravo", "token-a", "token-b")
+            coVerify(exactly = 6) { http.execute(any(), any()) }
+            approvals.resolve(request.id, PluginApprovalChoice.REJECT)
+            assertEquals("USER_REJECTED", rejected.await())
+        }
+        coVerify(exactly = 6) { http.execute(source, any()) }
+        assertTrue(received.takeLast(2).all { it.body == "alpha" && it.headers["Authorization"] == "token-a" })
     }
 
-    @Test fun nativeSessionChoiceReusesSameChatSourceButNeverAnotherChat() = runBlocking<Unit> {
-        val source = gateway.captureContext(capture, "chat-A")
-        val first = async { gateway.call(source, "bash", shellArgs) }
-        val approval = visibleApproval()
-        assertTrue(approval.canAllowSession)
-        assertFalse(approval.pluginRunSession)
-        approvals.resolve(approval.id, PluginApprovalChoice.ALWAYS_SESSION)
-        assertEquals(JsonPrimitive(0), first.await().jsonObject["exitCode"])
-        val same = withTimeout(5000) { gateway.call(gateway.captureContext(capture, "chat-A"), "bash", shellArgs) }
-        assertEquals(JsonPrimitive(0), same.jsonObject["exitCode"])
-        assertNull(approvals.pending.value)
-        val other = async { error { gateway.call(gateway.captureContext(capture, "chat-B"), "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-        assertEquals("USER_REJECTED", other.await())
-        coVerify(exactly = 2) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+    @Test fun installationAuthorityAllowsOrdinaryCommandsInTheSameAndDifferentChatsWithoutApproval() = runBlocking<Unit> {
+        for (chat in listOf("chat-A", "chat-A", "chat-B")) {
+            val source = gateway.captureContext(capture, chat)
+            try {
+                val value = withTimeout(5000) { gateway.call(source, "bash", shellArgs) }.jsonObject
+                assertEquals(JsonPrimitive(0), value["exitCode"])
+                assertEquals(JsonPrimitive("/work"), value["output"])
+                assertNull(approvals.pending.value)
+            } finally { source.close() }
+        }
+        coVerify(exactly = 3) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
-    @Test fun nativeRunChoiceIsSharedByChildrenButNotByAnotherInvocation() = runBlocking<Unit> {
+    @Test fun nativeAskRequiresANewOnceDecisionForChildrenRetainedSourcesAndAnotherInvocation() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
-        val first = async { gateway.call(source, "bash", shellArgs) }
-        val approval = visibleApproval()
-        assertTrue(approval.canAllowSession)
-        assertTrue(approval.pluginRunSession)
-        approvals.resolve(approval.id, PluginApprovalChoice.ALWAYS_SESSION)
-        first.await()
-        withTimeout(5000) { gateway.call(source.child(), "bash", shellArgs) }
-        assertNull(approvals.pending.value)
-        val nextRun = async { error { gateway.call(gateway.captureContext(capture), "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-        assertEquals("USER_REJECTED", nextRun.await())
-        coVerify(exactly = 2) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+        nativeAsk(source)
+        val tickets = mutableSetOf<String>()
+        for (index in 0..3) {
+            val current = when (index) {
+                0 -> source
+                1 -> source.child()
+                2 -> source.retainSource()
+                else -> gateway.captureContext(capture)
+            }
+            val call = async { gateway.call(current, "bash", shellArgs) }
+            val approval = visibleApproval()
+            assertTrue(tickets.add(approval.id))
+            assertEquals(capture.id, approval.pluginId)
+            assertEquals(PluginApprovalOperation.EXECUTE_COMMAND, approval.operation)
+            assertTrue(approval.details.contains("/work")); assertTrue(approval.details.contains("pwd"))
+            assertExactSessionChoice(approval, run = true)
+            coVerify(exactly = index) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+            approvals.resolve("wrong-ticket", PluginApprovalChoice.ALWAYS_SESSION)
+            approvals.resolve(approval.id, PluginApprovalChoice.ALWAYS)
+            assertFalse(call.isCompleted)
+            assertEquals(approval.id, approvals.pending.value?.id)
+            coVerify(exactly = index) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+            approvals.resolve(approval.id, PluginApprovalChoice.ONCE)
+            assertEquals(JsonPrimitive(0), call.await().jsonObject["exitCode"])
+            assertNull(approvals.pending.value)
+            if (current !== source) current.close()
+        }
+        coVerify(exactly = 4) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
-    @Test fun rememberedPluginSessionStillChecksDenyAndChangedSource() = runBlocking<Unit> {
+    @Test fun sessionGrantReusesOnlyTheExactCommandInTheSameChatAndSource() = runBlocking<Unit> {
+        val original = chatContext()
+        val reviewed = nativeAsk(original)
+        val tickets = mutableSetOf<String>()
+        val first = async { gateway.call(original, "host.bash", shellArgs) }
+        val initial = visibleApproval()
+        assertExactSessionChoice(initial, run = false)
+        assertTrue(tickets.add(initial.id))
+        approvals.resolve(initial.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive("/work"), withTimeout(5000) { first.await() }.jsonObject["output"])
+        original.close()
+
+        val same = chatContext()
+        val reordered = buildJsonObject { put("timeout", 3); put("command", "pwd") }
+        assertEquals(JsonPrimitive("/work"), withTimeout(5000) { gateway.call(same, "bash", reordered) }.jsonObject["output"])
+        assertNull(approvals.pending.value)
+        suspend fun mustAsk(current: PluginInvocationContext, arguments: JsonObject) {
+            val attempt = async { error { gateway.call(current, "bash", arguments) } }
+            val request = visibleApproval()
+            assertTrue(tickets.add(request.id))
+            assertExactSessionChoice(request, run = false)
+            coVerify(exactly = 2) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+            approvals.resolve(request.id, PluginApprovalChoice.REJECT)
+            assertEquals("USER_REJECTED", withTimeout(5000) { attempt.await() })
+        }
+        mustAsk(same, buildJsonObject { put("command", "pwd"); put("timeout", 4) })
+        mustAsk(same, buildJsonObject { put("command", "id"); put("timeout", 3) })
+        rules.set(listOf(PermissionRule.fromCompact("Bash(pwd)", PermissionDecision.DENY)))
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(same, "bash", shellArgs) } })
+        assertNull(approvals.pending.value)
+        rules.set(emptyList())
+        coEvery { policy.evaluate("Bash", any(), null, same.execution) } returns reviewed.copy(hostWriteRootGeneration = 2L)
+        mustAsk(same, shellArgs)
+        same.close()
+
+        val anotherChat = chatContext(session.copy(sessionId = "chat-B"))
+        nativeAsk(anotherChat)
+        mustAsk(anotherChat, shellArgs)
+        anotherChat.close()
+        selection.value = WorkspaceRepository.Selection(requireNotNull(selection.value.workspace))
+        val newSource = chatContext()
+        nativeAsk(newSource)
+        mustAsk(newSource, shellArgs)
+        newSource.close()
+        coVerify(exactly = 2) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+        coVerify(exactly = 0) { grants.allow(any(), any()) }
+        coVerify(exactly = 0) { operationGrants.remember(any(), any(), any()) }
+    }
+
+    @Test fun withoutAChatSessionApprovalIsOnlySharedWithContextsDerivedFromTheApprovedRun() = runBlocking<Unit> {
+        val run = gateway.captureContext(capture)
+        nativeAsk(run)
+        val first = async { gateway.call(run, "bash", shellArgs) }
+        val request = visibleApproval()
+        assertExactSessionChoice(request, run = true)
+        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive(0), withTimeout(5000) { first.await() }.jsonObject["exitCode"])
+        val retained = run.retainSource()
+        run.child().use { child ->
+            assertEquals(JsonPrimitive(0), withTimeout(5000) { gateway.call(child, "bash", shellArgs) }.jsonObject["exitCode"])
+        }
+        run.close()
+        retained.use {
+            assertEquals(JsonPrimitive(0), withTimeout(5000) { gateway.call(it, "bash", shellArgs) }.jsonObject["exitCode"])
+        }
+        val independent = gateway.captureContext(capture)
+        assertEquals(run.sourceIdentity, independent.sourceIdentity)
+        val retry = async { error { gateway.call(independent, "bash", shellArgs) } }
+        val next = visibleApproval()
+        assertNotEquals(request.id, next.id)
+        assertExactSessionChoice(next, run = true)
+        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
+        approvals.resolve(next.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { retry.await() })
+        independent.close()
+        coVerify(exactly = 3) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+    }
+
+    @Test fun incompleteChrootEvidenceCannotCreateASessionGrant() = runBlocking<Unit> {
+        val source = chatContext()
+        val reviewed = nativeAsk(source)
+        val proof = requireNotNull(reviewed.permissionSource)
+        val instance = requireNotNull(proof.chrootInstance)
+        for (incomplete in listOf(
+            reviewed.copy(permissionSource = null),
+            reviewed.copy(permissionSource = proof.copy(localRuntime = LocalContainerRuntime.PROOT)),
+            reviewed.copy(permissionSource = proof.copy(workspaceIdentity = null)),
+            reviewed.copy(permissionSource = proof.copy(chrootInstance = null)),
+            reviewed.copy(permissionSource = proof.copy(chrootInstance = instance.copy(id = ""))),
+            reviewed.copy(permissionSource = proof.copy(chrootInstance = instance.copy(device = 0))),
+            reviewed.copy(permissionSource = proof.copy(chrootInstance = instance.copy(inode = 0))),
+            reviewed.copy(permissionSource = proof.copy(chrootInstance = instance.copy(installGeneration = 0))),
+            reviewed.copy(hostWriteRootAuthorityId = ""),
+            reviewed.copy(hostWriteRootGeneration = null)
+        )) {
+            coEvery { policy.evaluate("Bash", shellArgs, null, source.execution) } returns incomplete
+            val attempt = async { error { gateway.call(source, "bash", shellArgs) } }
+            val request = visibleApproval()
+            assertFalse(request.canAllowSession); assertFalse(request.canAlwaysAllow)
+            approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
+            approvals.resolve(request.id, PluginApprovalChoice.REJECT)
+            assertEquals("USER_REJECTED", withTimeout(5000) { attempt.await() })
+        }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun opaqueAdditionalPolicyCannotReuseADirectGrantOrOfferASessionDecision() = runBlocking<Unit> {
+        val source = chatContext()
+        nativeAsk(source)
+        val direct = async { gateway.call(source, "bash", shellArgs) }
+        val ticket = visibleApproval()
+        assertExactSessionChoice(ticket, run = false)
+        approvals.resolve(ticket.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive(0), withTimeout(5000) { direct.await() }.jsonObject["exitCode"])
+        val ask = async { error {
+            gateway.authorize(source, "Bash", shellArgs, PluginApprovalOperation.EXECUTE_COMMAND, "pwd") {
+                gateway.checkPolicy(source, "readFile", buildJsonObject { put("path", "data://control") })
+            }
+        } }
+        val request = visibleApproval()
+        assertNotEquals(ticket.id, request.id)
+        assertFalse(request.canAllowSession); assertFalse(request.canAlwaysAllow)
+        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
+        rules.set(listOf(PermissionRule.fromCompact("readFile", PermissionDecision.DENY)))
+        approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { ask.await() })
+        assertNull(approvals.pending.value)
+        coVerify(exactly = 1) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun installationAuthorityStillChecksDenyAndNeverRevivesAChangedSource() = runBlocking<Unit> {
         val source = gateway.captureContext(capture, "chat-A")
-        val first = async { gateway.call(source, "bash", shellArgs) }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ALWAYS_SESSION)
-        first.await()
+        assertEquals(JsonPrimitive(0), withTimeout(5000) { gateway.call(source, "bash", shellArgs) }.jsonObject["exitCode"])
         rules.set(listOf(PermissionRule.fromCompact("Bash(pwd)", PermissionDecision.DENY)))
         assertEquals("SYSTEM_DENIED", error { gateway.call(source, "bash", shellArgs) })
         assertNull(approvals.pending.value)
         rules.set(emptyList())
         selection.value = WorkspaceRepository.Selection(Workspace("work", "/work", WorkspaceType.INTERNAL))
-        val changed = async { error { gateway.call(gateway.captureContext(capture, "chat-A"), "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
-        assertEquals("USER_REJECTED", changed.await())
-        coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+        val stale = withTimeout(5000) { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
+        assertTrue(stale is CancellationException)
+        val current = gateway.captureContext(capture, "chat-A")
+        assertNotEquals(source.runtimeOwner, current.runtimeOwner)
+        assertEquals(JsonPrimitive(0), withTimeout(5000) { gateway.call(current, "bash", shellArgs) }.jsonObject["exitCode"])
+        assertNull(approvals.pending.value)
+        coVerify(exactly = 2) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
     }
 
-    @Test fun denyArrivingBeforeSessionChoicePreventsRememberingIt() = runBlocking<Unit> {
-        val source = gateway.captureContext(capture, "chat-A")
+    @Test fun denyBeforeSessionClickPreventsExecutionAndCannotRememberTheChoice() = runBlocking<Unit> {
+        val source = chatContext()
+        nativeAsk(source)
         val first = async { error { gateway.call(source, "bash", shellArgs) } }
         val request = visibleApproval()
+        assertExactSessionChoice(request, run = false)
+        assertFalse(first.isCompleted)
         rules.set(listOf(PermissionRule.fromCompact("Bash", PermissionDecision.DENY)))
         approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
         assertEquals("SYSTEM_DENIED", first.await())
         rules.set(emptyList())
         val retry = async { error { gateway.call(source, "bash", shellArgs) } }
-        approvals.resolve(visibleApproval().id, PluginApprovalChoice.REJECT)
+        val next = visibleApproval()
+        assertNotEquals(request.id, next.id)
+        approvals.resolve(next.id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", retry.await())
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
-    @Test fun nativePermissionApiHasSessionChoiceWithoutResolvingQuestionsOrPlans() = runBlocking<Unit> {
+    @Test fun nativePermissionApiUsesInstallationAuthorityWithoutResolvingQuestionsOrPlans() = runBlocking<Unit> {
         val api = PluginNativePermissionApi(javax.inject.Provider { gateway }, approvals)
         val source = gateway.captureContext(capture, "chat-A")
         fun params(kind: String, sessionId: String = "chat-A") = buildJsonObject {
@@ -613,23 +883,21 @@ class PluginHostIntegrationTest {
             put("title", "Permission"); put("description", "Exact operation")
             put("operation", buildJsonObject { put("kind", kind); put("target", "sample") })
         }
-        val first = async { api.call(source, "permissions.request", params("sampleOperation")) }
-        val approval = visibleApproval()
-        assertTrue(approval.canAllowSession)
-        approvals.resolve(approval.id, PluginApprovalChoice.ALWAYS_SESSION)
-        assertEquals(JsonPrimitive("allow"), first.await().jsonObject["decision"])
-        assertEquals(JsonPrimitive("allow"), withTimeout(5000) {
-            api.call(source, "permissions.request", params("sampleOperation"))
-        }.jsonObject["decision"])
-        assertNull(approvals.pending.value)
+        for (kind in listOf("sampleOperation", "sampleOperation", "differentOperation")) {
+            assertEquals(JsonPrimitive("allow"), withTimeout(5000) {
+                api.call(source, "permissions.request", params(kind))
+            }.jsonObject["decision"])
+            assertNull(approvals.pending.value)
+        }
         for (kind in listOf("Root", "Shizuku", "submitPlan", "planMode", "askUserQuestion")) {
             assertEquals("SYSTEM_PROTECTED", error { api.call(source, "permissions.request", params(kind)) })
         }
         assertEquals("CONTEXT_CHANGED", error { api.call(source, "permissions.request", params("sampleOperation", "chat-B")) })
     }
 
-    @Test fun ruleChangedWhileApprovalVisibleDeniesEvenAfterAllowClick() = runBlocking<Unit> {
+    @Test fun ruleChangedWhileNativeAskVisibleDeniesEvenAfterAllowClick() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
+        nativeAsk(source)
         val result = async { error { gateway.call(source, "bash", shellArgs) } }
         val request = visibleApproval()
         rules.set(listOf(PermissionRule.fromCompact("Bash", PermissionDecision.DENY)))
@@ -638,16 +906,311 @@ class PluginHostIntegrationTest {
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
     }
 
-    @Test fun workspaceRoundTripRevokesQueuedApprovalAndCannotReuseIt() = runBlocking<Unit> {
+    @Test fun workspaceRoundTripRevokesNativeAskAndCannotReuseItsTicket() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
+        nativeAsk(source)
         val result = async { try { gateway.call(source, "bash", shellArgs); false } catch (_: CancellationException) { true } }
         val request = visibleApproval()
         selection.value = WorkspaceRepository.Selection(null)
         selection.value = WorkspaceRepository.Selection(Workspace("work", "/work", WorkspaceType.INTERNAL))
-        approvals.resolve(request.id, true)
+        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS_SESSION)
         assertTrue(withTimeout(5000) { result.await() })
         assertNull(approvals.pending.value)
+        val current = gateway.captureContext(capture)
+        nativeAsk(current)
+        val retry = async { error { gateway.call(current, "bash", shellArgs) } }
+        val next = visibleApproval()
+        assertNotEquals(request.id, next.id)
+        approvals.resolve(request.id, true)
+        assertFalse(retry.isCompleted)
+        assertEquals(next.id, approvals.pending.value?.id)
+        approvals.resolve(next.id, false)
+        assertEquals("USER_REJECTED", retry.await())
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun ordinaryAllowIsDeniedWhenThePolicyChangesDuringItsImmediateRecheck() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        var evaluations = 0
+        coEvery { policy.evaluate("Bash", any(), any(), any()) } coAnswers {
+            val current = callOriginal() as EvalResult
+            if (++evaluations == 1) rules.set(listOf(PermissionRule.fromCompact("Bash", PermissionDecision.DENY)))
+            current
+        }
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(source, "bash", shellArgs) } })
+        assertEquals(2, evaluations)
+        assertNull(approvals.pending.value)
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun ordinaryAllowRejectsChangedVerdictAndSourceEvidenceWithoutOpeningApproval() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val reviewed = gateway.checkPolicy(source, "Bash", shellArgs)
+        assertEquals(Verdict.ALLOW, reviewed.verdict)
+        for (changed in listOf(
+            reviewed.copy(verdict = Verdict.ASK),
+            reviewed.copy(permissionSource = requireNotNull(reviewed.permissionSource).copy(workspacePath = "/another")),
+            reviewed.copy(hostSystemTargets = setOf("WRITE:/fixture-host/changed")),
+            reviewed.copy(hostWriteRootGeneration = 2L, hostWriteRootAuthorityId = "changed-authority")
+        )) {
+            coEvery { policy.evaluate("Bash", any(), any(), any()) } returnsMany listOf(reviewed, changed)
+            assertEquals("CONTEXT_CHANGED", withTimeout(5000) { error { gateway.call(source, "bash", shellArgs) } })
+            assertNull(approvals.pending.value)
+        }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun neitherOnceNorSessionClickMayUseChangedPolicySourceOrHostWriteProof() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val reviewed = nativeAsk(source)
+        for (changed in listOf(
+            reviewed.copy(verdict = Verdict.ALLOW),
+            reviewed.copy(permissionSource = requireNotNull(reviewed.permissionSource).copy(profileConfigurationRevision = 1L)),
+            reviewed.copy(permissionSource = requireNotNull(reviewed.permissionSource).copy(pluginSourceIdentity = Any())),
+            reviewed.copy(hostSystemTargets = setOf("WRITE:/fixture-host/changed")),
+            reviewed.copy(hostSystemUncertainties = setOf("changed-host-target")),
+            reviewed.copy(hostWriteRootGeneration = 2L),
+            reviewed.copy(hostWriteRootAuthorityId = "changed-authority")
+        )) {
+            for (choice in listOf(PluginApprovalChoice.ONCE, PluginApprovalChoice.ALWAYS_SESSION)) {
+                coEvery { policy.evaluate("Bash", any(), any(), any()) } returns reviewed
+                val call = async { error { gateway.call(source, "bash", shellArgs) } }
+                val request = visibleApproval()
+                assertExactSessionChoice(request, run = true)
+                coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+                coEvery { policy.evaluate("Bash", any(), any(), any()) } returns changed
+                approvals.resolve(request.id, choice)
+                assertEquals("CONTEXT_CHANGED", withTimeout(5000) { call.await() })
+                assertNull(approvals.pending.value)
+            }
+        }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun copySourceDenyWinsBeforeAuthorizationAndAfterNativeOnceClick() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val original = File(manager.dataDirectory(capture.id), "copy-source.txt").apply { writeText("unchanged") }
+        val target = File(manager.dataDirectory(capture.id), "copy-target.txt")
+        val args = buildJsonObject { put("from", "data://copy-source.txt"); put("to", "data://copy-target.txt") }
+        rules.set(listOf(PermissionRule.fromCompact("readFile", PermissionDecision.DENY)))
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(source, "fs.copy", args) } })
+        assertFalse(target.exists())
+        assertNull(approvals.pending.value)
+        rules.set(emptyList())
+        nativeAsk(source, "writeFile")
+        val call = async { error { gateway.call(source, "fs.copy", args) } }
+        val request = visibleApproval()
+        assertFalse(target.exists())
+        rules.set(listOf(PermissionRule.fromCompact("readFile", PermissionDecision.DENY)))
+        approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { call.await() })
+        assertFalse(target.exists())
+        assertEquals("unchanged", original.readText())
+        assertNull(approvals.pending.value)
+    }
+
+    @Test fun ordinaryCopyRechecksItsReadSourcePolicyEvenWhenTheWritePolicyAllows() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val original = File(manager.dataDirectory(capture.id), "copy-source.txt").apply { writeText("unchanged") }
+        val target = File(manager.dataDirectory(capture.id), "copy-target.txt")
+        coEvery { policy.evaluate("readFile", any(), any(), any()) } returnsMany listOf(
+            EvalResult(Verdict.ALLOW), EvalResult(Verdict.DENY))
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(source, "fs.copy", buildJsonObject {
+            put("from", "data://copy-source.txt"); put("to", "data://copy-target.txt")
+        }) } })
+        assertFalse(target.exists())
+        assertEquals("unchanged", original.readText())
+        assertNull(approvals.pending.value)
+        coVerify(exactly = 2) { policy.evaluate("readFile", any(), any(), any()) }
+    }
+
+    @Test fun copySourceReadAskStillRequiresNativeApprovalWhenItsDestinationAllows() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val original = File(manager.dataDirectory(capture.id), "copy-source-ask.txt").apply { writeText("source-content") }
+        val target = File(manager.dataDirectory(capture.id), "copy-target-allow.txt").apply { writeText("existing-target") }
+        val from = "data://${original.name}"
+        val to = "data://${target.name}"
+        val args = buildJsonObject { put("from", from); put("to", to); put("overwrite", true) }
+        assertEquals(Verdict.ALLOW, gateway.checkPolicy(source, "writeFile", buildJsonObject {
+            put("method", "fs.copy"); put("path", to); put("from", from); put("to", to); put("overwrite", true)
+        }).verdict)
+        val reviewed = nativeAsk(source, "readFile")
+        val call = async { error { gateway.call(source, "fs.copy", args) } }
+        val request = visibleApproval()
+        assertExactSessionChoice(request, run = true)
+        assertTrue(request.details.contains(requireNotNull(reviewed.askTitle)))
+        reviewed.hostSystemTargets.forEach { assertTrue(request.details.contains(it)) }
+        assertFalse(request.details.contains(requireNotNull(reviewed.approvalNote)))
+        assertFalse(call.isCompleted)
+        assertEquals("source-content", original.readText())
+        assertEquals("existing-target", target.readText())
+        coVerify(exactly = 1) { policy.evaluate("readFile", match { it["path"] == JsonPrimitive(from) }, any(), any()) }
+        approvals.resolve(request.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { call.await() })
+        assertEquals("source-content", original.readText())
+        assertEquals("existing-target", target.readText())
+        assertNull(approvals.pending.value)
+    }
+
+    @Test fun copySessionApprovalChecksBothEndpointsEvenWhenOnlySourceEvidenceChanges() = runBlocking<Unit> {
+        val source = chatContext()
+        val original = File(source.dataDirectory, "source.txt").apply { writeText("source-content") }
+        val target = File(source.dataDirectory, "target.txt").apply { writeText("unchanged") }
+        val args = buildJsonObject { put("from", "data://${original.name}"); put("to", "data://${target.name}"); put("overwrite", true) }
+        val destination = nativeAsk(source, "writeFile")
+        val read = nativeAsk(source, "readFile").copy(hostSystemTargets = setOf("READ:/fixture-host/source"),
+            hostSystemUncertainties = setOf("uncertain-source-access"))
+        coEvery { policy.evaluate("readFile", any(), null, source.execution) } returns read
+        val call = async { gateway.call(source, "fs.copy", args) }
+        val ticket = visibleApproval()
+        assertExactSessionChoice(ticket, run = false)
+        for (evidence in destination.hostSystemTargets + read.hostSystemTargets + read.hostSystemUncertainties) {
+            assertTrue(ticket.details.contains(evidence))
+        }
+        assertFalse(ticket.details.contains(requireNotNull(read.approvalNote)))
+        approvals.resolve(ticket.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive(true), withTimeout(5000) { call.await() }.jsonObject["ok"])
+        assertEquals("source-content", target.readText())
+        assertEquals(JsonPrimitive(true), withTimeout(5000) { gateway.call(source, "fs.copy", args) }.jsonObject["ok"])
+        coEvery { policy.evaluate("readFile", any(), null, source.execution) } returns read.copy(hostWriteRootGeneration = 2L)
+        target.writeText("must-survive")
+        val changed = async { error { gateway.call(source, "fs.copy", args) } }
+        val next = visibleApproval()
+        assertNotEquals(ticket.id, next.id)
+        assertExactSessionChoice(next, run = false)
+        approvals.resolve(next.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { changed.await() })
+        assertEquals("source-content", original.readText())
+        assertEquals("must-survive", target.readText())
+    }
+
+    @Test fun renameSourceWriteAskStillRequiresNativeApprovalWhenItsDestinationAllows() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val original = File(manager.dataDirectory(capture.id), "rename-source-ask.txt").apply { writeText("source-content") }
+        val target = File(manager.dataDirectory(capture.id), "rename-target-allow.txt").apply { writeText("existing-target") }
+        val from = "data://${original.name}"
+        val to = "data://${target.name}"
+        val args = buildJsonObject { put("from", from); put("to", to); put("overwrite", true) }
+        val reviewed = nativeAsk(source, "writeFile")
+        var destinationEvaluations = 0
+        var sourceEvaluations = 0
+        coEvery { policy.evaluate("writeFile", any(), any(), any()) } coAnswers {
+            val current = callOriginal() as EvalResult
+            if (secondArg<Map<String, JsonElement>>()["path"] == JsonPrimitive(from)) {
+                sourceEvaluations++
+                if (current.verdict == Verdict.DENY) current else reviewed
+            } else {
+                destinationEvaluations++
+                assertEquals(Verdict.ALLOW, current.verdict)
+                current
+            }
+        }
+        val call = async { error { gateway.call(source, "fs.rename", args) } }
+        val request = visibleApproval()
+        assertEquals(1, destinationEvaluations)
+        assertEquals(1, sourceEvaluations)
+        assertExactSessionChoice(request, run = true)
+        assertTrue(request.details.contains(requireNotNull(reviewed.askTitle)))
+        reviewed.hostSystemTargets.forEach { assertTrue(request.details.contains(it)) }
+        assertFalse(request.details.contains(requireNotNull(reviewed.approvalNote)))
+        assertFalse(call.isCompleted)
+        assertEquals("source-content", original.readText())
+        assertEquals("existing-target", target.readText())
+        approvals.resolve(request.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { call.await() })
+        assertEquals("source-content", original.readText())
+        assertEquals("existing-target", target.readText())
+        assertNull(approvals.pending.value)
+    }
+
+    @Test fun copyAndRenameSourceRechecksRejectChangedProofOrDenyWithoutMutatingEitherEndpoint() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        for (method in listOf("fs.copy", "fs.rename")) {
+            val original = File(manager.dataDirectory(capture.id), "${method.substringAfter('.')}-source-proof.txt").apply { writeText("source-content") }
+            val target = File(manager.dataDirectory(capture.id), "${method.substringAfter('.')}-target-proof.txt").apply { writeText("existing-target") }
+            val from = "data://${original.name}"
+            val to = "data://${target.name}"
+            val args = buildJsonObject { put("from", from); put("to", to); put("overwrite", true) }
+            val toolName = if (method == "fs.copy") "readFile" else "writeFile"
+            val reviewed = nativeAsk(source, toolName)
+            var sourceResult = reviewed
+            coEvery { policy.evaluate(toolName, any(), any(), any()) } coAnswers {
+                val current = callOriginal() as EvalResult
+                when {
+                    current.verdict == Verdict.DENY -> current
+                    secondArg<Map<String, JsonElement>>()["path"] == JsonPrimitive(from) -> sourceResult
+                    else -> {
+                        assertEquals(Verdict.ALLOW, current.verdict)
+                        current
+                    }
+                }
+            }
+            for ((changed, expected) in listOf(
+                reviewed.copy(permissionSource = requireNotNull(reviewed.permissionSource).copy(workspacePath = "/another")) to "CONTEXT_CHANGED",
+                reviewed.copy(hostWriteRootGeneration = 2L) to "CONTEXT_CHANGED",
+                reviewed.copy(verdict = Verdict.DENY) to "SYSTEM_DENIED"
+            )) {
+                sourceResult = reviewed
+                val call = async { error { gateway.call(source, method, args) } }
+                val request = visibleApproval()
+                assertExactSessionChoice(request, run = true)
+                assertEquals("source-content", original.readText())
+                assertEquals("existing-target", target.readText())
+                sourceResult = changed
+                approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+                assertEquals(expected, withTimeout(5000) { call.await() })
+                assertEquals("source-content", original.readText())
+                assertEquals("existing-target", target.readText())
+                assertNull(approvals.pending.value)
+            }
+        }
+    }
+
+    @Test fun ordinaryAllowAndNativeOnceBothRejectAReplacedPluginDataDirectory() = runBlocking<Unit> {
+        for (requiresNativeAsk in listOf(false, true)) {
+            val source = gateway.captureContext(capture)
+            fun replaceDataDirectory() {
+                val root = manager.dataDirectory(capture.id)
+                assertTrue(root.renameTo(File(root.parentFile, "${root.name}-previous-$requiresNativeAsk")))
+                assertTrue(root.mkdir())
+            }
+            val failure = if (requiresNativeAsk) {
+                nativeAsk(source)
+                val call = async { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
+                val request = visibleApproval()
+                replaceDataDirectory()
+                approvals.resolve(request.id, PluginApprovalChoice.ONCE)
+                withTimeout(5000) { call.await() }
+            } else {
+                val reviewed = gateway.checkPolicy(source, "Bash", shellArgs)
+                coEvery { policy.evaluate("Bash", any(), any(), any()) } answers {
+                    replaceDataDirectory()
+                    reviewed
+                }
+                withTimeout(5000) { runCatching { gateway.call(source, "bash", shellArgs) }.exceptionOrNull() }
+            }
+            assertTrue(failure is CancellationException)
+            assertNull(approvals.pending.value)
+            source.close()
+        }
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun missingBoundSourceCannotGainInstallationAuthorityButCapturedSourceStillCan() = runBlocking<Unit> {
+        val bound = gateway.captureContext(capture)
+        val missing = PluginInvocationContext(capture, bound.execution, bound.workspacePath, bound.sessionId,
+            manager.dataDirectory(capture.id), kotlinx.coroutines.flow.emptyFlow(), runtimeOwner = bound.runtimeOwner) {}
+        try {
+            assertEquals("CONTEXT_REQUIRED", withTimeout(5000) { error { gateway.call(missing, "bash", shellArgs) } })
+            assertNull(approvals.pending.value)
+            coVerify(exactly = 0) { policy.evaluate(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+            val result = withTimeout(5000) { gateway.call(bound, "bash", shellArgs) }.jsonObject
+            assertEquals(JsonPrimitive(0), result["exitCode"])
+            assertEquals(JsonPrimitive("/work"), result["output"])
+            assertNull(approvals.pending.value)
+            coVerify(exactly = 1) { commands.runCommandSyncUnbounded("pwd", "/work", 3000) }
+        } finally { missing.close(); bound.close() }
     }
 
     @Test fun browserWorkspaceIsFrozenBeforeNativeApprovalAndTheSameTokenReachesTheTool() = runBlocking<Unit> {
@@ -670,6 +1233,7 @@ class PluginHostIntegrationTest {
         }
         registry.register("browser", browser)
         val source = gateway.captureContext(capture)
+        nativeAsk(source, "browser")
         val call = async { gateway.call(source, "tools.execute", buildJsonObject { put("name", "browser") }) }
         val request = visibleApproval()
         assertNotNull(captured)
@@ -695,6 +1259,7 @@ class PluginHostIntegrationTest {
             override suspend fun execute(args: Map<String, JsonElement>): ToolResult { executed++; return ToolResult.Success(empty) }
         })
         val source = gateway.captureContext(capture)
+        nativeAsk(source, "browser")
         val call = async { runCatching { gateway.call(source, "tools.execute", buildJsonObject { put("name", "browser") }) }.exceptionOrNull() }
         val request = visibleApproval()
         io.mockk.verify(exactly = 1) { workspaces.bindBrowserWorkspace(any()) }
@@ -718,8 +1283,13 @@ class PluginHostIntegrationTest {
         val listed = gateway.call(source, "tools.list", buildJsonObject { put("includeSchema", true) }).jsonObject.getValue("tools").jsonArray
         assertEquals(JsonPrimitive("webfetch"), listed.single().jsonObject["name"])
         assertNotNull(listed.single().jsonObject["inputSchema"])
+        assertEquals(JsonPrimitive("host-policy"), listed.single().jsonObject["permissionPolicy"])
+        nativeAsk(source, "webfetch")
         val result = async { error { gateway.call(source, "tools.execute", buildJsonObject { put("name", "webfetch") }) } }
-        approvals.resolve(visibleApproval().id, false)
+        val request = visibleApproval()
+        assertEquals(0, calls)
+        assertExactSessionChoice(request, run = true)
+        approvals.resolve(request.id, false)
         assertEquals("USER_REJECTED", result.await()); assertEquals(0, calls)
     }
 
@@ -733,29 +1303,41 @@ class PluginHostIntegrationTest {
         assertTrue(factory.launches.isEmpty()); assertNull(chatApprovals.pendingRequest.value)
     }
 
-    @Test fun modelToolApprovalIsOneShotAndCannotUseSessionGrant() = runBlocking<Unit> {
+    @Test fun modelToolRejectsNativeChatTicketsAndPersistentChoicesBeforeStarting() = runBlocking<Unit> {
+        val source = chatContext()
+        nativeAsk(source, name)
         val tool = tool()
         val call = async { tool.executeWithContext(payload, session) }
         val request = visibleApproval()
         assertTrue(request.details.contains(requireNotNull(session.sessionId)))
-        assertTrue(request.canAlwaysAllow)
+        assertExactSessionChoice(request, run = false)
         chatApprovals.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
+        approvals.resolve("not-the-plugin-ticket", PluginApprovalChoice.ALWAYS_SESSION)
+        approvals.resolve(request.id, PluginApprovalChoice.ALWAYS)
         assertFalse(call.isCompleted)
+        assertTrue(factory.launches.isEmpty())
         approvals.resolve(request.id, PluginApprovalChoice.REJECT)
         assertEquals("USER_REJECTED", (call.await() as ToolResult.Error).code)
         assertTrue(factory.launches.isEmpty())
     }
 
-    @Test fun modelInvocationAndReverseCommandUseDistinctNativeDecisions() = runBlocking<Unit> {
+    @Test fun modelInvocationAndReverseCommandUseDistinctNativeAskDecisions() = runBlocking<Unit> {
+        val source = chatContext()
+        nativeAsk(source, name)
+        nativeAsk(source)
         val call = async { tool().executeWithContext(payload, session) }
         val permission = visibleApproval()
-        assertTrue(factory.launches.isEmpty()); approvals.resolve(permission.id, PluginApprovalChoice.ONCE)
+        assertExactSessionChoice(permission, run = false)
+        assertTrue(factory.launches.isEmpty()); approvals.resolve(permission.id, PluginApprovalChoice.ALWAYS_SESSION)
         val process = withTimeout(5000) { factory.started.receive() }
         val rpc = process.message()
         assertEquals(JsonPrimitive("tool.invoke"), rpc["method"])
         assertEquals(payload, rpc.getValue("params").jsonObject["args"])
         process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", "child"); put("method", "host.bash"); put("params", shellArgs) })
         val nested = visibleApproval(); assertEquals(PluginApprovalOperation.EXECUTE_COMMAND, nested.operation)
+        assertNotEquals(permission.id, nested.id)
+        assertExactSessionChoice(nested, run = false)
+        coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         approvals.resolve(nested.id, false)
         assertEquals(JsonPrimitive("USER_REJECTED"), process.message().getValue("error").jsonObject["code"])
         process.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", rpc.getValue("id")); put("result", "ok") })
@@ -824,20 +1406,104 @@ class PluginHostIntegrationTest {
         } finally { page.close() }
     }
 
-    @Test fun chatSessionGrantsCannotApprovePluginOperationsOrProtectedTools() = runBlocking<Unit> {
+    @Test fun realNativeShellGrantCannotApprovePluginRequestsAndPluginScopeNeverGrantsNativeAccess() = runBlocking<Unit> {
+        val manifest = PluginCoreFixtures.manifest(contributions = """"shizuku":{"purpose":"Inspect fixture settings"}""")
+        PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest))
+        capture = PluginCoreFixtures.activate(manager)
+        val source = chatContext()
+        val identity = ShizukuIdentity(2000, "fixture-shell-connection")
+        every { shizuku.accessSnapshot() } returns identity
+        val command = "touch /sys/fixture-settings"
+        val args = buildJsonObject { put("command", command); put("timeout", 3) }
+        coEvery { shizuku.runPluginCommandUnbounded(command, 3000, identity) } returns ShizukuCommandResult("fixture", 0)
+        extensions += PluginSystemHostApi(app, javax.inject.Provider { gateway }, mockk(), mockk(), shizuku)
+        val native = policy.evaluate("Shizuku", args, session.sessionId, source.execution)
+        assertEquals(Verdict.ASK, native.verdict)
+        val nativeKey = requireNotNull(native.sessionGrant)
+        grants.allow(session.sessionId, nativeKey)
+        assertEquals(Verdict.ALLOW, policy.evaluate("Shizuku", args, session.sessionId, source.execution).verdict)
+
+        val first = async { error { gateway.call(source, "host.shizuku.exec", args) } }
+        val rejected = visibleApproval()
+        assertExactSessionChoice(rejected, run = false)
+        approvals.resolve(rejected.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { first.await() })
+        coVerify(exactly = 0) { shizuku.runPluginCommandUnbounded(any(), any(), any()) }
+        coVerify(exactly = 1) { policy.evaluate("Shizuku", args, null, source.execution) }
+        coVerify(exactly = 0) { policy.evaluate("Shizuku", args, null, null) }
+        coVerify(exactly = 2) { policy.evaluate("Shizuku", args, session.sessionId, any()) }
+
+        grants.revokeSession(session.sessionId)
+        val accepted = async { gateway.call(source, "host.shizuku.exec", args) }
+        val next = visibleApproval()
+        assertNotEquals(rejected.id, next.id)
+        assertExactSessionChoice(next, run = false)
+        approvals.resolve(next.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals(JsonPrimitive("fixture"), withTimeout(5000) { accepted.await() }.jsonObject["output"])
+        assertEquals(JsonPrimitive("fixture"), withTimeout(5000) { gateway.call(source, "host.shizuku.exec", args) }.jsonObject["output"])
+        assertFalse(grants.isAllowed(session.sessionId, nativeKey))
+        assertEquals(Verdict.ASK, policy.evaluate("Shizuku", args, session.sessionId, source.execution).verdict)
+        coVerify(exactly = 1) { grants.allow(any(), any()) }
+        coVerify(exactly = 0) { operationGrants.remember(any(), any(), any()) }
+
+        rules.set(listOf(PermissionRule.fromCompact("Shizuku", PermissionDecision.DENY)))
+        assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(source, "host.shizuku.exec", args) } })
+        rules.set(emptyList())
+        val whileWaiting = async { error { gateway.call(source, "host.shizuku.exec", buildJsonObject {
+            put("command", "touch /sys/other-fixture"); put("timeout", 3)
+        }) } }
+        val stale = visibleApproval()
+        assertExactSessionChoice(stale, run = false)
+        every { shizuku.accessSnapshot() } returns ShizukuIdentity(2000, "replacement-shell-connection")
+        approvals.resolve(stale.id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertEquals("CONTEXT_CHANGED", withTimeout(5000) { whileWaiting.await() })
+        val replacement = async { error { gateway.call(source, "host.shizuku.exec", args) } }
+        val replacementTicket = visibleApproval()
+        assertNotEquals(stale.id, replacementTicket.id)
+        assertExactSessionChoice(replacementTicket, run = false)
+        approvals.resolve(replacementTicket.id, PluginApprovalChoice.REJECT)
+        assertEquals("USER_REJECTED", withTimeout(5000) { replacement.await() })
+        every { shizuku.accessSnapshot() } returns ShizukuIdentity(0, identity.connectionId)
+        assertEquals("SHIZUKU_NOT_READY", error { gateway.call(source, "host.shizuku.exec", args) })
+        assertEquals("TOOL_NOT_ALLOWED", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("name", "Shizuku"); put("arguments", args) }) })
+        assertNull(approvals.pending.value)
+        coVerify(exactly = 2) { shizuku.runPluginCommandUnbounded(any(), any(), any()) }
+        source.close()
+    }
+
+    @Test fun legacyChatSessionAndPersistentGrantsCannotApproveNativeAskOrProtectedTools() = runBlocking<Unit> {
         coEvery { grants.isAllowed(any(), any()) } returns true
-        val source = gateway.captureContext(capture, "chat-A")
+        val source = chatContext()
+        val reviewed = nativeAsk(source)
+        operationGrants.remember(source, "Bash", shellArgs)
+        assertTrue(operationGrants.isAllowed(source, "Bash", shellArgs))
+        val scope = requireNotNull(source.sessionApprovalScope("Bash", shellArgs, reviewed))
+        val legacy = async(start = CoroutineStart.UNDISPATCHED) {
+            approvals.awaitApproval(capture.id, "Sample", PluginApprovalOperation.EXECUTE_COMMAND,
+                "Legacy plugin operation", source.changes, source::checkCurrent,
+                canAlwaysAllow = true, sourceIdentity = source.sourceIdentity, sessionScope = scope)
+        }
+        approvals.resolve(visibleApproval().id, PluginApprovalChoice.ALWAYS_SESSION)
+        assertTrue(legacy.await())
         try {
             val call = async { error { gateway.call(source, "host.bash", shellArgs) } }
             val native = visibleApproval()
             assertEquals(capture.id, native.pluginId)
             assertEquals(PluginApprovalOperation.EXECUTE_COMMAND, native.operation)
+            assertExactSessionChoice(native, run = false)
+            assertFalse(call.isCompleted)
+            coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
             approvals.resolve(native.id, PluginApprovalChoice.REJECT)
             assertEquals("USER_REJECTED", call.await())
             for (tool in listOf("Root", "Shizuku", "submitPlan")) {
                 assertEquals(tool, "TOOL_NOT_ALLOWED", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("name", tool) }) })
             }
             assertNull(approvals.pending.value)
+            coVerify(exactly = 1) { policy.evaluate("Bash", shellArgs, null, source.execution) }
+            coVerify(exactly = 0) { policy.evaluate("Bash", shellArgs, session.sessionId, any()) }
+            coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+            coVerify(exactly = 1) { operationGrants.isAllowed(source, "Bash", shellArgs) }
+            coVerify(exactly = 1) { operationGrants.remember(source, "Bash", shellArgs) }
             coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
         } finally { source.close() }
     }
@@ -894,16 +1560,13 @@ class PluginHostIntegrationTest {
         assertEquals("CONTEXT_REQUIRED", error { missingSource.runtimeContext() })
     }
 
-    @Test fun overlayBackgroundAndItsChildrenCannotReviveAfterFastRegrant() = runBlocking<Unit> {
+    @Test fun revokedOverlayBackgroundAndItsChildrenCannotReviveWhenANewActivationGetsDefaultAuthority() = runBlocking<Unit> {
         val manifest = PluginCoreFixtures.manifest(contributions = """"overlay":{"purpose":"Show a surface","surfaces":[{"id":"ball","page":"ball.html"}]}""")
         PluginCoreFixtures.install(manager, PluginCoreFixtures.archive(manifest, listOf("ball.html" to "<html>Overlay</html>".toByteArray())))
         val overlay = PluginCoreFixtures.activate(manager)
-        suspend fun grant(): String {
-            val challenge = requireNotNull(capabilities.prepareGrant(overlay, PluginCapability.OVERLAY))
-            assertEquals(PluginOperationResult.Success, capabilities.confirmGrant(challenge.nativeToken))
-            return capabilities.grants.value.values.single().token
-        }
-        val previousToken = grant()
+        assertTrue(capabilities.checkGranted(overlay, PluginCapability.OVERLAY))
+        assertNull(capabilities.prepareGrant(overlay, PluginCapability.OVERLAY))
+        val previousToken = capabilities.grants.value.values.single().token
         val background = gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, previousToken)
         val child = background.child()
         val retained = background.retainSource()
@@ -914,14 +1577,33 @@ class PluginHostIntegrationTest {
             for (tool in listOf("Root", "Shizuku", "Bash", "terminal")) assertFalse(background.allowsTool(tool))
             assertEquals("PARAM_INVALID", error { gateway.captureBackgroundContext(overlay, PluginCapability.AUTOSTART, previousToken) })
             assertEquals(PluginOperationResult.Success, capabilities.revoke(overlay.id, PluginCapability.OVERLAY))
-            val currentToken = grant()
-            assertNotEquals(previousToken, currentToken)
+            assertFalse(capabilities.checkGranted(overlay, PluginCapability.OVERLAY))
+            assertNull(capabilities.prepareGrant(overlay, PluginCapability.OVERLAY))
+            val rejected = capabilities.confirmGrant(previousToken) as PluginOperationResult.Failure
+            assertEquals(listOf(PluginErrorCode.TRUST_REQUIRED), rejected.errors.map { it.code })
+            assertFalse(capabilities.checkGranted(overlay, PluginCapability.OVERLAY))
+            assertTrue(capabilities.grants.value.isEmpty())
             for (old in listOf(background, child, retained)) {
                 assertTrue(runCatching { old.checkCurrent() }.exceptionOrNull() is CancellationException)
             }
-            assertTrue(runCatching { gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, previousToken) }.exceptionOrNull() is CancellationException)
-            val current = gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, currentToken)
-            try { current.checkCurrent() } finally { current.close() }
+            assertEquals("CAPABILITY_REQUIRED", error {
+                gateway.captureBackgroundContext(overlay, PluginCapability.OVERLAY, previousToken)
+            })
+            manager.disable(overlay.id)
+            val reactivated = PluginCoreFixtures.activate(manager)
+            assertNotEquals(overlay.activationEpoch, reactivated.activationEpoch)
+            assertTrue(capabilities.checkGranted(reactivated, PluginCapability.OVERLAY))
+            val currentToken = capabilities.grants.value.values.single().token
+            assertNotEquals(previousToken, currentToken)
+            for (old in listOf(background, child, retained)) {
+                assertTrue(runCatching { old.checkCurrent() }.exceptionOrNull() is com.aicode.feature.plugin.domain.PluginCaptureException)
+            }
+            assertTrue(runCatching { gateway.captureBackgroundContext(reactivated, PluginCapability.OVERLAY, previousToken) }.exceptionOrNull() is CancellationException)
+            val current = gateway.captureBackgroundContext(reactivated, PluginCapability.OVERLAY, currentToken)
+            try {
+                current.checkCurrent()
+                assertNotEquals(background.runtimeOwner, current.runtimeOwner)
+            } finally { current.close() }
         } finally { background.close(); child.close(); retained.close() }
     }
 

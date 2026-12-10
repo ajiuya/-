@@ -1,8 +1,10 @@
 package com.aicode.feature.plugin.runtime
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
@@ -16,10 +18,17 @@ class PluginSessionApprovalTest {
         "chat-A", null, "source-A", "command-A", "identity-A")
 
     private suspend fun request(coordinator: PluginApprovalCoordinator, scope: PluginSessionApprovalScope?,
-        check: () -> Unit = {}, validate: suspend () -> Unit = {}, remember: suspend () -> Unit = {}) =
-        coordinator.awaitApproval("sample.plugin", "Sample", PluginApprovalOperation.EXECUTE_COMMAND,
+        chatSessionId: String? = null, check: () -> Unit = {}, validate: suspend () -> Unit = {}, remember: suspend () -> Unit = {}) =
+        coordinator.awaitApproval(scope?.pluginId ?: this.scope.pluginId, "Sample", PluginApprovalOperation.EXECUTE_COMMAND,
             "full command", emptyFlow(), check, canAlwaysAllow = true, sourceIdentity = scope?.sourceIdentity,
-            sessionScope = scope, validateSession = validate, remember = remember)
+            sessionScope = scope, chatSessionId = chatSessionId, validateSession = validate, remember = remember)
+
+    private suspend fun decide(coordinator: PluginApprovalCoordinator, scope: PluginSessionApprovalScope,
+        choice: PluginApprovalChoice) = coroutineScope {
+        val result = async(start = CoroutineStart.UNDISPATCHED) { request(coordinator, scope) }
+        coordinator.resolve(requireNotNull(coordinator.pending.value).id, choice)
+        result.await()
+    }
 
     @Test fun equalLengthPrivateContentsAndHeaderValuesRequireNewSessionApproval() = runTest {
         val cases = listOf(
@@ -119,6 +128,96 @@ class PluginSessionApprovalTest {
         val next = async(start = CoroutineStart.UNDISPATCHED) { request(coordinator, run.copy(runIdentity = Any())) }
         coordinator.resolve(requireNotNull(coordinator.pending.value).id, PluginApprovalChoice.REJECT)
         assertFalse(next.await())
+    }
+
+    @Test fun revokedChatNeedsFreshApprovalWhileOtherChatsAndRunsKeepTheirGrants() = runTest {
+        val coordinator = PluginApprovalCoordinator()
+        val chat = setOf(scope, scope.copy(pluginId = "another.plugin"))
+        val other = scope.copy(sessionId = "chat-B")
+        val retained = setOf(other, other.copy(pluginId = "another.plugin"), scope.copy(sessionId = null, runIdentity = Any()))
+        for (key in chat + retained) assertTrue(decide(coordinator, key, PluginApprovalChoice.ALWAYS_SESSION))
+
+        coordinator.revokeSessions(setOf("chat-A"))
+
+        for (key in retained) assertTrue(request(coordinator, key))
+        for (key in chat) assertFalse(decide(coordinator, key, PluginApprovalChoice.REJECT))
+        assertTrue(decide(coordinator, scope, PluginApprovalChoice.ALWAYS_SESSION))
+        assertTrue(request(coordinator, scope))
+    }
+
+    @Test fun chatRevocationRemovesShownAndQueuedRequestsEvenWithoutAnExactScope() = runTest {
+        val coordinator = PluginApprovalCoordinator()
+        val unscoped = async(start = CoroutineStart.UNDISPATCHED) { request(coordinator, null, chatSessionId = "chat-A") }
+        val stale = requireNotNull(coordinator.pending.value)
+        assertFalse(stale.canAllowSession)
+        val queued = async(start = CoroutineStart.UNDISPATCHED) { request(coordinator, scope) }
+        val other = async(start = CoroutineStart.UNDISPATCHED) {
+            request(coordinator, scope.copy(pluginId = "another.plugin", sessionId = "chat-B"))
+        }
+        val run = async(start = CoroutineStart.UNDISPATCHED) {
+            request(coordinator, scope.copy(sessionId = null, runIdentity = Any()))
+        }
+
+        coordinator.revokeSessions(setOf("chat-A"))
+        val next = requireNotNull(coordinator.pending.value)
+        assertEquals("another.plugin", next.pluginId)
+        assertTrue(requireNotNull(coordinator.pendingFor(scope.pluginId, scope.sourceIdentity)).pluginRunSession)
+        coordinator.resolve(stale.id, PluginApprovalChoice.ONCE)
+        assertFalse(unscoped.await())
+        assertFalse(queued.await())
+        assertEquals(next, coordinator.pending.value)
+        coordinator.resolve(next.id, PluginApprovalChoice.ONCE)
+        assertTrue(other.await())
+        val runPrompt = requireNotNull(coordinator.pending.value)
+        assertTrue(runPrompt.pluginRunSession)
+        coordinator.resolve(runPrompt.id, PluginApprovalChoice.ONCE)
+        assertTrue(run.await())
+        assertNull(coordinator.pending.value)
+    }
+
+    @Test fun choicesSelectedBeforeTheWaiterResumesCannotSurviveChatRevocation() = runTest {
+        for (choice in listOf(PluginApprovalChoice.ONCE, PluginApprovalChoice.ALWAYS_SESSION)) {
+            val coordinator = PluginApprovalCoordinator()
+            val result = async(start = CoroutineStart.UNDISPATCHED) { request(coordinator, scope) }
+            coordinator.resolve(requireNotNull(coordinator.pending.value).id, choice)
+            assertFalse(result.isCompleted)
+            coordinator.revokeSessions(setOf("chat-A"))
+            assertFalse(result.await())
+            assertFalse(decide(coordinator, scope, PluginApprovalChoice.REJECT))
+        }
+    }
+
+    @Test fun revocationDuringSessionChoiceValidationCannotReinsertTheGrant() = runTest {
+        val coordinator = PluginApprovalCoordinator()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            request(coordinator, scope, validate = { entered.complete(Unit); release.await() })
+        }
+        coordinator.resolve(requireNotNull(coordinator.pending.value).id, PluginApprovalChoice.ALWAYS_SESSION)
+        entered.await()
+        coordinator.revokeSessions(setOf("chat-A"))
+        assertNull(coordinator.pending.value)
+        release.complete(Unit)
+        assertFalse(result.await())
+        assertTrue(decide(coordinator, scope, PluginApprovalChoice.ALWAYS_SESSION))
+    }
+
+    @Test fun cachedRequestCannotUseAReplacementGrantAfterValidation() = runTest {
+        val coordinator = PluginApprovalCoordinator()
+        assertTrue(decide(coordinator, scope, PluginApprovalChoice.ALWAYS_SESSION))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val cached = async(start = CoroutineStart.UNDISPATCHED) {
+            request(coordinator, scope, validate = { entered.complete(Unit); release.await() })
+        }
+        entered.await()
+        assertNull(coordinator.pending.value)
+        coordinator.revokeSessions(setOf("chat-A"))
+        assertTrue(decide(coordinator, scope, PluginApprovalChoice.ALWAYS_SESSION))
+        release.complete(Unit)
+        assertFalse(cached.await())
+        assertTrue(request(coordinator, scope))
     }
 
     @Test fun onceRejectAndMissingScopeCannotCreateSessionApproval() = runTest {

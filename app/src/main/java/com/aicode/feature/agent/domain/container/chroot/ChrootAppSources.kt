@@ -44,10 +44,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         }
         if (profile.shareHostRoot) throw IOException(appContext.getString(com.aicode.R.string.container_chroot_host_root_unavailable))
         val instance = profile.chrootInstance ?: throw IOException("CHROOT instance has not been created")
-        if (!instance.id.matches(Regex("[0-9a-f]{24}")) || instance.installGeneration <= 0) {
-            throw IOException("CHROOT instance identity is invalid")
-        }
-        ChrootFileIdentity(instance.device, instance.inode)
+        if (!instance.hasValidIdentity()) throw IOException("CHROOT instance identity is invalid")
         val identity = appIdentity()
         val directories = Collections.unmodifiableList(profile.chrootHostDirectories.toList())
         val checkDirectories = { ChrootHostDirectories.verifyAll(appContext, directories) }

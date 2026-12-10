@@ -39,7 +39,6 @@ import java.io.PipedOutputStream
 import java.nio.charset.Charset
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.NoSuchFileException
-import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -196,24 +195,39 @@ class PluginExecutionBackendAdapter(
             }
         }
 
-        private suspend fun authorize(tool: String, values: JsonObject, operation: PluginApprovalOperation, additionalPolicy: suspend () -> Unit = {}) {
+        private suspend fun authorize(
+            tool: String, values: JsonObject, operation: PluginApprovalOperation, handler: String, dispatch: String = "sync",
+            payload: ByteArray? = null, additionalEndpoints: List<Pair<String, JsonObject>> = emptyList(),
+            sessionTarget: JsonElement? = EMPTY
+        ) {
             checkCurrent()
-            val reviewed = if (tool == "terminal") JsonObject(values + mapOf("action" to (values["op"] ?: JsonPrimitive("start")))) else values
-            gateway.get().authorize(context, tool, args(reviewed), operation, args(reviewed).toString(), additionalPolicy)
+            val arguments = args(values)
+            val primary = if (tool == "terminal") JsonObject(arguments + ("action" to values.getValue("op"))) else arguments
+            val endpoints = listOf(tool to primary) + additionalEndpoints.map { (name, target) -> name to args(target) }
+            val request = buildJsonObject { put("dispatch", dispatch); put("handler", handler); put("args", arguments) }
+            val details = payload?.let { JsonObject(request + ("bytes" to JsonPrimitive(it.size))) } ?: request
+            val sessionArguments = sessionTarget?.let { target ->
+                buildJsonObject {
+                    put("request", request); put("workspacePath", context.workspacePath)
+                    if (target != EMPTY) put("target", target)
+                    payload?.let { put("payloadFingerprint", sha256Fingerprint(it)) }
+                }
+            }
+            gateway.get().authorizeOperations(context, endpoints, operation, details.toString(), sessionArguments)
             checkCurrent()
         }
 
         suspend fun createWorkspace(name: String, parentId: String? = null): Workspace {
             val handler = definition.handlers.workspaceCreate ?: unsupported()
             val values = buildJsonObject { put("name", name); parentId?.let { put("parentId", it) } }
-            authorize("workspaces.create", values, PluginApprovalOperation.WRITE_FILES)
+            authorize("workspaces.create", values, PluginApprovalOperation.WRITE_FILES, handler)
             val result = meta(invoke(handler, values))
             return parseWorkspaces(JsonArray(listOf(result["workspace"] ?: result))).single()
         }
 
         suspend fun deleteWorkspace(): Boolean {
             val handler = definition.handlers.workspaceDelete ?: unsupported()
-            authorize("workspaces.delete", EMPTY, PluginApprovalOperation.DELETE_FILES)
+            authorize("workspaces.delete", EMPTY, PluginApprovalOperation.DELETE_FILES, handler)
             return acknowledged(meta(invoke(handler, EMPTY)))
         }
 
@@ -248,7 +262,7 @@ class PluginExecutionBackendAdapter(
                 if (!capabilities.command) unsupported()
                 val handler = definition.handlers.exec ?: unsupported()
                 val values = values(command, projectPath, timeoutMs, unbounded)
-                authorize("Bash", buildJsonObject { put("command", command); put("timeout", (timeoutMs + 999) / 1000) }, PluginApprovalOperation.EXECUTE_COMMAND)
+                authorize("Bash", values, PluginApprovalOperation.EXECUTE_COMMAND, handler)
                 val result = meta(invoke(handler, values, timeoutMs = timeoutMs))
                 val text = optionalString(result, "output", MAX_OUTPUT_CHARS).orEmpty()
                 return CommandResult(text, nullableInt(result, "exitCode"), boolean(result, "truncated", false))
@@ -267,7 +281,8 @@ class PluginExecutionBackendAdapter(
                     return@flow
                 }
                 if (!capabilities.command) unsupported()
-                authorize("Bash", buildJsonObject { put("command", command); put("timeout", (timeoutMs + 999) / 1000) }, PluginApprovalOperation.EXECUTE_COMMAND)
+                val values = values(command, projectPath, timeoutMs, false)
+                authorize("Bash", values, PluginApprovalOperation.EXECUTE_COMMAND, handler, dispatch = "stream")
                 var exit = false
                 val pendingBytes = ByteArrayOutputStream()
                 suspend fun flushBytes() {
@@ -278,7 +293,7 @@ class PluginExecutionBackendAdapter(
                     emit(CommandEvent.Line(text.removeSuffix("\r")))
                 }
                 try {
-                    stream(handler, values(command, projectPath, timeoutMs, false), timeoutMs).collect { chunk ->
+                    stream(handler, values, timeoutMs).collect { chunk ->
                         val value = (chunk.meta["result"] as? JsonObject) ?: chunk.meta
                         if (exit && (chunk.payload.isNotEmpty() || value["text"] != null || "exitCode" in value)) invalid("Command data followed its exit")
                         val text = optionalString(value, "text", MAX_OUTPUT_CHARS)
@@ -318,20 +333,19 @@ class PluginExecutionBackendAdapter(
             }
             private fun call(op: String, path: String, extra: JsonObject = EMPTY, payload: ByteArray = ByteArray(0), mutation: Boolean = false): BinaryResult = runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) {
                 val values = values(op, path, extra)
+                val handler = handler()
+                val binary = op == "writeFile" || op == "writeBytes"
                 if (mutation) {
-                    val approval = buildJsonObject {
-                        values.forEach { (key, value) -> put(key, value) }
-                        if (payload.isNotEmpty()) put("base64", Base64.getEncoder().encodeToString(payload))
+                    val additionalEndpoints = buildList {
+                        extra["newPath"]?.let { add("writeFile" to JsonObject(values + ("path" to it))) }
+                        if (op == "copy") add("readFile" to values)
                     }
-                    authorize("writeFile", approval, if (op.startsWith("delete")) PluginApprovalOperation.DELETE_FILES else PluginApprovalOperation.WRITE_FILES) {
-                        extra["newPath"]?.let { destination ->
-                            gateway.get().checkPolicy(context, "writeFile", args(JsonObject(approval + ("path" to destination))))
-                        }
-                        if (op == "copy") gateway.get().checkPolicy(context, "readFile", args(values))
-                    }
-                } else gateway.get().checkPolicy(context, "readFile", args(values))
+                    val operation = if (op.startsWith("delete")) PluginApprovalOperation.DELETE_FILES else PluginApprovalOperation.WRITE_FILES
+                    authorize("writeFile", values, operation, handler, if (binary) "binary" else "sync",
+                        payload = payload.takeIf { binary }, additionalEndpoints = additionalEndpoints)
+                } else authorize("readFile", values, PluginApprovalOperation.READ_FILES, handler)
                 try {
-                    invoke(handler(), values, payload, binary = op in setOf("writeFile", "writeBytes")).also { if (mutation) acknowledged(meta(it)) }
+                    invoke(handler, values, payload, binary = binary).also { if (mutation) acknowledged(meta(it)) }
                 } catch (failure: PluginProcessException) {
                     when (failure.code) {
                         "NOT_FOUND", "ENOENT" -> throw NoSuchFileException(path)
@@ -349,8 +363,10 @@ class PluginExecutionBackendAdapter(
                 val failure = AtomicReference<Throwable?>()
                 val job = scope.launch {
                     try {
-                        gateway.get().checkPolicy(context, "readFile", args(values("readStream", path)))
-                        stream(handler(), values("readStream", path)).collect { chunk ->
+                        val handler = handler()
+                        val values = values("readStream", path)
+                        authorize("readFile", values, PluginApprovalOperation.READ_FILES, handler, dispatch = "stream")
+                        stream(handler, values).collect { chunk ->
                             if (chunk.payload.isNotEmpty()) runInterruptible(Dispatchers.IO) { output.write(chunk.payload) }
                         }
                     } catch (error: Throwable) { failure.set(error) }
@@ -387,11 +403,12 @@ class PluginExecutionBackendAdapter(
                 call("writeFile", path, buildJsonObject { put("overwrite", overwrite); put("encoding", encoding.name()) }, content.toByteArray(encoding), true)
             }
             override fun writeBytes(path: String, bytes: ByteArray, overwrite: Boolean) {
-                call("writeBytes", path, buildJsonObject { put("overwrite", overwrite) }, bytes, true)
+                call("writeBytes", path, buildJsonObject { put("overwrite", overwrite) }, bytes.copyOf(), true)
             }
             override fun writeStream(path: String, input: InputStream, overwrite: Boolean): Long = runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) {
+                val handler = handler()
                 val values = values("writeStream", path, buildJsonObject { put("overwrite", overwrite); put("writeId", UUID.randomUUID().toString()) })
-                authorize("writeFile", values, PluginApprovalOperation.WRITE_FILES)
+                authorize("writeFile", values, PluginApprovalOperation.WRITE_FILES, handler, dispatch = "upload", sessionTarget = null)
                 var sent = 0L
                 val bytes = flow {
                     val buffer = ByteArray(64 * 1024)
@@ -405,7 +422,7 @@ class PluginExecutionBackendAdapter(
                     }
                 }
                 val result = context.whileCurrent {
-                    runtime.uploadBinary(capture = capture, runtime = definition.runtime, handler = handler(), args = args(values),
+                    runtime.uploadBinary(capture = capture, runtime = definition.runtime, handler = handler, args = args(values),
                         context = context.runtimeContext(), hostRequest = { method, params -> gateway.get().call(context, method, params) },
                         method = METHOD, payload = bytes)
                 }
@@ -481,26 +498,35 @@ class PluginExecutionBackendAdapter(
             }
             private fun call(op: String, tab: BackendTerminalTab? = null, extra: JsonObject = EMPTY): JsonObject = runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) {
                 val values = buildJsonObject { put("op", op); tab?.let { put("tabId", it.remoteId) }; extra.forEach { (key, value) -> put(key, value) } }
-                if (op in setOf("send", "write", "writeBytes", "close")) authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND)
-                meta(invoke(handler(), values))
+                val handler = handler()
+                if (op in setOf("send", "write", "writeBytes", "close")) {
+                    authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND, handler, sessionTarget = tab?.let { JsonPrimitive(it.id) })
+                }
+                meta(invoke(handler, values))
             }
-            private suspend fun start(command: String, title: String?, notify: Boolean, sessionId: String?, owner: TerminalResourceOwner?, runtimeOwner: RuntimeOwner? = null, onOutput: (ByteArray) -> Unit = {}): String {
+            private suspend fun start(command: String, title: String?, notify: Boolean, sessionId: String?, owner: TerminalResourceOwner?, runtimeOwner: RuntimeOwner? = null, onOutput: ((ByteArray) -> Unit)? = null): String {
                 val values = buildJsonObject {
                     put("op", "start"); put("command", command); title?.let { put("title", it) }; put("notify", notify)
                     sessionId?.let { put("sourceSessionId", it) }; owner?.let { put("ownerPluginId", it.pluginId) }
                 }
-                authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND)
-                val remote = requiredString(meta(invoke(handler(), values)), "tabId", 1024)
+                val handler = handler()
+                val sessionTarget = when {
+                    onOutput != null -> null
+                    runtimeOwner != null -> buildJsonObject { put("ownerKind", runtimeOwner.kind.name); put("ownerScope", runtimeOwner.scopeId) }
+                    else -> EMPTY
+                }
+                authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND, handler, sessionTarget = sessionTarget)
+                val remote = requiredString(meta(invoke(handler, values)), "tabId", 1024)
                 val id = UUID.randomUUID().toString()
-                val tab = BackendTerminalTab(remote, owner, runtimeOwner, title ?: id, command)
+                val tab = BackendTerminalTab(id, remote, owner, runtimeOwner, title ?: id, command)
                 synchronized(tabs) { tabs[id] = tab }
                 tab.streamJob = scope.launch {
                     var ended = false
                     var exitCode: Int? = null
                     var explicitlyUnknown = false
                     try {
-                        stream(handler(), buildJsonObject { put("op", "stream"); put("tabId", remote) }).collect { chunk ->
-                            if (chunk.payload.isNotEmpty()) onOutput(chunk.payload)
+                        stream(handler, buildJsonObject { put("op", "stream"); put("tabId", remote) }).collect { chunk ->
+                            if (chunk.payload.isNotEmpty()) onOutput?.invoke(chunk.payload)
                             val value = (chunk.meta["result"] as? JsonObject) ?: chunk.meta
                             if ("exitCode" in value) exitCode = nullableInt(value, "exitCode")
                             if ("exitKnown" in value && !boolean(value, "exitKnown", false)) explicitlyUnknown = true
@@ -558,8 +584,10 @@ class PluginExecutionBackendAdapter(
             override fun writeToTab(id: String, text: String): Boolean = lookup(id)?.let { acknowledged(call("write", it, buildJsonObject { put("text", text) })) } ?: false
             private fun bytes(tab: BackendTerminalTab, payload: ByteArray): Boolean = runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) {
                 val values = buildJsonObject { put("op", "writeBytes"); put("tabId", tab.remoteId) }
-                authorize("terminal", JsonObject(values + ("base64" to JsonPrimitive(Base64.getEncoder().encodeToString(payload)))), PluginApprovalOperation.EXECUTE_COMMAND)
-                acknowledged(meta(invoke(handler(), values, payload, binary = true)))
+                val handler = handler()
+                authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND, handler, dispatch = "binary",
+                    payload = payload, sessionTarget = JsonPrimitive(tab.id))
+                acknowledged(meta(invoke(handler, values, payload, binary = true)))
             }
             override fun writeBytesToTab(id: String, vararg bytes: Int): Boolean = lookup(id)?.let { bytes(it, ByteArray(bytes.size) { bytes[it].toByte() }) } ?: false
             override fun getTabOutput(id: String): String? = lookup(id)?.let { optionalString(call("read", it), "output", MAX_OUTPUT_CHARS) }
@@ -579,7 +607,7 @@ class PluginExecutionBackendAdapter(
         }
     }
 
-    private class BackendTerminalTab(val remoteId: String, val owner: TerminalResourceOwner?,
+    private class BackendTerminalTab(val id: String, val remoteId: String, val owner: TerminalResourceOwner?,
         val runtimeOwner: RuntimeOwner?, val title: String, val command: String) {
         var streamJob: Job? = null
         @Volatile var lastStatus: TerminalTabStatus? = null

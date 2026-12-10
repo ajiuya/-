@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -232,17 +233,14 @@ class NativePluginViewModel @Inject constructor(
         }
     }
 
-    internal fun prepareTrust(id: String) = perform {
-        val result = manager.prepareTrust(id)
-        mutableState.update { it.copy(trust = result) }
-    }
-
-    internal fun enable(id: String, token: String) {
-        val trust = mutableState.value.trust ?: return
-        if (trust.id != id || trust.token != token || trust.errors.isNotEmpty()) return
-        perform {
-            operation(manager.enable(id, token))
-            mutableState.update { it.copy(trust = null) }
+    internal fun enable(id: String) = perform {
+        val trust = manager.prepareTrust(id)
+        currentCoroutineContext().ensureActive()
+        when {
+            trust.errors.isNotEmpty() -> failed(trust.errors)
+            trust.id != id || trust.manifest?.id != id -> failed(listOf(PluginError(PluginErrorCode.STALE_CAPTURE)))
+            trust.token.isBlank() -> failed(listOf(PluginError(PluginErrorCode.TRUST_REQUIRED)))
+            else -> operation(manager.enable(id, trust.token))
         }
     }
 
@@ -258,21 +256,13 @@ class NativePluginViewModel @Inject constructor(
 
     internal fun describeDependencies(id: String) = perform {
         val capture = capture(id)
-        val request = dependencies.describe(capture)
-        mutableState.update { it.copy(dependency = request?.let { PluginDependencyConfirmation(capture, it) }) }
-    }
-
-    internal fun prepareDependencies(requestId: String) {
-        val confirmation = mutableState.value.dependency ?: return
-        if (confirmation.request.requestId != requestId) return
-        perform {
-            val token = dependencies.confirm(confirmation.request)
-            mutableState.update { it.copy(dependency = null) }
-            when (val result = dependencies.prepareDependencies(confirmation.capture, token, confirmation.request.inputDigest)) {
-                is PluginDependencyResult.Ready -> mutableState.update { it.copy(notice = R.string.plugin_dependencies_ready) }
-                is PluginDependencyResult.MissingRuntime -> mutableState.update { it.copy(action = null, problems = listOf(PluginProblem("PLUGIN_RUNTIME_MISSING", R.string.plugin_error_runtime_missing, result.message))) }
-                is PluginDependencyResult.Failed -> mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem(result.code ?: "PLUGIN_DEPENDENCY_FAILED", result.message))) }
-            }
+        val request = dependencies.describe(capture) ?: return@perform
+        currentCoroutineContext().ensureActive()
+        val token = dependencies.confirm(request)
+        when (val result = dependencies.prepareDependencies(capture, token, request.inputDigest)) {
+            is PluginDependencyResult.Ready -> mutableState.update { it.copy(notice = R.string.plugin_dependencies_ready) }
+            is PluginDependencyResult.MissingRuntime -> mutableState.update { it.copy(action = null, problems = listOf(PluginProblem("PLUGIN_RUNTIME_MISSING", R.string.plugin_error_runtime_missing, result.message))) }
+            is PluginDependencyResult.Failed -> mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem(result.code ?: "PLUGIN_DEPENDENCY_FAILED", result.message))) }
         }
     }
 

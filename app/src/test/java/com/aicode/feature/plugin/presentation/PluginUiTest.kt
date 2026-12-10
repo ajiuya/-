@@ -41,7 +41,14 @@ import com.aicode.feature.plugin.data.index.PluginIndexSource
 import com.aicode.feature.plugin.data.index.PluginLogoCacheEntry
 import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.LocalizedText
+import com.aicode.feature.plugin.domain.PluginCapability
+import com.aicode.feature.plugin.domain.PluginBackupRef
+import com.aicode.feature.plugin.domain.PluginModelAccessRef
+import com.aicode.feature.plugin.domain.PluginOverlayRef
+import com.aicode.feature.plugin.domain.PluginShizukuRef
 import com.aicode.feature.plugin.domain.PluginContent
+import com.aicode.feature.plugin.domain.PluginDependency
+import com.aicode.feature.plugin.domain.PluginRuntime
 import com.aicode.feature.plugin.domain.PluginError
 import com.aicode.feature.plugin.domain.PluginErrorCode
 import com.aicode.feature.plugin.domain.PluginManifest
@@ -117,6 +124,7 @@ class PluginUiTest {
         assertTextVisible("https://example.invalid/repository")
         assertTextVisible(text(R.string.plugin_metadata_warning))
         assertTextVisible(text(R.string.plugin_center_review_warning))
+        assertTextVisible(text(R.string.plugin_install_authority_notice))
         assertTextVisible(text(R.string.plugin_process_warning))
         assertTextVisible(text(R.string.plugin_page_security_hint))
         assertFalse(hasText(text(R.string.plugin_trust_enable)))
@@ -146,7 +154,7 @@ class PluginUiTest {
         assertTrue(installed.isEmpty())
         click(R.string.plugin_install)
         assertEquals(listOf(pending.token), installed)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
@@ -214,17 +222,18 @@ class PluginUiTest {
         pump(18)
         assertTrue(hasText(text(R.string.plugin_disabled)))
         assertTrue(hasText(text(R.string.plugin_visual_enable_label)))
+        assertTextVisible(text(R.string.plugin_install_authority_notice))
         assertFalse(hasText(text(R.string.plugin_disable)))
         assertEquals(ToggleableState.Off, tag("plugin-detail-switch-$ID").config[SemanticsProperties.ToggleableState])
         assertTrue(enabled.isEmpty())
         clickTag("plugin-detail-switch-$ID")
-        assertEquals(listOf(ID), requestedTrust)
+        assertEquals(listOf(ID), requestedEnable)
         assertEquals(ToggleableState.Off, tag("plugin-detail-switch-$ID").config[SemanticsProperties.ToggleableState])
         assertTrue(enabled.isEmpty())
     }
 
     @Test(timeout = 30_000)
-    fun trustRequiresAcknowledgementAndCancelDoesNotEnable(): Unit = render {
+    fun legacyStandaloneTrustDialogRequiresAcknowledgementAndCancelDoesNotEnable(): Unit = render {
         showTrust()
         pump(18)
         assertDisabled(button(R.string.plugin_trust_enable))
@@ -236,7 +245,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun explicitTrustPassesBothPluginIdAndExactToken(): Unit = render {
+    fun legacyStandaloneTrustDialogPassesBothPluginIdAndExactToken(): Unit = render {
         showTrust()
         pump(18)
         clickTag("plugin-trust-acknowledge")
@@ -245,7 +254,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun replacementRevisionRequiresFreshAcknowledgement(): Unit = render {
+    fun legacyStandaloneTrustDialogRequiresFreshAcknowledgementForReplacementRevision(): Unit = render {
         showTrust()
         pump(18)
         clickTag("plugin-trust-acknowledge")
@@ -260,7 +269,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun trustFailureNeverEnablesEvenAfterAcknowledgement(): Unit = render {
+    fun legacyStandaloneTrustDialogNeverEnablesAfterValidationFailure(): Unit = render {
         trust = trust.copy(errors = listOf(PluginError(PluginErrorCode.CONTENT_CHANGED)))
         showTrust()
         pump(18)
@@ -350,26 +359,23 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun listShortcutRequestsTrustWithoutOptimisticallyCheckingTheSwitch(): Unit = render {
+    fun listShortcutRequestsEnableWithoutADialogOrOptimisticallyCheckingTheSwitch(): Unit = render {
         listSnapshot = PluginSnapshot(plugins = listOf(installedPlugin()))
         showList()
         pump(18)
+        assertTextVisible(text(R.string.plugin_install_authority_notice))
         assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
         clickTag("plugin-switch-$ID")
-        assertEquals(listOf(ID), requestedTrust)
+        assertEquals(listOf(ID), requestedEnable)
         assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
+        assertFalse(hasTag("plugin-trust-acknowledge"))
+        assertFalse(hasText(text(R.string.plugin_trust_enable)))
         assertTrue(enabled.isEmpty())
         assertTrue(disabled.isEmpty())
         assertTrue(opened.isEmpty())
-        showTrust()
         pump(18)
-        click(R.string.plugin_cancel)
-        showList()
-        pump(18)
-        assertEquals(1, dismissed)
-        assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
-        assertEquals(listOf(ID), requestedTrust)
-        assertTrue(enabled.isEmpty())
+        assertEquals(listOf(ID), requestedEnable)
+        assertEquals(0, dismissed)
     }
 
     @Test(timeout = 30_000)
@@ -381,7 +387,7 @@ class PluginUiTest {
         assertEquals(ToggleableState.On, tag("plugin-switch-test.other").config[SemanticsProperties.ToggleableState])
         clickTag("plugin-switch-test.other")
         assertEquals(listOf("test.other"), disabled)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertEquals(ToggleableState.On, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
     }
 
@@ -395,7 +401,7 @@ class PluginUiTest {
         pump(18)
         assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
         clickTag("plugin-switch-$ID")
-        assertEquals(listOf(ID), requestedTrust)
+        assertEquals(listOf(ID), requestedEnable)
         assertTrue(disabled.isEmpty())
         assertTrue(enabled.isEmpty())
     }
@@ -414,7 +420,7 @@ class PluginUiTest {
         clickTag("plugin-configure-$ID")
         assertEquals(listOf(ID to configuration), opened)
         assertSame(configuration, opened.single().second)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
     }
 
     @Test(timeout = 30_000)
@@ -579,7 +585,7 @@ class PluginUiTest {
         assertTrue(downloads.isEmpty())
         assertTrue(managed.isEmpty())
         assertTrue(installed.isEmpty())
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(enabled.isEmpty())
     }
 
@@ -626,7 +632,7 @@ class PluginUiTest {
         assertEquals(listOf(item), downloads)
         assertSame(item, downloads.single())
         assertEquals(listOf(ID), managed)
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(enabled.isEmpty())
     }
 
@@ -775,8 +781,26 @@ class PluginUiTest {
         assertDisabled(tag("plugin-switch-$ID"))
         assertDisabled(tag("plugin-configure-$ID"))
         assertTrue(disabled.isEmpty())
-        assertTrue(requestedTrust.isEmpty())
+        assertTrue(requestedEnable.isEmpty())
         assertTrue(opened.isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun centerEnableClickUsesTheNativeEnableActionWithoutOpeningATrustDialog(): Unit = render {
+        val native = mockk<NativePluginViewModel>()
+        val store = mockk<PluginStoreViewModel>()
+        every { native.snapshot } returns MutableStateFlow(PluginSnapshot(plugins = listOf(installedPlugin())))
+        every { native.state } returns MutableStateFlow(NativePluginUiState())
+        every { native.enable(ID) } returns Unit
+        every { store.state } returns MutableStateFlow(PluginStoreUiState(loading = false))
+        screen = { PluginManagementTabs(native, store, "en", {}, {}) }
+        pump(18)
+        verify(exactly = 0) { native.enable(any()) }
+        clickTag("plugin-switch-$ID")
+        verify(exactly = 1) { native.enable(ID) }
+        assertEquals(ToggleableState.Off, tag("plugin-switch-$ID").config[SemanticsProperties.ToggleableState])
+        assertFalse(hasTag("plugin-trust-acknowledge"))
+        assertFalse(hasText(text(R.string.plugin_trust_enable)))
     }
 
     @Test(timeout = 30_000)
@@ -825,10 +849,10 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun nativeInstallReturnsToMineWithClearedSearchAndFiltersWithoutEnabling(): Unit = installedEvent(nativeInstall = true)
+    fun nativeInstallReturnsToMineWithClearedSearchAndFiltersWithoutRepeatingActivation(): Unit = installedEvent(nativeInstall = true)
 
     @Test(timeout = 30_000)
-    fun storeInstallReturnsToMineWithClearedSearchAndFiltersWithoutEnabling(): Unit = installedEvent(nativeInstall = false)
+    fun storeInstallReturnsToMineWithClearedSearchAndFiltersWithoutRepeatingActivation(): Unit = installedEvent(nativeInstall = false)
 
     @Test(timeout = 30_000)
     fun permissionOperationFailureIsRenderedInsideThePermissionsSheet(): Unit = render {
@@ -846,6 +870,41 @@ class PluginUiTest {
         pump(18)
         assertTextVisible(text(problem.messageRes))
         assertTrue(containsText(tag("plugin-management-permissions"), text(problem.messageRes)))
+    }
+
+    @Test(timeout = 30_000)
+    fun permissionsSheetShowsAllDefaultGrantedDeclarationsWithoutGrantRevokeOrClearActions(): Unit = render {
+        val native = mockk<NativePluginViewModel>()
+        val store = mockk<PluginStoreViewModel>()
+        val plugin = installedPlugin(active = true).let { it.copy(manifest = requireNotNull(it.manifest).copy(
+            modelAccess = PluginModelAccessRef("Purpose for MODEL_ACCESS"),
+            shizuku = PluginShizukuRef("Purpose for SHIZUKU"),
+            overlay = PluginOverlayRef("Purpose for OVERLAY"),
+            backup = PluginBackupRef("Purpose for BACKUP"),
+            permissions = listOf(PluginCapability.HTTP_TRANSFORM, PluginCapability.AUTOSTART)
+                .associateWith { capability -> "Purpose for ${capability.name}" }
+        )) }
+        every { native.snapshot } returns MutableStateFlow(PluginSnapshot(plugins = listOf(plugin)))
+        every { native.state } returns MutableStateFlow(NativePluginUiState(managementPanel = PluginManagementPanel.PERMISSIONS))
+        every { store.state } returns MutableStateFlow(PluginStoreUiState(loading = false))
+        screen = { PluginManagementTabs(native, store, "en", {}, {}) }
+        pump(18)
+        for (capability in PluginCapability.entries) {
+            val row = tag("plugin-capability-${capability.name}", merged = false)
+            assertFalse(row.config.contains(SemanticsActions.OnClick))
+            assertFalse(row.config.contains(SemanticsProperties.ToggleableState))
+            assertTrue(containsText(row, "Purpose for ${capability.name}"))
+            assertTrue(containsText(row, text(R.string.plugin_capability_default_granted)))
+            assertFalse(hasTag("plugin-capability-detail-${capability.name}"))
+            assertFalse(hasTag("plugin-capability-revoke-${capability.name}"))
+        }
+        assertTrue(hasTag("plugin-capability-system-overlay"))
+        assertFalse(hasTag("plugin-capability-acknowledge"))
+        assertFalse(hasTag("plugin-operation-grants-clear-$ID"))
+        assertFalse(hasText(text(R.string.plugin_operation_grants_clear)))
+        verify(exactly = 0) { native.prepareCapability(any(), any()) }
+        verify(exactly = 0) { native.revokeCapability(any(), any()) }
+        verify(exactly = 0) { native.clearOperationGrants(any()) }
     }
 
     @Test(timeout = 30_000)
@@ -927,7 +986,28 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun dependencyPreparationRequiresItsOwnNativeConfirmationAndExactRequestId(): Unit = render {
+    fun dependencyPreparationStartsOnlyFromTheExplicitDetailActionWithoutAnotherDialog(): Unit = render {
+        val runtime = PluginRuntime(ID, "node", ROOT, File(ROOT, "runtime.js"), listOf("node", "runtime.js"),
+            PluginDependency("npm", File(ROOT, "package.json"), HASH))
+        val plugin = installedPlugin(active = true).copy(content = PluginContent(runtime = runtime))
+        showDetail(plugin)
+        pump(18)
+        assertTrue(dependencyPreparations.isEmpty())
+        assertTextVisible(text(R.string.plugin_dependencies_warning))
+        clickTag("plugin-prepare-dependencies-$ID")
+        assertEquals(listOf(ID), dependencyPreparations)
+        assertTrue(dependencyConfirmations.isEmpty())
+        assertFalse(hasText(text(R.string.plugin_dependencies_confirm)))
+        screen = {}
+        pump(12)
+        showDetail(plugin.copy(record = plugin.record.copy(enabled = false), status = PluginStatus.DISABLED))
+        pump(18)
+        assertFalse(tag("plugin-prepare-dependencies-$ID").config.contains(SemanticsActions.OnClick))
+        assertEquals(listOf(ID), dependencyPreparations)
+    }
+
+    @Test(timeout = 30_000)
+    fun legacyStandaloneDependencyDialogConfirmsOnlyItsExactRequestId(): Unit = render {
         val request = PluginDependencyRequest("dependency-request", ID, "revision-one", 0, HASH, "npm", Long.MAX_VALUE)
         screen = { PluginDependencyDialog(request, "Sample plugin", false, { dependencyConfirmations += it }, { dismissed++ }) }
         pump(18)
@@ -940,7 +1020,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun cancellingDependencyPreparationDoesNotCreateAConfirmation(): Unit = render {
+    fun legacyStandaloneDependencyDialogCancellationDoesNotCreateAConfirmation(): Unit = render {
         val request = PluginDependencyRequest("dependency-request", ID, "revision-one", 0, HASH, "pip", Long.MAX_VALUE)
         screen = { PluginDependencyDialog(request, "Sample plugin", false, { dependencyConfirmations += it }, { dismissed++ }) }
         pump(18)
@@ -975,7 +1055,7 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun alwaysApprovalDisplaysCompleteScopeAndReturnsTheThirdChoice(): Unit = render {
+    fun persistentApprovalDisplaysCompleteScopeAndReturnsAlways(): Unit = render {
         val scope = "Plugin sample · read /workspace/project/source with current installation identity"
         approval = approval.copy(canAlwaysAllow = true, scopeSummary = scope)
         screen = { PluginApprovalDialog(approval, { id, choice -> decisions += id to choice }) }
@@ -987,10 +1067,38 @@ class PluginUiTest {
     }
 
     @Test(timeout = 30_000)
-    fun oneTimeOnlyApprovalNeverOffersAlwaysAllow(): Unit = render {
+    fun safetyApprovalReturnsTheCurrentTicketWithChatOrPluginRunScope(): Unit = render {
+        screen = { PluginApprovalDialog(approval, { id, choice -> decisions += id to choice }) }
+        for (run in listOf(false, true)) {
+            val id = if (run) "run-ticket" else "chat-ticket"
+            val scope = if (run) "This plugin run only: pwd" else "Current chat only: pwd"
+            approval = approval.copy(id = id, canAllowSession = true, pluginRunSession = run, scopeSummary = scope)
+            pump(18)
+            val label = if (run) R.string.plugin_approval_run_session else R.string.chat_perm_session_allow
+            val other = if (run) R.string.chat_perm_session_allow else R.string.plugin_approval_run_session
+            assertTrue(hasText(text(R.string.plugin_safety_approval_title)))
+            assertTrue(hasText(text(R.string.plugin_safety_approval_warning)))
+            assertTrue(hasText(scope))
+            assertFalse(hasText(text(other)))
+            assertFalse(hasText(text(R.string.plugin_approval_always)))
+            assertFalse(hasText(text(R.string.permission_session_unavailable)))
+            click(label)
+            assertDisabled(button(label))
+        }
+        assertEquals(listOf("chat-ticket" to PluginApprovalChoice.ALWAYS_SESSION, "run-ticket" to PluginApprovalChoice.ALWAYS_SESSION), decisions)
+    }
+
+    @Test(timeout = 30_000)
+    fun missingScopeDisablesSessionChoiceWithAnExplanationButOnceAndRejectRemainAvailable(): Unit = render {
         screen = { PluginApprovalDialog(approval, { id, choice -> decisions += id to choice }) }
         pump(18)
         assertFalse(hasText(text(R.string.plugin_approval_always)))
+        assertDisabled(button(R.string.chat_perm_session_allow))
+        assertTrue(hasText(text(R.string.permission_session_unavailable)))
+        assertTrue(hasText(text(R.string.plugin_safety_approval_title)))
+        assertEnabled(button(R.string.plugin_approval_allow_once))
+        assertEnabled(button(R.string.plugin_approval_deny))
+        assertTrue(decisions.isEmpty())
     }
 
     @Test(timeout = 30_000)
@@ -1086,8 +1194,7 @@ class PluginUiTest {
             verify(exactly = 1) { store.consumeInstalled() }
             verify(exactly = 0) { native.consumeInstalled() }
         }
-        verify(exactly = 0) { native.prepareTrust(any()) }
-        verify(exactly = 0) { native.enable(any(), any()) }
+        verify(exactly = 0) { native.enable(any()) }
     }
 
     private class Ui(private val activity: ComponentActivity, private val view: ComposeView, val pump: (Int) -> Unit) {
@@ -1103,7 +1210,7 @@ class PluginUiTest {
         val managed = mutableListOf<String>()
         var downloadCancelled = 0
         val installed = mutableListOf<String>()
-        val requestedTrust = mutableListOf<String>()
+        val requestedEnable = mutableListOf<String>()
         val enabled = mutableListOf<Pair<String, String>>()
         val disabled = mutableListOf<String>()
         val requestedUninstall = mutableListOf<String>()
@@ -1113,12 +1220,13 @@ class PluginUiTest {
         val decisions = mutableListOf<Pair<String, PluginApprovalChoice>>()
         val arguments = mutableListOf<JsonObject>()
         val dependencyConfirmations = mutableListOf<String>()
+        val dependencyPreparations = mutableListOf<String>()
         var dismissed = 0
         fun showTrust() { screen = { PluginTrustDialog(trust, "en", false, { id, token -> enabled += id to token }, { dismissed++ }) } }
         fun showList() {
             screen = {
                 PluginListContent(listSnapshot, "en", listBusy, {}, {}, {},
-                    onEnable = { requestedTrust += it }, onDisable = { disabled += it },
+                    onEnable = { requestedEnable += it }, onDisable = { disabled += it },
                     onOpenPage = { id, page -> opened += id to page })
             }
         }
@@ -1130,8 +1238,8 @@ class PluginUiTest {
         }
         fun showDetail(plugin: InstalledPlugin) {
             screen = {
-                PluginDetailContent(plugin, "en", false, { requestedTrust += it }, { disabled += it }, { requestedUninstall += it }, {},
-                    { id, page -> opened += id to page }, { id, action -> actions += id to action }, {})
+                PluginDetailContent(plugin, "en", false, { requestedEnable += it }, { disabled += it }, { requestedUninstall += it }, {},
+                    { id, page -> opened += id to page }, { id, action -> actions += id to action }, { dependencyPreparations += it })
             }
         }
         fun text(resource: Int, vararg args: Any): String = activity.getString(resource, *args)

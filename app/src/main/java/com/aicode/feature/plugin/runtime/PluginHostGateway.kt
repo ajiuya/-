@@ -12,6 +12,7 @@ import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.permission.ShellCommandParser
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
+import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.toTransportString
@@ -319,10 +320,14 @@ class PluginHostGateway @Inject constructor(
                 }
                 "fs.read", "fs.readBinary", "fs.list", "fs.stat", "fs.write", "fs.writeBinary",
                 "fs.append", "fs.mkdir", "fs.delete", "fs.rename", "fs.copy" -> fileBridge.call(context, api, params) { name, args, op, details ->
-                    val copySource = args["from"]?.takeIf { api == "fs.copy" }
-                    authorizeWithSessionIdentity(context, name, args, op, details, params) {
-                        if (copySource != null) checkPolicy(context, "readFile", buildJsonObject { put("path", copySource) })
+                    val endpoints = buildList {
+                        add(name to args)
+                        args["from"]?.takeIf { api in setOf("fs.copy", "fs.rename") }?.let { source ->
+                            add((if (api == "fs.rename") "writeFile" else "readFile") to
+                                buildJsonObject { put("path", source) })
+                        }
                     }
+                    authorizeOperations(context, endpoints, op, details, params)
                 }
                 "workflow.emit" -> (workflowEvents ?: unsupportedHost()).emit(context, params)
                 "sessions.upsert" -> (sessionHost ?: unsupportedHost()).upsert(context, params)
@@ -358,7 +363,7 @@ class PluginHostGateway @Inject constructor(
             put("tools", JsonArray(tools.getAvailableTools().filter { context.hostExecutionAllowed && bridgeToolAllowed(it.name) && context.allowsTool(it.name) }.map { tool ->
                 buildJsonObject {
                     put("name", tool.name); put("type", "builtin"); put("description", tool.description)
-                    put("permissionPolicy", "ask")
+                    put("permissionPolicy", "host-policy")
                     if (includeSchema) put("inputSchema", Json.parseToJsonElement(gson.toJson(tool.toJsonSchema())))
                 }
             }))
@@ -372,12 +377,13 @@ class PluginHostGateway @Inject constructor(
         val result = withContext(execution) {
             withTimeoutOrNull(timeoutMs) {
                 if (name == "Bash") {
-                    val output = bash(context, args)
+                    val output = bash(context, args, timeoutMs, tool)
                     buildJsonObject { put("status", "success"); put("data", output.getValue("output")) }
                 } else {
                     if (com.aicode.feature.agent.domain.tool.ToolCapability.EXTERNAL_TOOL !in tool.capabilities && args.keys.any { it !in tool.parameters }) invalid()
                     val browserWorkspaceToken = if (name == "browser") workspaces.bindBrowserWorkspace(execution) else null
-                    authorize(context, name, args, PluginApprovalOperation.EXECUTE_TOOL, "$name\n$args")
+                    authorizeOperations(context, listOf(name to args), PluginApprovalOperation.EXECUTE_TOOL, "$name\n$args",
+                        buildJsonObject { put("arguments", args); put("timeoutMs", timeoutMs) }, toolIdentity = tool)
                     if (tools.getTool(name) !== tool) throw PluginHostException("CONTEXT_CHANGED", "Tool registration changed")
                     val value: ToolResult = tool.executeWithContext(args, AgentContext(currentFile = null, selectedCode = null,
                         projectRoot = context.workspacePath, language = null, sessionId = context.sessionId,
@@ -389,7 +395,7 @@ class PluginHostGateway @Inject constructor(
         return result
     }
 
-    private suspend fun bash(context: PluginInvocationContext, params: JsonObject): JsonObject {
+    private suspend fun bash(context: PluginInvocationContext, params: JsonObject, outerTimeoutMs: Long? = null, toolIdentity: AgentTool? = null): JsonObject {
         if (!context.hostExecutionAllowed) forbidden()
         if (params.keys.any { it !in setOf("command", "timeout", "elevate") }) forbidden()
         val command = string(params, "command", PluginApprovalCoordinator.MAX_DETAILS)
@@ -399,7 +405,9 @@ class PluginHostGateway @Inject constructor(
         val execution = context.execution ?: throw PluginHostException("CONTEXT_REQUIRED", "A ready workspace is required")
         try {
             return withContext(execution) {
-                authorize(context, "Bash", params, PluginApprovalOperation.EXECUTE_COMMAND, params.toString())
+                val sessionArgs = outerTimeoutMs?.let { buildJsonObject { put("arguments", params); put("timeoutMs", it) } } ?: params
+                authorizeOperations(context, listOf("Bash" to params), PluginApprovalOperation.EXECUTE_COMMAND, params.toString(), sessionArgs,
+                    toolIdentity = toolIdentity)
                 if (commands.notReadyHint() != null) {
                     execution.checkCurrent()
                     val profile = execution.profileSnapshot?.activeProfile ?: execution.localMapping?.profile
@@ -425,9 +433,9 @@ class PluginHostGateway @Inject constructor(
         if (!context.allowsTool(name)) forbidden()
         val pluginRef = context.workspaceRef?.takeIf { it.backendKind == WorkspaceRef.BackendKind.PLUGIN }
         val decision = if (pluginRef != null || context.background || !context.hostExecutionAllowed || context.execution == null) {
-            policy.evaluatePlugin(name, args, context.sessionId, pluginRef, context.sourceIdentity, context::checkCurrent,
+            policy.evaluatePlugin(name, args, null, pluginRef, context.sourceIdentity, context::checkCurrent,
                 globalOnly = pluginRef == null || context.background, workspacePath = context.workspacePath)
-        } else policy.evaluate(name, args, context.sessionId)
+        } else policy.evaluate(name, args, sessionId = null, execution = context.execution) // Never consume a native chat grant.
         context.checkCurrent()
         if (decision.verdict == ToolPermissionPolicyEngine.Verdict.DENY || decision.rootGeneration != null) {
             throw PluginHostException("SYSTEM_DENIED", "The host policy denied this operation")
@@ -436,45 +444,85 @@ class PluginHostGateway @Inject constructor(
     }
 
     suspend fun authorize(context: PluginInvocationContext, name: String, args: JsonObject,
-        operation: PluginApprovalOperation, details: String, additionalPolicy: suspend () -> Unit = {}) =
+        operation: PluginApprovalOperation, details: String, additionalPolicy: suspend () -> Unit = NO_ADDITIONAL_POLICY) =
         authorizeWithSessionIdentity(context, name, args, operation, details, args, additionalPolicy)
 
     internal suspend fun authorizeWithSessionIdentity(context: PluginInvocationContext, name: String, args: JsonObject,
         operation: PluginApprovalOperation, details: String, sessionArguments: JsonElement,
-        additionalPolicy: suspend () -> Unit = {}) {
+        additionalPolicy: suspend () -> Unit = NO_ADDITIONAL_POLICY) =
+        authorizeOperations(context, listOf(name to args), operation, details, sessionArguments, additionalPolicy)
+
+    /** All endpoints are reviewed together. A missing private input (e.g. a future stream) is never reusable. */
+    internal suspend fun authorizeOperations(context: PluginInvocationContext,
+        operations: List<Pair<String, JsonObject>>, operation: PluginApprovalOperation, details: String,
+        sessionArguments: JsonElement?, additionalPolicy: suspend () -> Unit = NO_ADDITIONAL_POLICY,
+        toolIdentity: AgentTool? = null) {
+        require(operations.isNotEmpty())
         if (context.capture.cleanup) {
             context.checkIntegrity()
-            if (name !in setOf("readFile", "writeFile", "list") ||
-                listOfNotNull(args["path"], args["from"], args["to"]).any { (it as? JsonPrimitive)?.content?.startsWith("data://") != true }) {
+            if (operations.any { (name, args) -> name !in setOf("readFile", "writeFile", "list") ||
+                    listOfNotNull(args["path"], args["from"], args["to"]).any { (it as? JsonPrimitive)?.content?.startsWith("data://") != true } }) {
                 throw PluginHostException("SYSTEM_PROTECTED", "Cleanup has no host-operation authority")
             }
             return
         }
-        val reviewed = checkPolicy(context, name, args)
+        context.requireBoundSource()
+        context.checkIntegrity()
+        val reviewed = operations.map { (name, args) -> checkPolicy(context, name, args) }
         additionalPolicy()
-        val sessionScope = context.sessionApprovalScope(name, args, reviewed, sessionArguments)
-        val validateSession: suspend () -> Unit = {
-            val current = checkPolicy(context, name, args)
+        suspend fun recheck() {
+            context.checkIntegrity()
+            val current = operations.map { (name, args) -> checkPolicy(context, name, args) }
             additionalPolicy()
-            if (context.sessionApprovalScope(name, args, current, sessionArguments) != sessionScope) {
-                throw PluginHostException("CONTEXT_CHANGED", "The approval source or identity changed")
+            if (current != reviewed || (toolIdentity != null && tools.getTool(operations.first().first) !== toolIdentity)) {
+                throw PluginHostException("CONTEXT_CHANGED", "The host policy or execution source changed")
             }
+            context.checkIntegrity()
         }
-        if (operationGrants.isAllowed(context, name, args)) {
-            checkPolicy(context, name, args); additionalPolicy()
+        // Installing and enabling this verified revision is the plugin-level decision. Do not
+        // turn changing model requests or ordinary file/command arguments into more prompts.
+        if (reviewed.all { it.verdict == ToolPermissionPolicyEngine.Verdict.ALLOW }) {
+            recheck()
             return
         }
-        val canRemember = operationGrants.canRemember(context, name)
-        val allowed = approvals.awaitApproval(context.capture.id, context.capture.manifest.name.resolve(Locale.getDefault().toLanguageTag()),
-            operation, context.approvalDetails(details), context.changes, context::checkCurrent,
-            canAlwaysAllow = canRemember, scopeSummary = name, sourceIdentity = context.sourceIdentity,
-            sessionScope = sessionScope, validateSession = validateSession) {
-                checkPolicy(context, name, args); additionalPolicy()
-                operationGrants.remember(context, name, args)
+        // Legacy operation grants and native chat grants never apply here. Hash the full private
+        // inputs and every endpoint, not just the display summary (which may only be a byte count).
+        val sessionScope = if (sessionArguments != null && additionalPolicy === NO_ADDITIONAL_POLICY && reviewed.all(::canBindPolicyForSession)) {
+            val target = buildJsonObject {
+                put("operation", operation.name)
+                put("endpoints", JsonArray(operations.map { (name, args) -> JsonArray(listOf(JsonPrimitive(name), args)) }))
             }
+            context.sessionApprovalScope(operations.first().first, target, listOf(reviewed, toolIdentity), sessionArguments)
+        } else null // Additional opaque checks have no stable equality key: review in person again.
+        val evidence = reviewed.mapNotNull { it.askTitle }.distinct() +
+            reviewed.flatMap { it.hostSystemTargets + it.hostSystemUncertainties }.distinct().sorted()
+        val allowed = approvals.awaitApproval(context.capture.id, context.capture.manifest.name.resolve(Locale.getDefault().toLanguageTag()),
+            operation, context.approvalDetails((listOf(details) + evidence).joinToString("\n")),
+            context.changes, context::checkCurrent, scopeSummary = operations.map { it.first }.distinct().joinToString(", "),
+            sourceIdentity = context.sourceIdentity, sessionScope = sessionScope,
+            chatSessionId = context.approvalChatSessionId, validateSession = ::recheck)
         if (!allowed) throw PluginHostException("USER_REJECTED", "This operation was not approved")
-        context.checkIntegrity()
-        checkPolicy(context, name, args); additionalPolicy()
+        recheck()
+    }
+
+    private fun canBindPolicyForSession(result: ToolPermissionPolicyEngine.EvalResult): Boolean {
+        if (result.verdict == ToolPermissionPolicyEngine.Verdict.ALLOW) return true
+        val source = result.permissionSource ?: return false
+        return when (source.namespace) {
+            ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST -> {
+                val instance = source.chrootInstance
+                source.mode == ExecutionMode.LOCAL_PROOT && source.modeSelectionRevision != null &&
+                    !source.selectedProfileId.isNullOrBlank() && source.activeProfileId == source.selectedProfileId &&
+                    source.profileSelectionRevision != null && source.profileConfigurationRevision != null &&
+                    !source.workspaceSelectionId.isNullOrBlank() && !source.workspacePath.isNullOrBlank() &&
+                    source.workspaceIdentity != null &&
+                    source.localRuntime == com.aicode.feature.agent.domain.container.LocalContainerRuntime.CHROOT &&
+                    instance?.hasValidIdentity() == true && result.hostWriteRootGeneration != null &&
+                    !result.hostWriteRootAuthorityId.isNullOrBlank()
+            }
+            ToolPermissionPolicyEngine.PermissionNamespace.HOST -> result.shizukuIdentity?.let { it.uid == 2000 && it.connectionId.isNotBlank() } == true
+            else -> true // The plugin capture binds the workspace, mode, profile, connection and activation.
+        }
     }
 
     private fun duration(value: JsonObject, key: String, default: Long, max: Long): Long = value[key]?.let {
@@ -492,6 +540,7 @@ class PluginHostGateway @Inject constructor(
     private fun forbidden(): Nothing = throw PluginHostException("TOOL_NOT_ALLOWED", "This operation is not available through the plugin bridge")
     private fun invalid(): Nothing = throw PluginHostException("PARAM_INVALID", "Invalid plugin host parameters")
     companion object {
+        private val NO_ADDITIONAL_POLICY: suspend () -> Unit = {}
         private const val MAX_MESSAGE_CHARS = 2 * 1024 * 1024
         private val BACKEND_OPERATIONS = setOf("Bash", "readFile", "writeFile", "list", "search", "terminal",
             "workspaces.create", "workspaces.delete", "workspaces.upsert", "workspaces.remove", "workspaces.set")

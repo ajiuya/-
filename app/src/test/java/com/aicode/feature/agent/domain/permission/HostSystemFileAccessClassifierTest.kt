@@ -627,6 +627,68 @@ class HostSystemFileAccessClassifierTest {
         assertTrue(asks(suffix))
     }
 
+    @Test fun pythonReadOnlyHeredocRegression_completeDiagnosticsAllowOnlyInChrootGuest() {
+        for ((label, command) in PythonReadOnlyDiagnosticFixtures.readOnlyCases) {
+            val guest = assess(command, Namespace.CHROOT_GUEST)
+            assertFalse(label, asks(guest))
+            assertTrue(label, guest.hostLinkedUncertainties.isEmpty())
+            assertFalse(label, guest.targets.any { it.startsWith("WRITE:") || it.startsWith("READ_WRITE:") })
+            val host = assess(command, Namespace.HOST)
+            assertTrue("HOST remains strict: $label", asks(host))
+            assertTrue(label, host.hostLinkedUncertainties.isNotEmpty())
+        }
+        val directories = assess(PythonReadOnlyDiagnosticFixtures.guestDirectory, Namespace.CHROOT_GUEST)
+        assertTrue("guest /var and /tmp are not host paths", directories.targets.isEmpty())
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_quotedLabelsAndTabStrippingKeepTheActualBody() {
+        val body = PythonReadOnlyDiagnosticFixtures.fixedPidBody
+        for (command in listOf(
+            "python <<'PY'\n$body\nPY",
+            "/usr/bin/python3 - <<\"PY\"\n$body\nPY",
+            "python3 - 0<<'PY'\n$body\nPY",
+            "python3 - <<-'PY'\n${body.lineSequence().joinToString("\n") { "\t$it" }}\n\tPY"
+        )) assertFalse(command, asks(assess(command, Namespace.CHROOT_GUEST)))
+        for (command in listOf(
+            "env python3 - <<'PY'\n$body\nPY",
+            "X=1 python3 - <<'PY'\n$body\nPY",
+            "python3 -c 'opaque()' <<'PY'\n$body\nPY"
+        )) assertTrue(command, asks(assess(command, Namespace.CHROOT_GUEST)))
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_readPrefixNeverHidesWritesOrUnknownCode() {
+        for ((label, command) in PythonReadOnlyDiagnosticFixtures.unsafeCases) {
+            val result = assess(command, Namespace.CHROOT_GUEST)
+            assertTrue(label, asks(result))
+            assertTrue(label, result.hostLinkedUncertainties.isNotEmpty() ||
+                result.targets.any { it.startsWith("WRITE:") || it.startsWith("READ_WRITE:") })
+        }
+        assertFalse("rejected bodies do not poison later proof", asks(assess(
+            PythonReadOnlyDiagnosticFixtures.procScan, Namespace.CHROOT_GUEST
+        )))
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_requiresOneQuotedClosedStdinBody() {
+        val body = PythonReadOnlyDiagnosticFixtures.procScanBody
+        for ((label, command) in listOf(
+            "unquoted stdin" to "python3 - <<PY\n$body\nPY",
+            "unterminated stdin" to "python3 - <<'PY'\n$body",
+            "multiple stdin heredocs" to "python3 - <<'FIRST' <<'PY'\n$body\nFIRST\n$body\nPY",
+            "nonstdin heredoc" to "python3 - 3<<'PY'\n$body\nPY",
+            "another stdin redirect" to "python3 - <<'PY' </tmp/opaque.py\n$body\nPY",
+            "stdin output duplication" to "exec 3</tmp/opaque.py; python3 - <<'PY' 0>&3\n$body\nPY",
+            "stdin output close" to "python3 - <<'PY' 0>&-\n$body\nPY",
+            "stdin output file" to "python3 - <<'PY' 0>/tmp/opaque.py\n$body\nPY",
+            "zero-prefixed stdin output file" to "python3 - <<'PY' 00>/tmp/opaque.py\n$body\nPY",
+            "stdin read write file" to "python3 - <<'PY' 0<>/tmp/opaque.py\n$body\nPY",
+            "stdin duplication before heredoc" to "exec 3</tmp/opaque.py; python3 - 0>&3 <<'PY'\n$body\nPY"
+        )) {
+            val result = assess(command, Namespace.CHROOT_GUEST)
+            assertTrue(label, asks(result))
+            assertTrue(label, result.hostLinkedUncertainties.isNotEmpty())
+        }
+    }
+
     @Test fun chrootPolicy_readOnlyLoopAndAwkQueriesDoNotAskForHostReview() {
         val loop = "for p in \$(pgrep -f '[p]ython'); do grep -E '^(State|VmRSS|VmSize|Threads):' \"/proc/\$p/status\"; cat /proc/\$p/wchan; echo; done"
         val awk = "awk '\$5==\"/root\" {print}' /proc/self/mountinfo"
@@ -781,8 +843,8 @@ class HostSystemFileAccessClassifierTest {
         val analysis = ShellCommandParser.analyze(paired)
         assertEquals(listOf(listOf("cat"), listOf("python3")), analysis.segments)
         assertEquals(listOf(
-            ShellCommandParser.Redirection("<<", "TEXT", true, "git push /system/probe\n"),
-            ShellCommandParser.Redirection("<<-", "CODE", true, "\tprint(1)\n")
+            ShellCommandParser.Redirection("<<", "TEXT", true, "git push /system/probe\n", hereDocumentQuoted = true, hereDocumentClosed = true),
+            ShellCommandParser.Redirection("<<-", "CODE", true, "\tprint(1)\n", hereDocumentQuoted = true, hereDocumentClosed = true)
         ), analysis.commandSegments.flatMap { it.redirections })
         assertFalse(ShellCommandParser.executableSegments(paired).any { ShellCommandParser.matches("git push", it) })
         assertEquals(null, ShellCommandParser.analyze("cat < /etc/guest").commandSegments.single().redirections.single().hereDocumentBody)
@@ -793,7 +855,9 @@ class HostSystemFileAccessClassifierTest {
             "python3 <<'CODE'; cat <<'TEXT'\nprint(1)\nCODE\n/system/probe\nTEXT",
             "cat <<-'TEXT'; python3 <<-'CODE'\n\t/system/probe\n\tTEXT\n\tprint(1)\n\tCODE"
         )) {
-            assertFalse(command, asks(assess(command, Namespace.CHROOT_GUEST)))
+            val guest = assess(command, Namespace.CHROOT_GUEST)
+            assertFalse(command, asks(guest))
+            assertEquals(command, setOf("opaque-code"), guest.ordinaryGuestUncertainties)
             assertTrue("HOST opaque code remains strict: $command", asks(assess(command, Namespace.HOST)))
         }
         for (command in listOf(

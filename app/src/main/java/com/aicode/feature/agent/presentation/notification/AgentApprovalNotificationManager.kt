@@ -119,7 +119,7 @@ class AgentApprovalNotificationManager @Inject constructor(
                 ApprovalKind.PERMISSION -> {
                     val request = toolPermissions.pendingById(requestId)?.takeIf { it.sessionId == single.sessionId } ?: return@let
                     builder.addAction(0, context.getString(R.string.notification_approval_action_reject), actionIntent(ApprovalKind.PERMISSION, PermissionChoice.REJECT.name, requestId, 11))
-                    if (request.reviewInAppOnce) {
+                    if (request.reviewInApp) {
                         builder.setStyle(NotificationCompat.BigTextStyle().bigText("$body\n${context.getString(R.string.tool_chroot_review_in_app)}"))
                         return@let
                     }

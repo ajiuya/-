@@ -123,13 +123,11 @@ internal fun PluginManagementTabs(
     val snapshot by native.snapshot.collectAsStateWithLifecycle()
     val nativeState by native.state.collectAsStateWithLifecycle()
     val state by store.state.collectAsStateWithLifecycle()
-    val grants by native.capabilityGrants.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(0) }
     var mineRevision by rememberSaveable { mutableStateOf(0) }
     var showWarnings by rememberSaveable { mutableStateOf(false) }
     val tabStates = rememberSaveableStateHolder()
-    val nativeBusy = nativeState.busy || nativeState.preview != null || nativeState.trust != null ||
-        nativeState.capability != null || nativeState.dependency != null || nativeState.action != null
+    val nativeBusy = nativeState.busy || nativeState.preview != null || nativeState.action != null
     val busy = nativeBusy || state.downloading != null
     val titles = listOf(R.string.plugin_center_mine, R.string.plugin_center_discover)
     val readLogoCache = remember(store) { store::readPluginLogoCache }
@@ -156,8 +154,7 @@ internal fun PluginManagementTabs(
     }
     val download: (PluginStoreItem) -> Unit = { item ->
         val current = native.state.value
-        if (!current.busy && current.preview == null && current.trust == null &&
-            current.capability == null && current.dependency == null && current.action == null) {
+        if (!current.busy && current.preview == null && current.action == null) {
             store.download(item)
         }
     }
@@ -200,7 +197,7 @@ internal fun PluginManagementTabs(
                         onRefresh = native::refresh,
                         onSelect = onSelect,
                         modifier = Modifier.weight(1f),
-                        onEnable = native::prepareTrust,
+                        onEnable = native::enable,
                         onDisable = native::disable,
                         onOpenPage = onOpenPage
                     )
@@ -276,22 +273,13 @@ internal fun PluginManagementTabs(
                         ) {
                             item {
                                 PluginProblems(nativeState.problems)
-                                Text(stringResource(R.string.plugin_capability_intro),
+                                Text(stringResource(R.string.plugin_capability_default_hint),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (snapshot.plugins.isEmpty()) item { Text(stringResource(R.string.plugin_center_no_installed)) }
                             items(snapshot.plugins, key = { it.record.id }) { plugin ->
                                 SettingsGroupHeader(plugin.manifest?.name?.resolve(languageTag) ?: plugin.record.id)
-                                if (PluginCapability.entries.any { plugin.manifest?.capabilityPurpose(it) != null }) {
-                                    PluginCapabilityRows(plugin, grants.keys, busy, native::isCapabilityGranted,
-                                        prepare = { id, capability -> native.dismissManagement(); native.prepareCapability(id, capability) },
-                                        revoke = native::revokeCapability)
-                                }
-                                SettingsGroup {
-                                    SettingsRow(title = stringResource(R.string.plugin_operation_grants_clear),
-                                        onClick = { native.clearOperationGrants(plugin.record.id) }, enabled = !busy,
-                                        modifier = Modifier.testTag("plugin-operation-grants-clear-${plugin.record.id}"))
-                                }
+                                PluginCapabilityRows(plugin, busy = busy)
                             }
                         }
                         PluginManagementPanel.DEVELOPMENT -> {
@@ -377,6 +365,9 @@ internal fun PluginStoreContent(
                 Text(stringResource(R.string.plugin_center_source_note), style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.semanticColors.subtleText, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            Text(stringResource(R.string.plugin_install_authority_notice),
+                modifier = Modifier.padding(bottom = Spacing.sm).testTag("plugin-store-authority-notice"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (state.loading) CircularProgressIndicator()
             PluginProblems(listOfNotNull(state.problem))
             Row(
@@ -706,6 +697,8 @@ private fun PluginStoreIntroductionSheet(
             Text(stringResource(R.string.plugin_metadata_warning), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(stringResource(R.string.plugin_center_store_hint), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.plugin_install_authority_notice), style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.testTag("plugin-store-introduction-authority-notice"), color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (!item.compatible) Text(stringResource(R.string.plugin_store_incompatible), color = MaterialTheme.semanticColors.warning)
             if (item.stale) Text(stringResource(R.string.plugin_store_stale), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.semanticColors.warning)
@@ -725,7 +718,7 @@ private fun PluginSourceWarningSheet(onDismiss: () -> Unit) {
             Text(stringResource(R.string.plugin_center_details), style = MaterialTheme.typography.titleLarge)
             Text(stringResource(R.string.plugin_source_community_warning), style = MaterialTheme.typography.bodyMedium)
             Text(stringResource(R.string.plugin_process_warning), style = MaterialTheme.typography.bodySmall)
-            Text(stringResource(R.string.plugin_capability_intro), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.plugin_capability_default_hint), style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) }
         }
     }
@@ -782,31 +775,34 @@ private fun PluginCapability.icon(): ImageVector = when (this) {
     PluginCapability.HTTP_TRANSFORM -> FeatherIcons.Shuffle
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Suppress("UNUSED_PARAMETER")
 @Composable
-internal fun PluginCapabilityRows(plugin: InstalledPlugin, grantKeys: Set<String>, busy: Boolean, isGranted: (String, PluginCapability) -> Boolean, prepare: (String, PluginCapability) -> Unit, revoke: (String, PluginCapability) -> Unit) {
+internal fun PluginCapabilityRows(
+    plugin: InstalledPlugin,
+    grantKeys: Set<String> = emptySet(),
+    busy: Boolean = false,
+    isGranted: (String, PluginCapability) -> Boolean = { _, _ -> false },
+    prepare: (String, PluginCapability) -> Unit = { _, _ -> },
+    revoke: (String, PluginCapability) -> Unit = { _, _ -> }
+) {
     val declared = PluginCapability.entries.filter { plugin.manifest?.capabilityPurpose(it) != null }
     val context = androidx.compose.ui.platform.LocalContext.current
-    val editable = !busy && plugin.isActive
-    var permissionDetail by remember(plugin.record.id, plugin.record.installRevision) { mutableStateOf<PluginCapability?>(null) }
+    val active = plugin.isActive
+    val enabled = !busy && active
     SettingsGroup {
         if (declared.isEmpty()) SettingsRow(title = stringResource(R.string.plugin_capability_not_declared))
         declared.forEachIndexed { index, capability ->
             if (index > 0) SettingsDivider()
-            val granted = "${plugin.record.id}:${capability.name}" in grantKeys && isGranted(plugin.record.id, capability)
             SettingsRow(
                 icon = capability.icon(), title = stringResource(capability.labelRes()),
-                subtitle = plugin.manifest?.capabilityPurpose(capability),
-                onClick = {
-                    if (granted) permissionDetail = capability else prepare(plugin.record.id, capability)
-                }, enabled = editable,
+                subtitle = plugin.manifest?.capabilityPurpose(capability), enabled = enabled,
                 modifier = Modifier.testTag("plugin-capability-${capability.name}")
-                    .semantics { if (!editable) disabled() },
+                    .semantics { if (!enabled) disabled() },
                 trailing = {
-                    Text(stringResource(if (granted) R.string.plugin_visual_granted else R.string.plugin_visual_not_granted),
-                        modifier = Modifier.padding(start = Spacing.sm).testTag("plugin-capability-status-${capability.name}"),
+                    Text(stringResource(if (active) R.string.plugin_capability_default_granted else R.string.plugin_capability_default_inactive),
+                        modifier = Modifier.weight(1f).padding(start = Spacing.sm).testTag("plugin-capability-status-${capability.name}"),
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.semanticColors.subtleText)
+                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.semanticColors.subtleText)
                 }
             )
         }
@@ -827,39 +823,8 @@ internal fun PluginCapabilityRows(plugin: InstalledPlugin, grantKeys: Set<String
             )
         }
     }
-    if (!plugin.isActive && declared.isNotEmpty()) Text(stringResource(R.string.plugin_capability_enable_first), style = MaterialTheme.typography.bodySmall)
-    permissionDetail?.takeIf { it in declared }?.let { capability ->
-        val granted = "${plugin.record.id}:${capability.name}" in grantKeys && isGranted(plugin.record.id, capability)
-        AdaptiveModalBottomSheet(
-            onDismissRequest = { permissionDetail = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ) {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.85f).dp)
-                    .verticalScroll(rememberScrollState()).padding(horizontal = Spacing.lg).padding(bottom = Spacing.xl)
-                    .testTag("plugin-capability-detail-${capability.name}"),
-                verticalArrangement = Arrangement.spacedBy(Spacing.md)
-            ) {
-                Text(stringResource(R.string.plugin_visual_permission_detail), style = MaterialTheme.typography.titleLarge)
-                SettingsGroup {
-                    SettingsRow(icon = capability.icon(), title = stringResource(capability.labelRes()),
-                        subtitle = plugin.manifest?.capabilityPurpose(capability))
-                }
-                Text(stringResource(R.string.plugin_capability_warning), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Button(
-                    onClick = { revoke(plugin.record.id, capability); permissionDetail = null },
-                    enabled = editable && granted,
-                    modifier = Modifier.fillMaxWidth().testTag("plugin-capability-revoke-${capability.name}")
-                ) {
-                    Text(stringResource(R.string.plugin_visual_revoke))
-                }
-                TextButton(onClick = { permissionDetail = null }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                    Text(stringResource(R.string.common_close))
-                }
-            }
-        }
-    }
+    if (declared.isNotEmpty()) Text(stringResource(R.string.plugin_capability_default_hint), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable

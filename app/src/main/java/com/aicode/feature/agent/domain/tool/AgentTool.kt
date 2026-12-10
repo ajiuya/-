@@ -84,12 +84,15 @@ data class PendingToolPermission(
     val sessionGrant: String? = null,
     /** 发起该授权请求的会话 id。多会话并行时用于在 UI 上区分弹窗归属、点亮侧边栏等待授权指示。 */
     val sessionId: String = "",
-    val reviewInAppOnce: Boolean = false
+    /** CHROOT approval must be reviewed inside the app, not from a notification action. */
+    val reviewInApp: Boolean = false
 ) {
     val canAllowSession: Boolean
-        get() = !reviewInAppOnce && sessionId.isNotBlank() && !sessionGrant.isNullOrBlank() &&
-            (!sessionGrant.startsWith(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX) ||
-                sessionGrant.removePrefix(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX).isNotBlank())
+        get() {
+            val grant = sessionGrant?.takeIf { it.isNotBlank() && sessionId.isNotBlank() } ?: return false
+            val prefix = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX
+            return if (grant.startsWith(prefix)) grant.removePrefix(prefix).isNotBlank() else !reviewInApp
+        }
 }
 
 abstract class AgentTool {

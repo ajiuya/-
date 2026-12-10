@@ -16,8 +16,8 @@ class ShellCommandParserTest {
         assertEquals(
             listOf(
                 ShellCommandParser.Redirection("<", "/system/build.prop", true),
-                ShellCommandParser.Redirection(">>", "/sys/probe", true),
-                ShellCommandParser.Redirection("<>", "/system/probe", true)
+                ShellCommandParser.Redirection(">>", "/sys/probe", true, sourceDescriptor = "2"),
+                ShellCommandParser.Redirection("<>", "/system/probe", true, sourceDescriptor = "3")
             ),
             analysis.commandSegments.flatMap { it.redirections }
         )
@@ -64,6 +64,150 @@ class ShellCommandParserTest {
         val here = ShellCommandParser.analyze("cat <<-'EOF'\n\tcat /system/probe\n\tEOF")
         assertEquals("<<-", here.commandSegments.single().redirections.single().operator)
         assertEquals(listOf(listOf("cat")), here.segments)
+        val redirect = here.commandSegments.single().redirections.single()
+        assertEquals("\tcat /system/probe\n", redirect.hereDocumentBody)
+        assertTrue(redirect.hereDocumentQuoted)
+        assertTrue(redirect.hereDocumentClosed)
+    }
+
+    @Test
+    fun hereDocuments_distinguishQuotedDelimitersFromLiteralTargets() {
+        val body = "print('data')\n"
+        for (delimiter in listOf("'EOF'", "\"EOF\"", "\\EOF", "E'OF'", "E\"O\"F")) {
+            val command = "python3 - <<$delimiter\n${body}EOF"
+            val analysis = ShellCommandParser.analyze(command)
+            assertEquals(command, listOf(listOf("python3", "-")), analysis.segments)
+            assertEquals(
+                command,
+                ShellCommandParser.Redirection("<<", "EOF", true, body, hereDocumentQuoted = true, hereDocumentClosed = true),
+                analysis.commandSegments.single().redirections.single()
+            )
+        }
+        val unquoted = ShellCommandParser.analyze("python3 - <<EOF\n${body}EOF").commandSegments.single().redirections.single()
+        assertTrue(unquoted.literal)
+        assertFalse(unquoted.hereDocumentQuoted)
+        assertTrue(unquoted.hereDocumentClosed)
+        assertEquals(body, unquoted.hereDocumentBody)
+
+        val quotedDynamicTarget = ShellCommandParser.analyze("cat <<\"\$EOF\"\n${body}\$EOF").commandSegments.single().redirections.single()
+        assertFalse(quotedDynamicTarget.literal)
+        assertTrue(quotedDynamicTarget.hereDocumentQuoted)
+        assertTrue(quotedDynamicTarget.hereDocumentClosed)
+        assertEquals(body, quotedDynamicTarget.hereDocumentBody)
+    }
+
+    @Test
+    fun hereDocuments_keepUnclosedBodiesWithoutClaimingAClosingDelimiter() {
+        for (body in listOf("print(1)\n", "print(1)\n EOF", "print(1)\nEOF ", "print(1)\nEOFsuffix")) {
+            val command = "python3 - <<'EOF'\n$body"
+            val analysis = ShellCommandParser.analyze(command)
+            assertEquals(command, listOf(listOf("python3", "-")), analysis.segments)
+            assertEquals(
+                command,
+                ShellCommandParser.Redirection("<<", "EOF", true, body, hereDocumentQuoted = true),
+                analysis.commandSegments.single().redirections.single()
+            )
+        }
+        val tabbed = ShellCommandParser.analyze("cat <<-'EOF'\n\tdata\n EOF").commandSegments.single().redirections.single()
+        assertEquals("<<-", tabbed.operator)
+        assertEquals("\tdata\n EOF", tabbed.hereDocumentBody)
+        assertTrue(tabbed.hereDocumentQuoted)
+        assertFalse(tabbed.hereDocumentClosed)
+    }
+
+    @Test
+    fun hereDocuments_distinguishMissingBodiesIncompleteDelimitersAndClosedEmptyBodies() {
+        val missingBody = ShellCommandParser.analyze("cat <<'EOF'").commandSegments.single().redirections.single()
+        assertEquals(null, missingBody.hereDocumentBody)
+        assertTrue(missingBody.hereDocumentQuoted)
+        assertFalse(missingBody.hereDocumentClosed)
+
+        val incomplete = ShellCommandParser.analyze("cat <<'EOF")
+        val incompleteDelimiter = incomplete.commandSegments.single().redirections.single()
+        assertEquals(null, incompleteDelimiter.hereDocumentBody)
+        assertFalse(incompleteDelimiter.hereDocumentQuoted)
+        assertFalse(incompleteDelimiter.hereDocumentClosed)
+        assertTrue(incomplete.blockers.any { it.kind == BlockerKind.UNTERMINATED_QUOTE })
+
+        val emptyBody = ShellCommandParser.analyze("cat <<'EOF'\nEOF").commandSegments.single().redirections.single()
+        assertEquals("", emptyBody.hereDocumentBody)
+        assertTrue(emptyBody.hereDocumentQuoted)
+        assertTrue(emptyBody.hereDocumentClosed)
+    }
+
+    @Test
+    fun hereDocuments_keepMetadataAndRawBodiesAttachedAcrossSegmentsAndMultipleDocuments() {
+        val analysis = ShellCommandParser.analyze(
+            "cat <<'TEXT'; python3 - 0<<-\"CODE\" 3<<EXTRA\nfirst body\nTEXT\n\tsecond body\n\tCODE\nthird body\nEXTRA\nprintf done"
+        )
+        assertEquals(listOf(listOf("cat"), listOf("python3", "-"), listOf("printf", "done")), analysis.segments)
+        assertEquals(analysis.segments, analysis.commandSegments.map { it.tokens })
+        assertEquals(
+            listOf(ShellCommandParser.Redirection("<<", "TEXT", true, "first body\n", hereDocumentQuoted = true, hereDocumentClosed = true)),
+            analysis.commandSegments[0].redirections
+        )
+        assertEquals(
+            listOf(
+                ShellCommandParser.Redirection("<<-", "CODE", true, "\tsecond body\n", "0", hereDocumentQuoted = true, hereDocumentClosed = true),
+                ShellCommandParser.Redirection("<<", "EXTRA", true, "third body\n", "3", hereDocumentClosed = true)
+            ),
+            analysis.commandSegments[1].redirections
+        )
+        assertTrue(analysis.commandSegments[2].redirections.isEmpty())
+
+        val partlyClosed = ShellCommandParser.analyze("cat <<'EOF' 3<<EOF\nfirst\nEOF\nsecond\n")
+        assertEquals(
+            listOf(
+                ShellCommandParser.Redirection("<<", "EOF", true, "first\n", hereDocumentQuoted = true, hereDocumentClosed = true),
+                ShellCommandParser.Redirection("<<", "EOF", true, "second\n", "3")
+            ),
+            partlyClosed.commandSegments.single().redirections
+        )
+    }
+
+    @Test
+    fun hereDocuments_keepImplicitAndExplicitNumericDescriptorsDistinct() {
+        for (descriptor in listOf("", "0", "3", "00")) {
+            val command = "python3 - ${descriptor}<<'EOF'\nprint(1)\nEOF"
+            val analysis = ShellCommandParser.analyze(command)
+            assertEquals(command, listOf(listOf("python3", "-")), analysis.segments)
+            assertEquals(
+                command,
+                ShellCommandParser.Redirection(
+                    "<<", "EOF", true, "print(1)\n",
+                    sourceDescriptor = descriptor.takeIf { it.isNotEmpty() },
+                    hereDocumentQuoted = true,
+                    hereDocumentClosed = true
+                ),
+                analysis.commandSegments.single().redirections.single()
+            )
+        }
+    }
+
+    @Test
+    fun hereDocuments_preserveFollowingInputRedirectsInOrder() {
+        val inputs = listOf(
+            "< other.py" to ShellCommandParser.Redirection("<", "other.py", true),
+            "0< other.py" to ShellCommandParser.Redirection("<", "other.py", true, sourceDescriptor = "0"),
+            "3< other.py" to ShellCommandParser.Redirection("<", "other.py", true, sourceDescriptor = "3"),
+            "<&3" to ShellCommandParser.Redirection("<&", "3", true),
+            "0<&3" to ShellCommandParser.Redirection("<&", "3", true, sourceDescriptor = "0"),
+            "0<&-" to ShellCommandParser.Redirection("<&", "-", true, sourceDescriptor = "0"),
+            "0<> other.py" to ShellCommandParser.Redirection("<>", "other.py", true, sourceDescriptor = "0")
+        )
+        for ((input, redirect) in inputs) {
+            val command = "python3 - <<'EOF' $input\nprint(1)\nEOF"
+            val analysis = ShellCommandParser.analyze(command)
+            assertEquals(command, listOf(listOf("python3", "-")), analysis.segments)
+            assertEquals(
+                command,
+                listOf(
+                    ShellCommandParser.Redirection("<<", "EOF", true, "print(1)\n", hereDocumentQuoted = true, hereDocumentClosed = true),
+                    redirect
+                ),
+                analysis.commandSegments.single().redirections
+            )
+        }
     }
 
     @Test

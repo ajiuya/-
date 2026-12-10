@@ -1091,6 +1091,20 @@ internal fun ToolPermissionPanel(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            // File-tool summaries can contain only a path and byte count. Keep the
+                            // full frozen arguments available in-app, never in the notification.
+                            if (request.reviewInApp && request.argsPreview.isNotBlank() &&
+                                !request.details.contains(request.argsPreview)) {
+                                Spacer(Modifier.height(Spacing.xs))
+                                Text(
+                                    text = request.argsPreview,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("tool_permission_arguments")
+                                )
+                            }
                         }
                     }
                 }
@@ -1124,24 +1138,22 @@ internal fun ToolPermissionPanel(
                             adaptiveHeight = true
                         )
                     }
-                    if (!request.reviewInAppOnce) {
-                        Spacer(Modifier.height(Spacing.sm))
-                        AgentActionButton(
-                            text = stringResource(R.string.chat_perm_session_allow),
-                            onClick = { onChoice(PermissionChoice.ALWAYS_SESSION) },
-                            modifier = Modifier.fillMaxWidth().testTag("tool_permission_session"),
-                            enabled = request.canAllowSession,
-                            tone = AgentActionTone.Neutral,
-                            adaptiveHeight = true
+                    Spacer(Modifier.height(Spacing.sm))
+                    AgentActionButton(
+                        text = stringResource(R.string.chat_perm_session_allow),
+                        onClick = { onChoice(PermissionChoice.ALWAYS_SESSION) },
+                        modifier = Modifier.fillMaxWidth().testTag("tool_permission_session"),
+                        enabled = request.canAllowSession,
+                        tone = AgentActionTone.Neutral,
+                        adaptiveHeight = true
+                    )
+                    if (!request.canAllowSession) {
+                        Text(
+                            text = stringResource(R.string.permission_session_unavailable),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("tool_permission_session_unavailable")
                         )
-                        if (!request.canAllowSession) {
-                            Text(
-                                text = stringResource(R.string.permission_session_unavailable),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.testTag("tool_permission_session_unavailable")
-                            )
-                        }
                     }
                 }
             }

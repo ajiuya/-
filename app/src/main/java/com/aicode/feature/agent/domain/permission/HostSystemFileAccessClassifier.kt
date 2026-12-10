@@ -41,6 +41,7 @@ object HostSystemFileAccessClassifier {
     )
     private val ordinary = setOf("id", "echo", "printf", "true", "false", ":", "pwd", "uname", "ps", "whoami", "groups", "uptime", "sleep", "getprop")
     private val chrootReadOnlyCommands = setOf("pgrep")
+    private val hereDocumentDelimiter = Regex("[A-Za-z_][A-Za-z0-9_]*")
     private val writers = setOf("touch", "rm", "rmdir", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee", "restorecon", "setfattr")
     private val transfers = setOf("cp", "mv", "ln", "install")
     private val shells = setOf("sh", "bash", "dash", "ash", "zsh", "ksh", "su")
@@ -230,6 +231,10 @@ object HostSystemFileAccessClassifier {
             if (depth > 32) { unknown("analysis-depth", hasHostHint(command)); return }
             val analysis = ShellCommandParser.analyze(command)
             val readOnlyForLoop = namespace == Namespace.CHROOT_GUEST && supportsStaticForLoop(command, analysis.commandSegments)
+            val pythonHereDocuments = analysis.commandSegments.flatMap { it.redirections }
+                .filter { it.operator in setOf("<<", "<<-") }.all {
+                    it.literal && it.hereDocumentClosed && hereDocumentDelimiter.matches(it.target)
+                }
             if (analysis.blockers.any {
                     it.kind in syntaxBlockers && !(readOnlyForLoop && it.kind == ShellCommandParser.BlockerKind.COMPOUND_COMMAND)
                 }
@@ -331,7 +336,11 @@ object HostSystemFileAccessClassifier {
                         name in ordinary || (namespace == Namespace.CHROOT_GUEST && name in chrootReadOnlyCommands) -> Unit // Printed strings are not file operands.
                         name in shells -> shell(name, args, dynamicWords, childDirectory, childUncertain)
                         name in codePrograms -> {
-                            if (namespace == Namespace.CHROOT_GUEST && name in setOf("awk", "gawk", "mawk") && isStaticReadOnlyAwk(args)) {
+                            val pythonReads = if (contextualHostHint && tokens === expanded.first())
+                                readOnlyPython(name, args, segment.redirections, environment, childDirectory, pythonHereDocuments) else null
+                            if (pythonReads != null) {
+                                pythonReads.forEach { record(it, Access.READ, childDirectory, childUncertain) }
+                            } else if (namespace == Namespace.CHROOT_GUEST && name in setOf("awk", "gawk", "mawk") && isStaticReadOnlyAwk(args)) {
                                 record(args.last(), Access.READ, childDirectory, childUncertain)
                             } else {
                                 unknown("opaque-code")
@@ -409,6 +418,30 @@ object HostSystemFileAccessClassifier {
                 else -> return false
             }
             return pattern.isNotEmpty() && pattern.all { it.isLetterOrDigit() || it in "_./-[]" }
+        }
+
+        private fun readOnlyPython(
+            name: String,
+            args: List<String>,
+            redirects: List<ShellCommandParser.Redirection>,
+            environment: List<String>,
+            cwd: String?,
+            trustedHereDocuments: Boolean
+        ): Set<String>? {
+            if (!trustedHereDocuments || namespace != Namespace.CHROOT_GUEST || name !in setOf("python", "python3") ||
+                args !in listOf(emptyList<String>(), listOf("-")) || inheritedHostHint ||
+                environment.isNotEmpty() || cwd?.let(::hasHostHint) == true
+            ) return null
+            val input = redirects.filter {
+                it.operator.startsWith('<') || it.sourceDescriptor?.all { char -> char == '0' } == true
+            }.singleOrNull() ?: return null
+            if (input.operator !in setOf("<<", "<<-") || input.sourceDescriptor !in setOf(null, "0") ||
+                !input.literal || !hereDocumentDelimiter.matches(input.target) ||
+                !input.hereDocumentQuoted || !input.hereDocumentClosed
+            ) return null
+            val body = input.hereDocumentBody ?: return null
+            val source = if (input.operator == "<<-") body.lineSequence().joinToString("\n") { it.trimStart('\t') } else body
+            return PythonReadOnlyDiagnostics.readPaths(source)
         }
 
         private fun isStaticReadOnlyAwk(args: List<String>): Boolean {

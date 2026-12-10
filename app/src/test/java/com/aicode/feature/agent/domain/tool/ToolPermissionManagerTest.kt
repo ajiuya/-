@@ -7,6 +7,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -151,54 +152,70 @@ class ToolPermissionManagerTest {
         coVerify(exactly = sessionGrants.size) { grants.allow(any(), any()) }
     }
 
-    @Test
-    fun alwaysSessionChoice_withoutGrantDoesNotSave() = runTest {
-        val request = request("no-grant", "s1")
+    private suspend fun TestScope.rejectAfterInvalidSessionChoice(request: PendingToolPermission) {
         val pending = async { manager.awaitApproval(request) }
         runCurrent()
+        val awaiting = if (request.sessionId.isBlank()) emptySet() else setOf(request.sessionId)
+        assertEquals(awaiting, manager.awaitingSessionIds.value)
+        assertFalse(request.canAllowSession)
 
         manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
-
-        assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
+        runCurrent()
+        assertFalse(pending.isCompleted)
+        assertEquals(request, manager.pendingById(request.id))
+        assertEquals(request, manager.pendingRequest.value)
+        assertEquals(awaiting, manager.awaitingSessionIds.value)
         coVerify(exactly = 0) { grants.allow(any(), any()) }
+
+        manager.resolve(request.id, PermissionChoice.REJECT)
+        assertEquals(PermissionChoice.REJECT, pending.await())
+        assertNull(manager.pendingById(request.id))
         assertNull(manager.pendingRequest.value)
         assertTrue(manager.awaitingSessionIds.value.isEmpty())
     }
 
     @Test
+    fun alwaysSessionChoice_withoutGrantDoesNotResolveOrSave() = runTest {
+        for (inApp in listOf(false, true)) {
+            rejectAfterInvalidSessionChoice(request("no-grant-$inApp", "s1").copy(reviewInApp = inApp))
+        }
+        coVerify(exactly = 0) { grants.allow(any(), any()) }
+    }
+
+    @Test
+    fun chrootReviewWithCommandGrantCannotResolveOrSaveAnAlwaysChoice() = runTest {
+        val request = request("wrong-scope", "session", "command-session-v1:guest-source").copy(reviewInApp = true)
+        rejectAfterInvalidSessionChoice(request)
+        coVerify(exactly = 0) { grants.allow(any(), any()) }
+    }
+
+    @Test
     fun alwaysSessionChoice_withBlankSessionDoesNotSaveOrMarkSessionAwaiting() = runTest {
         for (sessionId in listOf("", "  ")) {
-            val request = request("blank-${sessionId.length}", sessionId, "tool:Shizuku")
-            val pending = async { manager.awaitApproval(request) }
-            runCurrent()
-
-            assertEquals(request, manager.pendingRequest.value)
-            assertTrue(manager.awaitingSessionIds.value.isEmpty())
-            manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
-
-            assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
-            assertNull(manager.pendingRequest.value)
+            rejectAfterInvalidSessionChoice(request("blank-${sessionId.length}", sessionId, "tool:Shizuku"))
         }
         coVerify(exactly = 0) { grants.allow(any(), any()) }
     }
 
     @Test
     fun hostWriteSessionRegression_alwaysChoiceWaitsForWorkflowValidationBeforeSavingWideGrant() = runTest {
-        val grant = "host-write-session-v1:root-source-epoch"
-        val request = request("host-write-id", "session", grant).copy(toolName = "Root")
-        val pending = async { manager.awaitApproval(request) }
-        runCurrent()
-        assertEquals(grant, manager.pendingRequest.value!!.sessionGrant)
+        for ((index, tool) in listOf("Root", "Bash").withIndex()) {
+            val grant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "$tool-source-epoch"
+            val request = request("host-write-$tool", "session", grant).copy(toolName = tool, reviewInApp = tool == "Bash")
+            val pending = async { manager.awaitApproval(request) }
+            runCurrent()
+            assertEquals(grant, manager.pendingRequest.value!!.sessionGrant)
+            assertTrue(request.canAllowSession)
 
-        manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
+            manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
+            assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
+            assertNull(manager.pendingRequest.value)
+            coVerify(exactly = index) { grants.allow(any(), any()) }
 
-        assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
-        assertNull(manager.pendingRequest.value)
-        coVerify(exactly = 0) { grants.allow(any(), any()) }
-
-        manager.confirmHostWriteSessionGrant("session", grant)
-        coVerify(exactly = 1) { grants.allow("session", grant) }
-        coVerify(exactly = 1) { grants.allow(any(), any()) }
+            manager.confirmHostWriteSessionGrant("session", grant)
+            coVerify(exactly = 1) { grants.allow("session", grant) }
+            coVerify(exactly = index + 1) { grants.allow(any(), any()) }
+        }
     }
 
     @Test
@@ -233,21 +250,17 @@ class ToolPermissionManagerTest {
     @Test
     fun hostWriteSessionRegression_blankScopeOrSessionCannotBeSavedByEitherManagerPath() = runTest {
         for ((index, grant) in listOf("", "  ", "host-write-session-v1:", "host-write-session-v1:  ").withIndex()) {
-            val request = request("blank-scope-$index", "session", grant)
-            val pending = async { manager.awaitApproval(request) }
-            runCurrent()
-            manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
-            assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
+            for (inApp in listOf(false, true)) {
+                rejectAfterInvalidSessionChoice(request("blank-scope-$index-$inApp", "session", grant).copy(reviewInApp = inApp))
+            }
             manager.confirmHostWriteSessionGrant("session", grant)
         }
         for ((index, session) in listOf("", "  ").withIndex()) {
-            val request = request("blank-session-$index", session, "host-write-session-v1:scope")
-            val pending = async { manager.awaitApproval(request) }
-            runCurrent()
-            assertTrue(manager.awaitingSessionIds.value.isEmpty())
-            manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
-            assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
-            manager.confirmHostWriteSessionGrant(session, request.sessionGrant!!)
+            val grant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "scope"
+            for (inApp in listOf(false, true)) {
+                rejectAfterInvalidSessionChoice(request("blank-session-$index-$inApp", session, grant).copy(reviewInApp = inApp))
+            }
+            manager.confirmHostWriteSessionGrant(session, grant)
         }
         manager.confirmHostWriteSessionGrant("session", "root:sudo id")
         coVerify(exactly = 0) { grants.allow(any(), any()) }

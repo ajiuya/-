@@ -70,6 +70,7 @@ class ToolPermissionManager @Inject constructor(
     /** UI 回传用户选择，唤醒对应 id 的挂起请求。 */
     fun resolve(id: String, choice: PermissionChoice) {
         val entry = synchronized(lock) { pending[id] } ?: return
+        if (choice == PermissionChoice.ALWAYS_SESSION && !entry.request.canAllowSession) return
         entry.decision.complete(choice)
     }
 

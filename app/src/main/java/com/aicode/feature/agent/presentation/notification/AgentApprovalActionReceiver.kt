@@ -39,7 +39,7 @@ internal fun resolveApprovalAction(action: String?, kind: String?, choice: Strin
     if (kind != ApprovalKind.PERMISSION.name) return
     val permissionChoice = PermissionChoice.entries.find { it.name == choice } ?: return
     val request = toolPermissionManager.pendingById(requestId) ?: return
-    if (request.reviewInAppOnce && permissionChoice != PermissionChoice.REJECT) return
+    if (request.reviewInApp && permissionChoice != PermissionChoice.REJECT) return
     if (permissionChoice == PermissionChoice.ALWAYS_SESSION && !request.canAllowSession) return
     toolPermissionManager.resolve(requestId, permissionChoice)
 }

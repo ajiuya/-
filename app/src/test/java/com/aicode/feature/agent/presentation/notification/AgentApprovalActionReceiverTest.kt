@@ -7,8 +7,10 @@ import com.aicode.feature.agent.domain.permission.SessionPermissionGrantReposito
 import com.aicode.feature.agent.domain.tool.PendingToolPermission
 import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -46,16 +48,24 @@ class AgentApprovalActionReceiverTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun inAppReviewAcceptsOnlyRejectionFromNotifications() = runTest {
-        val request = request("chroot").copy(reviewInAppOnce = true)
-        assertFalse(request.canAllowSession)
-        val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(request) }
-        send(request.id, PermissionChoice.ONCE.name)
-        send(request.id, PermissionChoice.ALWAYS_SESSION.name)
-        assertSame(request, permissions.pendingById(request.id))
-        send(request.id, PermissionChoice.REJECT.name)
-        assertEquals(PermissionChoice.REJECT, pending.await())
-        assertFalse(grants.isAllowed(request.sessionId, requireNotNull(request.sessionGrant)))
+        val boundGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "chroot-source"
+        for (grant in listOf(boundGrant, null, ToolPermissionManager.HOST_WRITE_GRANT_PREFIX)) {
+            val request = request("chroot", grant = grant).copy(reviewInApp = true)
+            assertEquals(grant == boundGrant, request.canAllowSession)
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(request) }
+            for (choice in listOf(PermissionChoice.ONCE, PermissionChoice.ALWAYS_SESSION)) {
+                send(request.id, choice.name)
+                runCurrent()
+                assertFalse(pending.isCompleted)
+                assertSame(request, permissions.pendingById(request.id))
+            }
+            send(request.id, PermissionChoice.REJECT.name)
+            assertEquals(PermissionChoice.REJECT, pending.await())
+            assertNull(permissions.pendingById(request.id))
+            assertFalse(grants.isAllowed(request.sessionId, boundGrant))
+        }
     }
 
     @Test fun staleNotificationCannotAuthorizeReplacementRequest() = runTest {

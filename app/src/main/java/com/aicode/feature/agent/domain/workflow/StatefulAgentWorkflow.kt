@@ -1903,21 +1903,18 @@ class StatefulAgentWorkflow @Inject constructor(
                     put("callId", callId); put("toolName", tool.name); put("requiresNativeApproval", true)
                 })
                 val base = tool.buildPermissionRequest(callId, arguments, argsPreview)
-                val reviewInAppOnce = eval.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST
-                val sessionGrant = eval.sessionGrant?.takeIf { grant ->
-                    !reviewInAppOnce && grant.isNotBlank() && !sessionId.isNullOrBlank() &&
-                        (!grant.startsWith(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX) ||
-                            grant.removePrefix(ToolPermissionManager.HOST_WRITE_GRANT_PREFIX).isNotBlank())
-                }
-                val request = base.copy(
+                val reviewInApp = eval.permissionSource?.namespace == ToolPermissionPolicyEngine.PermissionNamespace.CHROOT_GUEST
+                val bound = base.copy(
                     // 提供商的 tool call ID 可能跨会话重复，审批 ID 必须独立。
                     id = UUID.randomUUID().toString(),
                     title = eval.askTitle ?: base.title,
                     approvalNote = eval.approvalNote,
-                    sessionGrant = sessionGrant,
+                    sessionGrant = eval.sessionGrant,
                     sessionId = sessionId.orEmpty(),
-                    reviewInAppOnce = reviewInAppOnce
+                    reviewInApp = reviewInApp
                 )
+                val request = if (bound.canAllowSession) bound else bound.copy(sessionGrant = null)
+                val sessionGrant = request.sessionGrant
                 val rootGeneration = eval.rootGeneration ?: eval.hostWriteRootGeneration
                 val rootAuthorityId = if (eval.rootGeneration != null) eval.rootAuthorityId else eval.hostWriteRootAuthorityId
                 val choice = if (rootGeneration == null && eval.shizukuIdentity == null) {

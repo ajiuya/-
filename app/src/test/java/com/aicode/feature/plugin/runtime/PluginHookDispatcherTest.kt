@@ -162,19 +162,51 @@ class PluginHookDispatcherTest {
             assertEquals(empty, before.await().arguments)
         } finally { f.close() }
     }
-    @Test fun autostartRunsOnlyAfterNativeCapabilityGrantAndUsesExplicitBackgroundCapability() = runBlocking<Unit> {
+    @Test fun autostartRunsWithDefaultCapabilityAndUsesExplicitBackgroundCapability() = runBlocking<Unit> {
         val f = Fixture()
         try {
             val capture = f.install(listOf(PluginHookEvents.APP_STARTED to PluginHookModes.OBSERVE))
-            f.dispatcher.start()
             f.caps.ensureLoaded()
-            assertTrue(f.factory.processes.isEmpty())
-            val challenge = requireNotNull(f.caps.prepareGrant(capture, PluginCapability.AUTOSTART))
-            assertEquals(PluginOperationResult.Success, f.caps.confirmGrant(challenge.nativeToken))
+            assertTrue(f.caps.checkGranted(capture, PluginCapability.AUTOSTART))
+            assertNull(f.caps.prepareGrant(capture, PluginCapability.AUTOSTART))
+            f.dispatcher.start()
             val process = withTimeout(5000) { f.factory.started.receive() }
             val message = process.message()
             assertEquals(JsonPrimitive("app.started"), (((message["params"] as JsonObject)["args"] as JsonObject)["event"]))
-            io.mockk.coVerify { f.gateway.captureBackgroundContext(any(), PluginCapability.AUTOSTART) }
+            io.mockk.coVerify(exactly = 1) { f.gateway.captureBackgroundContext(match { it.record == capture.record }, PluginCapability.AUTOSTART) }
+            f.answer(process, message, empty)
+        } finally { f.close() }
+    }
+
+    @Test fun revokedAutostartCapabilityRequiresANewActivationEpoch() = runBlocking<Unit> {
+        val f = Fixture()
+        try {
+            val capture = f.install(listOf(PluginHookEvents.APP_STARTED to PluginHookModes.OBSERVE))
+            f.caps.ensureLoaded()
+            val previous = f.caps.grants.value.getValue("${capture.id}:AUTOSTART")
+            assertEquals(PluginOperationResult.Success, f.caps.revoke(capture.id, PluginCapability.AUTOSTART))
+            assertFalse(f.caps.checkGranted(capture, PluginCapability.AUTOSTART))
+            assertNull(f.caps.prepareGrant(capture, PluginCapability.AUTOSTART))
+            for (token in listOf(previous.token, "legacy-native-token")) {
+                val result = f.caps.confirmGrant(token) as PluginOperationResult.Failure
+                assertEquals(listOf(PluginErrorCode.TRUST_REQUIRED), result.errors.map { it.code })
+                assertEquals("", result.errors.single().detail)
+                assertFalse(f.caps.checkGranted(capture, PluginCapability.AUTOSTART))
+            }
+            f.plugins.refresh()
+            f.caps.ensureLoaded()
+            assertFalse(f.caps.checkGranted(capture, PluginCapability.AUTOSTART))
+            assertEquals(PluginOperationResult.Success, f.plugins.disable(capture.id))
+            val restored = PluginCoreFixtures.activate(f.plugins, capture.id)
+            f.caps.ensureLoaded()
+            assertNotEquals(capture.activationEpoch, restored.activationEpoch)
+            assertFalse(f.caps.checkGranted(capture, PluginCapability.AUTOSTART))
+            assertTrue(f.caps.checkGranted(restored, PluginCapability.AUTOSTART))
+            f.dispatcher.start()
+            val process = withTimeout(5000) { f.factory.started.receive() }
+            val message = process.message()
+            assertEquals(JsonPrimitive("app.started"), (((message["params"] as JsonObject)["args"] as JsonObject)["event"]))
+            io.mockk.coVerify(exactly = 1) { f.gateway.captureBackgroundContext(match { it.record == restored.record }, PluginCapability.AUTOSTART) }
             f.answer(process, message, empty)
         } finally { f.close() }
     }

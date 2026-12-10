@@ -61,10 +61,15 @@ data class PluginHostApproval(
 
 @Singleton
 class PluginApprovalCoordinator @Inject constructor() {
-    private class Entry(val request: PluginHostApproval, val decision: CompletableDeferred<PluginApprovalChoice>, val sourceIdentity: Any?)
+    private sealed interface Approval
+    private class SessionGrant : Approval
+    private class Entry(val request: PluginHostApproval, val sourceIdentity: Any?, val chatSessionId: String?) : Approval {
+        val decision = CompletableDeferred<PluginApprovalChoice>()
+    }
+
     private val lock = Any()
     private val entries = linkedMapOf<String, Entry>()
-    private val sessionGrants = linkedSetOf<PluginSessionApprovalScope>()
+    private val sessionGrants = linkedMapOf<PluginSessionApprovalScope, SessionGrant>()
     private val _pending = MutableStateFlow<PluginHostApproval?>(null)
     val pending: StateFlow<PluginHostApproval?> = _pending.asStateFlow()
 
@@ -79,24 +84,31 @@ class PluginApprovalCoordinator @Inject constructor() {
         scopeSummary: String = "",
         sourceIdentity: Any? = null,
         sessionScope: PluginSessionApprovalScope? = null,
+        chatSessionId: String? = null,
         validateSession: suspend () -> Unit = {},
         remember: suspend () -> Unit = {}
     ): Boolean {
         checkCurrent()
         if (details.length > MAX_DETAILS) throw PluginHostException("APPROVAL_TOO_LARGE", "Approval details cannot be displayed in full")
-        if (sessionScope != null && synchronized(lock) { sessionScope in sessionGrants }) {
-            validateSession()
-            checkCurrent()
-            return true
+        val approval: Approval = synchronized(lock) {
+            sessionScope?.let { sessionGrants[it] } ?: run {
+                if (entries.size >= MAX_PENDING) return false
+                val request = PluginHostApproval(UUID.randomUUID().toString(), pluginId,
+                    pluginName.take(200), operation, details, canAlwaysAllow, scopeSummary,
+                    canAllowSession = sessionScope != null, pluginRunSession = sessionScope != null && sessionScope.sessionId == null)
+                Entry(request, sourceIdentity, if (sessionScope != null) sessionScope.sessionId else chatSessionId).also {
+                    entries[request.id] = it
+                    publish()
+                }
+            }
         }
-        val request = PluginHostApproval(UUID.randomUUID().toString(), pluginId,
-            pluginName.take(200), operation, details, canAlwaysAllow, scopeSummary,
-            canAllowSession = sessionScope != null, pluginRunSession = sessionScope?.sessionId == null)
-        val entry = Entry(request, CompletableDeferred(), sourceIdentity)
-        synchronized(lock) {
-            if (entries.size >= MAX_PENDING) return false
-            entries[request.id] = entry
-            publish()
+        val entry = when (approval) {
+            is Entry -> approval
+            is SessionGrant -> {
+                validateSession()
+                checkCurrent()
+                return synchronized(lock) { sessionScope != null && sessionGrants[sessionScope] === approval }
+            }
         }
         return try {
             val allowed = withTimeoutOrNull(APPROVAL_TIMEOUT_MS) {
@@ -114,27 +126,44 @@ class PluginApprovalCoordinator @Inject constructor() {
                 }
             } ?: PluginApprovalChoice.REJECT
             checkCurrent()
-            if (allowed == PluginApprovalChoice.ALWAYS_SESSION) {
-                if (sessionScope == null) return false
+            if (allowed == PluginApprovalChoice.REJECT || !synchronized(lock) { entries[entry.request.id] === entry }) return false
+            val grantedScope = if (allowed == PluginApprovalChoice.ALWAYS_SESSION) {
+                val scope = sessionScope ?: return false
                 validateSession()
                 checkCurrent()
-                synchronized(lock) {
-                    sessionGrants.add(sessionScope)
-                    if (sessionGrants.size > MAX_SESSION_GRANTS) sessionGrants.remove(sessionGrants.first())
-                }
-            }
+                scope
+            } else null
             if (allowed == PluginApprovalChoice.ALWAYS) {
                 if (!canAlwaysAllow) return false
                 remember()
                 checkCurrent()
             }
-            allowed != PluginApprovalChoice.REJECT
+            synchronized(lock) {
+                if (entries[entry.request.id] !== entry) return false
+                if (grantedScope != null) {
+                    sessionGrants.getOrPut(grantedScope) { SessionGrant() }
+                    if (sessionGrants.size > MAX_SESSION_GRANTS) sessionGrants.remove(sessionGrants.keys.first())
+                }
+                entries.remove(entry.request.id)
+                publish()
+                true
+            }
         } finally {
             synchronized(lock) {
-                entries.remove(request.id, entry)
-                publish()
+                if (entries.remove(entry.request.id, entry)) publish()
             }
         }
+    }
+
+    internal fun revokeSessions(sessionIds: Set<String>) {
+        val revoked = synchronized(lock) {
+            sessionGrants.keys.removeAll { it.sessionId != null && it.sessionId in sessionIds }
+            val matching = entries.values.filter { it.chatSessionId != null && it.chatSessionId in sessionIds }
+            matching.forEach { entries.remove(it.request.id) }
+            if (matching.isNotEmpty()) publish()
+            matching
+        }
+        revoked.forEach { it.decision.complete(PluginApprovalChoice.REJECT) }
     }
 
     fun resolve(id: String, allowed: Boolean) = resolve(id, if (allowed) PluginApprovalChoice.ONCE else PluginApprovalChoice.REJECT)

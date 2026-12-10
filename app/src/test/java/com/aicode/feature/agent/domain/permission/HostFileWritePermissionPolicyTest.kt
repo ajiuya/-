@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostMountPolicy
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.EvalResult
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.PermissionNamespace
@@ -22,6 +23,7 @@ import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -47,6 +49,7 @@ import org.junit.Test
 class HostFileWritePermissionPolicyTest {
     private companion object {
         const val SESSION = "write-policy-session"
+        const val INSTANCE_ID = "0123456789abcdef01234567"
         const val HOST_WRITE_PREFIX = "host-write-session-v1:"
     }
 
@@ -55,6 +58,8 @@ class HostFileWritePermissionPolicyTest {
         val settings = mockk<ContainerSettingsRepository>()
         val workspaceSelections = MutableStateFlow(WorkspaceRepository.Selection(Workspace("project", "/root/workspace/project")))
         val workspaces = mockk<WorkspaceRepository>()
+        var directoryIdentity: ChrootFileIdentity? = ChrootFileIdentity(101, 202)
+        val directoryReader = mockk<ChrootWorkspaceIdentityReader> { coEvery { read(any()) } answers { directoryIdentity } }
         var rootState = RootAccessState(true, 42, "root-authority")
         var shizukuIdentity: ShizukuIdentity? = ShizukuIdentity(2000, "shell-connection")
         val root = mockk<RootCommandManager> { coEvery { accessSnapshot() } answers { rootState } }
@@ -75,9 +80,10 @@ class HostFileWritePermissionPolicyTest {
         var configuration = 1L
         var profile = ContainerProfile.BUILTIN_ALPINE.copy(
             id = "chroot-profile", isBuiltin = false, localRuntime = LocalContainerRuntime.CHROOT,
-            chrootInstance = ChrootInstance("instance", 10, 20, 30)
+            chrootInstance = ChrootInstance(INSTANCE_ID, 10, 20, 30)
         )
-        val engine = ToolPermissionPolicyEngine(rules, grants, context, root, shizuku, mode, settings, if (includeWorkspace) workspaces else null)
+        val engine = ToolPermissionPolicyEngine(rules, grants, context, root, shizuku, mode, settings,
+            if (includeWorkspace) workspaces else null, workspaceIdentityReader = directoryReader)
 
         fun snapshot() = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), selection, configuration, repositoryIdentity)
 
@@ -124,10 +130,12 @@ class HostFileWritePermissionPolicyTest {
         return grant
     }
 
-    private fun assertChrootOnce(result: EvalResult, label: String) {
+    private fun assertChrootSessionAsk(result: EvalResult, label: String): String {
         assertWriteAsk(result, label)
         assertEquals(label, PermissionNamespace.CHROOT_GUEST, result.permissionSource?.namespace)
-        assertNull(label, result.sessionGrant)
+        assertNotNull(label, result.permissionSource?.workspaceIdentity)
+        val grant = result.sessionGrant.orEmpty()
+        assertTrue(label, grant.matches(Regex("$HOST_WRITE_PREFIX[0-9a-f]{64}")))
         assertNotNull(label, result.hostWriteRootGeneration)
         assertFalse(label, result.hostWriteRootAuthorityId.isNullOrBlank())
         assertNull(label, result.rootGeneration)
@@ -138,6 +146,23 @@ class HostFileWritePermissionPolicyTest {
             R.string.tool_chroot_system_write_once
         } else R.string.tool_chroot_system_uncertain_once
         assertEquals(label, "resource:$note", result.approvalNote)
+        return grant
+    }
+
+    private fun assertChrootReadOnlyAllow(result: EvalResult, label: String) {
+        assertEquals(label, Verdict.ALLOW, result.verdict)
+        assertEquals(label, PermissionNamespace.CHROOT_GUEST, result.permissionSource?.namespace)
+        assertFalse(label, result.channelUnavailable)
+        assertTrue(label, result.hostSystemUncertainties.isEmpty())
+        assertFalse(label, result.hostSystemTargets.any { it.startsWith("WRITE:") || it.startsWith("READ_WRITE:") })
+        assertNull(label, result.askTitle)
+        assertNull(label, result.approvalNote)
+        assertNull(label, result.sessionGrant)
+        assertNull(label, result.hostWriteRootGeneration)
+        assertNull(label, result.hostWriteRootAuthorityId)
+        assertNull(label, result.rootGeneration)
+        assertNull(label, result.rootAuthorityId)
+        assertNull(label, result.shizukuIdentity)
     }
 
     @Test fun readWritePolicyRegression_hostChannelSystemReadsAllowWithTrueAuthority() = runTest {
@@ -177,8 +202,119 @@ class HostFileWritePermissionPolicyTest {
             assertNull(result.hostWriteRootAuthorityId)
             assertNull(result.sessionGrant)
         }
+        coVerify(exactly = 0) { fixture.directoryReader.read(any()) }
         coVerify(exactly = 0) { fixture.root.accessSnapshot() }
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_chrootDiagnosticsAllowWithoutApprovalAuthority() = runTest {
+        val fixture = Fixture()
+        fixture.rootState = RootAccessState(false, 43, "")
+        for ((label, command) in PythonReadOnlyDiagnosticFixtures.readOnlyCases) {
+            val result = fixture.engine.evaluate("Bash", commandArgs(command), SESSION, fixture.execution())
+            assertChrootReadOnlyAllow(result, label)
+        }
+        coVerify(exactly = 0) { fixture.root.accessSnapshot() }
+        verify(exactly = 0) { fixture.shizuku.accessSnapshot() }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 0) { fixture.grants.allow(any(), any()) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_hostChannelsKeepReviewForTheSameDiagnostics() = runTest {
+        val fixture = Fixture()
+        for ((tool, command) in listOf(
+            "Root" to PythonReadOnlyDiagnosticFixtures.procScan,
+            "Shizuku" to PythonReadOnlyDiagnosticFixtures.fixedPid,
+            "Root" to PythonReadOnlyDiagnosticFixtures.guestDirectory
+        )) {
+            val result = fixture.engine.evaluate(tool, commandArgs(command), SESSION, fixture.execution())
+            assertHostSessionAsk(result, tool)
+            assertTrue(tool, result.hostSystemUncertainties.isNotEmpty())
+            assertNull(result.hostWriteRootGeneration)
+            assertNull(result.hostWriteRootAuthorityId)
+        }
+        coVerify(exactly = 0) { fixture.settings.captureProfileSnapshot() }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_onlyActualCommandFieldsControlReview() = runTest {
+        val fixture = Fixture()
+        val read = PythonReadOnlyDiagnosticFixtures.procScan
+        val write = PythonReadOnlyDiagnosticFixtures.readThenHostWrite
+        for (readonly in listOf(true, false)) {
+            val actual = if (readonly) read else write
+            val ignored = if (readonly) write else read
+            val cases = listOf(
+                "Bash" to (commandArgs(actual) + ("input" to JsonPrimitive(ignored))),
+                "terminal" to (commandArgs(actual, "terminal") + ("input" to JsonPrimitive(ignored))),
+                "terminal" to mapOf(
+                    "action" to JsonPrimitive("send"), "input" to JsonPrimitive(actual),
+                    "command" to JsonPrimitive(ignored), "tab_id" to JsonPrimitive("term-1")
+                )
+            )
+            for ((tool, args) in cases) {
+                val label = "$tool ${args["action"]} readonly=$readonly"
+                val result = fixture.engine.evaluate(tool, args, SESSION, fixture.execution())
+                if (readonly) assertChrootReadOnlyAllow(result, label) else {
+                    assertChrootSessionAsk(result, label)
+                    assertEquals(42L, result.hostWriteRootGeneration)
+                    assertEquals("root-authority", result.hostWriteRootAuthorityId)
+                }
+            }
+        }
+        coVerify(exactly = 3) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 3) { fixture.grants.isAllowed(SESSION, any()) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_trailingUnknownCallRequiresSourceBoundHostReview() = runTest {
+        val fixture = Fixture()
+        val result = fixture.engine.evaluate("Bash", commandArgs(PythonReadOnlyDiagnosticFixtures.readThenUnknownCall), SESSION, fixture.execution())
+        assertChrootSessionAsk(result, "read before unknown call")
+        assertTrue(result.hostSystemUncertainties.isNotEmpty())
+        assertEquals(42L, result.hostWriteRootGeneration)
+        assertEquals("root-authority", result.hostWriteRootAuthorityId)
+        coVerify(exactly = 1) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 1) { fixture.grants.isAllowed(SESSION, requireNotNull(result.sessionGrant)) }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_ambiguousBoundariesRetainHostReview() = runTest {
+        val fixture = Fixture()
+        for ((label, command) in PythonReadOnlyDiagnosticFixtures.ambiguousBoundaries) {
+            for (tool in listOf("Bash", "terminal")) {
+                val result = fixture.engine.evaluate(tool, commandArgs(command, tool), SESSION, fixture.execution())
+                assertChrootSessionAsk(result, "$tool: $label")
+                assertTrue(result.hostSystemUncertainties.isNotEmpty())
+                assertEquals(42L, result.hostWriteRootGeneration)
+                assertEquals("root-authority", result.hostWriteRootAuthorityId)
+            }
+        }
+        coVerify(exactly = 2 * PythonReadOnlyDiagnosticFixtures.ambiguousBoundaries.size) {
+            fixture.grants.isAllowed(SESSION, any())
+        }
+    }
+
+    @Test fun pythonReadOnlyHeredocRegression_explicitDenyPrecedesReadOnlyRecognition() = runTest {
+        val fixture = Fixture()
+        coEvery { fixture.grants.isAllowed(any(), any()) } returns true
+        for ((tool, args, pattern) in listOf(
+            Triple("Bash", commandArgs(PythonReadOnlyDiagnosticFixtures.procScan), "python3"),
+            Triple("terminal", commandArgs(PythonReadOnlyDiagnosticFixtures.fixedPid, "terminal"), "*"),
+            Triple("terminal", mapOf(
+                "action" to JsonPrimitive("send"), "input" to JsonPrimitive(PythonReadOnlyDiagnosticFixtures.procScan),
+                "command" to JsonPrimitive("id"), "tab_id" to JsonPrimitive("term-1")
+            ), "python3")
+        )) {
+            fixture.effectiveRules = listOf(PermissionRule(tool, pattern, PermissionDecision.DENY))
+            val result = fixture.engine.evaluate(tool, args, SESSION, fixture.execution())
+            assertEquals("$tool: $pattern", Verdict.DENY, result.verdict)
+            assertFalse(result.channelUnavailable)
+            assertNull(result.sessionGrant)
+            assertNull(result.hostWriteRootGeneration)
+            assertNull(result.hostWriteRootAuthorityId)
+        }
+        coVerify(exactly = 0) { fixture.root.accessSnapshot() }
+        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 0) { fixture.settings.captureProfileSnapshot() }
+        verify(exactly = 0) { fixture.settings.checkProfileSnapshot(any()) }
     }
 
     @Test fun readWritePolicyRegression_chrootInteractiveSendAndKeyAllowOrdinaryInputWithoutRootLookup() = runTest {
@@ -205,7 +341,7 @@ class HostFileWritePermissionPolicyTest {
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
     }
 
-    @Test fun readWritePolicyRegression_chrootStructuredSystemReadsAllowAndWritesAskOnce() = runTest {
+    @Test fun readWritePolicyRegression_chrootStructuredSystemReadsAllowAndWritesOfferSourceGrant() = runTest {
         val fixture = Fixture()
         val reads: List<Pair<String, Map<String, JsonElement>>> = listOf(
             "readFile" to mapOf("path" to JsonPrimitive("/proc/sys/kernel/hostname")),
@@ -227,22 +363,22 @@ class HostFileWritePermissionPolicyTest {
         )
         for ((tool, args) in writes) {
             val result = fixture.engine.evaluate(tool, args, SESSION, fixture.execution())
-            assertChrootOnce(result, tool)
+            assertChrootSessionAsk(result, tool)
             assertEquals(setOf("WRITE:/sys/probe"), result.hostSystemTargets)
             assertEquals(42L, result.hostWriteRootGeneration)
             assertEquals("root-authority", result.hostWriteRootAuthorityId)
         }
-        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = writes.size) { fixture.grants.isAllowed(SESSION, any()) }
     }
 
-    @Test fun readWritePolicyRegression_explicitSystemWritesOfferSessionScopeOnlyOnHostChannels() = runTest {
+    @Test fun readWritePolicyRegression_explicitSystemWritesOfferSeparateHostAndChrootSessionScopes() = runTest {
         val fixture = Fixture()
         for (tool in listOf("Root", "Shizuku", "Bash", "terminal")) {
             for (command in listOf("touch /sys/probe", "printf value > /proc/sys/kernel/hostname", "dd of=/dev/block/boot")) {
                 val result = fixture.engine.evaluate(tool, commandArgs(command, tool), SESSION, fixture.execution())
                 assertTrue(result.hostSystemTargets.any { it.startsWith("WRITE:") || it.startsWith("READ_WRITE:") })
                 if (tool in setOf("Bash", "terminal")) {
-                    assertChrootOnce(result, "$tool: $command")
+                    assertChrootSessionAsk(result, "$tool: $command")
                     assertEquals(42L, result.hostWriteRootGeneration)
                     assertEquals("root-authority", result.hostWriteRootAuthorityId)
                 } else {
@@ -359,7 +495,7 @@ class HostFileWritePermissionPolicyTest {
         for (tool in listOf("Bash", "terminal")) {
             for (command in commands) {
                 val result = fixture.engine.evaluate(tool, commandArgs(command, tool), SESSION, fixture.execution())
-                assertChrootOnce(result, "$tool: $command")
+                assertChrootSessionAsk(result, "$tool: $command")
                 assertEquals(42L, result.hostWriteRootGeneration)
                 assertEquals("root-authority", result.hostWriteRootAuthorityId)
                 assertNull(result.rootGeneration)
@@ -367,7 +503,7 @@ class HostFileWritePermissionPolicyTest {
             }
         }
         val typed = fixture.engine.evaluate("writeFile", mapOf("path" to JsonPrimitive("/system/\$LITERAL")), SESSION)
-        assertChrootOnce(typed, "typed Android path")
+        assertChrootSessionAsk(typed, "typed Android path")
         assertEquals(setOf("WRITE:/system/\$LITERAL"), typed.hostSystemTargets)
     }
 
@@ -375,7 +511,7 @@ class HostFileWritePermissionPolicyTest {
         val fixture = Fixture()
         for (input in listOf("echo x >/system/\$NAME", "touch /sys/probe", "open('/system/probe', 'w')")) {
             val args = mapOf("action" to JsonPrimitive("send"), "input" to JsonPrimitive(input), "tab_id" to JsonPrimitive("term-1"))
-            assertChrootOnce(fixture.engine.evaluate("terminal", args, SESSION), input)
+            assertChrootSessionAsk(fixture.engine.evaluate("terminal", args, SESSION), input)
         }
         for ((tool, args, pattern) in listOf(
             Triple("Bash", commandArgs("npm install"), "npm"),
@@ -393,7 +529,7 @@ class HostFileWritePermissionPolicyTest {
         val args = commandArgs("npm install; touch /system/probe")
         val initial = fixture.engine.evaluate("Bash", args, SESSION)
         val actual = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
-        assertChrootOnce(initial, "guest build followed by host write")
+        assertChrootSessionAsk(initial, "guest build followed by host write")
         assertEquals(initial, actual)
         assertEquals(setOf("unknown-executable"), initial.ordinaryGuestUncertainties)
         assertTrue(initial.hostSystemUncertainties.isEmpty())
@@ -409,7 +545,7 @@ class HostFileWritePermissionPolicyTest {
                 "command" to JsonPrimitive("echo ignored"), "tab_id" to JsonPrimitive("term-1")
             )
             val result = fixture.engine.evaluate("terminal", args, SESSION, fixture.execution())
-            assertChrootOnce(result, action)
+            assertChrootSessionAsk(result, action)
             assertEquals(setOf("WRITE:/sys/probe"), result.hostSystemTargets)
             assertEquals(42L, result.hostWriteRootGeneration)
             assertEquals("root-authority", result.hostWriteRootAuthorityId)
@@ -432,7 +568,7 @@ class HostFileWritePermissionPolicyTest {
                 val result = fixture.engine.evaluate(tool, commandArgs(command, tool), SESSION, fixture.execution())
                 assertTrue(result.hostSystemUncertainties.isNotEmpty())
                 if (tool in setOf("Bash", "terminal")) {
-                    assertChrootOnce(result, "$tool: $command")
+                    assertChrootSessionAsk(result, "$tool: $command")
                     assertEquals(42L, result.hostWriteRootGeneration)
                 } else assertHostSessionAsk(result, "$tool: $command")
             }
@@ -464,7 +600,7 @@ class HostFileWritePermissionPolicyTest {
                 val result = fixture.engine.evaluate(tool, commandArgs(command, tool), SESSION, fixture.execution())
                 if (hostHinted || tool in setOf("Root", "Shizuku")) {
                     if (tool in setOf("Root", "Shizuku")) assertHostSessionAsk(result, "$tool: $command")
-                    else assertChrootOnce(result, "$tool: $command")
+                    else assertChrootSessionAsk(result, "$tool: $command")
                     assertTrue(result.hostSystemUncertainties.isNotEmpty())
                 } else {
                     assertEquals("$tool: $command", Verdict.ALLOW, result.verdict)
@@ -498,22 +634,32 @@ class HostFileWritePermissionPolicyTest {
         }
     }
 
-    @Test fun chrootPolicy_repeatedWritesAndHostLinkedUncertaintyNeverConsultStoredGrants() = runTest {
+    @Test fun chrootPolicy_sourceGrantCoversNewCommandsTargetsAndUncertaintyWithFreshProof() = runTest {
         val fixture = Fixture()
-        coEvery { fixture.grants.isAllowed(any(), any()) } returns true
-        for (tool in listOf("Bash", "terminal")) {
-            for (command in listOf("touch /sys/probe-one", "touch /sys/probe-two", "sh /root/opaque-script.sh /system/probe")) {
-                val args = commandArgs(command, tool)
-                val initial = fixture.engine.evaluate(tool, args, SESSION)
-                assertChrootOnce(initial, "$tool: $command")
-                assertEquals(initial, fixture.engine.evaluate(tool, args, SESSION, fixture.execution()))
+        for (tool in listOf("Bash", "terminal", "writeFile", "editFile", "generateImage")) {
+            val cases = when (tool) {
+                "Bash", "terminal" -> listOf(
+                    "touch /sys/probe-one", "touch /sys/probe-two",
+                    "npm install; cat /system/build.prop; sh /root/opaque-script.sh /system/probe"
+                ).map { commandArgs(it, tool) }
+                else -> listOf("/sys/probe-one", "/sys/probe-two").map { path ->
+                    mapOf((if (tool == "generateImage") "output_path" else "path") to JsonPrimitive(path))
+                }
+            }
+            val reviews = cases.map { args -> fixture.engine.evaluate(tool, args, SESSION) }
+            val key = reviews.map { assertChrootSessionAsk(it, tool) }.distinct().single()
+            if (tool in setOf("Bash", "terminal")) {
+                assertEquals(setOf("READ:/system/build.prop"), reviews.last().hostSystemTargets)
+                assertTrue(reviews.last().hostSystemUncertainties.isNotEmpty())
+                assertTrue(reviews.last().ordinaryGuestUncertainties.isNotEmpty())
+            }
+            coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
+            for ((args, reviewed) in cases.zip(reviews).drop(1)) {
+                val allowed = fixture.engine.evaluate(tool, args, SESSION)
+                assertEquals(tool, reviewed.copy(verdict = Verdict.ALLOW, sessionGrant = null, approvalNote = null, askTitle = null), allowed)
+                assertEquals(allowed, fixture.engine.evaluate(tool, args, SESSION, fixture.execution()))
             }
         }
-        for (tool in listOf("writeFile", "editFile", "generateImage")) {
-            val pathKey = if (tool == "generateImage") "output_path" else "path"
-            assertChrootOnce(fixture.engine.evaluate(tool, mapOf(pathKey to JsonPrimitive("/sys/probe")), SESSION), tool)
-        }
-        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
         coVerify(exactly = 0) { fixture.grants.allow(any(), any()) }
     }
 
@@ -533,15 +679,20 @@ class HostFileWritePermissionPolicyTest {
         val rootKey = assertHostSessionAsk(fixture.engine.evaluate("Root", commandArgs("touch /sys/probe"), SESSION), "Root")
         coEvery { fixture.grants.isAllowed(SESSION, rootKey) } returns true
         assertEquals(Verdict.ALLOW, fixture.engine.evaluate("Root", commandArgs("touch /sys/next"), SESSION).verdict)
-        // Session identity is separately scoped by the repository lookup; it need not be in the hash.
         assertHostSessionAsk(fixture.engine.evaluate("Root", commandArgs("touch /sys/next"), "another-session"), "another session")
         val shizukuKey = assertHostSessionAsk(fixture.engine.evaluate("Shizuku", commandArgs("touch /sys/probe"), SESSION), "Shizuku")
         assertNotEquals(rootKey, shizukuKey)
-        for (tool in listOf("Bash", "terminal")) {
-            assertChrootOnce(fixture.engine.evaluate(tool, commandArgs("touch /sys/probe", tool), SESSION), tool)
-        }
-        for (tool in listOf("writeFile", "editFile")) {
-            assertChrootOnce(fixture.engine.evaluate(tool, mapOf("path" to JsonPrimitive("/sys/probe")), SESSION), tool)
+        val keys = mutableSetOf(rootKey, shizukuKey)
+        for ((tool, args) in listOf(
+            "Bash" to commandArgs("touch /sys/probe"), "terminal" to commandArgs("touch /sys/probe", "terminal"),
+            "writeFile" to mapOf("path" to JsonPrimitive("/sys/probe")), "editFile" to mapOf("path" to JsonPrimitive("/sys/probe"))
+        )) {
+            val key = assertChrootSessionAsk(fixture.engine.evaluate(tool, args, SESSION), tool)
+            assertTrue(tool, keys.add(key))
+            coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
+            assertEquals(Verdict.ALLOW, fixture.engine.evaluate(tool, args, SESSION).verdict)
+            val other = fixture.engine.evaluate(tool, args + ("sessionId" to JsonPrimitive(SESSION)), "another-session")
+            assertNotEquals(key, assertChrootSessionAsk(other, "other session for $tool"))
         }
     }
 
@@ -576,23 +727,24 @@ class HostFileWritePermissionPolicyTest {
             "selection revision" to { selection += 2 },
             "configuration revision" to { configuration++ },
             "profile identity" to { profile = profile.copy(id = "another-profile") },
-            "instance identity" to { profile = profile.copy(chrootInstance = ChrootInstance("another-instance", 10, 20, 30)) },
-            "instance device" to { profile = profile.copy(chrootInstance = ChrootInstance("instance", 11, 20, 30)) },
-            "instance inode" to { profile = profile.copy(chrootInstance = ChrootInstance("instance", 10, 21, 30)) },
-            "install generation" to { profile = profile.copy(chrootInstance = ChrootInstance("instance", 10, 20, 31)) },
+            "instance identity" to { profile = profile.copy(chrootInstance = ChrootInstance("89abcdef0123456789abcdef", 10, 20, 30)) },
+            "instance device" to { profile = profile.copy(chrootInstance = ChrootInstance(INSTANCE_ID, 11, 20, 30)) },
+            "instance inode" to { profile = profile.copy(chrootInstance = ChrootInstance(INSTANCE_ID, 10, 21, 30)) },
+            "install generation" to { profile = profile.copy(chrootInstance = ChrootInstance(INSTANCE_ID, 10, 20, 31)) },
             "mode ABA" to { mode.setMode(ExecutionMode.REMOTE_SSH); mode.setMode(ExecutionMode.LOCAL_PROOT) }
         )
         for ((label, mutate) in mutations) {
             val fixture = Fixture()
             val args = commandArgs("touch /sys/probe")
             val before = fixture.engine.evaluate("Bash", args, SESSION)
-            assertChrootOnce(before, "before $label")
+            val key = assertChrootSessionAsk(before, "before $label")
+            coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
             fixture.mutate()
             val after = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
-            assertChrootOnce(after, "after $label")
+            assertNotEquals(label, key, assertChrootSessionAsk(after, "after $label"))
             assertNotEquals(label, before.permissionSource, after.permissionSource)
             assertEquals(label, before.hostSystemTargets, after.hostSystemTargets)
-            coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+            coVerify(exactly = 2) { fixture.grants.isAllowed(SESSION, any()) }
         }
     }
 
@@ -601,24 +753,25 @@ class HostFileWritePermissionPolicyTest {
             val fixture = Fixture()
             val args = commandArgs("touch /sys/probe")
             val before = fixture.engine.evaluate("Bash", args, SESSION)
+            val key = assertChrootSessionAsk(before, "original CHROOT authority")
+            coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
             fixture.rootState = state
             val after = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
-            assertChrootOnce(before, "original CHROOT authority")
-            assertChrootOnce(after, "changed CHROOT authority")
+            assertNotEquals(key, assertChrootSessionAsk(after, "changed CHROOT authority"))
             assertEquals(42L, before.hostWriteRootGeneration)
             assertEquals("root-authority", before.hostWriteRootAuthorityId)
             assertEquals(state.generation, after.hostWriteRootGeneration)
             assertEquals(state.authorityId, after.hostWriteRootAuthorityId)
             assertEquals(before.permissionSource, after.permissionSource)
-            coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+            coVerify(exactly = 2) { fixture.grants.isAllowed(SESSION, any()) }
         }
     }
 
-    @Test fun readWritePolicyRegression_chrootRootOffOnRequiresOnceApprovalBoundToNewGeneration() = runTest {
+    @Test fun readWritePolicyRegression_chrootRootOffOnRequiresFreshGrantBoundToNewGeneration() = runTest {
         val fixture = Fixture()
-        coEvery { fixture.grants.isAllowed(any(), any()) } returns true
         val before = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION)
-        assertChrootOnce(before, "before Root off")
+        val key = assertChrootSessionAsk(before, "before Root off")
+        coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
         assertEquals(42L, before.hostWriteRootGeneration)
         fixture.rootState = RootAccessState(false, 43, "root-authority")
         val disabled = fixture.engine.evaluate("Bash", commandArgs("touch /sys/next"), SESSION)
@@ -627,11 +780,11 @@ class HostFileWritePermissionPolicyTest {
         assertNull(disabled.sessionGrant)
         fixture.rootState = RootAccessState(true, 44, "root-authority")
         val after = fixture.engine.evaluate("Bash", commandArgs("sh /root/opaque-script.sh /system/probe"), SESSION)
-        assertChrootOnce(after, "after Root on")
+        assertNotEquals(key, assertChrootSessionAsk(after, "after Root on"))
         assertEquals(44L, after.hostWriteRootGeneration)
         assertEquals(before.hostWriteRootAuthorityId, after.hostWriteRootAuthorityId)
         assertTrue(after.hostSystemUncertainties.isNotEmpty())
-        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 2) { fixture.grants.isAllowed(SESSION, any()) }
     }
 
     @Test fun readWritePolicyRegression_trueHostSourcesDoNotChangeWhenGuestSelectionChanges() = runTest {
@@ -644,6 +797,7 @@ class HostFileWritePermissionPolicyTest {
             fixture.mode.setMode(ExecutionMode.REMOTE_SSH)
             val changedWorkspaceKey = assertHostSessionAsk(fixture.engine.evaluate(tool, commandArgs("touch /sys/next", tool), SESSION), "same host $tool")
             assertEquals(key, changedWorkspaceKey)
+            coVerify(exactly = 0) { fixture.directoryReader.read(any()) }
             coVerify(exactly = 0) { fixture.settings.captureProfileSnapshot() }
             verify(exactly = 0) { fixture.settings.checkProfileSnapshot(any()) }
         }
@@ -660,6 +814,7 @@ class HostFileWritePermissionPolicyTest {
                 assertFalse(result.channelUnavailable)
                 assertNull(result.sessionGrant)
                 coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+                coVerify(exactly = 0) { fixture.directoryReader.read(any()) }
                 coVerify(exactly = 0) { fixture.root.accessSnapshot() }
                 verify(exactly = 0) { fixture.shizuku.accessSnapshot() }
             }
@@ -727,6 +882,7 @@ class HostFileWritePermissionPolicyTest {
         ), SESSION)
         assertEquals(Verdict.ALLOW, typedGuest.verdict)
         assertTrue(typedGuest.hostSystemTargets.isEmpty())
+        coVerify(exactly = 0) { fixture.directoryReader.read(any()) }
         coVerify(exactly = 0) { fixture.root.accessSnapshot() }
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
     }
@@ -753,10 +909,10 @@ class HostFileWritePermissionPolicyTest {
         val hostKeys = listOf("Root", "Shizuku").map { tool ->
             assertHostSessionAsk(fixture.engine.evaluate(tool, commandArgs(command, tool) + ("elevate" to JsonPrimitive(true)), SESSION), tool)
         }
-        for (tool in listOf("Bash", "terminal")) {
-            assertChrootOnce(fixture.engine.evaluate(tool, commandArgs(command, tool) + ("elevate" to JsonPrimitive(true)), SESSION), tool)
+        val chrootKeys = listOf("Bash", "terminal").map { tool ->
+            assertChrootSessionAsk(fixture.engine.evaluate(tool, commandArgs(command, tool) + ("elevate" to JsonPrimitive(true)), SESSION), tool)
         }
-        assertEquals(hostKeys, capturedKeys)
+        assertEquals(hostKeys + chrootKeys, capturedKeys)
         assertTrue(capturedKeys.all { it.startsWith(HOST_WRITE_PREFIX) && it !in legacy })
     }
 
@@ -767,7 +923,7 @@ class HostFileWritePermissionPolicyTest {
         val actual = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
         assertEquals(initial, actual)
         for (result in listOf(initial, actual)) {
-            assertChrootOnce(result, "CHROOT proof")
+            assertChrootSessionAsk(result, "CHROOT proof")
             assertEquals(fixture.workspaceSelections.value.id, result.permissionSource?.workspaceSelectionId)
             assertEquals(fixture.profile.chrootInstance, result.permissionSource?.chrootInstance)
             assertEquals(42L, result.hostWriteRootGeneration)
@@ -778,28 +934,35 @@ class HostFileWritePermissionPolicyTest {
             assertTrue(runCatching { (result.hostSystemUncertainties as MutableSet<String>).clear() }.isFailure)
         }
         assertEquals(listOf("WRITE:/sys/probe\nopaque-shell-input"), fixture.formatArgs[R.string.tool_chroot_system_uncertain_once])
-        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 2) { fixture.grants.isAllowed(SESSION, requireNotNull(initial.sessionGrant)) }
     }
 
     @Test fun readWritePolicyRegression_chrootProofFreezesWorkspacePathAndAuthorityAsDistinctFields() = runTest {
         val fixture = Fixture()
         var livePath = "/root/workspace/a:b"
-        val workspace = mockk<Workspace> { every { path } answers { livePath } }
+        val workspace = mockk<Workspace> {
+            every { path } answers { livePath }
+            every { available } returns true
+            every { type } returns WorkspaceType.INTERNAL
+        }
         fixture.workspaceSelections.value = WorkspaceRepository.Selection(workspace)
         fixture.rootState = fixture.rootState.copy(authorityId = "c")
         val args = commandArgs("touch /sys/probe")
         val first = fixture.engine.evaluate("Bash", args, SESSION)
+        val key = assertChrootSessionAsk(first, "colon in workspace path")
+        coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
         livePath = "/root/workspace/a"
+        val newPath = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
+        assertNotEquals(key, assertChrootSessionAsk(newPath, "path changed in the same selection"))
         fixture.rootState = fixture.rootState.copy(authorityId = "b:c")
         val second = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
-        assertChrootOnce(first, "colon in workspace path")
-        assertChrootOnce(second, "colon in authority")
+        assertNotEquals(key, assertChrootSessionAsk(second, "colon in authority"))
         assertEquals(first.permissionSource?.workspaceSelectionId, second.permissionSource?.workspaceSelectionId)
         assertEquals("/root/workspace/a:b", first.permissionSource?.workspacePath)
         assertEquals("c", first.hostWriteRootAuthorityId)
         assertEquals("/root/workspace/a", second.permissionSource?.workspacePath)
         assertEquals("b:c", second.hostWriteRootAuthorityId)
-        coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        coVerify(exactly = 3) { fixture.grants.isAllowed(SESSION, any()) }
     }
 
     @Test fun readWritePolicyRegression_knownWriteApprovalNoteNeverAsksForReadEvidence() = runTest {
@@ -816,16 +979,65 @@ class HostFileWritePermissionPolicyTest {
         val fixture = Fixture()
         val original = fixture.workspaceSelections.value
         val first = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION)
-        assertChrootOnce(first, "original workspace selection")
+        val key = assertChrootSessionAsk(first, "original workspace selection")
+        coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
         assertEquals(original.id, first.permissionSource?.workspaceSelectionId)
         fixture.workspaceSelections.value = WorkspaceRepository.Selection(Workspace("other", "/root/workspace/other"))
         fixture.workspaceSelections.value = WorkspaceRepository.Selection(original.workspace)
         val changed = fixture.engine.evaluate("Bash", commandArgs("sh /root/opaque-script.sh /system/probe"), SESSION)
-        assertChrootOnce(changed, "workspace selection ABA")
+        assertNotEquals(key, assertChrootSessionAsk(changed, "workspace selection ABA"))
         assertEquals(first.permissionSource?.workspacePath, changed.permissionSource?.workspacePath)
         assertEquals(fixture.workspaceSelections.value.id, changed.permissionSource?.workspaceSelectionId)
         assertNotEquals(first.permissionSource?.workspaceSelectionId, changed.permissionSource?.workspaceSelectionId)
+        coVerify(exactly = 2) { fixture.grants.isAllowed(SESSION, any()) }
+    }
+
+    @Test fun chrootPolicy_replacedDirectoryNeedsFreshGrantDespiteUnchangedSelectionAndPath() = runTest {
+        for (replacement in listOf(ChrootFileIdentity(102, 202), ChrootFileIdentity(101, 203))) {
+            val fixture = Fixture()
+            val args = commandArgs("touch /sys/probe")
+            val first = fixture.engine.evaluate("Bash", args, SESSION)
+            val key = assertChrootSessionAsk(first, "original directory")
+            val original = requireNotNull(first.permissionSource)
+            assertEquals(fixture.directoryIdentity, original.workspaceIdentity)
+            coEvery { fixture.grants.isAllowed(SESSION, key) } returns true
+            val allowed = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
+            assertEquals(Verdict.ALLOW, allowed.verdict)
+            assertEquals(original, allowed.permissionSource)
+
+            fixture.directoryIdentity = replacement
+            val changed = fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
+            assertNotEquals(key, assertChrootSessionAsk(changed, "replacement directory"))
+            assertEquals(original.copy(workspaceIdentity = replacement), changed.permissionSource)
+            assertNotEquals(original.workspaceIdentity, changed.permissionSource?.workspaceIdentity)
+        }
+    }
+
+    @Test fun chrootPolicy_unverifiableDirectoryCannotConsultOrOfferASessionGrant() = runTest {
+        val fixture = Fixture()
+        fixture.directoryIdentity = null
+        coEvery { fixture.grants.isAllowed(any(), any()) } returns true
+        val result = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION, fixture.execution())
+        assertWriteAsk(result, "unavailable workspace identity")
+        assertNull(result.sessionGrant)
+        assertNull(result.permissionSource?.workspaceIdentity)
+        assertEquals(42L, result.hostWriteRootGeneration)
+        coVerify(exactly = 1) { fixture.directoryReader.read("/root/workspace/project") }
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
+    @Test fun chrootPolicy_directoryChangeDuringGrantLookupCannotReturnAllow() = runTest {
+        for (after in listOf(null, ChrootFileIdentity(101, 203))) {
+            val fixture = Fixture()
+            val args = commandArgs("touch /sys/probe")
+            val initial = fixture.engine.evaluate("Bash", args, SESSION)
+            val key = assertChrootSessionAsk(initial, "initial directory")
+            coEvery { fixture.grants.isAllowed(SESSION, key) } answers { fixture.directoryIdentity = after; true }
+            assertTrue(runCatching {
+                fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
+            }.exceptionOrNull() is CancellationException)
+            coVerify(exactly = 0) { fixture.grants.allow(any(), any()) }
+        }
     }
 
     @Test fun readWritePolicyRegression_chrootWorkspaceChangeDuringCaptureRejectsTornSource() = runTest {
@@ -859,6 +1071,20 @@ class HostFileWritePermissionPolicyTest {
         }
     }
 
+    @Test fun chrootPolicy_sourceChangeDuringGrantLookupCannotReturnAllow() = runTest {
+        val fixture = Fixture()
+        val args = commandArgs("touch /sys/probe")
+        val key = assertChrootSessionAsk(fixture.engine.evaluate("Bash", args, SESSION), "initial scope")
+        coEvery { fixture.grants.isAllowed(SESSION, key) } answers {
+            fixture.workspaceSelections.value = WorkspaceRepository.Selection(fixture.workspaceSelections.value.workspace)
+            true
+        }
+        assertTrue(runCatching {
+            fixture.engine.evaluate("Bash", args, SESSION, fixture.execution())
+        }.exceptionOrNull() is CancellationException)
+        coVerify(exactly = 0) { fixture.grants.allow(any(), any()) }
+    }
+
     @Test fun readWritePolicyRegression_frozenWorkspaceCannotBeReplacedWithCurrentSelection() = runTest {
         val fixture = Fixture()
         val frozen = fixture.execution()
@@ -869,17 +1095,38 @@ class HostFileWritePermissionPolicyTest {
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
     }
 
+    @Test fun chrootPolicy_invalidNonblankInstanceIdWithValidMetadataOffersOnlyOnce() = runTest {
+        for (id in listOf(INSTANCE_ID.dropLast(1), INSTANCE_ID.uppercase(), INSTANCE_ID.dropLast(1) + "g")) {
+            val fixture = Fixture()
+            fixture.profile = fixture.profile.copy(chrootInstance = requireNotNull(fixture.profile.chrootInstance).copy(id = id))
+            coEvery { fixture.grants.isAllowed(any(), any()) } returns true
+            val result = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION, fixture.execution())
+            assertWriteAsk(result, id)
+            assertEquals(id, result.permissionSource?.chrootInstance?.id)
+            assertNull(result.sessionGrant)
+            assertEquals(42L, result.hostWriteRootGeneration)
+            coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+        }
+    }
+
     @Test fun readWritePolicyRegression_incompleteChrootScopeOffersOnlyOnceWithoutGrantLookup() = runTest {
         val missingWorkspace = Fixture(includeWorkspace = false)
-        val missingInstance = Fixture().also { it.profile = it.profile.copy(chrootInstance = null) }
-        val missingPath = Fixture().also { it.workspaceSelections.value = WorkspaceRepository.Selection(null) }
-        for (fixture in listOf(missingWorkspace, missingInstance, missingPath)) {
+        val missingInstances = listOf(null, ChrootInstance(" ", 1, 2, 3), ChrootInstance(INSTANCE_ID, 0, 2, 3),
+            ChrootInstance(INSTANCE_ID, 1, 0, 3), ChrootInstance(INSTANCE_ID, 1, 2, 0)).map { instance ->
+            Fixture().also { it.profile = it.profile.copy(chrootInstance = instance) }
+        }
+        val missingPaths = listOf(null, Workspace("blank", " "), Workspace("offline", "/project", available = false),
+            Workspace("plugin", "/project", WorkspaceType.PLUGIN), Workspace("remote", "/project", WorkspaceType.REMOTE)).map { workspace ->
+            Fixture().also { it.workspaceSelections.value = WorkspaceRepository.Selection(workspace) }
+        }
+        for (fixture in missingInstances + missingPaths + missingWorkspace) {
             coEvery { fixture.grants.isAllowed(any(), any()) } returns true
             val result = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION)
             assertEquals(Verdict.ASK, result.verdict)
             assertNull(result.sessionGrant)
             assertEquals(42L, result.hostWriteRootGeneration)
             assertFalse(result.channelUnavailable)
+            coVerify(exactly = 0) { fixture.directoryReader.read(any()) }
             coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
         }
         val fixture = Fixture()
@@ -887,13 +1134,14 @@ class HostFileWritePermissionPolicyTest {
         val noFrozenWorkspace = fixture.engine.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION, fixture.execution(includeFrozenWorkspace = false))
         assertEquals(Verdict.ASK, noFrozenWorkspace.verdict)
         assertNull(noFrozenWorkspace.sessionGrant)
-        val withoutConfigurationProvider = ToolPermissionPolicyEngine(
-            fixture.rules, fixture.grants, fixture.context, fixture.root, fixture.shizuku,
-            fixture.mode, null, fixture.workspaces
-        )
-        val noConfiguration = withoutConfigurationProvider.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION, fixture.execution())
-        assertEquals(Verdict.ASK, noConfiguration.verdict)
-        assertNull(noConfiguration.sessionGrant)
+        for ((mode, settings) in listOf(fixture.mode to null, null to fixture.settings)) {
+            val incomplete = ToolPermissionPolicyEngine(fixture.rules, fixture.grants, fixture.context, fixture.root, fixture.shizuku,
+                mode, settings, fixture.workspaces)
+            val result = incomplete.evaluate("Bash", commandArgs("touch /sys/probe"), SESSION, fixture.execution())
+            assertEquals(Verdict.ASK, result.verdict)
+            assertNull(result.sessionGrant)
+            assertEquals(42L, result.hostWriteRootGeneration)
+        }
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
     }
 

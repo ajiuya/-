@@ -17,6 +17,7 @@ import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.presentation.MessageRole
+import com.aicode.feature.plugin.runtime.PluginApprovalCoordinator
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CompletableDeferred
 import java.util.UUID
@@ -35,7 +36,8 @@ class SessionUseCase @Inject constructor(
     private val managementDatabase: AgentDatabase? = null,
     private val sessionGrants: SessionPermissionGrantRepository? = null,
     private val rootCommands: RootCommandManager? = null,
-    private val shizukuCommands: ShizukuManager? = null
+    private val shizukuCommands: ShizukuManager? = null,
+    private val pluginApprovals: PluginApprovalCoordinator? = null
 ) {
     private val coldStartCleanupStarted = AtomicBoolean(false)
     private val coldStartCleanupComplete = CompletableDeferred<Unit>()
@@ -394,6 +396,7 @@ class SessionUseCase @Inject constructor(
         val grants = sessionGrants ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE, ids)
         val root = rootCommands ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE, ids)
         val shizuku = shizukuCommands ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE, ids)
+        pluginApprovals?.revokeSessions(ids)
         for (id in ids) {
             grants.revokeSession(id)
             root.revokeSessionPermits(id)

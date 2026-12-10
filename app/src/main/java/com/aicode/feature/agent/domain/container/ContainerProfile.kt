@@ -94,8 +94,11 @@ data class ChrootInstance(
     val inode: Long,
     val installGeneration: Long
 ) {
+    internal fun hasValidIdentity(): Boolean =
+        id.matches(Regex("[0-9a-f]{24}")) && device > 0 && inode > 0 && installGeneration > 0
+
     internal fun homeMarker(): String {
-        require(id.matches(Regex("[0-9a-f]{24}")) && device > 0 && inode > 0 && installGeneration > 0)
+        require(hasValidIdentity())
         return "$id\n$device\n$inode\n$installGeneration\n"
     }
 }

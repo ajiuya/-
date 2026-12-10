@@ -7,7 +7,6 @@ import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginManager
-import com.aicode.feature.plugin.domain.PluginOperationResult
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.data.repository.ProviderKeyRotator
@@ -51,8 +50,8 @@ internal class PluginConversationFixture(root: File) {
     }
 
     suspend fun grantModel() {
-        val challenge = requireNotNull(capabilities.prepareGrant(capture, PluginCapability.MODEL_ACCESS))
-        check(capabilities.confirmGrant(challenge.nativeToken) == PluginOperationResult.Success)
+        capabilities.ensureLoaded()
+        check(capabilities.checkGranted(capture, PluginCapability.MODEL_ACCESS))
     }
 
     fun context(workspace: String = "/work", session: String? = "chat-A", identity: Any = source, background: Boolean = false,

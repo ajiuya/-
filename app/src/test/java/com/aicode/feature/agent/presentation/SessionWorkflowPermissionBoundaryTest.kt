@@ -25,6 +25,10 @@ import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
+import com.aicode.feature.plugin.runtime.PluginApprovalChoice
+import com.aicode.feature.plugin.runtime.PluginApprovalCoordinator
+import com.aicode.feature.plugin.runtime.PluginApprovalOperation
+import com.aicode.feature.plugin.runtime.PluginSessionApprovalScope
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
@@ -41,12 +45,16 @@ import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -135,6 +143,7 @@ class SessionWorkflowPermissionBoundaryTest {
                 assertEquals(plan, runtime.plans.pendingForSession(PARENT))
                 for (id in ids) {
                     assertTrue(grants.isAllowed(id, "session-grant"))
+                    assertTrue(pluginApproval(pluginApprovals, id))
                     assertEquals("fingerprint-$id", runtime.dependencies.fileVersions.get(id, "/work/file"))
                 }
             } finally {
@@ -158,6 +167,7 @@ class SessionWorkflowPermissionBoundaryTest {
                 assertEquals(before.getValue(CHILD), database.chatSessionDao().getById(CHILD))
                 for (id in listOf(PARENT, CHILD)) {
                     assertFalse(grants.isAllowed(id, "session-grant"))
+                    assertFalse(pluginApproval(pluginApprovals, id, PluginApprovalChoice.REJECT))
                     verify(exactly = 1) { root.revokeSessionPermits(id); shizuku.revokeSessionPermits(id) }
                     verify(exactly = 1) { runtime.persistence.releaseSessionCache(id); runtime.workflow.discardCompactionCheckpoint(id) }
                     assertFalse(runtime.manager.agentStates.value.containsKey(id))
@@ -165,6 +175,7 @@ class SessionWorkflowPermissionBoundaryTest {
                 }
                 assertEquals(before.getValue("other"), database.chatSessionDao().getById("other"))
                 assertTrue(grants.isAllowed("other", "session-grant"))
+                assertTrue(pluginApproval(pluginApprovals, "other"))
                 assertEquals(mapOf("other" to AgentUIState.Idle), runtime.manager.agentStates.value)
                 assertEquals("fingerprint-other", runtime.dependencies.fileVersions.get("other", "/work/file"))
                 verify(exactly = 0) { root.revokeSessionPermits("other"); shizuku.revokeSessionPermits("other") }
@@ -172,6 +183,15 @@ class SessionWorkflowPermissionBoundaryTest {
                 assertTrue(runtime.manager.deletedSessions.value.isEmpty())
             }
         }
+    }
+
+    private suspend fun pluginApproval(approvals: PluginApprovalCoordinator, id: String, choice: PluginApprovalChoice? = null) = coroutineScope {
+        val scope = PluginSessionApprovalScope("test.boundary", "install", "content", 1, id, null, "source", "command", "policy")
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            approvals.awaitApproval(scope.pluginId, "Review", PluginApprovalOperation.EXECUTE_COMMAND, "command", emptyFlow(), {}, sessionScope = scope)
+        }
+        if (choice == null) assertNull(approvals.pending.value) else approvals.resolve(requireNotNull(approvals.pending.value).id, choice)
+        result.await()
     }
 
     private suspend fun withFixture(currentWorkflow: String?, check: suspend BoundaryFixture.() -> Unit) {
@@ -197,13 +217,15 @@ class SessionWorkflowPermissionBoundaryTest {
             assertTrue(backends.setActiveBackend(backend.id))
             val workflows = AgentWorkflowRegistry()
             val grants = SessionPermissionGrantRepository(context)
+            val pluginApprovals = PluginApprovalCoordinator()
             val root = mockk<RootCommandManager>()
             val shizuku = mockk<ShizukuManager>()
             every { root.revokeSessionPermits(any()) } just Runs
             every { shizuku.revokeSessionPermits(any()) } just Runs
             val recovery = RecoveryRepository(database.agentRecoveryDao())
             val sessions = spyk(SessionUseCase(database.chatSessionDao(), database.agentMessageDao(), database.subAgentInteractionDao(),
-                recoveryRepository = recovery, managementDatabase = database, sessionGrants = grants, rootCommands = root, shizukuCommands = shizuku))
+                recoveryRepository = recovery, managementDatabase = database, sessionGrants = grants, rootCommands = root,
+                shizukuCommands = shizuku, pluginApprovals = pluginApprovals))
             val rows = ids.map { id -> ChatSessionEntity(id, id, 1, 1, "/work", providerId = "provider", model = "model",
                 parentId = PARENT.takeIf { id == CHILD }, backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId,
                 workflowId = currentWorkflow, workflowState = "old-state") }
@@ -232,9 +254,10 @@ class SessionWorkflowPermissionBoundaryTest {
             runtime.agentStates.value = ids.associateWith { AgentUIState.Idle }
             for (id in ids) {
                 grants.allow(id, "session-grant")
+                assertTrue(pluginApproval(pluginApprovals, id, PluginApprovalChoice.ALWAYS_SESSION))
                 runtime.dependencies.fileVersions.recordRead(id, "/work/file", "fingerprint-$id")
             }
-            check(BoundaryFixture(runtime, database, sessions, grants, root, shizuku, ref))
+            check(BoundaryFixture(runtime, database, sessions, grants, pluginApprovals, root, shizuku, ref))
         } finally {
             try {
                 runtime?.closeUi()
@@ -250,6 +273,6 @@ class SessionWorkflowPermissionBoundaryTest {
     }
 
     private data class BoundaryFixture(val runtime: SubAgentViewModelQueueFixture, val database: AgentDatabase,
-        val sessions: SessionUseCase, val grants: SessionPermissionGrantRepository, val root: RootCommandManager,
-        val shizuku: ShizukuManager, val ref: WorkspaceRef)
+        val sessions: SessionUseCase, val grants: SessionPermissionGrantRepository, val pluginApprovals: PluginApprovalCoordinator,
+        val root: RootCommandManager, val shizuku: ShizukuManager, val ref: WorkspaceRef)
 }

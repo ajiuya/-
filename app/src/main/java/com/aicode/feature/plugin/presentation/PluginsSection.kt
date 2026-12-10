@@ -47,7 +47,6 @@ fun PluginsSection(
     val snapshot by viewModel.snapshot.collectAsStateWithLifecycle()
     val store: PluginStoreViewModel = hiltViewModel()
     val storeState by store.state.collectAsStateWithLifecycle()
-    val grants by viewModel.capabilityGrants.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()
     val storeBusy = storeState.downloading != null
     val busy = state.busy || storeBusy
@@ -86,17 +85,14 @@ fun PluginsSection(
                 plugin = selected,
                 languageTag = languageTag,
                 busy = busy,
-                onEnable = viewModel::prepareTrust,
+                onEnable = viewModel::enable,
                 onDisable = viewModel::disable,
                 onUninstall = { uninstallId = it },
                 onReplace = launchImport,
                 onOpenPage = openPluginPage,
                 onInvokeAction = viewModel::describeAction,
                 onPrepareDependencies = viewModel::describeDependencies,
-                capabilityContent = {
-                    PluginCapabilityRows(selected, grants.keys, busy, viewModel::isCapabilityGranted, viewModel::prepareCapability, viewModel::revokeCapability)
-                },
-                onClearOperationGrants = { viewModel.clearOperationGrants(selected.record.id) }
+                capabilityContent = { PluginCapabilityRows(selected, busy = busy) }
             )
         } else PluginManagementTabs(viewModel, store, languageTag, launchImport, {
             viewModel.select(it)
@@ -106,17 +102,11 @@ fun PluginsSection(
     }
 
     state.preview?.let { PluginPreviewDialog(it, languageTag, busy, viewModel::install, viewModel::dismissPreview) }
-    state.capability?.let { PluginCapabilityDialog(it, state.busy, viewModel::confirmCapability, viewModel::dismissCapability) }
-    state.trust?.let { PluginTrustDialog(it, languageTag, state.busy, viewModel::enable, viewModel::dismissTrust) }
     snapshot.plugins.firstOrNull { it.record.id == uninstallId }?.let { plugin ->
         PluginUninstallDialog(plugin, languageTag, state.busy, { id, deleteData ->
             uninstallId = null
             viewModel.uninstall(id, deleteData)
         }, { uninstallId = null })
-    }
-    state.dependency?.let { confirmation ->
-        PluginDependencyDialog(confirmation.request, confirmation.capture.manifest.name.resolve(languageTag), state.busy,
-            viewModel::prepareDependencies, viewModel::dismissDependency)
     }
     state.action?.let { confirmation ->
         LaunchedEffect(confirmation) {

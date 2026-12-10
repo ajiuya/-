@@ -173,6 +173,9 @@ internal fun PluginListContent(
                     color = MaterialTheme.semanticColors.subtleText
                 )
             }
+            Text(stringResource(R.string.plugin_install_authority_notice),
+                modifier = Modifier.padding(bottom = Spacing.sm).testTag("plugin-list-authority-notice"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (snapshot.errors.isNotEmpty()) PluginProblems(snapshot.errors.map { it.toProblem() })
         }
         if (plugins.isEmpty()) item(key = "empty") {
@@ -435,6 +438,8 @@ internal fun PluginPreviewDialog(
                     preview.content.icon
                 )
                 Text(stringResource(R.string.plugin_center_review_warning), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.semanticColors.warning)
+                Text(stringResource(R.string.plugin_install_authority_notice), style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("plugin-preview-authority-notice"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 preview.installedVersion?.let {
                     Text(stringResource(R.string.plugin_replacement_warning, it, preview.manifest.version.toString()), color = MaterialTheme.colorScheme.error)
                 }
@@ -534,6 +539,7 @@ internal fun PluginTrustDialog(
     )
 }
 
+@Suppress("UNUSED_PARAMETER")
 @Composable
 internal fun PluginDetailContent(
     plugin: InstalledPlugin,
@@ -616,6 +622,10 @@ internal fun PluginDetailContent(
                         .semantics { contentDescription = enableDescription }
                 )
             }
+            Text(stringResource(R.string.plugin_install_authority_notice),
+                modifier = Modifier.padding(horizontal = Spacing.lg).padding(bottom = Spacing.md)
+                    .testTag("plugin-detail-authority-notice"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (configPage != null) {
                 Column(
                     Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
@@ -672,7 +682,8 @@ internal fun PluginDetailContent(
                 SettingsRow(
                     title = stringResource(R.string.plugin_prepare_dependencies),
                     subtitle = stringResource(if (plugin.record.dependenciesReady) R.string.plugin_dependencies_ready else R.string.plugin_dependencies_needed),
-                    onClick = { onPrepareDependencies(plugin.record.id) }, enabled = !busy && plugin.isActive
+                    onClick = { onPrepareDependencies(plugin.record.id) }, enabled = !busy && plugin.isActive,
+                    modifier = Modifier.testTag("plugin-prepare-dependencies-${plugin.record.id}")
                 )
             }
             Text(stringResource(R.string.plugin_dependencies_warning), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.semanticColors.warning)
@@ -733,10 +744,6 @@ internal fun PluginDetailContent(
             ) {
                 SettingsGroup {
                     SettingsRow(title = stringResource(R.string.plugin_replace_zip), onClick = onReplace, enabled = !busy)
-                    onClearOperationGrants?.let { clear ->
-                        SettingsDivider()
-                        SettingsRow(title = stringResource(R.string.plugin_operation_grants_clear), onClick = clear, enabled = !busy)
-                    }
                     SettingsDivider()
                     SettingsRow(title = stringResource(R.string.plugin_uninstall), onClick = { onUninstall(plugin.record.id) }, enabled = !busy)
                 }

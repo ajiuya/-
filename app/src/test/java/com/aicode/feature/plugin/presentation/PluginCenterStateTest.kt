@@ -22,6 +22,8 @@ import com.aicode.feature.plugin.data.index.PluginReleaseAsset
 import com.aicode.feature.plugin.domain.InstalledPlugin
 import com.aicode.feature.plugin.domain.LocalizedText
 import com.aicode.feature.plugin.domain.PluginCapability
+import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginCaptureException
 import com.aicode.feature.plugin.domain.PluginContent
 import com.aicode.feature.plugin.domain.PluginError
 import com.aicode.feature.plugin.domain.PluginErrorCode
@@ -37,16 +39,25 @@ import com.aicode.feature.plugin.domain.PluginSnapshot
 import com.aicode.feature.plugin.domain.PluginStatus
 import com.aicode.feature.plugin.domain.PluginTrustPreview
 import com.aicode.feature.plugin.domain.SemVer
+import com.aicode.feature.plugin.runtime.PluginDependencyPreparer
+import com.aicode.feature.plugin.runtime.PluginDependencyRequest
+import com.aicode.feature.plugin.runtime.PluginDependencyResult
+import com.aicode.feature.plugin.runtime.PluginProcessException
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -64,7 +75,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -252,21 +262,260 @@ class PluginCenterStateTest {
         coVerify(exactly = 0) { fixture.manager.uninstall(any(), any()) }
     }
 
-    @Test fun nativeTrustPreparationAndPanelChangesNeverActivateThePlugin(): Unit = runTest {
+    @Test fun nativeEnableValidatesCurrentContentAndUsesItsExactTokenWithoutADialog(): Unit = runTest {
         val fixture = NativeFixture()
-        val trust = PluginTrustPreview("trust-token", ID, "revision-one", HASH, 0, Long.MAX_VALUE, manifest(), risks())
-        coEvery { fixture.manager.prepareTrust(ID) } returns trust
-        fixture.viewModel.prepareTrust(ID)
-        val prepared = fixture.viewModel.state.awaitValue { !it.busy && it.trust != null }
-        assertSame(trust, prepared.trust)
-        fixture.viewModel.showManagement(PluginManagementPanel.MANAGE)
+        coEvery { fixture.manager.prepareTrust(ID) } returns trust()
+        coEvery { fixture.manager.enable(ID, "trust-token") } returns PluginOperationResult.Success
+        fixture.viewModel.enable(ID)
+        val completed = fixture.viewModel.state.awaitValue { !it.busy }
+        assertNull(completed.trust)
+        assertNull(completed.capability)
+        assertTrue(completed.problems.isEmpty())
+        coVerifyOrder {
+            fixture.manager.prepareTrust(ID)
+            fixture.manager.enable(ID, "trust-token")
+        }
+        coVerify(exactly = 1) { fixture.manager.enable(any(), any()) }
+    }
+
+    @Test fun nativeAttachRefreshAndSelectionNeverReactivateDisabledOrRestoredPlugins(): Unit = runTest {
+        val fixture = NativeFixture()
+        val restored = enabled().let { it.copy(record = it.record.copy(id = "test.restored", trustHash = null)) }
+        fixture.snapshot.value = PluginSnapshot(plugins = listOf(installed(), restored))
+        coEvery { fixture.manager.refresh() } returns Unit
+        coEvery { fixture.capabilities.ensureLoaded() } returns Unit
+        val owner = Any()
+        fixture.viewModel.attach(owner)
+        fixture.viewModel.state.awaitValue { !it.busy }
+        fixture.viewModel.select(ID)
+        fixture.viewModel.showManagement(PluginManagementPanel.PERMISSIONS)
         fixture.viewModel.dismissManagement()
-        assertEquals(prepared, fixture.viewModel.state.value)
-        fixture.viewModel.dismissTrust()
-        assertEquals(prepared.copy(trust = null), fixture.viewModel.state.value)
-        assertFalse(fixture.viewModel.snapshot.value.plugins.single().isActive)
-        coVerify(exactly = 1) { fixture.manager.prepareTrust(ID) }
+        fixture.viewModel.refresh()
+        fixture.viewModel.state.awaitValue { !it.busy }
+        fixture.viewModel.detach(owner)
+        assertTrue(fixture.viewModel.snapshot.value.plugins.none { it.isActive })
+        coVerify(exactly = 0) { fixture.manager.prepareTrust(any()) }
         coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+        coVerify(exactly = 0) { fixture.dependencies.describe(any()) }
+    }
+
+    @Test fun nativeEnablePreservesEveryValidationFailureAndNeverActivates(): Unit = runTest {
+        val fixture = NativeFixture()
+        for (code in listOf(PluginErrorCode.CONTENT_CHANGED, PluginErrorCode.STALE_CAPTURE,
+            PluginErrorCode.REGISTRY_CORRUPT, PluginErrorCode.NOT_INSTALLED)) {
+            val error = PluginError(code, "validation-path")
+            coEvery { fixture.manager.prepareTrust(ID) } returns trust().copy(errors = listOf(error))
+            fixture.viewModel.enable(ID)
+            val failed = fixture.viewModel.state.awaitValue { !it.busy }
+            assertEquals(listOf(error.toProblem()), failed.problems)
+            assertNull(failed.trust)
+        }
+        coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+    }
+
+    @Test fun nativeEnableRejectsMissingManifestWrongIdentityAndBlankTokens(): Unit = runTest {
+        val fixture = NativeFixture()
+        val invalid = listOf(
+            trust().copy(id = "test.other") to PluginErrorCode.STALE_CAPTURE,
+            trust().copy(manifest = manifest().copy(id = "test.other")) to PluginErrorCode.STALE_CAPTURE,
+            trust().copy(manifest = null) to PluginErrorCode.STALE_CAPTURE,
+            trust().copy(token = "") to PluginErrorCode.TRUST_REQUIRED
+        )
+        for ((preview, code) in invalid) {
+            coEvery { fixture.manager.prepareTrust(ID) } returns preview
+            fixture.viewModel.enable(ID)
+            val failed = fixture.viewModel.state.awaitValue { !it.busy }
+            assertEquals(listOf(PluginError(code).toProblem()), failed.problems)
+            assertNull(failed.trust)
+        }
+        coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+    }
+
+    @Test fun nativeEnableReportsTypedAndUnexpectedValidationExceptions(): Unit = runTest {
+        val fixture = NativeFixture()
+        val error = PluginError(PluginErrorCode.CONTENT_CHANGED, "checksum")
+        coEvery { fixture.manager.prepareTrust(ID) } throws PluginCaptureException(error)
+        fixture.viewModel.enable(ID)
+        assertEquals(listOf(error.toProblem()), fixture.viewModel.state.awaitValue { !it.busy }.problems)
+        coEvery { fixture.manager.prepareTrust(ID) } throws IOException("validation unavailable")
+        fixture.viewModel.enable(ID)
+        assertEquals(listOf(PluginProblem("OPERATION_FAILED", R.string.plugin_error_unexpected)),
+            fixture.viewModel.state.awaitValue { !it.busy }.problems)
+        coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+    }
+
+    @Test fun nativeEnablePreservesTokenIdentityAndPersistenceFailures(): Unit = runTest {
+        val fixture = NativeFixture()
+        coEvery { fixture.manager.prepareTrust(ID) } returns trust()
+        for (code in listOf(PluginErrorCode.TRUST_EXPIRED, PluginErrorCode.STALE_CAPTURE,
+            PluginErrorCode.CONTENT_CHANGED, PluginErrorCode.STORAGE_FAILED)) {
+            val error = PluginError(code)
+            coEvery { fixture.manager.enable(ID, "trust-token") } returns PluginOperationResult.Failure(listOf(error))
+            fixture.viewModel.enable(ID)
+            val failed = fixture.viewModel.state.awaitValue { !it.busy }
+            assertEquals(listOf(error.toProblem()), failed.problems)
+            assertNull(failed.trust)
+        }
+        coVerify(exactly = 4) { fixture.manager.enable(ID, "trust-token") }
+    }
+
+    @Test fun repeatedEnableClicksCannotCreateConcurrentTrustOrActivationOperations(): Unit = runTest {
+        val fixture = NativeFixture()
+        val release = CompletableDeferred<PluginTrustPreview>()
+        coEvery { fixture.manager.prepareTrust(ID) } coAnswers { release.await() }
+        coEvery { fixture.manager.enable(ID, "trust-token") } returns PluginOperationResult.Success
+        fixture.viewModel.enable(ID)
+        assertTrue(fixture.viewModel.state.value.busy)
+        fixture.viewModel.enable(ID)
+        fixture.viewModel.enable("test.other")
+        coVerify(exactly = 1) { fixture.manager.prepareTrust(ID) }
+        release.complete(trust())
+        assertTrue(fixture.viewModel.state.awaitValue { !it.busy }.problems.isEmpty())
+        coVerify(exactly = 1) { fixture.manager.enable(ID, "trust-token") }
+    }
+
+    @Test fun validationReturningAfterDetachCannotEnableThePlugin(): Unit = runTest {
+        val fixture = NativeFixture()
+        val owner = Any()
+        coEvery { fixture.manager.refresh() } returns Unit
+        coEvery { fixture.capabilities.ensureLoaded() } returns Unit
+        fixture.viewModel.attach(owner)
+        fixture.viewModel.state.awaitValue { !it.busy }
+        val entered = CompletableDeferred<Continuation<PluginTrustPreview>>()
+        coEvery { fixture.manager.prepareTrust(ID) } coAnswers {
+            suspendCoroutine { entered.complete(it) }
+        }
+        fixture.viewModel.enable(ID)
+        val continuation = entered.await()
+        fixture.viewModel.detach(owner)
+        continuation.resume(trust())
+        fixture.viewModel.state.awaitValue { !it.busy }
+        assertNull(fixture.viewModel.state.value.trust)
+        coVerify(exactly = 0) { fixture.manager.enable(any(), any()) }
+    }
+
+    @Test fun dependencyClickDescribesConfirmsAndPreparesTheExactCaptureTokenAndInputDigest(): Unit = runTest {
+        val fixture = NativeFixture()
+        val request = dependencyRequest(fixture.capture)
+        coEvery { fixture.dependencies.describe(fixture.capture) } returns request
+        every { fixture.dependencies.confirm(request) } returns "dependency-token"
+        coEvery { fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest) } returns PluginDependencyResult.Ready(HASH)
+        fixture.viewModel.describeDependencies(ID)
+        val completed = fixture.viewModel.state.awaitValue { !it.busy }
+        assertEquals(R.string.plugin_dependencies_ready, completed.notice)
+        assertNull(completed.dependency)
+        assertTrue(completed.problems.isEmpty())
+        coVerifyOrder {
+            fixture.dependencies.describe(fixture.capture)
+            fixture.dependencies.confirm(request)
+            fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest)
+        }
+        coVerify(exactly = 1) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
+    }
+
+    @Test fun repeatedDependencyClicksCannotConfirmOrPrepareTwice(): Unit = runTest {
+        val fixture = NativeFixture()
+        val request = dependencyRequest(fixture.capture)
+        val release = CompletableDeferred<PluginDependencyRequest?>()
+        coEvery { fixture.dependencies.describe(fixture.capture) } coAnswers { release.await() }
+        every { fixture.dependencies.confirm(request) } returns "dependency-token"
+        coEvery { fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest) } returns PluginDependencyResult.Ready(HASH)
+        fixture.viewModel.describeDependencies(ID)
+        assertTrue(fixture.viewModel.state.value.busy)
+        fixture.viewModel.describeDependencies(ID)
+        coVerify(exactly = 1) { fixture.dependencies.describe(fixture.capture) }
+        release.complete(request)
+        assertEquals(R.string.plugin_dependencies_ready, fixture.viewModel.state.awaitValue { !it.busy }.notice)
+        verify(exactly = 1) { fixture.dependencies.confirm(request) }
+        coVerify(exactly = 1) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
+    }
+
+    @Test fun dependencyDescriptionReturningAfterDetachCannotConfirmATicket(): Unit = runTest {
+        val fixture = NativeFixture()
+        val owner = Any()
+        coEvery { fixture.manager.refresh() } returns Unit
+        coEvery { fixture.capabilities.ensureLoaded() } returns Unit
+        fixture.viewModel.attach(owner)
+        fixture.viewModel.state.awaitValue { !it.busy }
+        val entered = CompletableDeferred<Continuation<PluginDependencyRequest?>>()
+        coEvery { fixture.dependencies.describe(fixture.capture) } coAnswers {
+            suspendCoroutine { entered.complete(it) }
+        }
+        fixture.viewModel.describeDependencies(ID)
+        val continuation = entered.await()
+        fixture.viewModel.detach(owner)
+        continuation.resume(dependencyRequest(fixture.capture))
+        fixture.viewModel.state.awaitValue { !it.busy }
+        assertNull(fixture.viewModel.state.value.dependency)
+        verify(exactly = 0) { fixture.dependencies.confirm(any()) }
+        coVerify(exactly = 0) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
+    }
+
+    @Test fun dependencyClickWithoutACaptureOrDeclarationNeverCreatesATicket(): Unit = runTest {
+        val fixture = NativeFixture()
+        every { fixture.manager.capture(ID) } returns null
+        fixture.viewModel.describeDependencies(ID)
+        assertEquals(listOf(PluginError(PluginErrorCode.TRUST_REQUIRED).toProblem()),
+            fixture.viewModel.state.awaitValue { !it.busy }.problems)
+        coVerify(exactly = 0) { fixture.dependencies.describe(any()) }
+        every { fixture.manager.capture(ID) } returns fixture.capture
+        coEvery { fixture.dependencies.describe(fixture.capture) } returns null
+        fixture.viewModel.describeDependencies(ID)
+        val completed = fixture.viewModel.state.awaitValue { !it.busy }
+        assertNull(completed.dependency)
+        assertNull(completed.notice)
+        assertTrue(completed.problems.isEmpty())
+        verify(exactly = 0) { fixture.dependencies.confirm(any()) }
+        coVerify(exactly = 0) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
+    }
+
+    @Test fun dependencyDescriptionAndTicketFailuresStopBeforePreparation(): Unit = runTest {
+        val fixture = NativeFixture()
+        val request = dependencyRequest(fixture.capture)
+        val stale = PluginError(PluginErrorCode.CONTENT_CHANGED, "requirements.txt")
+        coEvery { fixture.dependencies.describe(fixture.capture) } throws PluginCaptureException(stale)
+        fixture.viewModel.describeDependencies(ID)
+        assertEquals(listOf(stale.toProblem()), fixture.viewModel.state.awaitValue { !it.busy }.problems)
+        verify(exactly = 0) { fixture.dependencies.confirm(any()) }
+        coEvery { fixture.dependencies.describe(fixture.capture) } returns request
+        every { fixture.dependencies.confirm(request) } throws PluginProcessException("PLUGIN_CONFIRMATION_REQUIRED", "Ticket expired")
+        fixture.viewModel.describeDependencies(ID)
+        assertEquals(listOf(runtimeProblem("PLUGIN_CONFIRMATION_REQUIRED", "Ticket expired")),
+            fixture.viewModel.state.awaitValue { !it.busy }.problems)
+        coVerify(exactly = 0) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
+    }
+
+    @Test fun dependencyPreparationPreservesDigestTargetCurrentAndCleanupErrors(): Unit = runTest {
+        val fixture = NativeFixture()
+        val request = dependencyRequest(fixture.capture)
+        coEvery { fixture.dependencies.describe(fixture.capture) } returns request
+        every { fixture.dependencies.confirm(request) } returns "dependency-token"
+        for (code in listOf("PLUGIN_DEPENDENCY_CHANGED", "PLUGIN_DEPENDENCY_TARGET_CHANGED", "STALE_CAPTURE", "PLUGIN_CLEANUP_UNKNOWN")) {
+            coEvery { fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest) } returns
+                PluginDependencyResult.Failed("Preparation rejected: $code", code)
+            fixture.viewModel.describeDependencies(ID)
+            val failed = fixture.viewModel.state.awaitValue { !it.busy }
+            assertEquals(listOf(runtimeProblem(code, "Preparation rejected: $code")), failed.problems)
+            assertNull(failed.dependency)
+            assertNull(failed.notice)
+        }
+    }
+
+    @Test fun missingDependencyRuntimeIsReportedWithoutRetryingOrInstallingARuntime(): Unit = runTest {
+        val fixture = NativeFixture()
+        val request = dependencyRequest(fixture.capture)
+        coEvery { fixture.dependencies.describe(fixture.capture) } returns request
+        every { fixture.dependencies.confirm(request) } returns "dependency-token"
+        coEvery { fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest) } returns
+            PluginDependencyResult.MissingRuntime("Install the declared runtime before retrying")
+        fixture.viewModel.describeDependencies(ID)
+        val failed = fixture.viewModel.state.awaitValue { !it.busy }
+        assertEquals(listOf(PluginProblem("PLUGIN_RUNTIME_MISSING", R.string.plugin_error_runtime_missing,
+            "Install the declared runtime before retrying")), failed.problems)
+        assertNull(failed.dependency)
+        assertNull(failed.notice)
+        coVerify(exactly = 1) { fixture.dependencies.describe(fixture.capture) }
+        coVerify(exactly = 1) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
     }
 
     @Test fun nativeInstallUsesOnlyTheSelectedTokenAndPublishesAnEnabledNotice(): Unit = runTest {
@@ -355,7 +604,10 @@ class PluginCenterStateTest {
     private inner class NativeFixture {
         val manager = manager()
         val capabilities = mockk<PluginCapabilityRepository>()
+        val dependencies = mockk<PluginDependencyPreparer>()
         val overlays = mockk<PluginOverlayManager>()
+        val snapshot = MutableStateFlow(PluginSnapshot(plugins = listOf(installed())))
+        val capture = enabled().let { PluginCapture(it.record, requireNotNull(it.manifest), it.content, temporary.newFolder(), {}, {}) }
         val uri = Uri.parse("content://plugin-test/archive.zip")
         val viewModel: NativePluginViewModel
 
@@ -363,11 +615,13 @@ class PluginCenterStateTest {
             val resolver = mockk<ContentResolver>()
             val context = mockk<Context>()
             every { capabilities.grants } returns MutableStateFlow(emptyMap())
+            every { manager.snapshot } returns snapshot
+            every { manager.capture(ID) } returns capture
             every { context.contentResolver } returns resolver
             every { resolver.openInputStream(uri) } answers { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
             coEvery { manager.preview(any(), any(), any()) } returns PluginPreviewResult.Success(preview())
             coEvery { manager.installAndEnable("preview-token") } returns PluginInstallResult.Success(enabled())
-            viewModel = NativePluginViewModel(manager, mockk(), mockk(), mockk(), capabilities, mockk(), mockk(), context, overlays)
+            viewModel = NativePluginViewModel(manager, dependencies, mockk(), mockk(), capabilities, mockk(), mockk(), context, overlays)
                 .also { viewModels += it }
         }
     }
@@ -400,6 +654,9 @@ class PluginCenterStateTest {
         )
         private fun enabled() = installed().let { it.copy(status = PluginStatus.ENABLED, record = it.record.copy(enabled = true, trustHash = HASH)) }
         private fun risks() = PluginRiskSummary(true, false, false, true, false, false, false)
+        private fun trust() = PluginTrustPreview("trust-token", ID, "revision-one", HASH, 0, Long.MAX_VALUE, manifest(), risks())
+        private fun dependencyRequest(capture: PluginCapture) = PluginDependencyRequest("dependency-request", ID,
+            capture.installRevision, capture.activationEpoch, "b".repeat(64), "npm", Long.MAX_VALUE)
         private fun preview() = PluginPreview("preview-token", manifest(), PluginContent(), null, HASH, HASH, HASH, risks(), Long.MAX_VALUE)
     }
 }

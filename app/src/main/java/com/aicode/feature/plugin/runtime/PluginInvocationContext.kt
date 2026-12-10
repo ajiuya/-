@@ -85,6 +85,13 @@ class PluginInvocationContext internal constructor(
 
     fun checkSourceCurrent() = checkCurrent()
 
+    internal fun requireBoundSource() {
+        if (sourceIdentity === MISSING_SOURCE) {
+            throw PluginHostException("CONTEXT_REQUIRED", "A plugin execution source is required")
+        }
+        checkCurrent()
+    }
+
     internal fun checkIntegrity() {
         checkCurrent()
         capture.checkCurrent()
@@ -97,15 +104,19 @@ class PluginInvocationContext internal constructor(
         checkCurrent()
     }
 
+    // External sourceKey|id routing keys only own their current plugin invocation, not a native chat.
+    internal val approvalChatSessionId: String? get() = sessionId?.takeIf { it.isNotBlank() && '|' !in it }
+
     internal fun sessionApprovalScope(tool: String, arguments: JsonObject, policyIdentity: Any,
         sessionArguments: JsonElement = arguments): PluginSessionApprovalScope? {
         checkIntegrity()
         if (sourceIdentity === MISSING_SOURCE || capture.cleanup || tool in setOf("Root", "submitPlan", "planMode", "askUserQuestion")) return null
         val target = pluginSessionOperationFingerprint(tool, arguments, sessionArguments)
-        val chatSession = sessionId?.takeIf { it.isNotBlank() }
+        val chatSession = approvalChatSessionId
         return PluginSessionApprovalScope(capture.id, capture.installRevision, capture.contentHash, capture.activationEpoch,
             chatSession, invocationAuthority.takeIf { chatSession == null },
-            listOf(sourceIdentity, workspaceRef, dataIdentity, execution?.localRuntimeCapture?.digest, launchCapture?.sourceFingerprint), target, policyIdentity)
+            listOf(sourceIdentity, workspaceRef, dataIdentity, execution?.localRuntimeCapture?.digest,
+                launchCapture?.sourceFingerprint, launchCapture?.localRuntimeCapture?.digest), target, policyIdentity)
     }
 
     internal fun approvalDetails(action: String): String {

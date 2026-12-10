@@ -41,6 +41,7 @@ import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.feature.agent.domain.permission.PermissionChoice
 import com.aicode.feature.agent.domain.tool.PendingToolPermission
+import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -141,19 +142,61 @@ class ToolPermissionPanelLayoutTest {
     }
 
     @Test(timeout = 30_000)
-    fun inAppOnceReviewOnlyOffersRejectAndAllowOnce() {
-        render(request = request().copy(reviewInAppOnce = true, sessionGrant = null)) {
-            assertTrue(taggedOrNull(SESSION) == null)
+    fun inAppReviewOffersAllThreeChoicesWithABoundHostGrant() {
+        val request = request().copy(reviewInApp = true,
+            sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "layout-source")
+        assertTrue(request.canAllowSession)
+        render(request = request) {
+            assertFixedActions()
+            assertAllLabelsFit()
+            assertFalse(tagged(SESSION).config.contains(SemanticsProperties.Disabled))
             assertTrue(taggedOrNull("tool_permission_session_unavailable") == null)
-            tap(tagged(REJECT).layoutBounds().center)
-            tap(tagged(ONCE).layoutBounds().center)
-            assertEquals(listOf(PermissionChoice.REJECT, PermissionChoice.ONCE), choices)
+            tapAllChoices()
         }
     }
 
     @Test(timeout = 30_000)
+    fun inAppWriteFileReviewCanScrollPastTheSummaryToTheUntruncatedArgumentTail() {
+        val path = "/system/review-fixture.txt"
+        val tail = "END-OF-REVIEWED-CONTENT"
+        val content = (1..24).joinToString(" ") { "File content section $it must be reviewed." } + " $tail"
+        val args = """{"path":"$path","content":"$content"}"""
+        val request = request().copy(toolName = "writeFile", summary = "Write to $path",
+            details = "${content.length} characters; overwrite allowed", argsPreview = args, approvalNote = null,
+            sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "write-file-source", reviewInApp = true)
+        assertFalse(tail in request.summary || tail in request.details)
+        render(width = 320, height = 720, bottomReserve = 220, request = request) {
+            val arguments = tagged("tool_permission_arguments")
+            assertEquals(args, arguments.textLayout().layoutInput.text.text)
+            assertCompleteText(arguments)
+            assertTrue(arguments.layoutBounds().bottom > tagged(BODY).boundsInRoot.bottom)
+            assertTrue(scrollMaximum(BODY) > 0f)
+            val actionsBefore = tagged(ACTIONS).layoutBounds()
+            scrollToEnd(BODY)
+            assertTrue(scrollValue(BODY) > 0f)
+            assertLastLineVisible(args, tagged(BODY).boundsInRoot)
+            assertEquals(actionsBefore, tagged(ACTIONS).layoutBounds())
+            assertFixedActions()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun inAppReviewWithoutAGrantOnlyDispatchesRejectAndOnce() {
+        assertDisabledSessionChoice(request().copy(reviewInApp = true, sessionGrant = null))
+    }
+
+    @Test(timeout = 30_000)
+    fun inAppReviewWithAnIncompleteHostGrantKeepsTheSessionChoiceVisibleButDisabled() {
+        assertDisabledSessionChoice(request().copy(reviewInApp = true,
+            sessionGrant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "  "))
+    }
+
+    @Test(timeout = 30_000)
     fun missingSessionEligibilityKeepsTheDisabledChoiceAndReadableReasonWithoutGrantingOnTouch() {
-        val request = request().copy(sessionGrant = null)
+        assertDisabledSessionChoice(request().copy(sessionGrant = null))
+    }
+
+    private fun assertDisabledSessionChoice(request: PendingToolPermission) {
         assertFalse(request.canAllowSession)
         render(width = 320, height = 720, bottomReserve = 220, request = request) {
             assertFixedActions()
@@ -345,7 +388,7 @@ class ToolPermissionPanelLayoutTest {
             val layout = node.textLayout()
             val last = layout.lineCount - 1
             val bounds = node.layoutBounds()
-            assertTrue("The end of the note must scroll into view",
+            assertTrue("The end of the text must scroll into view",
                 bounds.top + layout.getLineTop(last) >= viewport.top - 0.1f &&
                     bounds.top + layout.getLineBottom(last) <= viewport.bottom + 0.1f)
         }

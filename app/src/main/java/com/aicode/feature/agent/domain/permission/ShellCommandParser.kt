@@ -41,7 +41,10 @@ object ShellCommandParser {
         val operator: String,
         val target: String,
         val literal: Boolean,
-        val hereDocumentBody: String? = null
+        val hereDocumentBody: String? = null,
+        val sourceDescriptor: String? = null,
+        val hereDocumentQuoted: Boolean = false,
+        val hereDocumentClosed: Boolean = false
     )
     data class CommandSegment(val tokens: List<String>, val redirections: List<Redirection>)
 
@@ -100,7 +103,13 @@ object ShellCommandParser {
                 val t = token.toString()
                 val operator = redirectOperator
                 if (operator != null) {
-                    redirects.add(Redirection(operator, t, !tokenDynamic, hereData.bodies[redirectOffset]))
+                    val here = hereData.documents[redirectOffset]
+                    redirects.add(Redirection(
+                        operator, t, !tokenDynamic, here?.body,
+                        sourceDescriptor = redirectDescriptor,
+                        hereDocumentQuoted = here?.quoted ?: false,
+                        hereDocumentClosed = here?.closed ?: false
+                    ))
                     if ('>' in operator) {
                         val descriptorTarget = t.removeSuffix("-")
                         val duplicatesDescriptor = operator == ">&" && !tokenDynamic && quote == NONE &&
@@ -370,17 +379,24 @@ object ShellCommandParser {
         return inlineCommandsInShell(view.shell) + view.expansions
     }
 
-    private data class HereDocument(val delimiter: String, val quoted: Boolean, val stripTabs: Boolean, val redirectOffset: Int)
+    private data class HereDocument(
+        val delimiter: String,
+        val quoted: Boolean,
+        val stripTabs: Boolean,
+        val redirectOffset: Int,
+        val body: String? = null,
+        val closed: Boolean = false
+    )
     // Masking preserves offsets, so each body stays attached to its own redirect even across
     // multiple segments/documents. Bodies never become executable segments or DENY tokens.
-    private data class HereDataView(val shell: String, val expansions: List<String>, val bodies: Map<Int, String> = emptyMap())
+    private data class HereDataView(val shell: String, val expansions: List<String>, val documents: Map<Int, HereDocument> = emptyMap())
 
     /** Mask data, not commands. No execution/expansion; unknown syntax remains best-effort. */
     private fun hereDocumentView(command: String): HereDataView {
         if (!command.contains("<<")) return HereDataView(command, emptyList())
         val shell = command.toCharArray()
         val expansions = mutableListOf<String>()
-        val bodies = linkedMapOf<Int, String>()
+        val documents = linkedMapOf<Int, HereDocument>()
         val pending = ArrayDeque<HereDocument>()
         var quote = NONE
         var index = 0
@@ -432,7 +448,11 @@ object ShellCommandParser {
                     }
                     cursor++
                 }
-                if (started && delimiterQuote == NONE) pending.addLast(HereDocument(delimiter.toString(), quoted, stripTabs, index))
+                if (started && delimiterQuote == NONE) {
+                    val here = HereDocument(delimiter.toString(), quoted, stripTabs, index)
+                    pending.addLast(here)
+                    documents[index] = here
+                }
                 index = maxOf(cursor, index + 2)
                 continue
             }
@@ -442,16 +462,17 @@ object ShellCommandParser {
                     val here = pending.removeFirst()
                     val bodyStart = index
                     var bodyEnd = command.length
+                    var closed = false
                     while (index < command.length) {
                         val lineEnd = command.indexOf('\n', index).takeIf { it >= 0 } ?: command.length
                         val line = command.substring(index, lineEnd)
                         val delimiterLine = if (here.stripTabs) line.trimStart('\t') else line
                         val next = if (lineEnd < command.length) lineEnd + 1 else lineEnd
-                        if (delimiterLine == here.delimiter) { bodyEnd = index; index = next; break }
+                        if (delimiterLine == here.delimiter) { bodyEnd = index; index = next; closed = true; break }
                         index = next
                     }
                     val body = command.substring(bodyStart, bodyEnd)
-                    bodies[here.redirectOffset] = body
+                    documents[here.redirectOffset] = here.copy(body = body, closed = closed)
                     if (!here.quoted) expansions.addAll(hereDataCommands(body))
                     for (position in bodyStart until index) if (shell[position] != '\n') shell[position] = ' '
                 }
@@ -459,7 +480,7 @@ object ShellCommandParser {
             }
             index++
         }
-        return HereDataView(String(shell), expansions, bodies)
+        return HereDataView(String(shell), expansions, documents)
     }
 
     /** Quotes in an unquoted here-doc body are data; only backslash escapes suppress expansion. */
