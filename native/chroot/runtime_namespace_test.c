@@ -115,7 +115,7 @@ static void reset_world(void)
     recovery_fixture = false; lock_held = false;
     memset(&last_attributes, 0, sizeof(last_attributes));
     (void)snprintf(executable_path, sizeof(executable_path),
-        "/data/app/~~session/com.moli.debug-install/lib/arm64/libajiu_chroot_runtime.so");
+        "/data/app/~~session/com.ajiu.debug-install/lib/arm64/libajiu_chroot_runtime.so");
 }
 
 static bool opening_fails(void)
@@ -245,7 +245,7 @@ static long namespace_syscall(long number, ...)
             struct mock_fd *parent = descriptor(dir);
             CHECK(parent->namespace_id == current_namespace);
             CHECK(how->resolve == (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS));
-            static const char *const components[] = { "data", "app", "~~session", "com.moli.debug-install", "lib", "arm64" };
+            static const char *const components[] = { "data", "app", "~~session", "com.ajiu.debug-install", "lib", "arm64" };
             if (recovery_fixture) {
                 if (parent->node == N_ROOT) { CHECK(!strcmp(path, "data")); node = N_DATA; }
                 else if (parent->node == N_DATA) { CHECK(!strcmp(path, "local")); node = N_LOCAL; }
@@ -256,7 +256,7 @@ static long namespace_syscall(long number, ...)
                     ++rootfs_opens; errno = ENOENT; va_end(args); return -1;
                 }
             } else if (parent->node < N_NATIVE) {
-                bool package = parent->node == N_SESSION && !strcmp(path, "com.moli.beta-install");
+                bool package = parent->node == N_SESSION && !strcmp(path, "com.ajiu.beta-install");
                 CHECK(package || !strcmp(path, components[parent->node]));
                 CHECK(how->flags & O_DIRECTORY);
                 node = parent->node + 1;
@@ -318,7 +318,7 @@ static void empty_runtime(struct runtime *r)
     r->native_dir = r->worker_fd = r->app_fd = r->instance_lock = -1;
     for (int i = 0; i < ANCHORS; ++i) r->a[i].fd = -1;
     for (size_t i = 0; i < AJIU_LAUNCH_MAX_MOUNTS; ++i) r->source[i] = -1;
-    (void)snprintf(r->package, sizeof(r->package), "com.moli.debug");
+    (void)snprintf(r->package, sizeof(r->package), "com.ajiu.debug");
 }
 
 static void worker_runtime(struct runtime *r)
@@ -386,7 +386,7 @@ static void worker_failed(struct runtime *r, int old_native, int old_worker)
     CHECK(reopen_worker(r) < 0 && errno > 0);
     CHECK(r->native_dir == old_native && r->worker_fd == old_worker);
     CHECK(descriptors[old_native].live && descriptors[old_worker].live && live_fds() == 2);
-    CHECK(!strcmp(r->package, "com.moli.debug"));
+    CHECK(!strcmp(r->package, "com.ajiu.debug"));
     close_runtime(r);
     CHECK(!live_fds() && r->native_dir == -1 && r->worker_fd == -1);
     close_runtime(r);
@@ -440,7 +440,7 @@ static void check_worker(void)
         case 7: fail_duplicate = true; break;
         default:
             (void)snprintf(executable_path, sizeof(executable_path),
-                "/data/app/~~session/com.moli.beta-install/lib/arm64/libajiu_chroot_runtime.so");
+                "/data/app/~~session/com.ajiu.beta-install/lib/arm64/libajiu_chroot_runtime.so");
             break;
         }
         worker_failed(&r, r.native_dir, r.worker_fd);

@@ -155,9 +155,9 @@ internal class ChrootProductFixture(
 
     init {
         try {
-            productRequire(context.packageName == "com.moli.debug", "debug_target_required")
+            productRequire(context.packageName == "com.ajiu.debug", "debug_target_required")
             productRequire(Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a", "arm64_device_required")
-            productRequire(context.filesDir.canonicalPath == "/data/user/0/com.moli.debug/files", "real_private_files_required")
+            productRequire(context.filesDir.canonicalPath == "/data/user/0/com.ajiu.debug/files", "real_private_files_required")
             createFreshDirectory(journalDirectory, context.noBackupFilesDir.canonicalFile)
             evidence.attach()
             val privateFiles = File(context.filesDir, "chroot-product-verification/$runId")

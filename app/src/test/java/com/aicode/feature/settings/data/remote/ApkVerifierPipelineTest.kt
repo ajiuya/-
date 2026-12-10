@@ -25,7 +25,7 @@ class ApkVerifierPipelineTest {
     private val context = mockk<Context>()
     private val packageManager = mockk<PackageManager>()
     private val apk = File("/download/update.apk")
-    private val packageName = "com.moli"
+    private val packageName = "com.ajiu"
     private val flags = PackageManager.GET_SIGNING_CERTIFICATES
     private lateinit var verifier: ApkVerifier
 

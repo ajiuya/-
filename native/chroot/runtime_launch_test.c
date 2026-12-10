@@ -56,7 +56,7 @@ static void fixture(struct fixture *f, const char *target, const char *source, c
 
 static void valid(struct fixture *f)
 {
-    fixture(f, "/root/workspace", "/data/user/0/com.moli.debug/files/projects/example", "LD_PRELOAD=/tmp/guest.so");
+    fixture(f, "/root/workspace", "/data/user/0/com.ajiu.debug/files/projects/example", "LD_PRELOAD=/tmp/guest.so");
 }
 
 static int parse(const struct fixture *f)
@@ -86,7 +86,7 @@ static int check_hosts(struct fixture *f)
         "/storage/emulated/00/x", "/storage/1234/x", "/mnt/media_rw/card/x", "/storage/emulated/0/Android",
         "/storage/emulated/0/aNdRoId/data/x", "/storage/emulated/0/ANDROID/media/x", "/storage/emulated/0/Android/obb/x",
         "/storage/emulated/0/../x", "/storage/emulated/0/./x", "/storage/emulated/0//x", "/storage/emulated/0/x/",
-        "/storage/emulated/0/a\\b/x", "/storage/emulated/0/a\rb/x", "/data/user/0/com.moli/files/projects/x" };
+        "/storage/emulated/0/a\\b/x", "/storage/emulated/0/a\rb/x", "/data/user/0/com.ajiu/files/projects/x" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
         char t[280]; (void)snprintf(t, sizeof(t), "/mnt/host/%s", strrchr(bad[i], '/') + 1);
         fixture(f, t, bad[i], "A=B"); CHECK(parse(f) == -1);
@@ -154,7 +154,7 @@ static void add_review(struct fixture *f, uint32_t mode, const char *label)
     add64(f, UINT64_C(0x100000002)); add64(f, UINT64_C(0x500000006)); text(f, label);
 }
 
-#define FIXTURE_PREFIX "/data/user/0/com.moli.debug/cache/chroot-review-fixtures/0123456789abcdef01234567/"
+#define FIXTURE_PREFIX "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/0123456789abcdef01234567/"
 static int check_review_launch(struct fixture *f)
 {
     int checks = 0;
@@ -166,7 +166,7 @@ static int check_review_launch(struct fixture *f)
     add_review(f, 1, label);
     CHECK(ajiu_launch_parse(f->bytes, f->used, &l) == 0);
     CHECK(l.review.source == AJIU_SOURCE_FIXTURE && l.review.mode == 1 && !strcmp(l.review.display_path, label) &&
-        !strcmp(l.review.package, "com.moli.debug") && !strcmp(l.review.nonce, "0123456789abcdef01234567"));
+        !strcmp(l.review.package, "com.ajiu.debug") && !strcmp(l.review.nonce, "0123456789abcdef01234567"));
     CHECK(l.review.parent_dev == UINT64_C(0x100000002) && l.review.parent_ino == UINT64_C(0x300000004) &&
         l.review.file_dev == l.review.parent_dev && l.review.file_ino == UINT64_C(0x500000006));
     ajiu_launch_free(&l);
@@ -196,10 +196,10 @@ static int check_review_launch(struct fixture *f)
     end = review_base(f, "chat:\xe9\x98\xbf\xe4\xb9\x9d", "sh");
     const char *bad_path[] = { "", "/", "/system/etc", "/system/etc/hosts/", "/etc/hosts", "/proc/self/status", "/sys/kernel/notes",
         "/data/user/0/com.other/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
-        "/data/user/00/com.moli/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
-        "/data/user/1/com.moli/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
-        "/data/user/0/com.moli/files/chroot-review-fixtures/0123456789abcdef01234567/a",
-        "/data/user/0/com.moli/cache/chroot-review-fixtures/0123456789abcdef0123456A/a",
+        "/data/user/00/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/1/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/0/com.ajiu/files/chroot-review-fixtures/0123456789abcdef01234567/a",
+        "/data/user/0/com.ajiu/cache/chroot-review-fixtures/0123456789abcdef0123456A/a",
         FIXTURE_PREFIX, FIXTURE_PREFIX ".", FIXTURE_PREFIX "..", FIXTURE_PREFIX "a/b", FIXTURE_PREFIX "\\", FIXTURE_PREFIX "\xc3\xa9" };
     for (size_t i = 0; i < sizeof(bad_path) / sizeof(*bad_path); ++i) {
         f->used = end; add_review(f, 0, bad_path[i]); CHECK(parse(f) == -1);
@@ -345,10 +345,10 @@ int main(int argc, char **argv)
     valid(f); put32(f->bytes + f->argv0, 65537); CHECK(parse(f) == -1);
     valid(f); put32(f->bytes + f->argv0, 0); CHECK(parse(f) == -1);
     valid(f); put32(f->bytes + f->envc, 257); CHECK(parse(f) == -1);
-    fixture(f, "/root/workspace", "/data/user/0/com.moli.debug/files/projects/example", "PATH=duplicate"); CHECK(parse(f) == -1);
+    fixture(f, "/root/workspace", "/data/user/0/com.ajiu.debug/files/projects/example", "PATH=duplicate"); CHECK(parse(f) == -1);
     static const char *const bad_env[] = { "NOEQUAL", "=empty", "0KEY=bad", "A-B=bad", "\xc3\xa9=bad" };
     for (size_t i = 0; i < sizeof(bad_env) / sizeof(*bad_env); ++i) {
-        fixture(f, "/root/workspace", "/data/user/0/com.moli.debug/files/projects/example", bad_env[i]); CHECK(parse(f) == -1);
+        fixture(f, "/root/workspace", "/data/user/0/com.ajiu.debug/files/projects/example", bad_env[i]); CHECK(parse(f) == -1);
     }
     valid(f); put32(f->bytes + f->mountc, 33); CHECK(parse(f) == -1);
     valid(f); put32(f->bytes + f->kind, 3); CHECK(parse(f) == -1);
@@ -359,23 +359,23 @@ int main(int argc, char **argv)
         "/root/../etc", "/root/./workspace", "/root//workspace", "/root/workspace/", "/root/workspace/child",
         "/root/.aicode", "/root/.aicode/credentials", "/root/.aicode/skills/child", "/root/.aicode/provider" };
     for (size_t i = 0; i < sizeof(bad_targets) / sizeof(*bad_targets); ++i) {
-        fixture(f, bad_targets[i], "/data/user/0/com.moli.debug/files/projects/example", "A=B"); CHECK(parse(f) == -1);
+        fixture(f, bad_targets[i], "/data/user/0/com.ajiu.debug/files/projects/example", "A=B"); CHECK(parse(f) == -1);
     }
-    static const char *const bad_sources[] = { "/", "/data", "/data/system", "/data/user/0/com.moli.debug",
-        "/data/user/0/com.moli.debug/files", "/data/user/0/com.moli.debug/files/aicode", "/data/user/0/com.other/files/projects/a",
-        "/data/user/0/com.moli.debug/files/projects/../aicode", "/proc/self/fd/3", "/data/user/0/com.moli.debug/files/projects//x" };
+    static const char *const bad_sources[] = { "/", "/data", "/data/system", "/data/user/0/com.ajiu.debug",
+        "/data/user/0/com.ajiu.debug/files", "/data/user/0/com.ajiu.debug/files/aicode", "/data/user/0/com.other/files/projects/a",
+        "/data/user/0/com.ajiu.debug/files/projects/../aicode", "/proc/self/fd/3", "/data/user/0/com.ajiu.debug/files/projects//x" };
     for (size_t i = 0; i < sizeof(bad_sources) / sizeof(*bad_sources); ++i) {
         fixture(f, "/root/workspace", bad_sources[i], "A=B"); CHECK(parse(f) == -1);
     }
-    fixture(f, "/root", "/data/user/0/com.moli/files/chroot-home/0123456789abcdef01234567", "A=B"); CHECK(parse(f) == 0);
-    fixture(f, "/root", "/data/user/0/com.moli/files/aicode", "A=B"); CHECK(parse(f) == -1);
-    fixture(f, "/root/.aicode/skills", "/data/user/0/com.moli/files/aicode/skills", "A=B");
+    fixture(f, "/root", "/data/user/0/com.ajiu/files/chroot-home/0123456789abcdef01234567", "A=B"); CHECK(parse(f) == 0);
+    fixture(f, "/root", "/data/user/0/com.ajiu/files/aicode", "A=B"); CHECK(parse(f) == -1);
+    fixture(f, "/root/.aicode/skills", "/data/user/0/com.ajiu/files/aicode/skills", "A=B");
     CHECK(parse(f) == -1); put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
-    fixture(f, "/root/.aicode/plugins", "/data/user/0/com.moli/files/aicode/plugins", "A=B"); CHECK(parse(f) == 0);
-    fixture(f, "/root/.aicode/tool-output", "/data/user/0/com.moli/files/aicode/tool-output", "A=B"); CHECK(parse(f) == 0);
-    static const char *const private_sources[] = { "/data/user/0/com.moli/files/aicode",
-        "/data/user/0/com.moli/files/aicode/mcp-oauth", "/data/user/0/com.moli/files/credentials",
-        "/data/user/0/com.other/files/aicode/tool-output", "/data/user/1/com.moli/files/aicode/tool-output" };
+    fixture(f, "/root/.aicode/plugins", "/data/user/0/com.ajiu/files/aicode/plugins", "A=B"); CHECK(parse(f) == 0);
+    fixture(f, "/root/.aicode/tool-output", "/data/user/0/com.ajiu/files/aicode/tool-output", "A=B"); CHECK(parse(f) == 0);
+    static const char *const private_sources[] = { "/data/user/0/com.ajiu/files/aicode",
+        "/data/user/0/com.ajiu/files/aicode/mcp-oauth", "/data/user/0/com.ajiu/files/credentials",
+        "/data/user/0/com.other/files/aicode/tool-output", "/data/user/1/com.ajiu/files/aicode/tool-output" };
     static const char *const config_targets[] = { "/root", "/root/.aicode", "/root/.aicode/tool-output",
         "/root/.aicode/mcp-oauth", "/root/.aicode/credentials" };
     for (size_t i = 0; i < sizeof(private_sources) / sizeof(*private_sources); ++i)
@@ -385,18 +385,18 @@ int main(int argc, char **argv)
     static const char *const readonly_config[] = { "skills", "agents", "docs", "bin", "lib", "prompts.custom", "git-auth" };
     for (size_t i = 0; i < sizeof(readonly_config) / sizeof(*readonly_config); ++i) {
         char source[128], target[128];
-        CHECK(snprintf(source, sizeof(source), "/data/user/0/com.moli/files/aicode/%s", readonly_config[i]) > 0);
+        CHECK(snprintf(source, sizeof(source), "/data/user/0/com.ajiu/files/aicode/%s", readonly_config[i]) > 0);
         CHECK(snprintf(target, sizeof(target), "/root/.aicode/%s", readonly_config[i]) > 0);
         fixture(f, target, source, "A=B"); CHECK(parse(f) == -1);
         put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
     }
-    fixture(f, "/root/.aicode/git-auth", "/data/user/0/com.moli/files/aicode", "A=B");
+    fixture(f, "/root/.aicode/git-auth", "/data/user/0/com.ajiu/files/aicode", "A=B");
     put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
     fixture(f, "/root/.aicode/git-auth", "/data/user/0/com.other/files/aicode/git-auth", "A=B");
     put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
-    fixture(f, "/root/.aicode/git-auth/child", "/data/user/0/com.moli/files/aicode/git-auth", "A=B");
+    fixture(f, "/root/.aicode/git-auth/child", "/data/user/0/com.ajiu/files/aicode/git-auth", "A=B");
     put32(f->bytes + f->ro, 1); CHECK(parse(f) == -1);
-    fixture(f, "/etc/resolv.conf", "/data/user/0/com.moli/files/chroot-dns/0123456789abcdef01234567/resolv.conf", "A=B");
+    fixture(f, "/etc/resolv.conf", "/data/user/0/com.ajiu/files/chroot-dns/0123456789abcdef01234567/resolv.conf", "A=B");
     put32(f->bytes + f->kind, 2); CHECK(parse(f) == -1); put32(f->bytes + f->ro, 1); CHECK(parse(f) == 0);
     valid(f); put32(f->bytes + f->mountc, 0); f->used = f->mountc + 4; CHECK(parse(f) == 0);
     valid(f);

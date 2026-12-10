@@ -38,7 +38,7 @@ data class ChrootReviewedFile(
         } else {
             require(components.size == 8 && components.take(2) == listOf("data", "user"))
             require(components[2] == (uid / 100_000).toString())
-            require(components[3] in setOf("com.moli", "com.moli.debug", "com.moli.beta"))
+            require(components[3] in setOf("com.ajiu", "com.ajiu.debug", "com.ajiu.beta"))
             require(components[4] == "cache" && components[5] == "chroot-review-fixtures")
             require(Regex("[0-9a-f]{24}").matches(components[6]))
         }
@@ -240,7 +240,7 @@ class ChrootLaunch private constructor(
 
         private fun sourceAllowed(instanceId: String, uid: Int, mount: ChrootMount): Boolean {
             val user = uid / 100_000
-            val files = listOf("com.moli", "com.moli.debug", "com.moli.beta")
+            val files = listOf("com.ajiu", "com.ajiu.debug", "com.ajiu.beta")
                 .map { "/data/user/$user/$it/files/" }
                 .firstOrNull { mount.source.startsWith(it) }
             val relative = files?.let(mount.source::removePrefix)

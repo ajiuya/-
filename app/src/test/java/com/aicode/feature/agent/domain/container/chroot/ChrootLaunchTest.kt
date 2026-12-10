@@ -74,7 +74,7 @@ class ChrootLaunchTest {
     }
 
     private val reviewedFile = ChrootReviewedFile(
-        "/data/user/0/com.moli.debug/cache/chroot-review-fixtures/$instanceId/original.txt",
+        "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/$instanceId/original.txt",
         ChrootFileIdentity(5, 20), ChrootFileIdentity(5, 21), readOnly = false
     )
 
@@ -111,7 +111,7 @@ class ChrootLaunchTest {
         for (path in listOf(
             "/", "/system/etc/passwd", "/proc/version", "/data/system/settings.xml",
             reviewedFile.path.replace("/user/0/", "/user/1/"),
-            reviewedFile.path.replace("com.moli.debug", "com.other"),
+            reviewedFile.path.replace("com.ajiu.debug", "com.other"),
             reviewedFile.path.replace("/cache/", "/files/"),
             reviewedFile.path.replace(instanceId, "not-a-nonce"),
             reviewedFile.path + "/child", reviewedFile.path + "/..", reviewedFile.path + "\n"
@@ -243,18 +243,18 @@ class ChrootLaunchTest {
         val identity = ChrootFileIdentity(65098, 123)
         fun mount(source: String, target: String, readOnly: Boolean = false, kind: ChrootMountKind = ChrootMountKind.DIRECTORY) =
             ChrootMount(kind, readOnly, source, target, identity)
-        val home = mount("/data/user/0/com.moli/files/chroot-home/$instanceId", "/root")
-        val workspace = mount("/data/user/0/com.moli/files/projects/example", "/root/workspace")
-        val docs = mount("/data/user/0/com.moli/files/aicode/docs", "/root/.aicode/docs", true)
+        val home = mount("/data/user/0/com.ajiu/files/chroot-home/$instanceId", "/root")
+        val workspace = mount("/data/user/0/com.ajiu/files/projects/example", "/root/workspace")
+        val docs = mount("/data/user/0/com.ajiu/files/aicode/docs", "/root/.aicode/docs", true)
         val launch = freeze(mounts = listOf(docs, workspace, home))
         assertEquals(listOf("/root", "/root/workspace", "/root/.aicode/docs"), launch.mounts.map { it.target })
         rejects { freeze(mounts = listOf(home, home)) }
         rejects { freeze(mounts = listOf(mount("/data", "/root"))) }
-        rejects { freeze(mounts = listOf(mount("/data/user/0/com.moli", "/root/workspace"))) }
-        rejects { freeze(mounts = listOf(mount("/data/user/0/com.moli/files/aicode", "/root/workspace"))) }
-        rejects { freeze(mounts = listOf(mount("/data/user/0/com.moli/files/aicode/docs", "/root/.aicode/docs"))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu", "/root/workspace"))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu/files/aicode", "/root/workspace"))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu/files/aicode/docs", "/root/.aicode/docs"))) }
         rejects { freeze(mounts = listOf(mount("/system", "/system", true))) }
-        rejects { freeze(mounts = listOf(mount("/data/user/0/com.moli/files/aicode", "/root/.aicode"))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu/files/aicode", "/root/.aicode"))) }
         rejects { freeze(mounts = listOf(mount("/tmp", "/proc", true))) }
     }
 
@@ -312,7 +312,7 @@ class ChrootLaunchTest {
         for (bad in listOf(userTen, notes.copy(kind = ChrootMountKind.FILE),
             notes.copy(target = "/mnt/host/notes"), notes.copy(target = "/mnt/host/Notes/child"),
             notes.copy(target = "/mnt/other/Notes"), notes.copy(source = "/storage/emulated/0/Android/media/Notes"),
-            notes.copy(source = "/data/user/0/com.moli/files/projects/Notes"))) {
+            notes.copy(source = "/data/user/0/com.ajiu/files/projects/Notes"))) {
             rejects { freeze(mounts = listOf(bad)) }
         }
     }
@@ -332,17 +332,17 @@ class ChrootLaunchTest {
     fun toolOutputIsWritableWithoutExposingHostPrivateConfiguration() {
         fun mount(source: String, target: String, readOnly: Boolean = false) =
             ChrootMount(ChrootMountKind.DIRECTORY, readOnly, source, target, ChrootFileIdentity(65098, 123))
-        val output = mount("/data/user/0/com.moli/files/aicode/tool-output", "/root/.aicode/tool-output")
+        val output = mount("/data/user/0/com.ajiu/files/aicode/tool-output", "/root/.aicode/tool-output")
         assertEquals(listOf(output), freeze(mounts = listOf(output)).mounts)
-        for (source in listOf("/data/user/0/com.moli/files/aicode", "/data/user/0/com.moli/files/aicode/mcp-oauth",
-            "/data/user/0/com.moli/files/credentials", "/data/user/0/com.other/files/aicode/tool-output",
-            "/data/user/1/com.moli/files/aicode/tool-output")) {
+        for (source in listOf("/data/user/0/com.ajiu/files/aicode", "/data/user/0/com.ajiu/files/aicode/mcp-oauth",
+            "/data/user/0/com.ajiu/files/credentials", "/data/user/0/com.other/files/aicode/tool-output",
+            "/data/user/1/com.ajiu/files/aicode/tool-output")) {
             for (target in listOf("/root", "/root/.aicode", "/root/.aicode/tool-output", "/root/.aicode/mcp-oauth")) {
                 rejects { freeze(mounts = listOf(mount(source, target))) }
             }
         }
         for (name in listOf("skills", "agents", "docs", "bin", "lib", "prompts.custom", "git-auth")) {
-            val binding = mount("/data/user/0/com.moli/files/aicode/$name", "/root/.aicode/$name")
+            val binding = mount("/data/user/0/com.ajiu/files/aicode/$name", "/root/.aicode/$name")
             rejects { freeze(mounts = listOf(binding)) }
             assertEquals(listOf(binding.copy(readOnly = true)), freeze(mounts = listOf(binding.copy(readOnly = true))).mounts)
         }
@@ -352,12 +352,12 @@ class ChrootLaunchTest {
     fun gitAuthenticationAllowsOnlyItsExactReadOnlyApplicationDirectory() {
         fun mount(source: String, target: String) = ChrootMount(ChrootMountKind.DIRECTORY, true,
             source, target, ChrootFileIdentity(65098, 123))
-        val source = "/data/user/0/com.moli/files/aicode/git-auth"
+        val source = "/data/user/0/com.ajiu/files/aicode/git-auth"
         val target = "/root/.aicode/git-auth"
         val valid = mount(source, target)
         assertEquals(listOf(valid), freeze(mounts = listOf(valid)).mounts)
         rejects { freeze(mounts = listOf(valid.copy(readOnly = false))) }
-        rejects { freeze(mounts = listOf(mount("/data/user/0/com.moli/files/aicode", target))) }
+        rejects { freeze(mounts = listOf(mount("/data/user/0/com.ajiu/files/aicode", target))) }
         rejects { freeze(mounts = listOf(mount("/data/user/0/com.other/files/aicode/git-auth", target))) }
         rejects { freeze(mounts = listOf(mount(source, "$target/child"))) }
         rejects { freeze(mounts = listOf(mount(source, "/root/.aicode/credentials"))) }

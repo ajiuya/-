@@ -78,7 +78,7 @@ class ChrootRuntimeManagerTest {
     private val rootfs = ChrootFileIdentity(5L, 19L)
     private val owner = "chat:session:call"
     private val reviewSession = "fixture-session"
-    private val reviewedPath = "/data/user/0/com.moli.debug/cache/chroot-review-fixtures/$instance/file"
+    private val reviewedPath = "/data/user/0/com.ajiu.debug/cache/chroot-review-fixtures/$instance/file"
     private val reviewedFixture = ChrootReviewedFile(
         reviewedPath, ChrootFileIdentity(5, 20), ChrootFileIdentity(5, 21), readOnly = false
     )
@@ -869,8 +869,8 @@ class ChrootRuntimeManagerTest {
             assertFalse(root, ChrootHostViewPolicy.permitsWriteLabel("$root-other/etc/中文"))
         }
         for (path in listOf(
-            "/", "/proc/private", "/sys/private", "/dev/private", "/data/user/0/com.moli/private",
-            "/data/user_de/0/com.moli/private", "/data/adb/private", "/data/local/tmp/private",
+            "/", "/proc/private", "/sys/private", "/dev/private", "/data/user/0/com.ajiu/private",
+            "/data/user_de/0/com.ajiu/private", "/data/adb/private", "/data/local/tmp/private",
             "/run/ajiu-host/system/etc/中文", "/system/", "/system//etc/中文", "/system/./etc/中文",
             "/system/../etc/中文", "/system/etc\\中文"
         )) assertFalse(path, ChrootHostViewPolicy.permitsWriteLabel(path))

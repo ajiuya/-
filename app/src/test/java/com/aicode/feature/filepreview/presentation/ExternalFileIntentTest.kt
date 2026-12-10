@@ -26,7 +26,7 @@ import org.robolectric.annotation.ConscryptMode
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class ExternalFileIntentTest {
     private val application = ApplicationProvider.getApplicationContext<Application>()
-    private val uri = Uri.parse("content://com.moli.fileprovider/cache/artifact.apk")
+    private val uri = Uri.parse("content://com.ajiu.fileprovider/cache/artifact.apk")
 
     @Test
     fun externalShareChooserCarriesStreamUriGrantAndNewTaskFlag() {

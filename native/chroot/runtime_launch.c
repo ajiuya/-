@@ -178,9 +178,9 @@ int ajiu_launch_target_allowed(const struct ajiu_launch_mount *m)
 
 static int review_package(const char *pkg, size_t len)
 {
-    return (len == 8 && !memcmp(pkg, "com.moli", 8)) ||
-           (len == 14 && !memcmp(pkg, "com.moli.debug", 14)) ||
-           (len == 13 && !memcmp(pkg, "com.moli.beta", 13));
+    return (len == 8 && !memcmp(pkg, "com.ajiu", 8)) ||
+           (len == 14 && !memcmp(pkg, "com.ajiu.debug", 14)) ||
+           (len == 13 && !memcmp(pkg, "com.ajiu.beta", 13));
 }
 
 static int app_files(const struct ajiu_launch *l, const char *source, const char **relative)

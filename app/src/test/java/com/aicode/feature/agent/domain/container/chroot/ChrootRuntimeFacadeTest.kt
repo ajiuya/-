@@ -88,7 +88,7 @@ class ChrootRuntimeFacadeTest {
     private val instance = ChrootInstance("0123456789abcdef01234567", 5, 19, 42)
     private val profile = ContainerProfile("profile", "fixture", RootfsSource.Asset("alpine-rootfs.bin"),
         null, isBuiltin = false, localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
-    private val workspace = "/data/user/0/com.moli/files/projects/fixture"
+    private val workspace = "/data/user/0/com.ajiu/files/projects/fixture"
     private val owner = RuntimeOwner(RuntimeOwnerKind.AGENT, "session-1")
 
     private data class Fixture(
@@ -146,7 +146,7 @@ class ChrootRuntimeFacadeTest {
             every { installer.unpublishedInstalls } returns unpublishedInstalls
             every { installer.removalPending } returns removalPending
             every { installer.prepareHome(any(), true) } answers {
-                File("/data/user/0/com.moli/files/chroot-home/${firstArg<ChrootInstance>().id}")
+                File("/data/user/0/com.ajiu/files/chroot-home/${firstArg<ChrootInstance>().id}")
             }
         }
         val revision = MutableStateFlow(7L)
@@ -198,7 +198,7 @@ class ChrootRuntimeFacadeTest {
         }
         val sources = mockk<ChrootAppSourceCapture>()
         every { sources.capture(profile, workspace) } returns ChrootAppSources(profile, workspace,
-            "/data/user/0/com.moli/files/chroot-home/${instance.id}", ChrootAppIdentity(10445, 10445, listOf(3003)),
+            "/data/user/0/com.ajiu/files/chroot-home/${instance.id}", ChrootAppIdentity(10445, 10445, listOf(3003)),
             emptyList(), "nameserver 223.5.5.5\n")
         return Fixture(ChrootRuntimeFacade(authority, manager, recovery, installer, settings, runtimeFactory, sources::capture,
             temporary.newFolder(), scope),
@@ -1325,7 +1325,7 @@ class ChrootRuntimeFacadeTest {
             coVerify(exactly = 0) { fixture.runtimeFactory.ensureSession(any()) }
             coEvery { fixture.runtimeFactory.ensureSession(any()) } coAnswers {
                 every { fixture.sources.capture(profile, workspace) } returns ChrootAppSources(profile, workspace,
-                    "/data/user/0/com.moli/files/chroot-home/${instance.id}", ChrootAppIdentity(10445, 10445, listOf(3003)),
+                    "/data/user/0/com.ajiu/files/chroot-home/${instance.id}", ChrootAppIdentity(10445, 10445, listOf(3003)),
                     listOf(ChrootMount(ChrootMountKind.DIRECTORY, false, workspace, "/root/workspace",
                         ChrootFileIdentity(99, 101))), "nameserver 223.5.5.5\n")
                 ChrootRuntimeSession("changed-sources", firstArg()).also { fixture.session.value = it }

@@ -240,7 +240,7 @@
     <string name="plugin_error_runtime_code">The plugin process or host call failed (error code: %1$s).</string>
     <string name="plugin_error_capability_required">The required capability has not been granted. Allow it under Permissions and grants in plugin details, then retry.</string>
     <string name="plugin_error_overlay_capability_required">Overlay capability has not been granted. Close this page, allow System overlays under Permissions and grants in plugin details, then retry.</string>
-    <string name="plugin_error_overlay_system_permission">System overlay permission is off. Open the system permission settings from plugin details and allow 陌离 to display overlays, then retry.</string>
+    <string name="plugin_error_overlay_system_permission">System overlay permission is off. Open the system permission settings from plugin details and allow Ajiu Workbench to display overlays, then retry.</string>
     <string name="plugin_error_overlay_not_declared">This plugin does not declare an available overlay page. Check its version or contact the publisher.</string>
     <string name="plugin_error_overlay_not_found">This overlay is closed or no longer valid. Open it again.</string>
     <string name="plugin_error_overlay_limit">The overlay limit has been reached. Close overlays you no longer need before retrying.</string>
@@ -250,7 +250,7 @@
     <string name="plugin_error_context">The page or action execution context changed. Reopen it.</string>
     <string name="plugin_error_dependency_confirmation">Dependency confirmation is invalid or expired. Review and confirm again.</string>
     <string name="plugin_error_unexpected">The plugin operation failed and was not treated as successful. Review the error and retry.</string>
-    <string name="app_name">陌离</string>
+    <string name="app_name">Ajiu Workbench</string>
     <string name="chat_tool_waiting_execution">Pending</string>
     <string name="chat_context_details">Context usage details</string>
     <string name="chat_context_input_total">Input for this call: %1$s tokens</string>
@@ -552,7 +552,7 @@
     <!-- Storage page -->
     <string name="settings_storage">Storage</string>
     <string name="storage_refresh">Rescan</string>
-    <string name="storage_total_title">Used by 陌离</string>
+    <string name="storage_total_title">Used by Ajiu Workbench</string>
     <string name="storage_scanning">Calculating…</string>
     <string name="storage_device_free">%1$s free of %2$s</string>
     <string name="storage_section_breakdown">Breakdown</string>
@@ -795,7 +795,7 @@
     <string name="credential_auto_inject_title">Auto-inject credentials</string>
     <string name="credential_auto_inject_hint">Sync git credentials saved in the app to this remote server, effective only for repositories under the current workspace root. Repositories outside the workspace are not affected.</string>
     <string name="credential_auto_inject_prompt_title">Auto-inject git credentials?</string>
-    <string name="credential_auto_inject_prompt_body">Allow 陌离 to sync git credentials saved in the app to this remote server? It only applies to repositories under the current workspace root and will not modify the server\'s global git config.</string>
+    <string name="credential_auto_inject_prompt_body">Allow Ajiu Workbench to sync git credentials saved in the app to this remote server? It only applies to repositories under the current workspace root and will not modify the server\'s global git config.</string>
     <string name="credential_auto_inject_enable">Enable</string>
     <string name="common_rename">Rename</string>
     <string name="common_hide">Hide</string>
@@ -1001,10 +1001,10 @@
     <string name="about_update_verify_not_newer">Package version is not newer than the installed one</string>
     <string name="about_update_install_failed">No app available to install packages</string>
 
-    <string name="agreement_title">Welcome to 陌离</string>
+    <string name="agreement_title">Welcome to Ajiu Workbench</string>
     <string name="agreement_terms">User Agreement</string>
     <string name="agreement_privacy">Privacy Policy</string>
-    <string name="agreement_notice_prefix">"Before using 陌离, please read and agree to the "</string>
+    <string name="agreement_notice_prefix">"Before using Ajiu Workbench, please read and agree to the "</string>
     <string name="agreement_terms_link">User Agreement</string>
     <string name="agreement_notice_conjunction">" and "</string>
     <string name="agreement_privacy_link">Privacy Policy</string>
@@ -1522,7 +1522,7 @@
     <!-- Credential List -->
     <string name="credential_empty_hint">No credentials yet, tap + to add</string>
     <string name="credential_empty_title">No Git Credentials</string>
-    <string name="credential_empty_desc">Tap + in the top right to sign in with GitHub or add an access token. 陌离 then authenticates pushes and pulls automatically</string>
+    <string name="credential_empty_desc">Tap + in the top right to sign in with GitHub or add an access token. Ajiu Workbench then authenticates pushes and pulls automatically</string>
 
     <!-- Credential Add / Quick Login -->
     <string name="credential_add_sheet_title">Add Credential</string>
@@ -2395,7 +2395,7 @@
     <string name="crash_restart">Restart app</string>
     <string name="crash_exit">Exit app</string>
     <string name="crash_log_hint">Full log files at: %1$s</string>
-    <string name="crash_report_title">陌离 Crash Report</string>
+    <string name="crash_report_title">Ajiu Workbench Crash Report</string>
     <string name="crash_report_time">Time: %1$s</string>
     <string name="crash_report_version">Version: %1$s</string>
     <string name="crash_report_device">Device: %1$s</string>
@@ -2670,7 +2670,7 @@
     <string name="plugin_approval_scope">Scope of remembered approval</string>
     <string name="plugins_overlay_channel">Plugin overlays</string>
     <string name="plugins_overlay_channel_desc">Plugin overlay status and close controls</string>
-    <string name="plugins_overlay_notification_title">陌离 plugin overlays are running</string>
+    <string name="plugins_overlay_notification_title">Ajiu Workbench plugin overlays are running</string>
     <string name="plugins_overlay_notification_text">Tap to return to the workbench, or close all overlays.</string>
     <string name="plugins_overlay_notification_close">Close all overlays</string>
     <string name="plugin_overlay_policy_always">Always visible</string>
@@ -2926,7 +2926,7 @@
     <string name="plugin_session_mutation_failed">The session management operation did not complete. The current session and messages are preserved. Check the source and try again.</string>
     <string name="plugin_session_operation_failed">The external session could not be read or updated. Its source may have changed. Refresh and try again.</string>
     <string name="star_prompt_title">Support upstream AiCode</string>
-    <string name="star_prompt_message">If 陌离 is helpful to you, consider starring upstream AiCode on GitHub to support the original project.</string>
+    <string name="star_prompt_message">If Ajiu Workbench is helpful to you, consider starring upstream AiCode on GitHub to support the original project.</string>
     <string name="star_prompt_action_star">Star on GitHub</string>
     <string name="star_prompt_action_later">Maybe later</string>
     <string name="star_prompt_action_dismiss">Don\'t remind me again</string>
