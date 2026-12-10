@@ -39,6 +39,7 @@ import com.aicode.core.theme.AIEditorTheme
 import com.aicode.feature.agent.data.local.dao.MessageLocation
 import com.aicode.feature.agent.data.local.dao.UserMessageAnchor
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.domain.container.chroot.ChrootWriteReviews
 import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.NotificationOutcome
@@ -613,11 +614,13 @@ class ChatMessageNavigationPanelTest {
         every { previewSources.close() } just Runs
         coEvery { previewSources.open(any(), any()) } throws AssertionError("Chat navigation must not open a file preview")
         val preview = FilePreviewViewModel(previewSources)
+        val writeReview = ChrootWriteReviewViewModel(ChrootWriteReviews())
         val pluginProvider = ViewModelProvider(pluginOwner, object : ViewModelProvider.Factory {
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val instance = when (modelClass) {
                     PluginTipsViewModel::class.java -> tips
                     FilePreviewViewModel::class.java -> preview
+                    ChrootWriteReviewViewModel::class.java -> writeReview
                     else -> error("Unexpected panel ViewModel: ${modelClass.name}")
                 }
                 providerCreations.incrementAndGet()
@@ -626,7 +629,8 @@ class ChatMessageNavigationPanelTest {
         })
         assertTrue(pluginProvider[PluginTipsViewModel::class.java] === tips)
         assertTrue(pluginProvider[FilePreviewViewModel::class.java] === preview)
-        assertEquals(2L, providerCreations.get())
+        assertTrue(pluginProvider[ChrootWriteReviewViewModel::class.java] === writeReview)
+        assertEquals(3L, providerCreations.get())
         val failureObserver = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
             vm.messageLocationFailure.collect { if (it != null) failures += it }
         }
@@ -693,9 +697,10 @@ class ChatMessageNavigationPanelTest {
             activity.setContentView(view, ViewGroup.LayoutParams(WIDTH, HEIGHT))
             ui.awaitCondition("real panel and navigator mounted") { ui.hasNavigator() }
             assertNotNull(findRoot(view))
-            assertEquals(2L, providerCreations.get())
+            assertEquals(3L, providerCreations.get())
             assertTrue(pluginProvider[PluginTipsViewModel::class.java] === tips)
             assertTrue(pluginProvider[FilePreviewViewModel::class.java] === preview)
+            assertTrue(pluginProvider[ChrootWriteReviewViewModel::class.java] === writeReview)
             ui.inspect()
             ui.assertNoLocationFailures()
         } finally {

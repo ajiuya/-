@@ -303,6 +303,12 @@ android {
     }
 }
 
+val pluginIpcNode = providers.gradleProperty("aicode.pluginIpc.node").orNull
+tasks.withType<Test>().configureEach {
+    jvmArgs("--add-opens=java.base/java.nio.file=ALL-UNNAMED")
+    pluginIpcNode?.let { systemProperty("aicode.pluginIpc.node", it) }
+}
+
 if (providers.gradleProperty("mobileBuild").orNull == "true") {
     val mobileTestHeap = providers.gradleProperty("mobileTestHeap").getOrElse("1g")
     require(Regex("[1-9][0-9]*[mMgG]").matches(mobileTestHeap)) {

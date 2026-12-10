@@ -142,7 +142,7 @@ class ProviderHttpCallFactoryTest {
     @Test(timeout = 20_000)
     fun truncatedHttpsHttp1BodyDoesNotCoolDownAnOriginThatCanThenNegotiateHttp2() {
         val origin = server(protocols = listOf(Protocol.HTTP_1_1))
-        val endpoint = origin.url("/v1/model")
+        val endpoint = origin.url("/v1/model").newBuilder().host("127.0.0.1").build()
         origin.enqueue(MockResponse().setBody("short").setHeader("Content-Length", "100").setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
         modelCall(endpoint).execute().use { response ->
             assertEquals(Protocol.HTTP_1_1, response.protocol)

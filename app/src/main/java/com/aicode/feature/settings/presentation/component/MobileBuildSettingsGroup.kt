@@ -192,7 +192,6 @@ internal fun MobileBuildOptionsForm(
             val gradleHeapTitle = stringResource(R.string.mobile_build_gradle_heap)
             SettingsRow(
                 title = gradleHeapTitle,
-                subtitle = stringResource(R.string.mobile_build_gradle_heap_hint),
                 trailing = {
                     Text(
                         text = mobileBuildHeapLabel(gradleHeapMb),
@@ -271,15 +270,48 @@ internal fun MobileBuildOptionsForm(
                 onSelect = { maxWorkers = it }
             )
             SettingsDivider()
-            MobileBuildOptionChoices(
-                title = stringResource(R.string.mobile_build_test_heap),
-                hint = stringResource(R.string.mobile_build_test_heap_hint),
-                options = MobileBuildSettings.TEST_HEAP_OPTIONS,
-                selected = testHeapMb,
-                enabled = !saving,
-                label = { mobileBuildHeapLabel(it) },
-                onSelect = { testHeapMb = it }
+            val testHeapTitle = stringResource(R.string.mobile_build_test_heap)
+            SettingsRow(
+                title = testHeapTitle,
+                trailing = {
+                    Text(
+                        text = mobileBuildHeapLabel(testHeapMb),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             )
+            Slider(
+                value = testHeapMb / 1024f,
+                onValueChange = { testHeapMb = (it * 1024f).roundToInt() },
+                valueRange = MobileBuildSettings.TEST_HEAP_OPTIONS.first() / 1024f..
+                    MobileBuildSettings.TEST_HEAP_OPTIONS.last() / 1024f,
+                steps = MobileBuildSettings.TEST_HEAP_OPTIONS.size - 2,
+                enabled = !saving,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg)
+                    .semantics { contentDescription = testHeapTitle }
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg)
+                    .padding(bottom = Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = mobileBuildHeapLabel(MobileBuildSettings.TEST_HEAP_OPTIONS.first()),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = mobileBuildHeapLabel(MobileBuildSettings.TEST_HEAP_OPTIONS.last()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         Text(
             text = stringResource(R.string.mobile_build_scope_hint),
@@ -358,10 +390,6 @@ private fun MobileBuildOptionChoices(
 
 @Composable
 private fun mobileBuildHeapLabel(heapMb: Int): String = when (heapMb) {
-    512 -> stringResource(R.string.mobile_build_heap_512_mb)
-    768 -> stringResource(R.string.mobile_build_heap_768_mb)
-    1024 -> stringResource(R.string.mobile_build_heap_1_gb)
-    1536 -> stringResource(R.string.mobile_build_heap_1_5_gb)
     2048 -> stringResource(R.string.mobile_build_heap_2_gb)
     2560 -> stringResource(R.string.mobile_build_heap_2_5_gb)
     3072 -> stringResource(R.string.mobile_build_heap_3_gb)

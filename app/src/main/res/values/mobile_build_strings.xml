@@ -11,7 +11,6 @@
     <string name="mobile_build_options_title">手机构建参数</string>
     <string name="mobile_build_options_hint">调整后点击保存；取消或关闭面板不会更改设置。未启用时也可先保存选项。</string>
     <string name="mobile_build_gradle_heap">Gradle 堆上限</string>
-    <string name="mobile_build_gradle_heap_hint">仅为 Gradle JVM 最大堆，不是构建总内存上限；编译器等进程还会额外占用内存。可在 2–5 GiB 间按 0.5 GiB 调整</string>
     <string name="mobile_build_daemon">常驻 Gradle 进程</string>
     <string name="mobile_build_daemon_hint">偏好复用 Gradle 构建进程，不保证在 PRoot 退出或系统回收后存活</string>
     <string name="mobile_build_parallel">并行构建</string>
@@ -21,11 +20,6 @@
     <string name="mobile_build_worker_option">%1$d</string>
     <string name="mobile_build_option_description">%1$s：%2$s</string>
     <string name="mobile_build_test_heap">单元测试堆上限</string>
-    <string name="mobile_build_test_heap_hint">限制 Gradle Test 任务 JVM 的最大堆，测试进程仍会额外占用内存</string>
-    <string name="mobile_build_heap_512_mb">512 MB</string>
-    <string name="mobile_build_heap_768_mb">768 MB</string>
-    <string name="mobile_build_heap_1_gb">1 GiB</string>
-    <string name="mobile_build_heap_1_5_gb">1.5 GiB</string>
     <string name="mobile_build_heap_2_gb">2 GiB</string>
     <string name="mobile_build_heap_2_5_gb">2.5 GiB</string>
     <string name="mobile_build_heap_3_gb">3 GiB</string>

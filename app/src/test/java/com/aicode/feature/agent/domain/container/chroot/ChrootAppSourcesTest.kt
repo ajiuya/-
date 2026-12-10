@@ -42,7 +42,7 @@ class ChrootAppSourcesTest {
 
         manager.changes(instance, identity, enabled).forEach { it.write(it.after) }
         assertTrue(File(gradle, "init.d/${MobileBuildGradleFiles.INIT_SCRIPT_NAME}").isFile)
-        assertTrue(prop.readText(Charsets.ISO_8859_1).contains("aicodeMobileTestHeap=1024m"))
+        assertTrue(prop.readText(Charsets.ISO_8859_1).contains("aicodeMobileTestHeap=3072m"))
         manager.changes(instance, identity, enabled.copy(gradleHeapMb = 2560)).forEach { it.write(it.after) }
         assertTrue(prop.readText(Charsets.ISO_8859_1).contains("-Xmx2560m"))
         assertThrows(IOException::class.java) { manager.changes(replacement, identity, enabled) }

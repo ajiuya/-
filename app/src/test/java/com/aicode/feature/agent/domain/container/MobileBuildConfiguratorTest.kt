@@ -58,7 +58,7 @@ class MobileBuildConfiguratorTest {
         assertEquals("false", parsed.getProperty("org.gradle.configuration-cache"))
         assertEquals("in-process", parsed.getProperty("kotlin.compiler.execution.strategy"))
         assertEquals("true", parsed.getProperty("aicodeMobileBuild"))
-        assertEquals("1024m", parsed.getProperty("aicodeMobileTestHeap"))
+        assertEquals("3072m", parsed.getProperty("aicodeMobileTestHeap"))
         assertEquals(original, MobileBuildGradleFiles.properties(updated, enabled.copy(enabled = false)))
     }
 
@@ -77,6 +77,21 @@ class MobileBuildConfiguratorTest {
                 loadProperties(propertiesFile(rootfs).readText()).getProperty("org.gradle.jvmargs")
                     .startsWith("-Xmx${heap}m ")
             )
+        }
+    }
+
+    @Test
+    fun everySupportedTestHeapCanBeAppliedAndPersisted() = runTest {
+        val profile = localProfile("local")
+        val rootfs = temporary.newFolder("rootfs")
+        val fixture = Fixture(listOf(profile), mapOf(profile.id to rootfs))
+
+        MobileBuildSettings.TEST_HEAP_OPTIONS.forEach { heap ->
+            val selected = enabled.copy(testHeapMb = heap)
+            fixture.configurator.update { selected }
+
+            assertEquals(selected, fixture.state.value)
+            assertEquals("${heap}m", loadProperties(propertiesFile(rootfs).readText()).getProperty("aicodeMobileTestHeap"))
         }
     }
 
@@ -106,7 +121,7 @@ class MobileBuildConfiguratorTest {
             val updated = MobileBuildGradleFiles.properties(original, enabled)
             assertTrue(updated.startsWith(original))
             assertEquals("true", loadProperties(updated).getProperty("aicodeMobileBuild"))
-            assertEquals("1024m", loadProperties(updated).getProperty("aicodeMobileTestHeap"))
+            assertEquals("3072m", loadProperties(updated).getProperty("aicodeMobileTestHeap"))
             assertEquals(updated, MobileBuildGradleFiles.properties(updated, enabled))
             val restored = MobileBuildGradleFiles.properties(updated, enabled.copy(enabled = false))
             assertEquals(original.toByteArray(Charsets.UTF_8).toList(), restored.toByteArray(Charsets.UTF_8).toList())
@@ -128,10 +143,10 @@ class MobileBuildConfiguratorTest {
 
             MobileBuildGradleFiles.changes(rootfs, enabled).forEach { it.write(it.after) }
             assertArrayEquals(original, properties.readBytes().take(original.size).toByteArray())
-            val changed = enabled.copy(gradleHeapMb = 2560, testHeapMb = 768)
+            val changed = enabled.copy(gradleHeapMb = 2560, testHeapMb = 2560)
             MobileBuildGradleFiles.changes(rootfs, changed).forEach { it.write(it.after) }
             assertArrayEquals(original, properties.readBytes().take(original.size).toByteArray())
-            assertEquals("768m", loadProperties(properties.readText(Charsets.ISO_8859_1)).getProperty("aicodeMobileTestHeap"))
+            assertEquals("2560m", loadProperties(properties.readText(Charsets.ISO_8859_1)).getProperty("aicodeMobileTestHeap"))
             MobileBuildGradleFiles.changes(rootfs, changed.copy(enabled = false)).forEach { it.write(it.after) }
 
             assertArrayEquals(original, properties.readBytes())
@@ -147,7 +162,7 @@ class MobileBuildConfiguratorTest {
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 4,
-            testHeapMb = 1536
+            testHeapMb = 4096
         )
 
         val updated = MobileBuildGradleFiles.properties(first, next)
@@ -161,7 +176,7 @@ class MobileBuildConfiguratorTest {
         assertEquals("true", parsed.getProperty("org.gradle.daemon"))
         assertEquals("true", parsed.getProperty("org.gradle.parallel"))
         assertEquals("4", parsed.getProperty("org.gradle.workers.max"))
-        assertEquals("1536m", parsed.getProperty("aicodeMobileTestHeap"))
+        assertEquals("4096m", parsed.getProperty("aicodeMobileTestHeap"))
         assertEquals(original, MobileBuildGradleFiles.properties(updated, next.copy(enabled = false)))
     }
 
@@ -172,7 +187,7 @@ class MobileBuildConfiguratorTest {
             val withAppendedProperties = MobileBuildGradleFiles.properties(original, enabled) + suffix
             val expectedBase = original + "\n\n" + suffix
             val disabled = MobileBuildGradleFiles.properties(withAppendedProperties, enabled.copy(enabled = false))
-            val changed = enabled.copy(gradleHeapMb = 2560, testHeapMb = 768)
+            val changed = enabled.copy(gradleHeapMb = 2560, testHeapMb = 2560)
             var updated = MobileBuildGradleFiles.properties(withAppendedProperties, changed)
 
             assertEquals(expectedBase, disabled)
@@ -181,7 +196,7 @@ class MobileBuildConfiguratorTest {
                 assertEquals("bar", parsed.getProperty("foo"))
                 assertEquals("/sdk/aapt2", parsed.getProperty("android.aapt2FromMavenOverride"))
             }
-            assertEquals("768m", loadProperties(updated).getProperty("aicodeMobileTestHeap"))
+            assertEquals("2560m", loadProperties(updated).getProperty("aicodeMobileTestHeap"))
             repeat(3) {
                 val synchronized = MobileBuildGradleFiles.properties(updated, changed)
                 assertEquals(updated, synchronized)
@@ -222,7 +237,7 @@ class MobileBuildConfiguratorTest {
     @Test
     fun generatedInitScriptConfiguresTestHeapAndOneForkForEveryProject() {
         val rootfs = temporary.newFolder("rootfs")
-        val changes = MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 768))
+        val changes = MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560))
         val script = changes.single { it.file == initFile(rootfs) }
         val properties = changes.single { it.file == propertiesFile(rootfs) }
 
@@ -236,14 +251,14 @@ class MobileBuildConfiguratorTest {
         assertTrue(Regex("tasks\\.withType\\(Test\\)\\.configureEach\\s*\\{").containsMatchIn(script.after))
         assertTrue(Regex("maxHeapSize\\s*=\\s*heap").containsMatchIn(script.after))
         assertTrue(Regex("maxParallelForks\\s*=\\s*1\\b").containsMatchIn(script.after))
-        assertEquals("768m", loadProperties(properties.after).getProperty("aicodeMobileTestHeap"))
+        assertEquals("2560m", loadProperties(properties.after).getProperty("aicodeMobileTestHeap"))
         assertTrue(fileSnapshot(rootfs).isEmpty())
 
         changes.forEach { it.write(it.after) }
 
         assertEquals(script.after, initFile(rootfs).readText())
         assertEquals(properties.after, propertiesFile(rootfs).readText())
-        assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 768)).isEmpty())
+        assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560)).isEmpty())
     }
 
     @Test
@@ -433,9 +448,9 @@ class MobileBuildConfiguratorTest {
         val mounted = openHostGradleEntry(home, true).use { it.identity }
         fixture.configurator.prepareMountedHome(installed, mounted)
         assertTrue(properties.readText().contains("aicodeMobileBuild=true"))
-        val selected = enabled.copy(gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 768)
+        val selected = enabled.copy(gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 2560)
         fixture.configurator.update { selected }
-        assertTrue(properties.readText().contains("aicodeMobileTestHeap=768m"))
+        assertTrue(properties.readText().contains("aicodeMobileTestHeap=2560m"))
         val applied = fileSnapshot(home)
         val prootApplied = fileSnapshot(rootfs)
         every { fixture.settingsRepository.save(any()) } throws IOException("persistence unavailable")
@@ -503,10 +518,10 @@ class MobileBuildConfiguratorTest {
         val roots = listOf(first, second, ContainerProfile.BUILTIN_ALPINE).associate { it.id to temporary.newFolder() }
         roots.values.forEach { writeFile(propertiesFile(it), "user=keep\n") }
         val fixture = Fixture(listOf(first, second, first, missing, remoteMode, remoteSource), roots)
-        val selected = enabled.copy(gradleHeapMb = 2560, daemonEnabled = true, parallelEnabled = true, maxWorkers = 3, testHeapMb = 768)
+        val selected = enabled.copy(gradleHeapMb = 2560, daemonEnabled = true, parallelEnabled = true, maxWorkers = 3, testHeapMb = 2560)
         every { fixture.settingsRepository.save(any()) } answers {
             roots.values.forEach { root ->
-                assertEquals("768m", loadProperties(propertiesFile(root).readText()).getProperty("aicodeMobileTestHeap"))
+                assertEquals("2560m", loadProperties(propertiesFile(root).readText()).getProperty("aicodeMobileTestHeap"))
                 assertTrue(initFile(root).isFile)
             }
             fixture.state.value = firstArg()

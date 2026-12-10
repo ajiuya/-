@@ -77,8 +77,15 @@ class MobileBuildSettingsUiTest {
     fun allOptionsHaveTheExpectedDefaultsAndEditingWhileOffOnlyCommitsOnSave(): Unit = render {
         showPanel()
         assertDefaultOptions()
-        assertEquals(9, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
+        assertTrue(panelTexts().none { text ->
+            text.contains("Maximum Gradle JVM heap") ||
+                text.contains("Maximum JVM heap for Gradle Test tasks") ||
+                text.contains("仅为 Gradle JVM 最大堆") ||
+                text.contains("限制 Gradle Test 任务 JVM")
+        })
+        assertEquals(4, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
         assertGradleHeapSlider(3f)
+        assertTestHeapSlider(3f)
         selectDraft()
         assertEquals(MobileBuildSettings(), settings)
         assertTrue(submitted.isEmpty())
@@ -113,6 +120,22 @@ class MobileBuildSettingsUiTest {
     }
 
     @Test(timeout = 90_000)
+    fun testHeapSliderSelectsAndSavesHalfGigabyteSteps(): Unit = render {
+        showPanel()
+        assertTestHeapSlider(3f)
+        setTestHeap(4.5f)
+        assertTestHeapSlider(4.5f)
+        assertTrue(submitted.isEmpty())
+
+        clickPanelText(R.string.common_save)
+
+        assertEquals(listOf(MobileBuildSettings(testHeapMb = 4608)), submitted)
+        finishSave(success = true)
+        awaitPanelClosed()
+        assertEquals(4608, settings.testHeapMb)
+    }
+
+    @Test(timeout = 90_000)
     fun cancelDiscardsTheDraftAndReopeningUsesThePersistedOptions(): Unit = render {
         showPanel()
         selectDraft()
@@ -127,7 +150,7 @@ class MobileBuildSettingsUiTest {
     @Test(timeout = 90_000)
     fun dismissWithoutSavingDoesNotWriteAnything(): Unit = render {
         showPanel()
-        selectOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_512_mb)
+        setTestHeap(2f)
         dismissPanel()
         awaitPanelClosed()
         assertEquals(MobileBuildSettings(), settings)
@@ -164,7 +187,7 @@ class MobileBuildSettingsUiTest {
                 node.config.getOrNull(SemanticsProperties.Role) == Role.Switch ||
                 node.config.contains(SemanticsProperties.ProgressBarRangeInfo)
         }
-        assertEquals(12, controls.size)
+        assertEquals(8, controls.size)
         assertTrue(controls.all { it.config.contains(SemanticsProperties.Disabled) })
         assertTrue(actionForText(panelNodes(), R.string.mobile_build_saving).config.contains(SemanticsProperties.Disabled))
         assertTrue(actionForText(panelNodes(), R.string.common_cancel).config.contains(SemanticsProperties.Disabled))
@@ -345,7 +368,8 @@ class MobileBuildSettingsUiTest {
         fun selectOption(title: Int, value: Int) = click(option(title, label(value)))
 
         fun gradleHeapSlider(): SemanticsNode = panelNodes().single {
-            it.config.contains(SemanticsProperties.ProgressBarRangeInfo)
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label(R.string.mobile_build_gradle_heap)) == true &&
+                it.config.contains(SemanticsProperties.ProgressBarRangeInfo)
         }
 
         fun setGradleHeap(value: Float) {
@@ -353,8 +377,25 @@ class MobileBuildSettingsUiTest {
             pump(8)
         }
 
+        private fun testHeapSlider(): SemanticsNode = panelNodes().single {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label(R.string.mobile_build_test_heap)) == true &&
+                it.config.contains(SemanticsProperties.ProgressBarRangeInfo)
+        }
+
+        fun setTestHeap(value: Float) {
+            assertTrue(requireNotNull(testHeapSlider().config.getOrNull(SemanticsActions.SetProgress)?.action).invoke(value))
+            pump(8)
+        }
+
         fun assertGradleHeapSlider(value: Float) {
             val info = gradleHeapSlider().config[SemanticsProperties.ProgressBarRangeInfo]
+            assertEquals(2f..5f, info.range)
+            assertEquals(5, info.steps)
+            assertEquals(value, info.current)
+        }
+
+        fun assertTestHeapSlider(value: Float) {
+            val info = testHeapSlider().config[SemanticsProperties.ProgressBarRangeInfo]
             assertEquals(2f..5f, info.range)
             assertEquals(5, info.steps)
             assertEquals(value, info.current)
@@ -371,11 +412,8 @@ class MobileBuildSettingsUiTest {
 
         fun assertDefaultOptions() {
             assertGradleHeapSlider(3f)
-            listOf(R.string.mobile_build_heap_512_mb, R.string.mobile_build_heap_768_mb, R.string.mobile_build_heap_1_gb,
-                R.string.mobile_build_heap_1_5_gb, R.string.mobile_build_heap_2_gb)
-                .forEach { option(R.string.mobile_build_test_heap, label(it)) }
+            assertTestHeapSlider(3f)
             (1..4).forEach { option(R.string.mobile_build_workers, label(R.string.mobile_build_worker_option, it)) }
-            assertOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_gb)
             assertWorker(1)
             assertToggle(panelToggle(R.string.mobile_build_daemon), false)
             assertToggle(panelToggle(R.string.mobile_build_parallel), false)
@@ -383,7 +421,7 @@ class MobileBuildSettingsUiTest {
 
         fun selectDraft() {
             setGradleHeap(2.5f)
-            selectOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_5_gb)
+            setTestHeap(4f)
             click(option(R.string.mobile_build_workers, label(R.string.mobile_build_worker_option, 3)))
             click(panelToggle(R.string.mobile_build_daemon))
             click(panelToggle(R.string.mobile_build_parallel))
@@ -392,7 +430,7 @@ class MobileBuildSettingsUiTest {
 
         fun assertDraftOptions() {
             assertGradleHeapSlider(2.5f)
-            assertOption(R.string.mobile_build_test_heap, R.string.mobile_build_heap_1_5_gb)
+            assertTestHeapSlider(4f)
             assertWorker(3)
             assertToggle(panelToggle(R.string.mobile_build_daemon), true)
             assertToggle(panelToggle(R.string.mobile_build_parallel), true)
@@ -466,7 +504,7 @@ class MobileBuildSettingsUiTest {
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 3,
-            testHeapMb = 1536
+            testHeapMb = 4096
         )
 
         private fun nodes(root: ViewRootForTest?): List<SemanticsNode> = root?.semanticsOwner

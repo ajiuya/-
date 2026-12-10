@@ -423,6 +423,7 @@ class PluginVisualLayoutTest {
             every { native.state } returns MutableStateFlow(NativePluginUiState())
             every { native.capabilityGrants } returns MutableStateFlow(emptyMap())
             every { store.state } returns MutableStateFlow(PluginStoreUiState(loading = false, items = listOf(storeItem())))
+            every { store.openStore() } returns Unit
             screen = { PluginManagementTabs(native, store, "en", {}, { selected += it }) }
         }
         fun showList(value: InstalledPlugin) {

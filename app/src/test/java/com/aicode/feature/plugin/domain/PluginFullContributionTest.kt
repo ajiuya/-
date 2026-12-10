@@ -116,13 +116,20 @@ class PluginFullContributionTest {
     }
     @Test fun utf8ByteLimitsApplyToMcpAndPageResources() = runBlocking<Unit> {
         val files = PluginFullContributionFixtures.files()
-        val large = "界".repeat(PluginContentLoader.MAX_SCHEMA_BYTES / 2)
-        assertTrue(large.length < PluginContentLoader.MAX_SCHEMA_BYTES)
-        assertTrue(large.toByteArray().size > PluginContentLoader.MAX_SCHEMA_BYTES)
-        assertTrue(load(files = files + ("mcp.json" to large)) is ContentLoadResult.Failed)
-        val page = "界".repeat(PluginContentLoader.MAX_CONTENT_BYTES / 2)
-        assertTrue(page.length < PluginContentLoader.MAX_CONTENT_BYTES)
-        assertTrue(load(files = files + ("pages/overlay.html" to page)) is ContentLoadResult.Failed)
+        val headers = (0 until 16).joinToString(",") { index ->
+            "\"X-Header-$index\":\"${"界".repeat(PluginContentLoader.MAX_SCHEMA_BYTES / 32)}\""
+        }
+        val largeMcp = """{"mcpServers":{"remote":{"url":"https://example.com/mcp","headers":{$headers}}}}"""
+        assertTrue(largeMcp.length < PluginContentLoader.MAX_SCHEMA_BYTES)
+        assertTrue(largeMcp.toByteArray().size > PluginContentLoader.MAX_SCHEMA_BYTES)
+        val mcpFailure = load(files = files + ("mcp.json" to largeMcp)) as ContentLoadResult.Failed
+        assertEquals("mcp.connections.file:mcp.json unreadable_file", mcpFailure.errors.single().detail)
+
+        val page = "<html>${"界".repeat(PluginContentLoader.MAX_PAGE_BYTES / 3 + 1)}</html>"
+        assertTrue(page.length < PluginContentLoader.MAX_PAGE_BYTES)
+        assertTrue(page.toByteArray().size > PluginContentLoader.MAX_PAGE_BYTES)
+        val pageFailure = load(files = files + ("pages/overlay.html" to page)) as ContentLoadResult.Failed
+        assertEquals("overlay.surfaces.status.page:pages/overlay.html unreadable_file", pageFailure.errors.single().detail)
     }
     @Test fun overlayGeometryPurposesHandlersAndProviderUrlsAreValidated() = runBlocking<Unit> {
         for ((from, to) in listOf("\"snap\":\"x\"" to "\"snap\":\"bad\"", "\"width\":240" to "\"width\":47")) {

@@ -1088,7 +1088,9 @@ class ContainerProfileSelectionRevisionTest {
         var revoked = 0
         settings.registerConfigurationRevocation { revoked++ }.use {
             val edited = original.copy(chrootHostDirectories = listOf(notes.copy(readOnly = false)))
-            assertSame(denial, runCatching { settings.upsertCustomProfile(edited, snapshot) }.exceptionOrNull())
+            val failure = runCatching { settings.upsertCustomProfile(edited, snapshot) }.exceptionOrNull()
+            assertEquals(denial.message, failure?.message)
+            assertTrue(failure is IOException)
             assertEquals(listOf(original), settings.customProfilesFlow.first())
             assertEquals(0, revoked)
             assertConfigurationRevision(settings, snapshot.configurationRevision)

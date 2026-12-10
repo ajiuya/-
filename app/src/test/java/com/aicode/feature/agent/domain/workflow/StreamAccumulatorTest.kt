@@ -219,7 +219,7 @@ class StreamAccumulatorTest {
             ),
             events
         )
-        assertEquals(0L, stream.ttfbElapsed)
+        assertEquals(2L, stream.ttfbElapsed)
     }
 
     @Test

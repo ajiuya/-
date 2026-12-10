@@ -127,6 +127,7 @@ class ContextMessageRoundtripTest {
         every { context.cacheDir } returns temporaryFolder.root
         every { projectMemoryJournal.exportHistory() } returns """{"schemaVersion":1,"projects":[],"entries":[],"archives":[]}"""
         coEvery { recoveryRepository.invalidateSession(any(), "backup_restore", true) } returns true
+        coEvery { sessionDao.getById(any()) } returns null
         every { syncSettings.snapshot() } returns SyncSettingsSnapshot("", true, 5)
         coEvery { themeSettings.snapshot() } returns "DARK"
         coEvery { chatBubbleSettings.userStyleSnapshot() } returns ChatBubbleStyle.ORIGINAL

@@ -35,21 +35,21 @@ class MobileBuildSettingsRepositoryTest {
     }
 
     @Test
-    fun defaultsAreOffWithThreeGiBOneWorkerAndOneGiBTestHeap() {
+    fun defaultsAreOffWithThreeGiBAndOneWorker() {
         val expected = MobileBuildSettings(
             enabled = false,
             gradleHeapMb = 3072,
             daemonEnabled = false,
             parallelEnabled = false,
             maxWorkers = 1,
-            testHeapMb = 1024
+            testHeapMb = 3072
         )
 
         assertEquals(expected, MobileBuildSettings())
         assertEquals(expected, MobileBuildSettingsRepository(context).settings.value)
         assertEquals(listOf(2048, 2560, 3072, 3584, 4096, 4608, 5120), MobileBuildSettings.GRADLE_HEAP_OPTIONS)
         assertEquals(listOf(1, 2, 3, 4), MobileBuildSettings.WORKER_OPTIONS)
-        assertEquals(listOf(512, 768, 1024, 1536, 2048), MobileBuildSettings.TEST_HEAP_OPTIONS)
+        assertEquals(MobileBuildSettings.GRADLE_HEAP_OPTIONS, MobileBuildSettings.TEST_HEAP_OPTIONS)
         assertTrue(preferences.all.isEmpty())
     }
 
@@ -59,7 +59,7 @@ class MobileBuildSettingsRepositoryTest {
 
         for (heap in MobileBuildSettings.GRADLE_HEAP_OPTIONS) {
             for (workers in 1..4) {
-                for (testHeap in listOf(512, 768, 1024, 1536, 2048)) {
+                for (testHeap in MobileBuildSettings.TEST_HEAP_OPTIONS) {
                     for (flags in 0..7) {
                         val expected = MobileBuildSettings(
                             enabled = (flags and 1) != 0,
@@ -94,7 +94,7 @@ class MobileBuildSettingsRepositoryTest {
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 4,
-            testHeapMb = 1536
+            testHeapMb = 4096
         )
         val repository = MobileBuildSettingsRepository(context)
         repository.save(selected)
@@ -111,7 +111,7 @@ class MobileBuildSettingsRepositoryTest {
     @Test
     fun unsupportedNumericValuesAreRejectedWithoutChangingStorageOrState() {
         val repository = MobileBuildSettingsRepository(context)
-        val selected = MobileBuildSettings(enabled = true, gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 768)
+        val selected = MobileBuildSettings(enabled = true, gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 2560)
         repository.save(selected)
         val stored = preferences.all.toMap()
         val invalid = buildList {
@@ -121,7 +121,7 @@ class MobileBuildSettingsRepositoryTest {
             listOf(Int.MIN_VALUE, -1, 0, 5, Int.MAX_VALUE).forEach {
                 add(selected.copy(maxWorkers = it))
             }
-            listOf(Int.MIN_VALUE, -1, 0, 513, 1023, 2049, Int.MAX_VALUE).forEach {
+            listOf(Int.MIN_VALUE, -1, 0, 2047, 2500, 5121, Int.MAX_VALUE).forEach {
                 add(selected.copy(testHeapMb = it))
             }
         }
@@ -143,7 +143,7 @@ class MobileBuildSettingsRepositoryTest {
                 .putBoolean("daemon_enabled", true)
                 .putBoolean("parallel_enabled", true)
                 .putInt("max_workers", 0)
-                .putInt("test_heap_mb", -1)
+                .putInt("test_heap_mb", 1024)
                 .commit()
         )
 
@@ -160,8 +160,8 @@ class MobileBuildSettingsRepositoryTest {
 
     @Test
     fun failedCommitRestoresPreferencesEvenWhenTheFailedCommitChangedTheirInMemoryValues() {
-        val original = MobileBuildSettings(gradleHeapMb = 2048, maxWorkers = 2, testHeapMb = 512)
-        val next = original.copy(enabled = true, gradleHeapMb = 2560, daemonEnabled = true, parallelEnabled = true, maxWorkers = 4, testHeapMb = 1536)
+        val original = MobileBuildSettings(gradleHeapMb = 2048, maxWorkers = 2, testHeapMb = 2048)
+        val next = original.copy(enabled = true, gradleHeapMb = 2560, daemonEnabled = true, parallelEnabled = true, maxWorkers = 4, testHeapMb = 4096)
         MobileBuildSettingsRepository(context).save(original)
         val stored = preferences.all.toMap()
         val failingPreferences = mockk<SharedPreferences>()
@@ -211,7 +211,7 @@ class MobileBuildSettingsRepositoryTest {
 
     @Test
     fun failedRestoreIsReportedWithoutPublishingTheRequestedSettings() {
-        val original = MobileBuildSettings(gradleHeapMb = 2048, maxWorkers = 2, testHeapMb = 512)
+        val original = MobileBuildSettings(gradleHeapMb = 2048, maxWorkers = 2, testHeapMb = 2048)
         MobileBuildSettingsRepository(context).save(original)
         val stored = preferences.all.toMap()
         val editor = mockk<SharedPreferences.Editor>()

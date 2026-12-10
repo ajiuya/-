@@ -71,10 +71,10 @@ class MobileBuildSettingsViewModelTest {
         assertEquals(staleOptions.copy(enabled = true), viewModel.settings.value)
         assertEquals(1L, viewModel.optionsSavedVersion.value)
 
-        viewModel.saveOptions(staleOptions.copy(enabled = true, testHeapMb = 512))
+        viewModel.saveOptions(staleOptions.copy(enabled = true, testHeapMb = 2048))
         current.value = current.value.copy(enabled = false)
         settle()
-        assertEquals(staleOptions.copy(enabled = false, testHeapMb = 512), viewModel.settings.value)
+        assertEquals(staleOptions.copy(enabled = false, testHeapMb = 2048), viewModel.settings.value)
         assertEquals(2L, viewModel.optionsSavedVersion.value)
     }
 
@@ -169,6 +169,6 @@ class MobileBuildSettingsViewModelTest {
         daemonEnabled = true,
         parallelEnabled = true,
         maxWorkers = 3,
-        testHeapMb = 1536
+        testHeapMb = 4096
     )
 }
