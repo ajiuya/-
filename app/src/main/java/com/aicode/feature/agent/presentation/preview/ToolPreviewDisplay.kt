@@ -17,6 +17,7 @@ internal data class ToolPreviewDisplay(
     val stage: ToolPreviewStage,
     val parameters: List<ToolPreviewField> = emptyList(),
     val command: String = "",
+    val actionSummary: String? = null,
     val result: String = "",
     val diff: ToolPreviewDiff = ToolPreviewDiff(),
     val taskArgs: String = "{}",
@@ -30,7 +31,8 @@ internal data class ToolPreviewDisplay(
         if (result.isNotBlank()) return@lazy result
         val hasDiff = diff.removed.isNotEmpty() || diff.added.isNotEmpty()
         val fields = parameters.filterNot {
-            command.isNotEmpty() && it.name in setOf("command", "cmd", "script", "input", "key") ||
+            it.name.equals("action", true) ||
+                command.isNotEmpty() && it.name in setOf("command", "cmd", "script", "input", "key") ||
                 hasDiff && it.name in setOf("edits", "old_string", "new_string")
         }.joinToString("\n") { "${it.name}: ${it.value}" }
         val changes = listOf(
@@ -39,13 +41,14 @@ internal data class ToolPreviewDisplay(
         ).filter(String::isNotBlank).joinToString("\n")
         listOf(fields, changes).filter(String::isNotBlank).joinToString("\n\n").take(PREVIEW_TEXT_LIMIT * 2).safeUnicodeEnd()
     }
-    val copyText: String by lazy(LazyThreadSafetyMode.PUBLICATION) { toolPreviewCopyText(command, body) }
+    val copyText: String by lazy(LazyThreadSafetyMode.PUBLICATION) { toolPreviewCopyText(command, body, actionSummary) }
     val terminalCommand by lazy(LazyThreadSafetyMode.PUBLICATION) { toolDetailTextBlocks(AnnotatedString(if (command.isEmpty()) "" else "$ $command")) }
     val terminalBody by lazy(LazyThreadSafetyMode.PUBLICATION) { toolDetailTextBlocks(toolPreviewDiffBody(body, this)) }
 }
 
-internal fun toolPreviewCopyText(command: String, body: String): String =
-    listOf(if (command.isNotEmpty()) "$ $command" else "", body).filter(String::isNotBlank).joinToString("\n\n")
+internal fun toolPreviewCopyText(command: String, body: String, actionSummary: String? = null): String =
+    listOf(actionSummary?.let { "action: $it" }.orEmpty(), if (command.isNotEmpty()) "$ $command" else "", body)
+        .filter(String::isNotBlank).joinToString("\n\n")
 
 internal fun toolDetailBodyOf(display: ToolPreviewDisplay, notExecuted: String, sensitiveBody: String, noOutput: String): String {
     val notices = listOf(
@@ -56,9 +59,12 @@ internal fun toolDetailBodyOf(display: ToolPreviewDisplay, notExecuted: String, 
         .ifBlank { if (display.command.isEmpty()) noOutput else "" }
 }
 
-internal fun previewParameterFields(args: JsonObject): List<ToolPreviewField> = args.entries.asSequence()
-    .filter { it.key !in setOf("tool_title", "content", "edits", "old_string", "new_string") }
-    .take(24).map { (key, value) -> ToolPreviewField(key, previewReadableValue(value)) }.toList()
+internal fun previewParameterFields(args: JsonObject): List<ToolPreviewField> {
+    val entries = args.entries.filter { it.key !in setOf("tool_title", "content", "edits", "old_string", "new_string") }
+    val action = entries.firstOrNull { it.key.equals("action", true) }
+    return (listOfNotNull(action) + entries.filterNot { it.key.equals("action", true) })
+        .take(24).map { (key, value) -> ToolPreviewField(key, previewReadableValue(value)) }
+}
 
 private fun previewReadableValue(value: JsonElement, depth: Int = 0): String = when {
     depth > 6 -> "…"
@@ -101,6 +107,8 @@ internal fun buildToolPreviewDisplay(target: ToolPreviewTarget, safety: ToolPrev
     return ToolPreviewDisplay(
         toolName = safeToolPreviewText(target.name).take(160), stage = target.stage, parameters = params,
         command = commandFields.firstNotNullOfOrNull { (args[it] as? JsonPrimitive)?.contentOrNull }.orEmpty(),
+        actionSummary = (args.entries.firstOrNull { it.key.equals("action", true) }?.value as? JsonPrimitive)
+            ?.contentOrNull?.let(::safeToolPreviewText)?.takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_-]{0,39}")) },
         result = result, diff = diff, taskArgs = args.toString(), taskResult = safeResult, bodyHidden = hidden,
         truncated = raw.length > PREVIEW_ARGUMENT_LIMIT || raw.length > PREVIEW_TEXT_LIMIT || target.arguments.length > PREVIEW_ARGUMENT_LIMIT || draft?.truncated == true,
         resultHunks = hunks,

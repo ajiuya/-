@@ -80,32 +80,43 @@ private fun safePlainText(text: String): String {
 private class PreviewSanitizer {
     private var nodes = 0
     private var remaining = PREVIEW_TEXT_LIMIT
-    fun clean(value: JsonElement, depth: Int = 0, allowed: Set<String>? = null): JsonElement {
+    fun clean(value: JsonElement, depth: Int = 0, allowed: Set<String>? = null, hideBody: Boolean = false): JsonElement {
         if (depth > 6 || ++nodes > 256) return JsonPrimitive("…")
         return when (value) {
             is JsonObject -> {
-                val hideBody = value.hasSensitivePreviewPaths() ||
+                val hideFields = hideBody || value.hasSensitivePreviewPaths() ||
                     (value["password"] as? JsonPrimitive)?.booleanOrNull == true
                 JsonObject(value.entries.asSequence().filter { (key, _) -> !isHiddenKey(key) && (allowed == null || key in allowed) }.take(32).associate { (key, v) ->
-                    val body = normalizedKey(key) in bodyKeys
+                    val normalized = normalizedKey(key)
+                    val body = normalized in bodyKeys || normalized in setOf("command", "cmd")
                     safePlainText(key).take(80) to when {
-                        isSecretKey(key) || hideBody && body -> JsonPrimitive(MASK)
-                        else -> clean(v, depth + 1, allowed)
+                        isSecretKey(key) || hideFields && body -> JsonPrimitive(MASK)
+                        normalized in pathKeys && v is JsonPrimitive && v.isString && isSensitivePreviewPath(v.content) -> JsonPrimitive(MASK)
+                        normalized in pathListKeys -> cleanPaths(v, depth + 1, allowed, hideFields)
+                        else -> clean(v, depth + 1, allowed, hideFields)
                     }
                 })
             }
-            is JsonArray -> JsonArray(value.take(32).map { clean(it, depth + 1, allowed) })
+            is JsonArray -> JsonArray(value.take(32).map { clean(it, depth + 1, allowed, hideBody) })
             is JsonPrimitive -> if (!value.isString) value else {
                 val raw = value.content
                 val nested = if (raw.length <= PREVIEW_ARGUMENT_LIMIT && raw.trimStart().let { it.startsWith('{') || it.startsWith('[') }) {
                     runCatching { Json.parseToJsonElement(raw) }.getOrNull()
                 } else null
-                val text = if (nested != null) clean(nested, depth + 1).toString() else safePlainText(raw)
+                val text = if (nested != null) clean(nested, depth + 1, hideBody = hideBody).toString() else safePlainText(raw)
                 val limit = minOf(PREVIEW_FIELD_LIMIT, remaining.coerceAtLeast(0))
                 remaining -= minOf(text.length, limit)
                 JsonPrimitive(text.take(limit).safeUnicodeEnd() + if (text.length > limit) "…" else "")
             }
         }
+    }
+
+    private fun cleanPaths(value: JsonElement, depth: Int, allowed: Set<String>?, hideBody: Boolean): JsonElement = when (value) {
+        is JsonArray -> if (value.size > 32) JsonPrimitive(MASK) else JsonArray(value.map { path ->
+            if (path is JsonPrimitive && path.isString && isSensitivePreviewPath(path.content)) JsonPrimitive(MASK)
+            else clean(path, depth, allowed, hideBody)
+        })
+        else -> clean(value, depth, allowed, hideBody)
     }
 }
 
@@ -149,12 +160,12 @@ internal fun safeFileDraftText(text: String): String {
 private val commandTokens = Regex("\"[^\"]*\"|'[^']*'|[^\\s;|&<>]+")
 internal class ToolPreviewSafety(val name: String, val arguments: String) {
     private val complete: JsonObject? = parsePreviewObject(arguments)
+    val argumentsComplete: Boolean get() = complete != null
     val parsed: JsonObject = complete ?: JsonObject(previewPartialStrings(arguments).mapValues { JsonPrimitive(it.value) })
     private val kind = ToolPreviewTarget("safety", name, arguments, "", ToolPreviewStage.PREPARING).kind
     val bodyHidden: Boolean = hidesPreviewBody(name, arguments, parsed, kind)
     val safeArgs: JsonObject by lazy { safePreviewArgs(this, 0) }
     val fileDraft: FileToolDraft? by lazy { fileToolDraftOf(name, arguments) }
-    val titleHidden: Boolean by lazy { bodyHidden || kind != ToolPreviewKind.BROWSER && hasSensitivePreviewValues(parsed) }
     val taskActionResource: Int? by lazy {
         if (name.equals("task", true)) taskOperationActionResource(taskOperationAction(arguments)) else null
     }
@@ -167,17 +178,32 @@ internal class ToolPreviewSafety(val name: String, val arguments: String) {
 internal fun rememberToolPreviewSafety(target: ToolPreviewTarget): ToolPreviewSafety =
     remember(target.sourceSessionId, target.id, target.name, target.arguments) { ToolPreviewSafety(target.name, target.arguments) }
 
-private fun hasSensitivePreviewValues(args: JsonObject): Boolean {
+private fun actionTitleContainsSensitiveValue(title: String, args: JsonObject): Boolean {
+    if (isSensitivePreviewPath(title) || safePlainText(title) != title) return true
     var nodes = 0
-    fun sensitive(value: JsonElement, depth: Int): Boolean {
+    fun contains(value: JsonElement, key: String?, secretScope: Boolean, depth: Int): Boolean {
         if (depth > 6 || ++nodes > 256) return true
         return when (value) {
-            is JsonObject -> value.any { (key, v) -> isSecretKey(key) || sensitive(v, depth + 1) }
-            is JsonArray -> value.any { sensitive(it, depth + 1) }
-            is JsonPrimitive -> value.isString && safePlainText(value.content) != value.content
+            is JsonObject -> value.any { (childKey, child) ->
+                contains(child, childKey, secretScope || isSecretKey(childKey), depth + 1)
+            }
+            is JsonArray -> value.any { child -> contains(child, key, secretScope, depth + 1) }
+            is JsonPrimitive -> if (!value.isString) false else {
+                val raw = value.content
+                when {
+                    raw.isBlank() -> false
+                    secretScope && title.contains(raw, ignoreCase = true) -> true
+                    key?.let { normalizedKey(it) in pathKeys } == true && isSensitivePreviewPath(raw) &&
+                        (title.contains(raw, ignoreCase = true) || title.contains(raw.substringAfterLast('/'), ignoreCase = true)) -> true
+                    else -> secretSwitch.findAll(raw).any { match ->
+                        val secret = match.value.removePrefix(match.groupValues[1]).trim().trim('\'', '"')
+                        secret.isNotBlank() && title.contains(secret, ignoreCase = true)
+                    }
+                }
+            }
         }
     }
-    return sensitive(args, 0)
+    return contains(args, null, false, 0)
 }
 
 internal fun hidesPreviewBody(target: ToolPreviewTarget): Boolean = ToolPreviewSafety(target.name, target.arguments).bodyHidden
@@ -218,8 +244,12 @@ private fun safePreviewArgs(safety: ToolPreviewSafety, depth: Int): JsonObject {
     val parsed = safety.parsed
     val allowed = toolPreviewProfileOf(safety.name).fields + setOf("tool_title", "description")
     val hidden = safety.bodyHidden
-    val fields = parsed.filterKeys { key -> key in allowed &&
+    val allowedFields = parsed.filterKeys { key -> key in allowed &&
         !(hidden && (normalizedKey(key) in bodyKeys || key in setOf("command", "cmd", "title", "tool_title"))) }
+    val action = allowedFields.entries.firstOrNull { it.key.equals("action", true) }
+    val fields = if (action == null) allowedFields else JsonObject(
+        linkedMapOf(action.key to action.value) + (allowedFields - action.key)
+    )
     if (safety.name.equals("scheduleTask", true) && fields["prefillToolCall"] is JsonObject) {
         val prefill = fields["prefillToolCall"] as JsonObject
         val name = (prefill["toolName"] as? JsonPrimitive)?.contentOrNull
@@ -236,9 +266,11 @@ private fun safePreviewArgs(safety: ToolPreviewSafety, depth: Int): JsonObject {
 
 internal fun safePreviewActionTitle(target: ToolPreviewTarget, safety: ToolPreviewSafety = ToolPreviewSafety(target.name, target.arguments)): String? {
     val title = (target.actionTitle ?: (safety.parsed["tool_title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull)
-        ?.takeIf { it.isNotBlank() && it.length <= 512 } ?: return null
-    if (safety.titleHidden) return null
-    return safeToolPreviewText(title).replace(Regex("\\s+"), " ").take(120).safeUnicodeEnd().takeIf { it.isNotBlank() }
+        ?.takeIf { it.isNotBlank() && it.length <= 512 && safety.argumentsComplete } ?: return null
+    if (actionTitleContainsSensitiveValue(title, safety.parsed)) return null
+    val safeTitle = safeToolPreviewText(title).replace(Regex("\\s+"), " ").take(120).safeUnicodeEnd()
+    if (isSensitivePreviewPath(safeTitle)) return null
+    return safeTitle.takeIf { it.isNotBlank() }
 }
 
 private val ansiSequences = Regex("(?:\\u001B\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\|$))|(?:\\u001B\\[[0-?]*[ -/]*[@-~])|(?:\\u001B[@-_])")

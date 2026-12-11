@@ -4,6 +4,8 @@ import android.content.ClipData
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -12,9 +14,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,6 +61,7 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -213,7 +216,7 @@ internal fun ToolDetailSheet(
     val locale = LocalConfiguration.current.locales.toLanguageTags()
     val copyText = remember(context, locale, isTask, taskPresentation, active, display, body) {
         if (isTask && taskPresentation != null) taskOperationCopyText(context, taskPresentation, active)
-        else display?.let { toolPreviewCopyText(it.command, body) }.orEmpty()
+        else display?.let { toolPreviewCopyText(it.command, body, it.actionSummary) }.orEmpty()
     }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -237,6 +240,7 @@ internal fun ToolDetailSheet(
     val imageOpenLabel = stringResource(R.string.tool_preview_image_open_fullscreen)
     val imageTitle = stringResource(R.string.tool_preview_image)
     var imageResultExpanded by remember(target.sourceSessionId, target.id, safety.bodyHidden) { mutableStateOf(false) }
+    var fitImage by remember(target.sourceSessionId, target.id) { mutableStateOf(false) }
     val openImage: () -> Unit = {
         target.imagePath?.takeIf(String::isNotBlank)?.let { path ->
             imageViewer.show(ImageViewerRequest(
@@ -287,13 +291,30 @@ internal fun ToolDetailSheet(
                         .then(if (isTask) Modifier else Modifier.clip(RoundedCornerShape(Radius.md)).background(ToolPreviewPalette.terminalBackground)),
                         state = scrollState) {
                         if (bitmap != null) item(key = "image") {
-                            Image(bitmap.asImageBitmap(), imageTitle,
-                                Modifier.fillMaxWidth()
-                                    .heightIn(max = if (isImageTool) ToolPreviewMetrics.imageToolDetailMaxHeight else ToolPreviewMetrics.detailImageMaxHeight)
-                                    .clip(RoundedCornerShape(Radius.mdLarge))
-                                    .then(if (isImageTool) Modifier.clickable(onClickLabel = imageOpenLabel, onClick = openImage) else Modifier),
-                                contentScale = ContentScale.Fit)
-                            Spacer(Modifier.height(Spacing.sm))
+                            Box(Modifier.fillMaxWidth().fillParentMaxHeight()
+                                .clip(RoundedCornerShape(Radius.mdLarge)).background(ToolPreviewPalette.terminalBackground)) {
+                                Image(bitmap.asImageBitmap(), imageTitle,
+                                    Modifier.fillMaxSize()
+                                        .then(if (target.imagePath != null) Modifier.clickable(onClickLabel = imageOpenLabel, onClick = openImage) else Modifier),
+                                    contentScale = if (fitImage) ContentScale.Fit else ContentScale.Crop)
+                                Row(Modifier.align(Alignment.BottomCenter).padding(bottom = Spacing.md).selectableGroup()
+                                    .clip(CircleShape).background(ToolPreviewPalette.hudBackground).padding(Spacing.xs)) {
+                                    Text(stringResource(R.string.tool_preview_image_fill),
+                                        Modifier.clip(CircleShape)
+                                            .background(if (!fitImage) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                            .selectable(selected = !fitImage, role = Role.RadioButton, onClick = { fitImage = false })
+                                            .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                                        color = if (!fitImage) MaterialTheme.colorScheme.onPrimary else ToolPreviewPalette.thumbnailStatus,
+                                        style = MaterialTheme.typography.labelMedium)
+                                    Text(stringResource(R.string.tool_preview_image_fit),
+                                        Modifier.clip(CircleShape)
+                                            .background(if (fitImage) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                            .selectable(selected = fitImage, role = Role.RadioButton, onClick = { fitImage = true })
+                                            .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                                        color = if (fitImage) MaterialTheme.colorScheme.onPrimary else ToolPreviewPalette.thumbnailStatus,
+                                        style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
                         }
                         if (target.name.equals("browser", true) && stage != ToolPreviewStage.PREPARING && onOpenBrowser != null) item(key = "browser") {
                             TextButton(onClick = onOpenBrowser) { Text(stringResource(R.string.tool_preview_open_browser), color = ToolPreviewPalette.terminalCommand) }
@@ -305,6 +326,14 @@ internal fun ToolDetailSheet(
                             TaskOperationContent(taskPresentation, display.taskArgs, display.taskResult, stage == ToolPreviewStage.RUNNING)
                         } else {
                             item(key = "top") { Spacer(Modifier.height(ToolPreviewMetrics.terminalVerticalPadding)) }
+                            display.actionSummary?.let { action -> item(key = "action") {
+                                Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.md, vertical = Spacing.xs)) {
+                                    Text("${stringResource(R.string.tool_preview_action_label)}: ", color = ToolPreviewPalette.placeholder,
+                                        fontSize = ToolPreviewMetrics.detailBodySize, fontFamily = FontFamily.Monospace)
+                                    Text(action, color = ToolPreviewPalette.terminalCommand,
+                                        fontSize = ToolPreviewMetrics.detailBodySize, fontFamily = FontFamily.Monospace)
+                                }
+                            } }
                             items(display.terminalCommand.size, key = { "command:$it" }) { index ->
                                 TerminalTextBlock(display.terminalCommand[index], ToolPreviewPalette.terminalCommand, FontWeight.SemiBold)
                             }

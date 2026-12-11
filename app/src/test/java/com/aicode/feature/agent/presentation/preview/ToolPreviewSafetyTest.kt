@@ -92,12 +92,28 @@ class ToolPreviewSafetyTest {
 
     @Test
     fun titlesNeverReuseArgsOrUnredactedCredentialBearingModelTitles() {
-        val target = ToolPreviewTarget("id", "Bash", """{"command":"curl --token hidden"}""", "", ToolPreviewStage.COMPLETED, actionTitle = "hidden")
+        val target = ToolPreviewTarget("id", "Bash", """{"command":"curl --token hidden"}""", "", ToolPreviewStage.COMPLETED, actionTitle = "Use token hidden")
         assertNull(safePreviewActionTitle(target))
-        val nested = target.copy(arguments = """{"headers":{"X-Example":"hidden"}}""")
+        assertEquals("Run diagnostics", safePreviewActionTitle(target.copy(actionTitle = "Run diagnostics")))
+        assertNull(safePreviewActionTitle(target.copy(actionTitle = "Open https://user:hidden@example.test")))
+        val nested = target.copy(arguments = """{"headers":{"X-Example":"hidden"}}""", actionTitle = "Use token hidden")
         assertNull(safePreviewActionTitle(nested))
+        val safeHeaders = nested.copy(actionTitle = "Read headers")
+        assertEquals("Read headers", safePreviewActionTitle(safeHeaders))
         val safe = target.copy(arguments = """{"command":"pwd"}""", actionTitle = "Inspect directory")
         assertEquals("Inspect directory", safePreviewActionTitle(safe))
+    }
+
+    @Test
+    fun sensitiveBodyDoesNotHideTheWhitelistedActionParameter() {
+        val target = ToolPreviewTarget("id", "browser",
+            """{"action":"navigate","tabId":"tab-1","url":"https://user:secret@example.test"}""",
+            "private browser output", ToolPreviewStage.COMPLETED)
+        val safety = ToolPreviewSafety(target.name, target.arguments)
+
+        assertTrue(safety.bodyHidden)
+        assertEquals("\"navigate\"", safety.safeArgs["action"]?.toString())
+        assertNull(safety.browserTabId)
     }
 
     @Test

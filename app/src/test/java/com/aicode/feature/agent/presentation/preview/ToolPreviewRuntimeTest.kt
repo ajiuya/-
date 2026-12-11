@@ -114,11 +114,11 @@ class ToolPreviewRuntimeTest {
         assertTrue(retainToolPreviewNavigation(previous, emptyList(), emptyList(), emptyList(), emptyList(), "session").isEmpty())
         assertNull(currentToolPreviewTarget(previous.single(), emptyList(), emptyList(), emptyList(), "session"))
         val sensitive = AgentUIMessage("call", MessageRole.TOOL, "private output", toolName = draft.name,
-            toolArgs = """{"path":"/work/.env","content":"private source"}""", toolActionTitle = "Must stay hidden")
+            toolArgs = """{"path":"/work/.env","content":"private source"}""", toolActionTitle = "Read private file")
         val targets = retainToolPreviewNavigation(previous, emptyList(), listOf(sensitive), emptyList(), emptyList(), "session")
         val current = requireNotNull(currentToolPreviewTarget(targets.single(), listOf(sensitive), emptyList(), emptyList(), "session"))
         assertTrue(hidesPreviewBody(current))
-        assertNull(safePreviewActionTitle(current))
+        assertEquals("Read private file", safePreviewActionTitle(current))
         assertFalse(buildToolPreviewDisplay(current).copyText.contains("public source"))
         assertFalse(buildToolPreviewDisplay(current).copyText.contains("private source"))
     }
