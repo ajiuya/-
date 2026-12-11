@@ -30,8 +30,6 @@ internal object ToolPreviewMetrics {
     val detailBodySize = 12.5.sp
     val detailLineHeight = 18.sp
     val detailHeightFraction = 0.9f
-    val detailImageMaxHeight = 360.dp
-    val imageToolDetailMaxHeight = 520.dp
     val detailPagerInset = 18.dp
     val terminalVerticalPadding = 10.dp
     val thumbnailHorizontalPadding = 6.dp

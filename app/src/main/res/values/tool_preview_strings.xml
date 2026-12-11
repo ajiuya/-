@@ -16,6 +16,9 @@
     <string name="tool_preview_failed">执行失败</string>
     <string name="tool_preview_image">工具画面预览</string>
     <string name="tool_preview_image_open_fullscreen">打开全屏图片</string>
+    <string name="tool_preview_image_fill">铺满预览</string>
+    <string name="tool_preview_image_fit">完整显示</string>
+    <string name="tool_preview_action_label">动作</string>
     <string name="tool_preview_image_show_raw">展开结果详情</string>
     <string name="tool_preview_image_hide_raw">收起结果详情</string>
     <string name="tool_preview_sensitive">敏感正文已隐藏，显示和复制均使用安全内容。</string>

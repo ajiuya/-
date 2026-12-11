@@ -16,6 +16,9 @@
     <string name="tool_preview_failed">Failed</string>
     <string name="tool_preview_image">Tool screen preview</string>
     <string name="tool_preview_image_open_fullscreen">Open full-screen image</string>
+    <string name="tool_preview_image_fill">Fill preview</string>
+    <string name="tool_preview_image_fit">Fit image</string>
+    <string name="tool_preview_action_label">Action</string>
     <string name="tool_preview_image_show_raw">Expand result details</string>
     <string name="tool_preview_image_hide_raw">Collapse result details</string>
     <string name="tool_preview_sensitive">Sensitive body hidden. Display and copy both use safe content.</string>

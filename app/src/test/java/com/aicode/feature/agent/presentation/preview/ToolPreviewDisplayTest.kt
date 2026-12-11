@@ -87,6 +87,16 @@ class ToolPreviewDisplayTest {
         }
     }
 
+    @Test fun actionIsKeptBeforeTheParameterDisplayLimit() {
+        val args = JsonObject((1..24).associate { "field$it" to JsonPrimitive("value$it") } +
+            ("action" to JsonPrimitive("start")))
+
+        val fields = previewParameterFields(args)
+
+        assertEquals(24, fields.size)
+        assertEquals(ToolPreviewField("action", "start"), fields.first())
+    }
+
     @Test fun detailAndCopyNeverRecoverUnredactedArgumentsOrSensitiveFileBodies() {
         val tool = target(args = """{"command":"curl --token private-command","headers":{"X-Example":"private-header"}}""",
             content = "Authorization: Bearer private-output")
@@ -101,6 +111,25 @@ class ToolPreviewDisplayTest {
         assertTrue(sensitive.bodyHidden)
         assertEquals(ToolPreviewDiff(), sensitive.diff)
         assertFalse(sensitive.copyText.contains("private"))
+    }
+
+    @Test fun sensitiveBodiesKeepOnlyTheSafeTopLevelActionInDetailAndCopy() {
+        val tool = target("terminal",
+            """{"action":"send","tab_id":"term-1","input":"cat /work/.env","notify":true}""",
+            "unlabelled private output").copy(actionTitle = "Read /work/.env")
+
+        val display = buildToolPreviewDisplay(tool)
+
+        assertTrue(display.bodyHidden)
+        assertEquals("send", display.actionSummary)
+        assertTrue(display.parameterText.startsWith("action: send"))
+        assertTrue(display.parameterText.contains("tab_id: term-1"))
+        assertTrue(display.parameterText.contains("notify: true"))
+        assertTrue(display.copyText.contains("action: send"))
+        assertFalse(display.copyText.contains("/work/.env"))
+        assertFalse(display.copyText.contains("private output"))
+        assertEquals("Read file", safePreviewActionTitle(tool.copy(actionTitle = "Read file")))
+        assertNull(safePreviewActionTitle(tool))
     }
 
     @Test fun commandsKeepMultilineWhitespaceAndOneCopyWithoutRepeatingParametersAfterResult() {

@@ -246,7 +246,7 @@ class ToolPreviewCompositionTest {
                 runtime.flush()
                 assertTrue(seen.isNotEmpty())
                 assertNull("routing and body-hidden boundaries must retire the old frame immediately", seen.first().display)
-                assertTrue(seen.all { it.actionTitle == null })
+                assertTrue(seen.all { it.actionTitle == safePreviewActionTitle(next) })
                 assertTrue(seen.none { it.display?.copyText?.contains("old public output") == true })
             }
         }
@@ -271,7 +271,7 @@ class ToolPreviewCompositionTest {
             assertFalse(ToolPreviewSafety(target.name, target.arguments).bodyHidden)
             runtime.flush()
             assertTrue(seen.isNotEmpty())
-            assertTrue(seen.all { it.actionTitle == null && it.display === first })
+            assertTrue(seen.all { it.actionTitle == safePreviewActionTitle(target) && it.display === first })
             for (action in listOf("create", "send", "read")) {
                 seen.clear()
                 target = target.copy(name = "task", arguments = """{"action":"$action"}""", actionTitle = null)
@@ -366,7 +366,9 @@ class ToolPreviewCompositionTest {
                 content = "private output", actionTitle = "Private action")
             runtime.flush()
             assertTrue(seen.isNotEmpty())
-            assertTrue("safety must still retire body and title in the first paused composition", seen.all { it.display == null && it.actionTitle == null })
+            assertTrue("safety must retire the body while keeping the safe action title", seen.all {
+                it.display == null && it.actionTitle == safePreviewActionTitle(target)
+            })
             assertEquals(beforeSensitive, dispatches)
             assertEquals(listOf(original, latest), built)
             val safeAfterPause = original.copy(arguments = """{"path":"/work/b.kt","content":"latest safe source"}""",
@@ -525,7 +527,8 @@ class ToolPreviewCompositionTest {
                     assertTrue(seen.isNotEmpty())
                     assertNull("safety must retire the old frame before background work", seen.first().display)
                     assertTrue(seen.all { it.display == null || it.display.bodyHidden })
-                    assertTrue(seen.none { it.actionTitle != null })
+                    val expectedTitle = safePreviewActionTitle(target)
+                    assertTrue(seen.all { it.actionTitle == expectedTitle })
                     assertTrue(seen.none { it.display?.copyText?.contains("old visible") == true })
                     assertTrue(details.none { it.contains("old visible") || it.contains("private new body") })
                 }
@@ -563,10 +566,11 @@ class ToolPreviewCompositionTest {
             enabled = false
             runtime.flush()
             assertTrue(seen.isNotEmpty())
-            assertTrue(seen.all { it.display == null && it.actionTitle == null })
+            val safeTitle = safePreviewActionTitle(target)
+            assertTrue(seen.all { it.display == null && it.actionTitle == safeTitle })
             release.complete(Unit)
             runtime.flush()
-            assertTrue(seen.all { it.display == null && it.actionTitle == null })
+            assertTrue(seen.all { it.display == null && it.actionTitle == safeTitle })
             enabled = true
             target = original.copy(sourceSessionId = "next session", content = "new session output")
             runtime.flush()
@@ -767,7 +771,9 @@ class ToolPreviewCompositionTest {
             messages = listOf(older, original.copy(toolArgs = """{"path":"/work/.env","content":"private source"}"""))
             runtime.flush()
             assertTrue(seen.isNotEmpty())
-            assertTrue(seen.all { it.second?.actionTitle == null && it.second?.display?.bodyHidden != false })
+            assertTrue(seen.all {
+                it.second?.actionTitle == "Old public action" && it.second?.display?.bodyHidden != false
+            })
             seen.clear()
             session = "next session"
             messages = listOf(original.copy(id = "next call", toolActionTitle = "Next public action", content = "next output"))
