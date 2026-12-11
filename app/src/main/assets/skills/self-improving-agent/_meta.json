@@ -1,0 +1,13 @@
+{
+  "ownerId": "pskoett",
+  "slug": "self-improving-agent",
+  "version": "4.0.5",
+  "source": {
+    "page": "https://clawhub.ai/pskoett/skills/self-improving-agent",
+    "repository": "https://github.com/pskoett/self-improving-agent",
+    "clawHubLicense": "MIT-0",
+    "repositoryLicense": "MIT",
+    "adaptation": "阿九工作台内置适配",
+    "notes": "OpenClaw-only hook and workspace integration omitted; mapped to memory and project journal"
+  }
+}

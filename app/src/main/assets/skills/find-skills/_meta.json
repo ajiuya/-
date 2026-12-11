@@ -1,0 +1,11 @@
+{
+  "ownerId": "540792",
+  "slug": "find-skills",
+  "version": "1.7.0",
+  "publishedAt": 1792741877254,
+  "source": {
+    "repository": "https://github.com/guipi888/find-skills",
+    "adaptation": "阿九工作台内置适配",
+    "license": "MIT (README 声明，原附件未附独立 LICENSE 文件)"
+  }
+}
