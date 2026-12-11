@@ -1,0 +1,23 @@
+{
+  "ownerId": "448977",
+  "slug": "dev-expert",
+  "version": "2.3.3",
+  "source": {
+    "author": "智慧&半岛-www.ebandao.cn",
+    "archive": "dev-expert-2.3.3.zip",
+    "license": "GPL-3.0-or-later"
+  },
+  "adaptation": {
+    "product": "阿九工作台",
+    "revision": 1,
+    "scope": "专项工程治理与参考资料，与 dev-god 通用实现主线互补",
+    "removed": [
+      "hooks 与 hooks.json",
+      "自动部署器与脚本",
+      "IDE/Agent 外部配置",
+      "自动 .ai-memory 写入与错误索引流程",
+      "其他客户端工具和路径执行指令"
+    ],
+    "references": 16
+  }
+}
