@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, watch } from 'node:fs';
 import path from 'node:path';
 import { buildPluginPages } from './build-pages.mjs';
-import { fileURLToPath } from 'node:url';
 
 const args = new Set(process.argv.slice(2));
 const manifest = JSON.parse(await readFile('plugin.json', 'utf8'));
@@ -21,7 +20,6 @@ const options = {
   platform: 'node',
   format: 'cjs',
   target: 'node12',
-  alias: { '@jieapi/plugin-sdk': fileURLToPath(new URL('../sdk/src/index.ts', import.meta.url)) },
   minify: args.has('--minify'),
   sourcemap: false,
   legalComments: 'none',

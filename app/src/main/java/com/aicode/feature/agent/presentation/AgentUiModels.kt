@@ -268,7 +268,9 @@ data class ChatMessagesState(
     val hasMore: Boolean = false,
     val isLoadingMore: Boolean = false,
     /** 这批消息对应的分页上限；每次补载完成都会变，哪怕补载的行全被过滤、可见消息数没变。 */
-    val limit: Int = 0
+    val limit: Int = 0,
+    /** 分页已满时，记录过滤空助手行之前的起点。 */
+    val pageStartTimestamp: Long? = null
 )
 
 /**

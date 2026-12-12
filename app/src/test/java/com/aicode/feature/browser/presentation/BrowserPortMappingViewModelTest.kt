@@ -9,6 +9,8 @@ import com.aicode.feature.agent.domain.container.PortMappingState
 import com.aicode.feature.agent.domain.container.PortMappingStatus
 import com.aicode.feature.agent.domain.container.SshPortMappingManager
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -17,6 +19,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -45,6 +48,9 @@ import org.robolectric.annotation.GraphicsMode
 @OptIn(ExperimentalCoroutinesApi::class)
 class BrowserPortMappingViewModelTest {
     private val dispatcher = StandardTestDispatcher()
+    private val ref = WorkspaceRef.nativeSsh("test.invalid", 22, "user", "/one/same")
+    private val workspace = BrowserWorkspaceState().apply { activate(ref, Any()) }
+    private val token = requireNotNull(workspace.token.value)
     private val state = MutableStateFlow(PortMappingState(remoteMode = true, available = true))
     private val addresses = mutableMapOf<String, String>()
     private val store = ViewModelStore()
@@ -57,6 +63,10 @@ class BrowserPortMappingViewModelTest {
         Dispatchers.setMain(dispatcher)
         mappings = mockk(relaxed = true)
         browser = mockk(relaxed = true)
+        coEvery { browser.withWorkspace<Unit>(any(), any()) } coAnswers {
+            workspace.withOperation(firstArg(), secondArg<suspend () -> Unit>())
+        }
+        every { browser.requireWorkspace(any()) } answers { workspace.requireCurrent(firstArg()) }
         every { mappings.state } returns state
         every { mappings.address(any()) } answers { addresses[firstArg()] }
         viewModel = BrowserViewModel(browser, mappings)
@@ -161,7 +171,7 @@ class BrowserPortMappingViewModelTest {
     fun openingUsesTheCurrentActualAddressWhenTheNavigationCoroutineStarts() = runTest(dispatcher) {
         state.value = state.value.copy(mappings = listOf(mapping(PortMappingStatus.ACTIVE, localPort = 3100)))
         addresses[ID] = "http://127.0.0.1:51000"
-        viewModel.openPortMapping(ID)
+        viewModel.openPortMapping(ID, token)
         coVerify(exactly = 0) { browser.navigate(any(), any()) }
         addresses[ID] = "http://127.0.0.1:52000"
         runCurrent()
@@ -171,11 +181,69 @@ class BrowserPortMappingViewModelTest {
     }
 
     @Test
+    fun aQueuedOrReplayedOpenCannotCrossSameNameWorkspaceRoundTripEvenWhenMappingSurvives() = runTest(dispatcher) {
+        val messages = observeMessages()
+        addresses[ID] = "http://127.0.0.1:51000"
+        viewModel.openPortMapping(ID, token, "original")
+        workspace.invalidate()
+        workspace.drainAndClear()
+        workspace.activate(ref.copy(workspaceId = "/two/same"), Any())
+        workspace.invalidate()
+        workspace.drainAndClear()
+        workspace.activate(ref, Any())
+        viewModel.openPortMapping(ID, token, "original")
+        viewModel.openPortMapping(ID, null, "original")
+        runCurrent()
+        verify(exactly = 0) { mappings.address(any()) }
+        coVerify(exactly = 0) { browser.navigate(any(), any()) }
+        viewModel.openPortMapping(ID, requireNotNull(workspace.token.value), "fresh")
+        runCurrent()
+        coVerify(exactly = 1) { browser.navigate("http://127.0.0.1:51000", "fresh") }
+        assertTrue(messages.isEmpty())
+    }
+
+    @Test
+    fun sourceLostDuringMappingLookupCannotStartNavigation() = runTest(dispatcher) {
+        val messages = observeMessages()
+        every { mappings.address(ID) } answers {
+            workspace.invalidate()
+            "http://127.0.0.1:51000"
+        }
+        viewModel.openPortMapping(ID, token, "original")
+        runCurrent()
+        verify(exactly = 1) { mappings.address(ID) }
+        coVerify(exactly = 0) { browser.navigate(any(), any()) }
+        assertTrue(messages.isEmpty())
+    }
+
+    @Test
+    fun retiringTheOriginalSourceCancelsInFlightMappingNavigationWithoutStaleFeedback() = runTest(dispatcher) {
+        val messages = observeMessages()
+        addresses[ID] = "http://127.0.0.1:51000"
+        var cancelled = false
+        coEvery { browser.navigate(any(), "original") } coAnswers {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled = true
+            }
+        }
+        viewModel.openPortMapping(ID, token, "original")
+        runCurrent()
+        coVerify(exactly = 1) { browser.navigate("http://127.0.0.1:51000", "original") }
+        workspace.invalidate()
+        workspace.drainAndClear()
+        runCurrent()
+        assertTrue(cancelled)
+        assertTrue(messages.isEmpty())
+    }
+
+    @Test
     fun aConnectionChangeBeforeTheQueuedOpenStartsRejectsTheOldUrl() = runTest(dispatcher) {
         val messages = observeMessages()
         state.value = state.value.copy(mappings = listOf(mapping(PortMappingStatus.ACTIVE)))
         addresses[ID] = "http://127.0.0.1:51000"
-        viewModel.openPortMapping(ID)
+        viewModel.openPortMapping(ID, token)
         addresses.clear()
         runCurrent()
         coVerify(exactly = 0) { browser.navigate(any(), any()) }
@@ -187,7 +255,7 @@ class BrowserPortMappingViewModelTest {
         val messages = observeMessages()
         addresses[ID] = "http://127.0.0.1:51000"
         coEvery { browser.navigate(any(), any()) } throws IllegalStateException("private SSH diagnostic")
-        viewModel.openPortMapping(ID)
+        viewModel.openPortMapping(ID, token)
         runCurrent()
         assertEquals(listOf(R.string.port_mapping_error_connection_failed), messages)
     }
@@ -197,7 +265,7 @@ class BrowserPortMappingViewModelTest {
         val messages = observeMessages()
         addresses[ID] = "http://127.0.0.1:51000"
         coEvery { browser.navigate(any(), any()) } throws CancellationException("cancelled")
-        viewModel.openPortMapping(ID)
+        viewModel.openPortMapping(ID, token)
         runCurrent()
         assertTrue(messages.isEmpty())
     }

@@ -4,6 +4,8 @@ import android.content.Context
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.session.SessionExecutionGeneration
 import kotlinx.coroutines.currentCoroutineContext
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.NativeExecutionBackend
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.R
@@ -20,6 +22,7 @@ import com.aicode.feature.terminal.presentation.component.AppTerminalSessionClie
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.domain.tool.explorer.shellQuote
 import com.termux.terminal.TerminalSession
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -41,6 +44,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
@@ -60,7 +65,7 @@ import javax.inject.Singleton
  *  - [closeTab] 按 id 关闭并销毁会话；
  *  - [getTabOutput] 按 id 读终端内容（emulator 屏幕缓冲）。
  *
- * 所有可变状态读写都在主线程（UI 事件、AI 工作流派发到主线程的调用），不额外加锁。
+ * 标签读写在主线程；启动与后端切换共用门闩，覆盖挂起期间的所有权移交。
  */
 @Singleton
 class TerminalSessionManager @Inject constructor(
@@ -69,7 +74,8 @@ class TerminalSessionManager @Inject constructor(
     private val workspaceRepository: WorkspaceRepository,
     private val historyRepository: TerminalTaskHistoryRepository,
     private val runtimeCommands: LocalRuntimeCommands,
-    private val executionFactory: WorkspaceExecutionContextFactory
+    private val executionFactory: WorkspaceExecutionContextFactory,
+    private val backendRegistry: ExecutionBackendRegistry? = null
 ) : TerminalSessionProvider {
     private companion object {
         const val TAG = "TerminalSessionManager"
@@ -90,6 +96,7 @@ class TerminalSessionManager @Inject constructor(
         /** 交互标签创建后多久仍无任何输出就 dump 容器诊断（proot 没起来/卡住时的主动取证）。 */
         const val SILENT_DIAGNOSTIC_DELAY_MS = 10_000L
         const val PLUGIN_CLEANUP_TIMEOUT_MS = 6_000L
+        const val BACKEND_SWITCH_CLEANUP_TIMEOUT_MS = 12_000L
     }
 
     private val _tabs = MutableStateFlow<List<TerminalTab>>(emptyList())
@@ -108,6 +115,14 @@ class TerminalSessionManager @Inject constructor(
     private val idCounter = AtomicInteger(0)
     private var pendingInteractiveTabId: String? = null
     private val managementGate = Any()
+    private val backendSwitchGate = Mutex()
+    private class TerminalLaunch(
+        val source: ExecutionBackendRegistry.Selection?,
+        val execution: WorkspaceExecutionContext?,
+        val task: LocalRuntimeProcess?,
+        var session: TerminalSession? = null
+    )
+    private val launches = linkedSetOf<TerminalLaunch>()
     private data class ClosingRuntimeTask(val info: TabInfo, val task: LocalRuntimeProcess)
     private val closingRuntimeTasks = linkedMapOf<String, ClosingRuntimeTask>()
     private val closingLegacyTabs = linkedMapOf<String, TerminalTab>()
@@ -126,10 +141,13 @@ class TerminalSessionManager @Inject constructor(
 
     /** 终端页进入时调用：没有任何标签则建一个交互 shell。幂等。 */
     suspend fun ensureInitialTab() {
-        if (_tabs.value.isEmpty()) {
-            createInteractiveTab()
-        } else if (_activeTabId.value == null) {
-            _activeTabId.value = _tabs.value.first().id
+        backendSwitchGate.withLock {
+            checkLocalBackendAdmission()
+            if (_tabs.value.isEmpty()) {
+                createInteractiveTabLocked()
+            } else if (_activeTabId.value == null) {
+                _activeTabId.value = _tabs.value.first().id
+            }
         }
     }
 
@@ -138,10 +156,14 @@ class TerminalSessionManager @Inject constructor(
      *
      * 首次会触发 rootfs/proot 解压（幂等）；失败抛异常由调用方处理。
      */
-    suspend fun createInteractiveTab(): String {
+    suspend fun createInteractiveTab(): String = backendSwitchGate.withLock { createInteractiveTabLocked() }
+
+    private suspend fun createInteractiveTabLocked(): String {
+        checkLocalBackendAdmission()
         val id = pendingInteractiveTabId ?: nextId().also { pendingInteractiveTabId = it }
         val owner = RuntimeOwner(RuntimeOwnerKind.TERMINAL, id)
         val execution = executionFactory.freeze(runtimeOwner = owner)
+        checkLocalBackendAdmission(execution)
         return withContext(execution) {
             execution.requireMode(ExecutionMode.LOCAL_PROOT)
             if (isChrootExecution(execution)) {
@@ -162,18 +184,24 @@ class TerminalSessionManager @Inject constructor(
             containerEngine.logContainerDiagnostics("创建交互终端会话失败")
             throw e
         }
-        addTab(
-            TerminalTab(
-                id = id,
-                title = id,
-                session = session,
-                isBackground = false,
-                command = null,
-                client = client,
-                runState = RunState.Running,
-                capturedExecution = WorkspaceExecutionContext.current()
+        try {
+            currentCoroutineContext().ensureActive()
+            addTab(
+                TerminalTab(
+                    id = id,
+                    title = id,
+                    session = session,
+                    isBackground = false,
+                    command = null,
+                    client = client,
+                    runState = RunState.Running,
+                    capturedExecution = WorkspaceExecutionContext.current()
+                )
             )
-        )
+        } catch (failure: Throwable) {
+            abortStartup(session)
+            throw failure
+        }
         _activeTabId.value = id
         FileLogger.i(TAG, "新建交互终端标签 $id：pid=${session.pid} 运行中=${session.isRunning}")
         scheduleSilentSessionDiagnostic(id)
@@ -223,11 +251,31 @@ class TerminalSessionManager @Inject constructor(
         title: String?,
         notify: Boolean,
         sourceSessionId: String?
-    ): String {
+    ): String = backendSwitchGate.withLock {
         sourceSessionId?.let { RuntimeOwner(RuntimeOwnerKind.AGENT, it) }
-        val execution = WorkspaceExecutionContext.current()
-        if (isChrootExecution(execution)) {
+        if (WorkspaceExecutionContext.current() == null && backendRegistry != null &&
+            !terminalTaskHistoryEligible(notify, sourceSessionId)) {
+            checkLocalBackendAdmission()
             val id = nextId()
+            val frozen = executionFactory.freeze(runtimeOwner = terminalRuntimeOwner(id, sourceSessionId))
+            withContext(frozen) {
+                frozen.requireMode(ExecutionMode.LOCAL_PROOT)
+                startBackgroundCommandLocked(command, title, notify, sourceSessionId, id)
+            }
+        } else startBackgroundCommandLocked(command, title, notify, sourceSessionId)
+    }
+
+    private suspend fun startBackgroundCommandLocked(
+        command: String,
+        title: String?,
+        notify: Boolean,
+        sourceSessionId: String?,
+        reservedId: String? = null
+    ): String {
+        val execution = WorkspaceExecutionContext.current()
+        checkLocalBackendAdmission(execution)
+        if (isChrootExecution(execution)) {
+            val id = reservedId ?: nextId()
             val owner = terminalRuntimeOwner(id, sourceSessionId)
             return createChrootTab(id, command, title, notify, sourceSessionId, owner, requireNotNull(execution))
         }
@@ -243,7 +291,7 @@ class TerminalSessionManager @Inject constructor(
                 ?: error("Terminal history execution scope unavailable")
         } else null
         val historyId = if (protectedTask) UUID.randomUUID().toString() else null
-        val id = terminalTaskTabId(historyId, ::nextId)
+        val id = reservedId ?: terminalTaskTabId(historyId, ::nextId)
         val taskTitle = if (protectedTask) (title ?: id).takeTerminalChars(MAX_TERMINAL_TASK_TITLE_CHARS) else title ?: id
         var startedSession: TerminalSession? = null
         try {
@@ -294,7 +342,7 @@ class TerminalSessionManager @Inject constructor(
             )
             if (historyId != null && !session.isRunning) finishTab(requireNotNull(tab(id)), session.exitStatus)
         } catch (failure: Throwable) {
-            startedSession?.let { runCatching { it.finishIfRunning() } }
+            startedSession?.let { session -> abortStartup(session) }
             if (historyId != null) withContext(NonCancellable) {
                 runCatching { historyRepository.unknown(historyId, "", 0) }
             }
@@ -309,12 +357,14 @@ class TerminalSessionManager @Inject constructor(
         return id
     }
 
-    override suspend fun startOwnedBackgroundCommand(command: String, title: String?, notify: Boolean, owner: RuntimeOwner): String {
-        require(owner.kind == RuntimeOwnerKind.AGENT)
-        val execution = WorkspaceExecutionContext.current() ?: executionFactory.freeze(runtimeOwner = owner)
-        require(execution.runtimeOwner == owner) { "Terminal execution owner mismatch" }
-        return withContext(execution) { startBackgroundCommand(command, title, notify, owner.scopeId) }
-    }
+    override suspend fun startOwnedBackgroundCommand(command: String, title: String?, notify: Boolean, owner: RuntimeOwner): String =
+        backendSwitchGate.withLock {
+            require(owner.kind == RuntimeOwnerKind.AGENT)
+            checkLocalBackendAdmission()
+            val execution = WorkspaceExecutionContext.current() ?: executionFactory.freeze(runtimeOwner = owner)
+            require(execution.runtimeOwner == owner) { "Terminal execution owner mismatch" }
+            withContext(execution) { startBackgroundCommandLocked(command, title, notify, owner.scopeId) }
+        }
 
     private suspend fun createChrootTab(
         id: String,
@@ -336,14 +386,16 @@ class TerminalSessionManager @Inject constructor(
             val script = if (notify || pluginOwner != null) command else "$command; exec ${shellQuote(shell)} -i"
             listOf(shell, "-c", script)
         }
+        val source = checkLocalBackendAdmission(execution)
         val task = runtimeCommands.startPty(capture, argv, columns = DEFAULT_COLUMNS, rows = DEFAULT_ROWS)
-        var startedSession: TerminalSession? = null
+        val launch = TerminalLaunch(source, execution, task)
+        synchronized(managementGate) { launches.add(launch) }
         var registeredTab: TerminalTab? = null
         val tab = try {
             currentCoroutineContext().ensureActive()
             execution.checkCurrent()
-            val (session, client) = openSession(onOutput) { inputClient ->
-                TerminalSession(TRANSCRIPT_ROWS, inputClient, ChrootSessionBackend(task)).also { startedSession = it }
+            val (session, client) = openSession(onOutput, launch) { inputClient ->
+                TerminalSession(TRANSCRIPT_ROWS, inputClient, ChrootSessionBackend(task))
             }
             currentCoroutineContext().ensureActive()
             execution.checkCurrent()
@@ -369,14 +421,21 @@ class TerminalSessionManager @Inject constructor(
             created
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
-                task.stop(if (failure is CancellationException) LocalRuntimeStopReason.CALLER_CANCELLED else LocalRuntimeStopReason.STARTUP_FAILED)
+                runCatching {
+                    task.stop(if (failure is CancellationException) LocalRuntimeStopReason.CALLER_CANCELLED else LocalRuntimeStopReason.STARTUP_FAILED)
+                }.onFailure(failure::addSuppressed)
                 val registered = registeredTab
                 if (registered != null && tab(id) === registered) runCatching { closeTab(id) }
-                startedSession?.let { session ->
+                launch.session?.let { session ->
                     runCatching { session.setRawOutputListener(null) }
                     runCatching { session.finishIfRunning() }
                 }
-                if (pluginOwner == null) task.awaitCleanup() else awaitPluginCleanup(task)
+                val cleanup = runCatching {
+                    if (pluginOwner == null) task.awaitCleanup() else awaitPluginCleanup(task)
+                }.onFailure(failure::addSuppressed).getOrNull()
+                if (cleanup == LocalRuntimeCleanup.VERIFIED && registered == null) {
+                    releaseWhenStopped(launch)
+                }
             }
             throw failure
         }
@@ -389,8 +448,12 @@ class TerminalSessionManager @Inject constructor(
         return id
     }
 
-    override suspend fun startPluginCommand(command: String, title: String?, owner: TerminalResourceOwner, onOutput: (ByteArray) -> Unit): String {
+    override suspend fun startPluginCommand(command: String, title: String?, owner: TerminalResourceOwner, onOutput: (ByteArray) -> Unit): String =
+        backendSwitchGate.withLock { startPluginCommandLocked(command, title, owner, onOutput) }
+
+    private suspend fun startPluginCommandLocked(command: String, title: String?, owner: TerminalResourceOwner, onOutput: (ByteArray) -> Unit): String {
         val execution = WorkspaceExecutionContext.current() ?: error("Captured execution required")
+        checkLocalBackendAdmission(execution)
         execution.requireMode(ExecutionMode.LOCAL_PROOT)
         val runtimeOwner = requireNotNull(execution.runtimeOwner) { "Plugin execution owner required" }
         require(runtimeOwner.kind == RuntimeOwnerKind.PLUGIN) { "Plugin execution owner mismatch" }
@@ -411,9 +474,9 @@ class TerminalSessionManager @Inject constructor(
                 capturedExecution = execution))
             return id
         } catch (failure: Throwable) {
-            withContext(kotlinx.coroutines.NonCancellable) {
-                session.finishIfRunning()
-                while (session.isRunning) delay(25)
+            withContext(NonCancellable) {
+                abortStartup(session)
+                withTimeoutOrNull(BACKEND_SWITCH_CLEANUP_TIMEOUT_MS) { while (session.isRunning) delay(25) }
             }
             throw failure
         }
@@ -460,6 +523,134 @@ class TerminalSessionManager @Inject constructor(
 
     private suspend fun awaitPluginCleanup(task: LocalRuntimeProcess): LocalRuntimeCleanup = withContext(NonCancellable) {
         withTimeoutOrNull(PLUGIN_CLEANUP_TIMEOUT_MS) { task.awaitCleanup() } ?: LocalRuntimeCleanup.UNKNOWN
+    }
+
+    internal suspend fun closeForBackendSwitch(
+        source: ExecutionBackendRegistry.Selection,
+        checkCurrent: () -> Unit
+    ) = closeForBackendSwitch(source, checkCurrent) {}
+
+    internal suspend fun closeForBackendSwitch(
+        source: ExecutionBackendRegistry.Selection,
+        checkCurrent: () -> Unit,
+        commit: suspend () -> Unit
+    ) = withContext(Dispatchers.Main.immediate) {
+        val caller = currentCoroutineContext()
+        val publication = checkNotNull(source.publication) { "Departing backend publication is unavailable" }
+        fun verify() {
+            caller.ensureActive()
+            checkCurrent()
+            publication.checkCurrent()
+            if (backendRegistry != null && backendRegistry.captureSelection() != source) {
+                throw CancellationException("Local terminal backend selection changed")
+            }
+            caller.ensureActive()
+        }
+        val lockOwner = Any()
+        try {
+            verify()
+            check(withTimeoutOrNull(BACKEND_SWITCH_CLEANUP_TIMEOUT_MS) {
+                backendSwitchGate.lock(lockOwner)
+                true
+            } == true) { "Local terminal startup is still pending" }
+            verify()
+            val backend = localBackend(source)
+            val pending = synchronized(managementGate) { launches.toList() }.filter { launch ->
+                val captured = launch.source
+                if (captured?.publication != null && captured != source) {
+                    if (captured.publication.backend.instanceId != backend.instanceId) return@filter false
+                    check(_tabs.value.none { it.session === launch.session }) {
+                        "Local terminal belongs to another publication of the departing instance"
+                    }
+                    return@filter true
+                }
+                val execution = checkNotNull(launch.execution) { "Missing local terminal execution capture" }
+                if (captured?.publication == null) {
+                    if (!belongsToBackend(execution, backend)) return@filter false
+                    execution.checkStableSource()
+                } else {
+                    check(belongsToBackend(execution, backend)) { "Inconsistent local terminal source" }
+                }
+                true
+            }
+            for (launch in pending) {
+                val tab = _tabs.value.firstOrNull { it.session === launch.session } ?: continue
+                verify()
+                check(tab.runtimeTask === launch.task && this@TerminalSessionManager.tab(tab.id) === tab && closeTab(tab.id)) {
+                    "Local terminal ownership changed during cleanup"
+                }
+            }
+            for (launch in pending) {
+                verify()
+                val verified = withContext(NonCancellable) {
+                    withTimeoutOrNull(BACKEND_SWITCH_CLEANUP_TIMEOUT_MS) {
+                        val task = launch.task
+                        if (task != null) {
+                            check(task.awaitCleanup() == LocalRuntimeCleanup.VERIFIED) { "Unverified CHROOT terminal cleanup" }
+                        }
+                        awaitSessionStopped(launch.session)
+                        true
+                    }
+                }
+                verify()
+                check(verified == true) { "Local terminal cleanup timed out" }
+                synchronized(managementGate) { launches.remove(launch) }
+            }
+            verify()
+            commit()
+        } finally {
+            if (backendSwitchGate.holdsLock(lockOwner)) backendSwitchGate.unlock(lockOwner)
+        }
+    }
+
+    private suspend fun awaitSessionStopped(session: TerminalSession?) {
+        if (session == null) return
+        while (session.isRunning || !session.awaitIoThreads(0L)) delay(25)
+    }
+
+    private fun releaseWhenStopped(launch: TerminalLaunch) {
+        monitorScope.launch {
+            val stopped = runCatching {
+                withTimeoutOrNull(BACKEND_SWITCH_CLEANUP_TIMEOUT_MS) {
+                    awaitSessionStopped(launch.session)
+                    true
+                }
+            }.getOrNull()
+            if (stopped == true) synchronized(managementGate) { launches.remove(launch) }
+        }
+    }
+
+    private fun checkLocalBackendAdmission(execution: WorkspaceExecutionContext? = null): ExecutionBackendRegistry.Selection? {
+        val selection = backendRegistry?.captureSelection() ?: return null
+        if (selection.id == null && selection.publication == null) return selection
+        val backend = localBackend(selection)
+        if (execution != null && !belongsToBackend(execution, backend)) {
+            throw CancellationException("Captured execution no longer belongs to this local terminal backend")
+        }
+        execution?.checkCurrent()
+        return selection
+    }
+
+    private fun localBackend(selection: ExecutionBackendRegistry.Selection): NativeExecutionBackend {
+        val publication = selection.publication ?: throw CancellationException("Local terminal backend unavailable")
+        val backend = publication.backend
+        if (backend !is NativeExecutionBackend || backend.id != selection.id ||
+            WorkspaceRef.kindOf(backend.instanceId) != WorkspaceRef.BackendKind.NATIVE_LOCAL ||
+            backend.terminalSessionProvider !== this) {
+            throw CancellationException("Local terminal backend is no longer selected")
+        }
+        publication.checkCurrent()
+        return backend
+    }
+
+    private fun belongsToBackend(execution: WorkspaceExecutionContext, backend: NativeExecutionBackend): Boolean {
+        if (execution.mode != ExecutionMode.LOCAL_PROOT) return false
+        if (execution.executionBackend != null && execution.executionBackend !== backend) return false
+        val profileId = execution.localRuntimeCapture?.profileId ?: execution.localMapping?.profile?.id
+        val ref = execution.workspaceRef ?: profileId?.let { WorkspaceRef.nativeLocal(it, "/") }
+            ?: error("Missing local terminal workspace identity")
+        check(profileId == null || profileId == ref.profileId) { "Inconsistent frozen local terminal profile" }
+        return ref.backendInstanceId == backend.instanceId
     }
 
     private fun runningTab(id: String): TerminalTab? {
@@ -629,6 +820,7 @@ class TerminalSessionManager @Inject constructor(
         tab.onUserInput = {}
         tab.session.setRawOutputListener(null)
         runCatching { tab.session.finishIfRunning() }
+        val launch = synchronized(managementGate) { launches.firstOrNull { it.session === tab.session } }
         val runtimeTask = tab.runtimeTask
         if (runtimeTask != null) {
             synchronized(managementGate) {
@@ -645,13 +837,15 @@ class TerminalSessionManager @Inject constructor(
                     synchronized(managementGate) {
                         if (closingRuntimeTasks[id]?.task === runtimeTask) closingRuntimeTasks.remove(id)
                     }
+                    launch?.let(::releaseWhenStopped)
                 }
             }
-        } else if (tab.session.isRunning) {
-            synchronized(managementGate) { closingLegacyTabs[id] = tab }
+        } else {
+            if (tab.session.isRunning) synchronized(managementGate) { closingLegacyTabs[id] = tab }
+            launch?.let(::releaseWhenStopped)
         }
         tab.view = null
-        val remaining = _tabs.value.filterNot { it.id == id }
+        val remaining = _tabs.value.filterNot { it === tab }
         _tabs.value = remaining
         if (_activeTabId.value == id) {
             _activeTabId.value = remaining.lastOrNull()?.id
@@ -809,6 +1003,11 @@ class TerminalSessionManager @Inject constructor(
     }
 
     private fun addTab(tab: TerminalTab) {
+        synchronized(managementGate) {
+            if (launches.none { it.session === tab.session }) {
+                launches.add(TerminalLaunch(null, tab.capturedExecution, tab.runtimeTask, tab.session))
+            }
+        }
         _tabs.value = _tabs.value + tab
         tab.onUserInput = { runningTab(tab.id)?.let { protectInput(it) } }
         TaskKeepaliveController.acquire(appContext, keepaliveOwner(tab.id), cpu = tab.isBackground, network = tab.isBackground)
@@ -863,6 +1062,7 @@ class TerminalSessionManager @Inject constructor(
 
     private fun openSession(
         onOutput: ((ByteArray) -> Unit)? = null,
+        runtimeLaunch: TerminalLaunch? = null,
         create: (com.termux.terminal.TerminalSessionClient) -> TerminalSession
     ): Pair<TerminalSession, AppTerminalSessionClient> {
         lateinit var session: TerminalSession
@@ -890,12 +1090,32 @@ class TerminalSessionManager @Inject constructor(
                 if (text.isNotEmpty() && target != null) writeToSession(target, text)
             }
         }
-        WorkspaceExecutionContext.current()?.checkCurrent()
+        val execution = WorkspaceExecutionContext.current()
+        execution?.checkCurrent()
+        val launch = runtimeLaunch ?: TerminalLaunch(checkLocalBackendAdmission(execution), execution, null)
         session = create(inputTrackingClient)
-        if (onOutput != null) session.setRawOutputListener { _, data, length -> onOutput(data.copyOf(length)) }
-        session.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
-        FileLogger.i(TAG, "PTY 会话已创建：pid=${session.pid} 运行中=${session.isRunning}")
+        synchronized(managementGate) {
+            launch.session = session
+            launches.add(launch)
+        }
+        try {
+            if (onOutput != null) session.setRawOutputListener { _, data, length -> onOutput(data.copyOf(length)) }
+            session.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
+            execution?.checkCurrent()
+            FileLogger.i(TAG, "PTY 会话已创建：pid=${session.pid} 运行中=${session.isRunning}")
+        } catch (failure: Throwable) {
+            if (runtimeLaunch == null) abortStartup(session)
+            throw failure
+        }
         return session to client
+    }
+
+    private fun abortStartup(session: TerminalSession) {
+        val tab = _tabs.value.firstOrNull { it.session === session }
+        if (tab != null && runCatching { closeTab(tab.id) }.getOrDefault(false)) return
+        runCatching { session.setRawOutputListener(null) }
+        runCatching { session.finishIfRunning() }
+        synchronized(managementGate) { launches.firstOrNull { it.session === session } }?.let(::releaseWhenStopped)
     }
 
     private fun keepaliveOwner(id: String): String = "local:$id"

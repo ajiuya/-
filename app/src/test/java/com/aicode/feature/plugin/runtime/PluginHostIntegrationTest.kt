@@ -48,9 +48,13 @@ import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.FileBackendRouting
+import com.aicode.feature.workspace.domain.LocalFileAccess
 import com.aicode.feature.workspace.domain.LocalFolderGrantRepository
 import com.aicode.feature.workspace.domain.LocalFolderSnapshot
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.RemoteAgentConfigProfile
+import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.model.Workspace
@@ -85,6 +89,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.*
@@ -144,7 +149,7 @@ class PluginHostIntegrationTest {
             val owner = secondArg<com.aicode.feature.agent.domain.container.runtime.RuntimeOwner?>()
             val check = thirdArg<(() -> Unit)?>() ?: {}
             check()
-            WorkspaceExecutionContext(modes.currentMode(), "work", mockk(), execution.localMapping, null,
+            WorkspaceExecutionContext(modes.currentMode(), "work", execution.fileAccess, execution.localMapping, null,
                 runtimeOwner = owner, checkSource = check).also { execution = it }
         }
         val settings = mockk<ContainerSettingsRepository>()
@@ -252,6 +257,131 @@ class PluginHostIntegrationTest {
         } finally { source.close() }
     }
 
+    @Test fun contextUsesFrozenExecutionPathsAndFileKeysRejectStaleOrUnknownRequests() = runBlocking<Unit> {
+        val source = gateway.captureContext(capture)
+        val other = gateway.captureContext(capture)
+        try {
+            val first = gateway.call(source, "context", empty).jsonObject
+            val again = gateway.call(source, "host.context", empty).jsonObject
+            assertEquals(source.contextKey, first["contextKey"]?.jsonPrimitive?.content)
+            assertEquals(first, again)
+            assertEquals("/root", first["home"]?.jsonPrimitive?.content)
+            assertEquals("/root/workspace", first["workspace"]?.jsonPrimitive?.content)
+            assertNotEquals(source.contextKey, other.contextKey)
+            assertFalse(first.toString().contains("\"/work\""))
+            assertFalse(first.toString().contains("/fixture"))
+
+            val file = File(manager.dataDirectory(capture.id), "context-key.txt").apply { writeText("frozen") }
+            val keyed = buildJsonObject {
+                put("path", "data://context-key.txt")
+                put("contextKey", source.contextKey)
+            }
+            assertEquals(JsonPrimitive("frozen"), gateway.call(source, "fs.read", keyed).jsonObject["content"])
+            assertEquals("STALE_CONTEXT", error {
+                gateway.call(source, "fs.read", buildJsonObject {
+                    put("path", "data://context-key.txt")
+                    put("contextKey", other.contextKey)
+                })
+            })
+            assertEquals("PARAM_INVALID", error {
+                gateway.call(source, "fs.read", buildJsonObject {
+                    put("path", "data://context-key.txt")
+                    put("unknown", true)
+                })
+            })
+            assertEquals("frozen", file.readText())
+        } finally {
+            source.close()
+            other.close()
+        }
+    }
+
+    @Test fun chrootContextUsesGuestPathsAndNeverExposesCapturedHostPaths() = runBlocking<Unit> {
+        val hostWorkspace = temporary.newFolder("chroot-host-workspace")
+        val fixture = PluginChrootFileFixture(temporary.newFolder("chroot-guest"), hostWorkspace, LocalFolderSnapshot.EMPTY)
+        val source = PluginInvocationContext(capture, fixture.execution, hostWorkspace.path, null,
+            manager.dataDirectory(capture.id), kotlinx.coroutines.flow.emptyFlow(),
+            sourceIdentity = "chroot-context-test", runtimeOwner = fixture.execution.runtimeOwner) {}
+        try {
+            val response = gateway.call(source, "context", empty).jsonObject
+            assertEquals("/root", response["home"]?.jsonPrimitive?.content)
+            assertEquals("/root/workspace", response["workspace"]?.jsonPrimitive?.content)
+            assertFalse(response.toString().contains(hostWorkspace.path))
+            assertFalse(response.toString().contains(fixture.hostHome))
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test fun sshContextUsesOnlyFrozenServerRootsAndNeverFallsBackForUntrustedMetadata() = runBlocking<Unit> {
+        suspend fun response(execution: WorkspaceExecutionContext?): JsonObject {
+            val source = PluginInvocationContext(capture, execution, "/private/sentinel", null,
+                manager.dataDirectory(capture.id), kotlinx.coroutines.flow.emptyFlow()) {}
+            return try { gateway.call(source, "context", empty).jsonObject } finally { source.close() }
+        }
+        val remote = RemoteSftpFileAccess.ExecutionSource(RemoteConnectionIdentity(mockk(), "/home/member"),
+            "/srv/selected project", RemoteAgentConfigProfile("ssh", 1))
+        val ssh = response(WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "frozen", mockk(), null, remote) {})
+        assertEquals(JsonPrimitive("/home/member"), ssh["home"])
+        assertEquals(JsonPrimitive("/srv/selected project"), ssh["workspace"])
+        val ref = WorkspaceRef.plugin("sample.plugin", "remote", "project")
+        val adapter = mockk<com.aicode.feature.agent.domain.container.ExecutionBackend>()
+        every { adapter.instanceId } returns ref.backendInstanceId
+        val untrusted = WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "plugin", mockk(), null, null,
+            workspaceRef = ref, executionBackend = adapter, workspacePath = "/private/sentinel") {}
+        for (payload in listOf(response(null), response(untrusted))) {
+            assertNotNull(payload["contextKey"])
+            assertFalse("home" in payload || "workspace" in payload)
+            assertFalse(payload.toString().contains("sentinel"))
+        }
+    }
+
+    @Test fun contextKeyedWorkspaceFilesUseFrozenRootAndHonorAllowOrDeny() = runBlocking<Unit> {
+        val selected = temporary.newFolder("selected-workspace")
+        val rootfs = temporary.newFolder("selected-rootfs")
+        val aicode = temporary.newFolder("selected-aicode")
+        val mapper = mockk<WorkspacePathMapper>()
+        every { mapper.resolveFile(any(), any()) } answers {
+            val path = firstArg<String>()
+            val follow = secondArg<Boolean>()
+            val file = when {
+                path == "~/workspace" || path == "/root/workspace" -> selected
+                path.startsWith("~/workspace/") -> File(selected, path.removePrefix("~/workspace/"))
+                path.startsWith("/root/workspace/") -> File(selected, path.removePrefix("/root/workspace/"))
+                path.startsWith("/root/.aicode") -> File(aicode, path.removePrefix("/root/.aicode").removePrefix("/"))
+                path.startsWith('/') -> File(rootfs, path.removePrefix("/"))
+                else -> File(selected, path)
+            }
+            if (follow) file.canonicalFile else file
+        }
+        every { mapper.resolveHostFile(any()) } answers { firstArg() }
+        execution = WorkspaceExecutionContext(
+            modes.currentMode(), "workspace-fixture", LocalFileAccess(mapper),
+            WorkspacePathMapper.ExecutionMapping(ContainerProfile.BUILTIN_ALPINE, selected, rootfs, aicode, "/root"), null
+        ) {}
+        selection.value = WorkspaceRepository.Selection(Workspace("work", selected.path, WorkspaceType.INTERNAL))
+        val source = gateway.captureContext(capture)
+        try {
+            val context = gateway.call(source, "context", empty).jsonObject
+            val key = requireNotNull(context["contextKey"]?.jsonPrimitive?.content)
+            assertEquals("/root/workspace", context["workspace"]?.jsonPrimitive?.content)
+            assertFalse(context.toString().contains(selected.path))
+            val args = buildJsonObject {
+                put("path", "${context.getValue("workspace").jsonPrimitive.content}/private.txt")
+                put("content", "frozen workspace")
+                put("contextKey", key)
+            }
+            rules.set(listOf(PermissionRule.fromCompact("writeFile", PermissionDecision.DENY)))
+            assertEquals("SYSTEM_DENIED", error { gateway.call(source, "fs.write", args) })
+            assertFalse(selected.resolve("private.txt").exists())
+            rules.set(emptyList())
+            assertEquals(JsonPrimitive(true), gateway.call(source, "fs.write", args).jsonObject["ok"])
+            assertEquals("frozen workspace", selected.resolve("private.txt").readText())
+        } finally {
+            source.close()
+        }
+    }
+
     @Test fun extensionDispatchSharesProtectedAmbiguityAndMessageLimits() = runBlocking<Unit> {
         var calls = 0
         extensions += extension(setOf("app.info", "tools.resolve")) { _, method, _ -> calls++; JsonPrimitive(method) }
@@ -348,6 +478,26 @@ class PluginHostIntegrationTest {
         assertEquals("SYSTEM_DENIED", withTimeout(5000) { error { gateway.call(chatContext(), "host.bash", protectedArgs) } })
         assertNull(approvals.pending.value)
         coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+    }
+
+    @Test fun standardStreamRedirectsStayConservativeForPluginsBoundToNativeWorkspaces() = runBlocking<Unit> {
+        val source = chatContext()
+        try {
+            assertEquals(RuntimeOwnerKind.PLUGIN, source.execution?.runtimeOwner?.kind)
+            val command = "printf ready >/dev/stdout"
+            val bash = buildJsonObject { put("command", command) }
+            assertEquals(Verdict.ALLOW, policy.evaluate("Bash", bash, session.sessionId, null).verdict)
+            for ((tool, args) in listOf(
+                "Bash" to bash,
+                "terminal" to buildJsonObject { put("action", "start"); put("command", command) },
+                "terminal" to buildJsonObject { put("action", "send"); put("input", "id 2>/dev/stderr") }
+            )) {
+                assertEquals("SYSTEM_DENIED", error { gateway.checkPolicy(source, tool, args) })
+            }
+            assertEquals("SYSTEM_DENIED", error { gateway.call(source, "host.bash", bash) })
+            assertNull(approvals.pending.value)
+            coVerify(exactly = 0) { commands.runCommandSyncUnbounded(any(), any(), any()) }
+        } finally { source.close() }
     }
 
     @Test fun policyAllowedCommandsUseFrozenBackendWithoutApprovalEvenWhenArgumentsChange() = runBlocking<Unit> {
@@ -1527,6 +1677,8 @@ class PluginHostIntegrationTest {
         val retained = original.retainSource()
         val child = original.child()
         assertNotEquals(original.invocationId, retained.invocationId)
+        assertNotEquals(original.contextKey, retained.contextKey)
+        assertNotEquals(original.contextKey, child.contextKey)
         assertSame(original.sourceIdentity, retained.sourceIdentity)
         assertSame(original.runtimeContext().authorityIdentity, retained.runtimeContext().authorityIdentity)
         assertEquals(original.runtimeOwner, child.runtimeContext().runtimeOwner)

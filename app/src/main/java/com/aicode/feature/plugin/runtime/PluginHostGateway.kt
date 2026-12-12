@@ -300,6 +300,7 @@ class PluginHostGateway @Inject constructor(
     suspend fun call(context: PluginInvocationContext, method: String, params: JsonObject): JsonElement = withContext(Dispatchers.IO) {
         if (method.length !in 1..128 || params.toString().length > MAX_MESSAGE_CHARS) invalid()
         val api = canonicalMethod(method)
+        val fileParams = if (api.startsWith("fs.")) context.stripContextKey(params) else params
         if (context.capture.cleanup && (api !in setOf("fs.read", "fs.readBinary", "fs.list", "fs.stat", "fs.write", "fs.writeBinary", "fs.append", "fs.mkdir", "fs.delete", "fs.rename", "fs.copy") ||
                 listOfNotNull(params["path"], params["from"], params["to"]).any { value ->
                     (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.startsWith("data://") != true
@@ -314,12 +315,9 @@ class PluginHostGateway @Inject constructor(
                     }
                     JsonObject(mapOf("ok" to JsonPrimitive(true)))
                 }
-                "context" -> buildJsonObject {
-                    put("pluginId", context.capture.id); put("version", context.capture.manifest.version.toString())
-                    put("pluginApi", "1.0.0"); context.sessionId?.let { put("sessionId", it) }
-                }
+                "context" -> contextResponse(context)
                 "fs.read", "fs.readBinary", "fs.list", "fs.stat", "fs.write", "fs.writeBinary",
-                "fs.append", "fs.mkdir", "fs.delete", "fs.rename", "fs.copy" -> fileBridge.call(context, api, params) { name, args, op, details ->
+                "fs.append", "fs.mkdir", "fs.delete", "fs.rename", "fs.copy" -> fileBridge.call(context, api, fileParams) { name, args, op, details ->
                     val endpoints = buildList {
                         add(name to args)
                         args["from"]?.takeIf { api in setOf("fs.copy", "fs.rename") }?.let { source ->
@@ -327,7 +325,7 @@ class PluginHostGateway @Inject constructor(
                                 buildJsonObject { put("path", source) })
                         }
                     }
-                    authorizeOperations(context, endpoints, op, details, params)
+                    authorizeOperations(context, endpoints, op, details, fileParams)
                 }
                 "workflow.emit" -> (workflowEvents ?: unsupportedHost()).emit(context, params)
                 "sessions.upsert" -> (sessionHost ?: unsupportedHost()).upsert(context, params)
@@ -356,6 +354,40 @@ class PluginHostGateway @Inject constructor(
             }.also { if (it.toString().length > MAX_MESSAGE_CHARS) throw PluginHostException("OUTPUT_TOO_LARGE", "Host output exceeds its limit") }
         }
     }
+
+    private fun contextResponse(context: PluginInvocationContext): JsonObject = buildJsonObject {
+        put("pluginId", context.capture.id)
+        put("version", context.capture.manifest.version.toString())
+        put("pluginApi", "1.0.0")
+        put("contextKey", context.contextKey)
+        context.sessionId?.let { put("sessionId", it) }
+        val execution = context.execution ?: return@buildJsonObject
+        val exposed = when {
+            // The adapter supplies opaque discovery metadata, not a verified guest filesystem root.
+            execution.workspaceRef?.backendKind == WorkspaceRef.BackendKind.PLUGIN -> null
+            execution.localRuntimeCapture != null -> "/root" to "/root/workspace"
+            execution.localMapping != null && !execution.localMapping.profile.isChroot -> {
+                val home = execution.localMapping.home.takeIf(::safeContextPath)
+                home?.let { value ->
+                    val workspace = "${value.trimEnd('/')}/workspace"
+                    if (safeContextPath(workspace)) value to workspace else null
+                }
+            }
+            execution.remoteSource != null -> {
+                val home = execution.remoteSource.identity.home.takeIf(::safeContextPath)
+                val workspace = execution.remoteSource.workspaceRoot.takeIf(::safeContextPath)
+                workspace?.let { home to it }
+            }
+            else -> null
+        } ?: return@buildJsonObject
+        exposed.first?.let { put("home", it) }
+        put("workspace", exposed.second)
+    }
+
+    private fun safeContextPath(path: String): Boolean = path.isNotBlank() && path.length <= 8192 &&
+        path == path.trim() && !path.any { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() || it == '\u2028' || it == '\u2029' } &&
+        '\u0000' !in path && '\\' !in path && "//" !in path && path.startsWith('/') &&
+        path.split('/').none { it == "." || it == ".." }
 
     private fun listTools(context: PluginInvocationContext, params: JsonObject): JsonObject {
         val includeSchema = params["includeSchema"]?.let { (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.booleanOrNull ?: invalid() } ?: false

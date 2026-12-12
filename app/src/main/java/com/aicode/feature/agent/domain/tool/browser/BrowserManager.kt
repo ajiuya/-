@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -29,9 +30,11 @@ import androidx.webkit.WebViewFeature
 import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.model.AgentImage
-import com.aicode.feature.workspace.domain.FileAccessProvider
-import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.InternalLocalFolderAccess
+import com.aicode.feature.workspace.domain.UiFileExecutionSource
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import com.aicode.feature.workspace.domain.isLocalFolderPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +46,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,11 +62,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 import dagger.hilt.android.qualifiers.ApplicationContext
 
@@ -150,7 +157,7 @@ data class BrowserState(
     val devToolsOpen: Boolean get() = activeTab?.devToolsOpen == true
 }
 
-data class BrowserDialog(
+class BrowserDialog(
     val type: String,
     val message: String,
     val defaultValue: String?
@@ -168,9 +175,8 @@ internal class BrowserRenderProcessGoneException(message: String) : RuntimeExcep
 @Singleton
 class BrowserManager @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
-    private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver,
-    private val workspace: BrowserWorkspaceState = BrowserWorkspaceState()
+    private val executionFactory: Provider<WorkspaceExecutionContextFactory>,
+    private val workspace: BrowserWorkspaceState
 ) {
 
     companion object {
@@ -192,6 +198,7 @@ class BrowserManager @Inject constructor(
         private const val HEADLESS_WIDTH_DP = 412
         private const val HEADLESS_HEIGHT_DP = 915
         private const val MAX_CONSOLE_LOGS = 200
+        private const val MAX_FILE_ADDRESSES = 100
         private const val DIALOG_TIMEOUT_MS = 30_000L
         const val MAX_TABS = 10
 
@@ -234,15 +241,29 @@ class BrowserManager @Inject constructor(
         var paused = false
         var navigationVersion = 0L
         var requestedUrl: String? = null
+        val fileAddresses = linkedMapOf<String, String>()
 
-        fun toState(): BrowserTabState = BrowserTabState(
-            id = id,
-            url = url,
-            title = title,
-            loading = loading,
-            error = error,
-            devToolsOpen = devToolsOpen
-        )
+        fun rememberFileAddress(physicalUrl: String, input: String) {
+            val path = Uri.parse(physicalUrl).path ?: return
+            fileAddresses[path] = input
+            if (fileAddresses.size > MAX_FILE_ADDRESSES) fileAddresses.remove(fileAddresses.keys.first())
+        }
+
+        fun fileAddress(physicalUrl: String): String? = if (physicalUrl.startsWith("file:")) {
+            Uri.parse(physicalUrl).path?.let(fileAddresses::get)
+        } else null
+
+        fun toState(): BrowserTabState {
+            val address = if (url.startsWith("file:")) fileAddress(url) ?: "file://" else url
+            return BrowserTabState(
+                id = id,
+                url = address,
+                title = if (title == url) address else title,
+                loading = loading,
+                error = error,
+                devToolsOpen = devToolsOpen
+            )
+        }
     }
 
     private class BrowserCall(val token: BrowserWorkspaceToken) : AbstractCoroutineContextElement(Key) {
@@ -314,7 +335,13 @@ class BrowserManager @Inject constructor(
         workspace.withOperation(token) {
             val source = requireNotNull(token)
             val callContext = BrowserCall(source).let { call -> source.execution?.let { it + call } ?: call }
-            withContext(callContext) { block() }
+            val operation = currentCoroutineContext().job
+            val cancellation = source.execution?.onSourceCancellation { operation.cancel(StaleBrowserWorkspaceException()) }
+            try {
+                withContext(callContext) { block() }
+            } finally {
+                cancellation?.dispose()
+            }
         }
 
     fun bindWorkspace(token: BrowserWorkspaceToken): BrowserWorkspaceToken {
@@ -440,6 +467,7 @@ class BrowserManager @Inject constructor(
             var acquired = false
             try {
                 withContext(Dispatchers.Main.immediate) {
+                    workspace.requireCurrent(lease.token)
                     check(containerView != null || hiddenHost != null) { "Browser host is not ready" }
                     cancelScheduledOffscreenPause()
                     activeAutomationCount++
@@ -714,10 +742,12 @@ class BrowserManager @Inject constructor(
         if (index < 0 || tab.lifetime.destroyed) return
         val message = appContext.getString(R.string.browser_render_process_gone)
         val restoreUrl = tab.requestedUrl ?: tab.url
+        val restoreAddress = tab.fileAddress(restoreUrl)
         disposeTab(tab, BrowserRenderProcessGoneException(message))
         if (!workspace.isCurrent(tab.workspaceToken)) return
         val replacement = newTabHolder(tab.id, tab.workspaceToken).apply {
             url = restoreUrl
+            if (restoreAddress != null) rememberFileAddress(restoreUrl, restoreAddress)
             title = tab.title
             error = message
         }
@@ -729,10 +759,11 @@ class BrowserManager @Inject constructor(
 
     private fun holdDialog(tab: TabHolder, type: String, message: String, defaultValue: String?, result: JsResult) {
         tab.dialogTimeout?.let { mainHandler.removeCallbacks(it) }
-        tab.pendingDialog = BrowserDialog(type, message, defaultValue)
+        val dialog = BrowserDialog(type, message, defaultValue)
+        tab.pendingDialog = dialog
         tab.pendingDialogResult = result
         val timeout = Runnable {
-            if (tab.pendingDialogResult === result) {
+            if (tab.pendingDialog === dialog && tab.pendingDialogResult === result && workspace.isCurrent(tab.workspaceToken)) {
                 tab.pendingDialogResult = null
                 tab.pendingDialog = null
                 result.cancel()
@@ -746,6 +777,8 @@ class BrowserManager @Inject constructor(
 
     private fun newTabHolder(id: String, token: BrowserWorkspaceToken): TabHolder {
         workspace.requireCurrent(token)
+        val tabToken = workspace.token.value?.takeIf { it.generation === token.generation }
+            ?: throw StaleBrowserWorkspaceException()
         // WebView 依据其上下文主题的 isLightTheme 向网页报告 prefers-color-scheme，必须用专用主题构建；
         // context 基座用 MutableContextWrapper：只有面板可见（用户正在看浏览器）时才挂 Activity context，
         // 让 `<select>` 下拉等依赖 Activity 窗口的能力可用；离屏时退回 Application context，
@@ -753,7 +786,7 @@ class BrowserManager @Inject constructor(
         val contextWrapper = MutableContextWrapper(containerView?.context ?: appContext)
         val themedContext = ContextThemeWrapper(contextWrapper, webViewThemeRes(nightMode))
         val wv = WebView(themedContext)
-        val tab = TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper, workspaceToken = token)
+        val tab = TabHolder(id = id, webView = wv, themedContext = themedContext, contextWrapper = contextWrapper, workspaceToken = tabToken)
         try {
             workspace.requireCurrent(token)
         } catch (stale: StaleBrowserWorkspaceException) {
@@ -865,9 +898,12 @@ class BrowserManager @Inject constructor(
     }
 
     /** 底栏手动切换；切回与 App 外观一致时自动恢复跟随。 */
-    fun toggleNightMode() = onMain {
-        val next = !nightMode
-        nightModeOverride = if (next == appDarkTheme) null else next
+    suspend fun toggleNightMode() = withContext(Dispatchers.Main.immediate) {
+        val token = coroutineContext[BrowserCall]?.token ?: throw StaleBrowserWorkspaceException()
+        workspace.commitCurrent(token) {
+            val next = !nightMode
+            nightModeOverride = if (next == appDarkTheme) null else next
+        }
         applyNightMode()
     }
 
@@ -1184,6 +1220,7 @@ class BrowserManager @Inject constructor(
         runCatching { view.removeJavascriptInterface("__browserBridge__") }
         runCatching { view.destroy() }
         tab.consoleLogs.clear()
+        tab.fileAddresses.clear()
     }
 
     private fun clearWorkspaceTabs(old: BrowserWorkspaceToken) {
@@ -1272,18 +1309,19 @@ class BrowserManager @Inject constructor(
     // ================= 浏览器操作 API =================
 
     suspend fun navigate(url: String, tabId: String? = null): String {
-        requireCallWorkspace()
+        val token = requireCallWorkspace()
         val target = url.trim()
         val resolved: String? = when {
             target.startsWith("http://") || target.startsWith("https://") -> target
             // 本地文件：file:// 或裸容器路径，映射为宿主真实文件后再交给 WebView
-            isLocalPathInput(target) -> withContext(Dispatchers.IO) { resolveLocalFileUrl(target) }
+            isLocalPathInput(target) -> return navigateLocalFile(target, tabId, token)
             // 无协议头的裸域名：先试 https，SSL/连接失败再回退 http
             looksLikeHost(target) -> null
             // 其余视为搜索关键词，交给内置搜索引擎
             else -> SEARCH_ENGINE_URL + Uri.encode(target)
         }
         return withContext(Dispatchers.Main) {
+            workspace.requireCurrent(token)
             val tab = resolveTab(tabId)
             if (resolved != null) {
                 loadInto(tab, resolved)
@@ -1317,43 +1355,78 @@ class BrowserManager @Inject constructor(
     }
 
     /** 输入是否为本地文件路径：`file://`，或以 `/`、`~`、`./`、`../` 开头的裸路径。 */
-    private fun isLocalPathInput(input: String): Boolean =
+    internal fun isLocalPathInput(input: String): Boolean =
         input.startsWith("file://") ||
             input.startsWith("/") ||
             input.startsWith("~") ||
             input.startsWith("./") ||
             input.startsWith("../")
 
-    /**
-     * 把本地文件输入解析为 WebView 可加载的 `file://` URL。
-     *
-     * WebView 跑在 App 宿主进程，只能读设备真实文件系统，看不到容器的 PRoot 视图。因此这里先按宿主真实路径
-     * 查找（如 `/storage/emulated/0/...`），命中即用；否则经 [FileAccessProvider] 把容器路径（`~/workspace/...`、
-     * `/etc/...`）映射为宿主真实文件——本地模式直接落到真实文件（相对子资源可正常加载），远程模式下载到临时文件
-     * （仅页面本身可加载，相对子资源会失效）。解析失败时回退为原路径的 `file://`，交由 WebView 报错。
-     */
-    private fun resolveLocalFileUrl(input: String): String {
-        val rawPath = if (input.startsWith("file://")) Uri.decode(input.removePrefix("file://")) else input
-        if (rawPath.isBlank()) return input
-        val captured = WorkspaceExecutionContext.current()
-        if (captured != null) {
-            captured.checkCurrent()
-            return Uri.fromFile(captured.fileAccess.copyToLocal(rawPath).also { captured.checkCurrent() }).toString()
+    private suspend fun navigateLocalFile(input: String, tabId: String?, token: BrowserWorkspaceToken): String =
+        withContext(Dispatchers.IO) {
+            if (coroutineContext[BrowserCall]?.token !== token) throw StaleBrowserWorkspaceException()
+            workspace.requireCurrent(token)
+            val fileUrl = input.startsWith("file://")
+            val path = if (fileUrl) Uri.decode(input.removePrefix("file://")) else input
+            require(path.isNotBlank() && '\u0000' !in path)
+
+            suspend fun load(file: File, execution: WorkspaceExecutionContext?) = withContext(Dispatchers.Main) {
+                workspace.requireCurrent(token)
+                val tab = resolveTab(tabId)
+                execution?.checkCurrent()
+                loadInto(tab, Uri.fromFile(file).toString(), fileAddress = input).also {
+                    execution?.checkCurrent()
+                    workspace.requireCurrent(token)
+                }
+            }
+
+            suspend fun copyAndLoad(execution: WorkspaceExecutionContext) = withContext(execution) {
+                workspace.requireCurrent(token)
+                execution.checkCurrent()
+                val file = execution.fileAccess.copyToLocal(path)
+                execution.checkCurrent()
+                workspace.requireCurrent(token)
+                load(file, execution)
+            }
+
+            val captured = token.execution ?: coroutineContext[WorkspaceExecutionContext]
+            if (captured != null) {
+                if (captured.workspaceRef != token.workspaceRef) throw StaleBrowserWorkspaceException()
+                return@withContext copyAndLoad(captured)
+            }
+            if (coroutineContext[AutomationLease] != null) throw StaleBrowserWorkspaceException()
+            if (fileUrl) sharedUiFile(path)?.let { return@withContext load(it, null) }
+            UiFileExecutionSource("browser", path, coroutineContext.job) { workspace.requireCurrent(token) }.use { source ->
+                source.checkCurrent()
+                val execution = executionFactory.get().freezeForPaths(
+                    listOf(path), runtimeOwner = source.runtimeOwner, checkSource = source::checkCurrent
+                )
+                source.checkCurrent()
+                if (isLocalFolderPath(path)) {
+                    require(execution.fileAccess is InternalLocalFolderAccess)
+                } else if (execution.workspaceRef != token.workspaceRef) {
+                    throw StaleBrowserWorkspaceException()
+                }
+                copyAndLoad(execution)
+            }
         }
-        val expanded = pathHomeResolver.expandHome(rawPath)
-        if (expanded.startsWith("/")) {
-            val direct = File(expanded)
-            if (direct.exists()) return Uri.fromFile(direct).toString()
+
+    @Suppress("DEPRECATION")
+    private fun sharedUiFile(path: String): File? {
+        val file = File(path)
+        val target = file.toPath()
+        val root = Environment.getExternalStorageDirectory().toPath()
+        val normalized = target.normalize()
+        val devicePath = listOf(target, normalized).any {
+            it.startsWith(root) || it.startsWith("/storage") || it.startsWith("/sdcard") ||
+                it.startsWith("/mnt/sdcard") || it.startsWith("/data/data") || it.startsWith("/data/user") ||
+                it.startsWith("/data/user_de") || it.startsWith(appContext.dataDir.toPath())
         }
-        val host = try {
-            fileAccess.copyToLocal(rawPath)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FileLogger.w(TAG, "本地文件路径解析失败，按原路径加载: $rawPath", e)
-            return Uri.fromFile(File(expanded)).toString()
-        }
-        return Uri.fromFile(host).toString()
+        if (!devicePath) return null
+        require(target == normalized && (target.startsWith(root.resolve(Environment.DIRECTORY_DOWNLOADS)) ||
+            target.startsWith(root.resolve(Environment.DIRECTORY_DOCUMENTS))))
+        require(file.canonicalFile == file && Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.isReadable(target))
+        return file
     }
 
     private suspend fun <T> withNavigation(
@@ -1382,9 +1455,10 @@ class BrowserManager @Inject constructor(
         }
     }
 
-    private suspend fun loadInto(tab: TabHolder, finalUrl: String): String =
+    private suspend fun loadInto(tab: TabHolder, finalUrl: String, fileAddress: String? = null): String =
         withNavigation(tab, {
             tab.requestedUrl = finalUrl
+            if (fileAddress != null) tab.rememberFileAddress(finalUrl, fileAddress)
             it.loadUrl(finalUrl)
         }) { deferred ->
             withTimeout(NAVIGATE_TIMEOUT_MS) { deferred.await() }.getOrThrow()
@@ -1662,16 +1736,22 @@ class BrowserManager @Inject constructor(
     }
 
     /** 界面侧处理对话框（用户点击按钮时调用）。 */
-    suspend fun resolveDialogFromUi(accept: Boolean, text: String?): String =
-        doResolveDialog(accept, text, null)
+    suspend fun resolveDialogFromUi(accept: Boolean, text: String?, tabId: String, expectedDialog: BrowserDialog): String =
+        doResolveDialog(accept, text, tabId, expectedDialog)
 
-    private suspend fun doResolveDialog(accept: Boolean, text: String?, tabId: String?): String = withContext(Dispatchers.Main) {
-        requireCallWorkspace()
+    private suspend fun doResolveDialog(
+        accept: Boolean,
+        text: String?,
+        tabId: String?,
+        expectedDialog: BrowserDialog? = null
+    ): String = withContext(Dispatchers.Main) {
+        val token = requireCallWorkspace()
         val tab = if (currentCoroutineContext()[AutomationLease] != null) resolveTab(tabId)
         else findTab(tabId ?: activeTabId)
         val result = tab?.pendingDialogResult
         val dialog = tab?.pendingDialog
-        if (result == null || dialog == null) {
+        if (result == null || dialog == null || tab.workspaceToken.generation !== token.generation ||
+            (expectedDialog != null && dialog !== expectedDialog)) {
             return@withContext """{"handled":false,"reason":"no-dialog"}"""
         }
         tab.dialogTimeout?.let { mainHandler.removeCallbacks(it) }

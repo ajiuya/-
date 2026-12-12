@@ -250,6 +250,7 @@ internal fun AssistantMessageBubble(
     isChunkHeader: Boolean = true,
     isChunkFooter: Boolean = true,
     selectable: Boolean = true,
+    streamKey: String? = null,
     onRendered: ((String) -> Unit)? = null,
 ) {
     ChatBubbleSurface(
@@ -260,6 +261,13 @@ internal fun AssistantMessageBubble(
         isChunkFooter = isChunkFooter,
         selectable = selectable
     ) { color ->
-        MarkdownContent(text = text, color = color, modifier = Modifier.fillMaxWidth(), cache = cache, onRendered = onRendered)
+        MarkdownContent(
+            text = text,
+            color = color,
+            modifier = Modifier.fillMaxWidth(),
+            cache = cache,
+            streamKey = streamKey,
+            onRendered = onRendered,
+        )
     }
 }

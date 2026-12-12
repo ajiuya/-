@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { transformSync } = require('esbuild');
 
 const pluginDir = path.resolve(__dirname, '..');
+const workspaceDir = path.resolve(pluginDir, '../../..');
 const vueSource = fs.readFileSync(path.join(pluginDir, 'src/pages/memory.vue'), 'utf8');
 const vueScript = [...vueSource.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)][0][1];
 const stripped = transformSync(vueScript, { loader: 'ts' }).code
@@ -17,6 +18,37 @@ const source = `${stripped}\nVue.createApp(__component).mount('#app');`;
 const script = new vm.Script(source, { filename: 'memory.vue' });
 const GLOBAL = '/root/.aicode/memory';
 const PROJECT = '/root/workspace/.aicode/memory';
+const CONTEXT_KEY = 'workspace-a';
+const HOST_CONTEXT = {
+  pluginId: 'demo.memory',
+  pageId: 'memory',
+  version: '1.0.1',
+  languageTag: 'en-US',
+  theme: 'dark',
+  workspaceName: 'Workspace A',
+  contextKey: CONTEXT_KEY,
+  visible: true,
+  home: '/root',
+  workspace: '/root/workspace',
+  dataDir: '/root/.aicode/plugins/demo.memory'
+};
+
+function readServedSdk() {
+  const sdkPath = path.join(workspaceDir, 'app/src/main/java/com/aicode/feature/plugin/presentation/PluginPageSdk.kt');
+  const assetsPath = path.join(workspaceDir, 'app/src/main/java/com/aicode/feature/plugin/presentation/PluginPageAssets.kt');
+  const sdkSource = fs.readFileSync(sdkPath, 'utf8');
+  const assetsSource = fs.readFileSync(assetsPath, 'utf8');
+  assert.match(assetsSource, /path == "aicode\.js" -> response\("application\/javascript", PluginPageSdk\.SCRIPT\.toByteArray\(Charsets\.UTF_8\)\)/);
+  const match = /internal val SCRIPT = """([\s\S]*?)"""\.trimIndent\(\)/.exec(sdkSource);
+  assert.ok(match, '宿主 PluginPageSdk.SCRIPT Kotlin literal 应存在');
+  const lines = match[1].split(/\r?\n/);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  const indent = Math.min(...lines.filter((line) => line.trim()).map((line) => line.match(/^[ \t]*/)[0].length));
+  return lines.map((line) => line.slice(indent)).join('\n');
+}
+
+const servedSdkSource = readServedSdk();
 
 function memory(name, description, content) {
   return `---\nname: "${name}"\ndescription: "${description}"\n---\n${content}`;
@@ -33,7 +65,77 @@ function failure(code, message = code) {
   return Object.assign(new Error(message), { code });
 }
 
-function createPage(t, initial = {}, setup = () => {}) {
+function createServedSdkHost(context = HOST_CONTEXT, initialFiles = {}) {
+  const requests = [];
+  const contextResponses = [];
+  const stores = new Map([[context && context.contextKey || '', new Map(Object.entries(initialFiles))]]);
+  const subscriptions = new Map();
+  const timers = new Map();
+  let nextTimer = 1;
+  const runtime = {
+    setTimeout(handler) {
+      const id = nextTimer++;
+      timers.set(id, handler);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); }
+  };
+  runtime.window = runtime;
+  const storage = (contextKey) => {
+    const key = contextKey || '';
+    if (!stores.has(key)) stores.set(key, new Map());
+    return stores.get(key);
+  };
+  const respond = (request, result, error) => {
+    const payload = error
+      ? { ok: false, error: { code: error.code || 'INTERNAL', message: error.message || String(error) } }
+      : result === undefined ? { ok: true } : { ok: true, data: result };
+    runtime.__aicodeResolve(request.id, JSON.stringify(payload));
+  };
+  const handle = (request) => {
+    const params = request.params || {};
+    const files = storage(params.contextKey);
+    const content = (filePath) => files.get(filePath) || '';
+    switch (request.method) {
+      case 'context':
+        contextResponses.push(context == null ? context : JSON.parse(JSON.stringify(context)));
+        return context;
+      case 'fs.list': {
+        const prefix = params.path.replace(/\/$/, '') + '/';
+        const entries = [...files.entries()]
+          .filter(([filePath]) => filePath.startsWith(prefix))
+          .map(([filePath, value]) => ({ name: filePath.slice(prefix.length), isDir: false, size: value.length }));
+        return { entries };
+      }
+      case 'fs.read': return { content: content(params.path), size: content(params.path).length };
+      case 'fs.readBinary': return { base64: Buffer.from(content(params.path)).toString('base64'), size: content(params.path).length };
+      case 'fs.stat': return { exists: files.has(params.path), isDir: false, size: content(params.path).length };
+      case 'fs.write': files.set(params.path, params.content); return undefined;
+      case 'fs.append': files.set(params.path, content(params.path) + params.content); return undefined;
+      case 'fs.writeBinary': files.set(params.path, Buffer.from(params.base64, 'base64').toString()); return undefined;
+      case 'fs.delete': files.delete(params.path); return undefined;
+      case 'fs.mkdir': return undefined;
+      case 'fs.copy': files.set(params.to, content(params.from)); return undefined;
+      case 'fs.rename': files.set(params.to, content(params.from)); files.delete(params.from); return undefined;
+      case 'fs.watch': subscriptions.set(params.subscriptionId, params); return undefined;
+      case 'fs.unwatch': subscriptions.delete(params.subscriptionId); return undefined;
+      case 'toast': return { ok: true };
+      default: return {};
+    }
+  };
+  runtime.__aicodeBridge = {
+    postMessage(serialized) {
+      const request = JSON.parse(serialized);
+      requests.push(request);
+      try { respond(request, handle(request)); }
+      catch (error) { respond(request, null, error); }
+    }
+  };
+  vm.runInNewContext(servedSdkSource, runtime, { filename: 'PluginPageSdk.SCRIPT' });
+  return { sdk: runtime.aicode, requests, contextResponses, stores, subscriptions };
+}
+
+function createPage(t, initial = {}, setup = () => {}, sdkOverride = null) {
   const env = {
     contextKey: 'workspace-a',
     stores: new Map([['workspace-a', new Map(Object.entries(initial))]]),
@@ -145,7 +247,7 @@ function createPage(t, initial = {}, setup = () => {}) {
       }
     },
     AicodeUI: {},
-    aicode: sdk,
+    aicode: sdkOverride || sdk,
     setTimeout(handler) {
       const id = Symbol('timer');
       env.timers.set(id, handler);
@@ -186,6 +288,137 @@ const PROJECT_NOTE = PROJECT + '/project.md';
 const initial = () => ({
   [NOTE]: memory('note', '原摘要', '原正文'),
   [PROJECT_NOTE]: memory('project', '项目摘要', '项目正文')
+});
+
+const fsCalls = [
+  { name: 'read', invoke: (fsApi, options) => fsApi.read('/read.md', options), keyed: { path: '/read.md' }, unkeyed: { path: '/read.md' } },
+  { name: 'readBinary', invoke: (fsApi, options) => fsApi.readBinary('/read.bin', options), keyed: { path: '/read.bin' }, unkeyed: { path: '/read.bin' } },
+  { name: 'list', invoke: (fsApi, options) => fsApi.list('/folder', options), keyed: { path: '/folder' }, unkeyed: { path: '/folder' } },
+  { name: 'write', invoke: (fsApi, options) => fsApi.write('/write.md', 'body', options), keyed: { path: '/write.md', content: 'body' }, unkeyed: { path: '/write.md', content: 'body' } },
+  { name: 'writeBinary', invoke: (fsApi, options) => fsApi.writeBinary('/write.bin', 'YQ==', options), keyed: { path: '/write.bin', base64: 'YQ==' }, unkeyed: { path: '/write.bin', base64: 'YQ==' } },
+  { name: 'append', invoke: (fsApi, options) => fsApi.append('/append.md', 'tail', options), keyed: { path: '/append.md', content: 'tail' }, unkeyed: { path: '/append.md', content: 'tail' } },
+  { name: 'delete', invoke: (fsApi, options) => fsApi.delete('/delete.md', options), keyed: { path: '/delete.md' }, unkeyed: { path: '/delete.md' } },
+  { name: 'stat', invoke: (fsApi, options) => fsApi.stat('/stat.md', options), keyed: { path: '/stat.md' }, unkeyed: { path: '/stat.md' } },
+  { name: 'mkdir', invoke: (fsApi, options) => fsApi.mkdir('/new-dir', options), keyed: { path: '/new-dir' }, unkeyed: { path: '/new-dir' } },
+  { name: 'rename', invoke: (fsApi, options) => fsApi.rename('/from.md', '/to.md', options), keyed: { from: '/from.md', to: '/to.md' }, unkeyed: { from: '/from.md', to: '/to.md' } },
+  { name: 'copy', invoke: (fsApi, options) => fsApi.copy('/source.md', '/copy.md', options), keyed: { from: '/source.md', to: '/copy.md', overwrite: true }, unkeyed: { from: '/source.md', to: '/copy.md', overwrite: false } },
+  {
+    name: 'watch',
+    invoke: (fsApi, options) => options === undefined
+      ? fsApi.watch('/watched', () => {})
+      : fsApi.watch('/watched', options, () => {}),
+    keyed: { path: '/watched', recursive: false },
+    unkeyed: { path: '/watched' }
+  }
+];
+
+test('实际 served SDK 的每个 fs 方法传递可选 contextKey，省略 options 保持原参数', async (t) => {
+  for (const call of fsCalls) {
+    await t.test(call.name, async (t) => {
+      for (const keyed of [true, false]) {
+        await t.test(keyed ? 'with contextKey' : 'without options', async () => {
+          const host = createServedSdkHost();
+          const options = keyed
+            ? { contextKey: CONTEXT_KEY, ...(call.name === 'copy' ? { overwrite: true } : {}), ...(call.name === 'watch' ? { recursive: false } : {}) }
+            : undefined;
+          await call.invoke(host.sdk.fs, options);
+          const requests = host.requests.filter((request) => request.method === 'fs.' + call.name);
+          assert.equal(requests.length, 1);
+          const params = { ...requests[0].params };
+          if (call.name === 'watch') {
+            assert.match(params.subscriptionId, /^watch_\d+$/);
+            delete params.subscriptionId;
+          }
+          const expected = { ...(keyed ? call.keyed : call.unkeyed), ...(keyed ? { contextKey: CONTEXT_KEY } : {}) };
+          assert.deepEqual(params, expected);
+        });
+      }
+    });
+  }
+});
+
+test('watch取消保留订阅时的contextKey，旧重载仍省略key', async () => {
+  const host = createServedSdkHost();
+  const options = { contextKey: CONTEXT_KEY };
+  const stop = await host.sdk.fs.watch('/watched', options, () => {});
+  options.contextKey = 'workspace-b';
+  await stop();
+  const watch = host.requests.find((request) => request.method === 'fs.watch');
+  const unwatch = host.requests.find((request) => request.method === 'fs.unwatch');
+  assert.equal(watch.params.contextKey, CONTEXT_KEY);
+  assert.equal(unwatch.params.contextKey, CONTEXT_KEY);
+  assert.equal(unwatch.params.subscriptionId, watch.params.subscriptionId);
+
+  const legacy = createServedSdkHost();
+  const stopLegacy = await legacy.sdk.fs.watch('/legacy', () => {});
+  await stopLegacy();
+  const legacyUnwatch = legacy.requests.find((request) => request.method === 'fs.unwatch');
+  assert.deepEqual(legacyUnwatch.params, { subscriptionId: 'watch_1' });
+});
+
+test('memory 示例从真实 host context 得到根路径和 key，经实际 served SDK 发出带 key 的 watch/list/read/write', async (t) => {
+  const files = {
+    [NOTE]: memory('note', '全局摘要', '全局正文'),
+    [PROJECT_NOTE]: memory('project', '项目摘要', '项目正文')
+  };
+  const host = createServedSdkHost(HOST_CONTEXT, files);
+  const env = createPage(t, {}, () => {}, host.sdk);
+  await env.idle();
+  assert.deepEqual(host.contextResponses[0], HOST_CONTEXT);
+  assert.deepEqual(Array.from(env.state.globalItems, (item) => item.content), ['全局正文']);
+  assert.deepEqual(Array.from(env.state.projectItems, (item) => item.content), ['项目正文']);
+  const watches = host.requests.filter((request) => request.method === 'fs.watch');
+  assert.deepEqual(watches.map((request) => request.params.path).sort(), [GLOBAL, PROJECT].sort());
+  for (const request of host.requests.filter((entry) => entry.method.startsWith('fs.'))) {
+    assert.equal(request.params.contextKey, CONTEXT_KEY, request.method + ' should carry contextKey');
+  }
+  assert.deepEqual(host.requests.filter((request) => request.method === 'fs.list').map((request) => request.params.path).sort(), [GLOBAL, PROJECT].sort());
+  assert.deepEqual(host.requests.filter((request) => request.method === 'fs.read').map((request) => request.params.path).sort(), [NOTE, PROJECT_NOTE].sort());
+  for (const request of watches) assert.equal(request.params.recursive, false);
+
+  env.state.openEdit(null);
+  env.state.form.name = 'created';
+  env.state.form.description = '新摘要';
+  env.state.form.content = '新正文';
+  await env.state.save();
+  await env.idle();
+  const write = host.requests.find((request) => request.method === 'fs.write');
+  assert.ok(write);
+  assert.equal(write.params.path, GLOBAL + '/created.md');
+  assert.equal(write.params.contextKey, CONTEXT_KEY);
+  assert.match(write.params.content, /新正文/);
+  assert.equal(host.stores.get(CONTEXT_KEY).get(GLOBAL + '/created.md'), write.params.content);
+});
+
+test('缺少或无效的公开 contextKey/home/workspace 时示例报告错误且不发文件请求', async (t) => {
+  const invalidContexts = [
+    ['missing contextKey', (context) => { delete context.contextKey; }],
+    ['empty contextKey', (context) => { context.contextKey = ''; }],
+    ['missing home', (context) => { delete context.home; }],
+    ['empty home', (context) => { context.home = ''; }],
+    ['non-string home', (context) => { context.home = 17; }],
+    ['missing workspace', (context) => { delete context.workspace; }],
+    ['empty workspace', (context) => { context.workspace = ''; }],
+    ['non-string workspace', (context) => { context.workspace = {}; }],
+    ['control in key', (context) => { context.contextKey = 'key\nline'; }],
+    ['key is a path', (context) => { context.contextKey = '/private/key'; }],
+    ['relative workspace', (context) => { context.workspace = 'workspace'; }],
+    ['parent segment', (context) => { context.workspace = '/srv/../another'; }],
+    ['hidden control in home', (context) => { context.home = '/home/\u202Ename'; }],
+    ['backslash in home', (context) => { context.home = '/home\\name'; }],
+    ['scheme in workspace', (context) => { context.workspace = 'data://folder'; }]
+  ];
+  for (const [name, invalidate] of invalidContexts) {
+    await t.test(name, async (t) => {
+      const context = { ...HOST_CONTEXT };
+      invalidate(context);
+      const host = createServedSdkHost(context);
+      const env = createPage(t, {}, () => {}, host.sdk);
+      await env.idle();
+      assert.match(env.state.refreshError, /读取页面上下文失败/);
+      assert.equal(host.requests.filter((request) => request.method.startsWith('fs.')).length, 0);
+    });
+  }
 });
 
 test('版本为 1.0.1，使用上下文中的文件根与 pluginApi', async (t) => {
@@ -585,6 +818,27 @@ test('隐藏不刷新，shown/resumed 可刷新且忽略非 lifecycle 事件', a
   await env.idle();
   assert.equal(env.state.globalItems[0].content, '显示正文');
   assert.equal(env.calls.filter((call) => call.method === 'list').length, 2);
+});
+
+test('两个订阅注册尚未返回时隐藏并重新显示，不重复订阅或读取隐藏期间的信号', async (t) => {
+  const gate = deferred();
+  const env = createPage(t, initial(), (env) => { env.hooks.watch = () => gate.promise; });
+  await env.idle();
+  assert.equal(env.watches.length, 2);
+  env.calls.length = 0;
+  env.lifecycle('hidden', false);
+  await env.idle();
+  for (const watch of env.watches) watch.handler({ path: watch.path, changes: [] });
+  await env.tick();
+  assert.equal(env.calls.length, 0);
+  env.lifecycle('shown');
+  await env.idle();
+  gate.resolve();
+  await env.tick();
+  assert.equal(env.watches.length, 2);
+  assert.equal(env.calls.filter((c) => c.method === 'list').length, 2);
+  env.unmount();
+  assert.equal(env.watches.every((w) => w.stopped === 1), true);
 });
 
 test('卸载清理订阅、事件、返回处理器与计时器，晚到订阅也取消', async (t) => {

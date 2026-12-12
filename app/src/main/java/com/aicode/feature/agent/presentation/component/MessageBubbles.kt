@@ -264,6 +264,7 @@ internal fun AgentMessageItem(
      *  这一排按钮，随时能复制或回退自己发的话。时间戳与用量、耗时属于信息，不受它控制。 */
     showActions: Boolean = false,
     playbackSettled: Boolean = true,
+    streamKey: String? = null,
     liveOutput: String? = null,
     markdownCache: MarkdownRenderCache? = null,
     onRewindClick: ((String) -> Unit)? = null,
@@ -389,6 +390,7 @@ internal fun AgentMessageItem(
             ReasoningBubble(
                 text = message.reasoning.orEmpty(),
                 cache = markdownCache,
+                streamKey = if (playbackSettled) null else "${message.id}:reasoning",
                 durationMs = reasoningDurationMs,
                 expandedOverride = reasoningExpandedOverride,
                 defaultExpanded = defaultReasoningExpanded,
@@ -425,6 +427,7 @@ internal fun AgentMessageItem(
                             AssistantMessageBubble(
                                 text = displayedContent,
                                 cache = markdownCache,
+                                streamKey = if (playbackSettled) null else streamKey ?: "${message.id}:content",
                                 isChunkHeader = isChunkHeader,
                                 isChunkFooter = isChunkFooter,
                                 onRendered = { renderedContent = it },

@@ -98,6 +98,32 @@ class RemoteAgentConfigSshTransportTest {
         verify(exactly = 0) { owner.close() }
     }
 
+    @Test fun sourceChangeInStderrCancelsBlockedStdoutWithoutWaitingForDeadline() = runBlocking {
+        val output = BlockingInput()
+        val changed = CancellationException("selection changed")
+        val stale = ThreadLocal<Boolean>()
+        setup(output, object : InputStream() {
+            override fun read(): Int {
+                check(output.entered.await(5, TimeUnit.SECONDS))
+                stale.set(true)
+                return -1
+            }
+        })
+        every { session.close() } answers { output.close() }
+        val transport = SshAgentConfigTransport(connection, {
+            if (stale.get() == true) {
+                stale.remove()
+                throw changed
+            }
+        }, 5_000)
+        val failure = runCatching { transport.execute(key, "command", byteArrayOf(), 10) }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals(changed.message, failure?.message)
+        assertEquals(0L, output.closed.count)
+        verify(exactly = 1) { session.close() }
+        verify(exactly = 0) { owner.close() }
+    }
+
     @Test fun totalDeadlineClosesOwnedChannelOnBlockedOutput() = runBlocking {
         val output = BlockingInput()
         setup(output)

@@ -8,8 +8,8 @@ import android.view.ContextThemeWrapper
 import android.view.View
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
-import com.aicode.feature.workspace.domain.FileAccessProvider
-import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import javax.inject.Provider
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -39,7 +39,7 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
 class BrowserThumbnailScopeTest {
     private val dispatcher = StandardTestDispatcher()
-    private val files = mockk<FileAccessProvider>(relaxed = true)
+    private val executions = mockk<Provider<WorkspaceExecutionContextFactory>>()
     private lateinit var manager: BrowserManager
     private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var view: WebView
@@ -48,7 +48,7 @@ class BrowserThumbnailScopeTest {
     @Before
     fun prepare() {
         Dispatchers.setMain(dispatcher)
-        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>(), workspace)
+        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), executions, workspace)
         view = mockk(relaxed = true) {
             every { width } returns 1200
             every { height } returns 2400
@@ -82,7 +82,7 @@ class BrowserThumbnailScopeTest {
             assertEquals(2048, capped.height)
             assertEquals(before, manager.state.value)
             verify(exactly = 0) { view.loadUrl(any<String>()) }
-            verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+            verify(exactly = 0) { executions.get() }
         } finally {
             thumbnail.recycle(); detail.recycle(); capped.recycle()
         }
@@ -99,7 +99,7 @@ class BrowserThumbnailScopeTest {
         assertEquals(before, manager.state.value)
         verify { view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
         verify(exactly = 0) { view.loadUrl(any<String>()) }
-        verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { executions.get() }
     }
 
     @Test
@@ -113,7 +113,7 @@ class BrowserThumbnailScopeTest {
             assertTrue(holder.javaClass.getDeclaredField("paused").apply { isAccessible = true }.get(holder) as Boolean)
             assertEquals(0, BrowserManager::class.java.getDeclaredField("activeAutomationCount").apply { isAccessible = true }.get(manager))
             verify(exactly = 0) { view.onResume(); view.onPause(); view.loadUrl(any<String>()) }
-            verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+            verify(exactly = 0) { executions.get() }
             verify { view.setLayerType(View.LAYER_TYPE_NONE, null) }
         } finally {
             bitmap.recycle()
@@ -129,7 +129,7 @@ class BrowserThumbnailScopeTest {
         @Suppress("UNCHECKED_CAST")
         val tabs = BrowserManager::class.java.getDeclaredField("tabs").apply { isAccessible = true }.get(manager) as List<Any>
         assertEquals(listOf(holder), tabs)
-        verify(exactly = 0) { view.onResume(); view.draw(any()); files.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { view.onResume(); view.draw(any()); executions.get() }
     }
 
     @Test
@@ -137,6 +137,6 @@ class BrowserThumbnailScopeTest {
         every { view.draw(any<Canvas>()) } answers { every { view.progress } returns 20 }
         assertNull(manager.captureThumbnail("existing"))
         verify { view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
-        verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { executions.get() }
     }
 }

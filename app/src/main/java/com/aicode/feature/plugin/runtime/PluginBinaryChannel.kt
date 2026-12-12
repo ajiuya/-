@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -75,7 +76,8 @@ internal class PluginBinaryChannel(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val handshakeTimeoutMs: Long = 5_000L,
     private val partialTimeoutMs: Long = 5_000L,
-    private val chunkSize: Int = PluginBinaryCodec.DEFAULT_CHUNK_BYTES
+    private val chunkSize: Int = PluginBinaryCodec.DEFAULT_CHUNK_BYTES,
+    private val retainTimedOutRequest: () -> Boolean = { false }
 ) : AutoCloseable {
     private data class StreamItem(val chunk: BinaryStreamChunk, val cost: Int)
     private class Credit {
@@ -90,6 +92,7 @@ internal class PluginBinaryChannel(
         val bytes = ByteArrayOutputStream()
         var streamed = false
         var receivedHeader = false
+        @Volatile var sent = false
         @Volatile var finished = false
         @Volatile var draining = false
         var expiry: Job? = null
@@ -116,6 +119,8 @@ internal class PluginBinaryChannel(
     private val stopped = CompletableDeferred<Unit>()
     private var nextId = 1u
     private var lastPeerId = 0x80000000u
+    private var callbacksQuarantined = false
+    private var writingCallback = false
     private var connection: BinarySocketConnection? = null
     private var connecting: BinarySocketConnection? = null
     @Volatile private var windowNegotiated = false
@@ -173,16 +178,16 @@ internal class PluginBinaryChannel(
             }
         }
         try {
-            withTimeout(handshakeTimeoutMs) { task.await() }
+            withTimeoutOrNull(handshakeTimeoutMs) { task.await() }
+                ?: throw PluginProcessException("PLUGIN_IPC_HANDSHAKE_FAILED", "IPC connection or authentication timed out")
         } catch (error: Exception) {
             val reason = when (error) {
-                is TimeoutCancellationException -> PluginProcessException("PLUGIN_IPC_HANDSHAKE_FAILED", "IPC connection or authentication timed out")
                 is PluginProcessException -> error
                 is CancellationException -> PluginProcessException("PLUGIN_CANCELLED", "IPC connection was cancelled")
                 else -> PluginProcessException("PLUGIN_IPC_HANDSHAKE_FAILED", "IPC connection or authentication failed")
             }
             close(reason)
-            if (error is CancellationException && error !is TimeoutCancellationException) throw error
+            if (error is CancellationException) throw error
             throw reason
         }
     }
@@ -194,6 +199,7 @@ internal class PluginBinaryChannel(
         timeoutMs: Long = 120_000L
     ): BinaryResult = exchange(method, payload.size, timeoutMs, Pending()) { id, state ->
         sendRequest(id, method, metaParams, payload)
+        state.sent = true
         state.response.await()
     }
 
@@ -208,6 +214,7 @@ internal class PluginBinaryChannel(
         val signals = Channel<StreamItem>(capacity)
         exchange(method, payload.size, timeoutMs, Pending(signals)) { id, state ->
             sendRequest(id, method, metaParams, payload, streaming = true)
+            state.sent = true
             for (item in signals) {
                 emit(item.chunk)
                 failure?.let { throw it }
@@ -245,6 +252,7 @@ internal class PluginBinaryChannel(
                     }
                     state.uploadEnding = true
                     send(BinaryFrame(BinaryFrameType.STREAM_END, id))
+                    state.sent = true
                 }
                 try {
                     val result = state.response.await()
@@ -266,7 +274,7 @@ internal class PluginBinaryChannel(
         if (chunked) sendChunks(id, payload)
     }
 
-    private suspend fun <T> exchange(
+    private suspend fun <T : Any> exchange(
         method: String, payloadBytes: Int, timeoutMs: Long, state: Pending,
         block: suspend (UInt, Pending) -> T
     ): T {
@@ -280,10 +288,18 @@ internal class PluginBinaryChannel(
             allocated
         }
         try {
-            return withTimeout(timeoutMs) { block(id, state).also { failure?.let { throw it } } }
+            val result = withTimeoutOrNull(timeoutMs) { block(id, state).also { failure?.let { throw it } } }
+            if (result != null) return result
+            currentCoroutineContext().ensureActive()
+            failure?.let { throw it }
+            if (!state.sent || state.finished || !isConnected || !quarantineCallbacks() || !retainTimedOutRequest()) {
+                throw PluginProcessException("PLUGIN_TIMEOUT", "IPC request timed out")
+            }
+            cancelRequest(id, state)
+            currentCoroutineContext().ensureActive()
+            failure?.let { throw it }
         } catch (error: Exception) {
             val reason = when (error) {
-                is TimeoutCancellationException -> PluginProcessException("PLUGIN_TIMEOUT", "IPC request timed out")
                 is PluginProcessException -> error
                 is CancellationException -> PluginProcessException("PLUGIN_CANCELLED", "IPC request was cancelled")
                 else -> PluginProcessException("PLUGIN_STREAM_FAILED", "IPC request failed")
@@ -293,29 +309,35 @@ internal class PluginBinaryChannel(
                 throw error
             }
             close(reason)
-            if (error is CancellationException && error !is TimeoutCancellationException) throw error
+            if (error is CancellationException) throw error
             throw reason
         } finally {
             if (!state.draining || state.finished) pending.remove(id, state)
             state.signals?.cancel()
             state.credit.changed.cancel()
         }
+        throw IsolatedPluginTimeout()
+    }
+
+    private fun quarantineCallbacks(): Boolean = synchronized(lock) {
+        callbacksQuarantined = true
+        failure == null && !writingCallback && inbound.isEmpty()
     }
 
     private suspend fun cancelRequest(id: UInt, state: Pending) {
         val cancel = synchronized(state) {
-            if (state.finished) false else {
+            if (state.finished || state.draining) false else {
                 state.draining = true
                 state.bytes.reset()
                 state.signals?.cancel()
+                state.expiry = scope.launch {
+                    delay(partialTimeoutMs)
+                    if (pending[id] === state && !state.finished) close(PluginProcessException("PLUGIN_CANCEL_UNKNOWN", "IPC cancellation was not acknowledged"))
+                }
                 true
             }
         }
         if (!cancel) return
-        state.expiry = scope.launch {
-            delay(partialTimeoutMs)
-            if (pending[id] === state && !state.finished) close(PluginProcessException("PLUGIN_CANCEL_UNKNOWN", "IPC cancellation was not acknowledged"))
-        }
         try {
             withContext(NonCancellable) {
                 withTimeout(partialTimeoutMs) {
@@ -341,12 +363,24 @@ internal class PluginBinaryChannel(
                 caller?.ensureActive()
                 checkCurrent()
                 check()
-                val conn = synchronized(lock) { ensureConnected(); requireNotNull(connection) }
-                inputBudget.consume(PluginBinaryCodec.HEADER_BYTES + frame.meta.size + frame.payload.size)
-                PluginBinaryCodec.writeFrame(conn.outputStream, frame)
-                caller?.ensureActive()
-                check()
-                checkCurrent()
+                val callback = frame.streamId > 0x80000000u
+                val conn = synchronized(lock) {
+                    ensureConnected()
+                    if (callback) {
+                        checkCallbacksAllowed()
+                        writingCallback = true
+                    }
+                    requireNotNull(connection)
+                }
+                try {
+                    inputBudget.consume(PluginBinaryCodec.HEADER_BYTES + frame.meta.size + frame.payload.size)
+                    PluginBinaryCodec.writeFrame(conn.outputStream, frame)
+                    caller?.ensureActive()
+                    check()
+                    checkCurrent()
+                } finally {
+                    if (callback) synchronized(lock) { writingCallback = false }
+                }
             }
         }
         task.invokeOnCompletion { writes.release() }
@@ -387,11 +421,11 @@ internal class PluginBinaryChannel(
     }
 
     private suspend fun releaseCredit(id: UInt, state: Pending, cost: Int) {
-        val update = synchronized(state) {
+        synchronized(state) {
+            if (state.finished || state.draining || failure != null) return
             state.receiveCredit += cost
-            !state.finished && failure == null
         }
-        if (update) send(makeFrame(BinaryFrameType.WINDOW_UPDATE, id, buildJsonObject { put("bytes", cost) }))
+        send(makeFrame(BinaryFrameType.WINDOW_UPDATE, id, buildJsonObject { put("bytes", cost) }))
     }
 
     private fun readFrame(conn: BinarySocketConnection, capture: Boolean): Pair<BinaryFrame?, Any?> {
@@ -457,12 +491,17 @@ internal class PluginBinaryChannel(
             BinaryFrameType.EVENT -> {
                 if (frame.streamId != 0u || meta.keys.any { it !in setOf("name", "payload") }) invalid()
                 val name = string(meta, "name")
+                synchronized(lock) { checkCallbacksAllowed() }
                 onEvent(snapshot, name, meta["payload"] ?: kotlinx.serialization.json.JsonNull, frame.payload)
             }
             BinaryFrameType.REQ -> receiveRequest(frame, meta, snapshot)
             else -> if (frame.streamId in 1u..0x7fffffffu) receiveResponse(frame, meta)
                 else receiveRequestPart(frame, meta)
         }
+    }
+
+    private fun checkCallbacksAllowed() {
+        if (callbacksQuarantined) throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "IPC callbacks were isolated after timeout")
     }
 
     private fun receiveRequest(frame: BinaryFrame, meta: JsonObject, snapshot: Any?) {
@@ -472,6 +511,7 @@ internal class PluginBinaryChannel(
         val streamed = flag(meta, "streamed")
         synchronized(lock) {
             failure?.let { throw it }
+            checkCallbacksAllowed()
             if (frame.streamId <= lastPeerId || inbound.containsKey(frame.streamId)) invalid()
             if (inbound.size >= PLUGIN_MAX_HOST_REQUESTS) throw PluginProcessException("PLUGIN_HOST_BUSY", "IPC inbound request limit reached")
             lastPeerId = frame.streamId
@@ -518,6 +558,7 @@ internal class PluginBinaryChannel(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 state.handler.checkCurrent()
+                synchronized(lock) { checkCallbacksAllowed() }
                 val result = state.handler.invoke(state.bytes.toByteArray())
                 state.handler.checkCurrent()
                 if (PluginBinaryCodec.encodeMeta(result.meta).size > PluginBinaryCodec.MAX_META_BYTES || result.payload.size > PluginBinaryCodec.MAX_PAYLOAD_BYTES) limit()
@@ -563,22 +604,33 @@ internal class PluginBinaryChannel(
 
     private suspend fun receiveResponse(frame: BinaryFrame, meta: JsonObject) {
         val state = pending[frame.streamId] ?: invalid()
-        if (state.finished) invalid()
-        if (state.draining) {
-            drainResponse(frame, meta, state)
-            return
-        }
         val cost = if (windowNegotiated && (frame.type in setOf(BinaryFrameType.STREAM_DATA, BinaryFrameType.STREAM_END) ||
                 frame.type == BinaryFrameType.RESP && flag(meta, "streamed"))) PluginBinaryCodec.streamFrameCost(frame.meta.size, frame.payload.size) else 0
         synchronized(state) {
-            if (cost > state.receiveCredit) throw PluginProcessException("PLUGIN_STREAM_BACKPRESSURE", "IPC peer exceeded the receive window")
-            state.receiveCredit -= cost
+            if (state.finished) invalid()
+            // The SDK sends this terminal acknowledgement out of band even when the
+            // consumer has used its last credit. No data or result can bypass the window.
+            val cancelAck = state.draining && frame.type == BinaryFrameType.STREAM_END &&
+                frame.payload.isEmpty() && meta.size == 1 && meta["cancelled"] == JsonPrimitive(true)
+            if (!cancelAck) {
+                if (cost > state.receiveCredit) throw PluginProcessException("PLUGIN_STREAM_BACKPRESSURE", "IPC peer exceeded the receive window")
+                state.receiveCredit -= cost
+            }
+            if (state.draining) {
+                drainResponse(frame, meta, state)
+                return
+            }
+            acceptResponse(frame, meta, state, cost)
         }
+        if (state.signals == null && cost > 0 && !state.finished) releaseCredit(frame.streamId, state, cost)
+    }
+
+    private fun acceptResponse(frame: BinaryFrame, meta: JsonObject, state: Pending, cost: Int) {
         when (frame.type) {
             BinaryFrameType.ERR -> {
                 if (frame.payload.isNotEmpty()) invalid()
                 val error = remoteError(meta)
-                synchronized(state) { state.finished = true }
+                state.finished = true
                 state.response.completeExceptionally(error)
                 state.signals?.close(error)
                 pending.remove(frame.streamId, state)
@@ -590,7 +642,7 @@ internal class PluginBinaryChannel(
                 state.meta = meta
                 state.size = accumulate(state, frame)
                 deliverChunk(state, BinaryStreamChunk(meta, frame.payload, !state.streamed), cost)
-                if (!state.streamed) finishResponse(frame.streamId, state)
+                if (!state.streamed) finishResponse(state)
             }
             BinaryFrameType.STREAM_DATA, BinaryFrameType.STREAM_END -> {
                 if (state.receivedHeader && !state.streamed) invalid()
@@ -600,7 +652,7 @@ internal class PluginBinaryChannel(
                 if (meta.containsKey("error")) {
                     val error = meta["error"] as? JsonObject ?: invalid()
                     val failure = remoteError(error)
-                    synchronized(state) { state.finished = true }
+                    state.finished = true
                     state.response.completeExceptionally(failure)
                     state.signals?.close(failure)
                     pending.remove(frame.streamId, state)
@@ -610,26 +662,38 @@ internal class PluginBinaryChannel(
                 state.size = accumulate(state, frame)
                 state.meta = JsonObject(state.meta + meta)
                 deliverChunk(state, BinaryStreamChunk(meta, frame.payload, frame.type == BinaryFrameType.STREAM_END), cost)
-                if (frame.type == BinaryFrameType.STREAM_END) finishResponse(frame.streamId, state)
+                if (frame.type == BinaryFrameType.STREAM_END) finishResponse(state)
             }
             else -> invalid()
         }
-        if (state.signals == null && cost > 0 && !state.finished) releaseCredit(frame.streamId, state, cost)
     }
 
     private fun drainResponse(frame: BinaryFrame, meta: JsonObject, state: Pending) {
-        if (frame.type !in setOf(BinaryFrameType.RESP, BinaryFrameType.ERR, BinaryFrameType.STREAM_DATA, BinaryFrameType.STREAM_END)) invalid()
-        val cost = if (windowNegotiated && (frame.type in setOf(BinaryFrameType.STREAM_DATA, BinaryFrameType.STREAM_END) ||
-                frame.type == BinaryFrameType.RESP && flag(meta, "streamed"))) PluginBinaryCodec.streamFrameCost(frame.meta.size, frame.payload.size) else 0
-        synchronized(state) {
-            if (cost > state.receiveCredit) throw PluginProcessException("PLUGIN_STREAM_BACKPRESSURE", "IPC peer exceeded the cancelled receive window")
-            state.receiveCredit -= cost
-            state.metaSize += frame.meta.size
-            state.size += frame.payload.size
-            if (state.metaSize > PluginBinaryCodec.MAX_META_BYTES || state.size > PluginBinaryCodec.MAX_PAYLOAD_BYTES) limit()
+        state.metaSize += frame.meta.size
+        state.size += frame.payload.size
+        if (state.metaSize > PluginBinaryCodec.MAX_META_BYTES || state.size > PluginBinaryCodec.MAX_PAYLOAD_BYTES) limit()
+        val finished = when (frame.type) {
+            BinaryFrameType.ERR -> {
+                if (frame.payload.isNotEmpty()) invalid()
+                true
+            }
+            BinaryFrameType.RESP -> {
+                if (state.receivedHeader || state.streamed) invalid()
+                state.receivedHeader = true
+                state.streamed = flag(meta, "streamed")
+                !state.streamed
+            }
+            BinaryFrameType.STREAM_DATA, BinaryFrameType.STREAM_END -> {
+                val end = frame.type == BinaryFrameType.STREAM_END
+                if (!end && frame.payload.isEmpty() && meta.isEmpty()) invalid()
+                if ((flag(meta, "cancelled") || flag(meta, "cancel")) && (!end || frame.payload.isNotEmpty())) invalid()
+                if (meta.containsKey("error") && meta["error"] !is JsonObject) invalid()
+                state.streamed = true
+                end
+            }
+            else -> invalid()
         }
-        if (frame.type in setOf(BinaryFrameType.ERR, BinaryFrameType.STREAM_END) ||
-            frame.type == BinaryFrameType.RESP && !flag(meta, "streamed")) {
+        if (finished) {
             state.finished = true
             state.expiry?.cancel()
             pending.remove(frame.streamId, state)
@@ -637,22 +701,13 @@ internal class PluginBinaryChannel(
     }
 
     private fun deliverChunk(state: Pending, chunk: BinaryStreamChunk, cost: Int) {
-        synchronized(state) {
-            if (state.draining) return
-            if (state.signals?.trySend(StreamItem(chunk, cost))?.isFailure == true) {
-                throw PluginProcessException("PLUGIN_STREAM_BACKPRESSURE", "IPC stream consumer exceeded its bounded queue")
-            }
+        if (state.signals?.trySend(StreamItem(chunk, cost))?.isFailure == true) {
+            throw PluginProcessException("PLUGIN_STREAM_BACKPRESSURE", "IPC stream consumer exceeded its bounded queue")
         }
     }
 
-    private fun finishResponse(id: UInt, state: Pending) {
-        synchronized(state) {
-            state.finished = true
-            if (state.draining) {
-                state.expiry?.cancel()
-                pending.remove(id, state)
-            }
-        }
+    private fun finishResponse(state: Pending) {
+        state.finished = true
         state.response.complete(BinaryResult(state.meta, state.bytes.toByteArray()))
         state.signals?.close()
     }

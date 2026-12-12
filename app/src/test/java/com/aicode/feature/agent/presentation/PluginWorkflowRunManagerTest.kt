@@ -292,6 +292,17 @@ class PluginWorkflowRunManagerTest {
         assertEquals(request.inputMessageId, rows.first().id)
         assertEquals("Hello Room", rows.last().content)
         assertTrue(rows.last().id.startsWith("plugin-final-"))
+        val pending = manager.assistantSnapshots.value.getValue(ROOT).single()
+        assertTrue(pending.persisted)
+        assertFalse(pending.live)
+        assertEquals(rows.last().id, pending.messageId)
+        assertEquals(rows.last().content, pending.content)
+        assertTrue(pending.committedBy >= rows.last().timestamp && pending.committedBy < Long.MAX_VALUE)
+        assertNull(manager.streamingTexts.value[ROOT])
+        manager.acknowledgeRendered(pending.copy())
+        assertSame(pending, manager.assistantSnapshots.value.getValue(ROOT).single())
+        manager.acknowledgeRendered(pending)
+        assertFalse(ROOT in manager.assistantSnapshots.value)
         assertEquals(0, rows.last().inputTokens)
         assertEquals(0, rows.last().outputTokens)
         val row = requireNotNull(database.chatSessionDao().getById(ROOT))
@@ -365,6 +376,56 @@ class PluginWorkflowRunManagerTest {
         assertEquals("old-state", database.chatSessionDao().getById(ROOT)?.workflowState)
         releasePausedTurn()
         assertNoNativeExecution()
+    }
+
+    @Test
+    fun retirementAlsoJoinsTitleGenerationThatOutlivedTheTurn() = runTest(dispatcher, timeout = 20.seconds) {
+        val entered = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val adapter = PluginAgentWorkflowAdapter(capture, definition, runtime, PluginWorkflowEventBus(), Provider { gateway }) {}
+        val workflow = object : com.aicode.feature.agent.domain.workflow.AgentWorkflow by adapter {
+            override suspend fun generateTitle(context: com.aicode.feature.agent.domain.model.AgentContext, request: String): String? {
+                entered.complete(Unit)
+                try { kotlinx.coroutines.awaitCancellation() } finally { stopped.complete(Unit) }
+            }
+        }
+        workflows.syncPluginWorkflows(PLUGIN, listOf(WorkflowDescriptor(definition.key, "Flow", PLUGIN) to workflow), workflowOwner) {}
+        assertTrue(manager.awaitReady())
+        val turn = manager.executeAgentRequestStream("title request", projectRoot = root, targetSessionId = ROOT)
+        withContext(Dispatchers.Default) { withTimeout(10_000) { turn.join(); entered.await() } }
+        assertFalse(stopped.isCompleted)
+        manager.retireBackend(publication) {
+            assertTrue(stopped.isCompleted)
+            assertEquals(2, invocations.size)
+            assertTrue(runCatching { invocations.last().checkCurrent() }.isFailure)
+        }
+        assertNoNativeExecution()
+    }
+
+    @Test
+    fun retirementJoinsTheActualWorkflowAndRefusesNewRunsUntilCleanupReturns() = runTest(dispatcher, timeout = 20.seconds) {
+        val turn = capturePausedTurn()
+        val running = requireNotNull(pausedJob)
+        val accepted = mutableListOf<String?>()
+        try {
+            manager.retireBackend(publication) {
+                assertTrue(running.isCompleted)
+                assertTrue(running.isCancelled)
+                assertFalse(fixture.jobs.containsKey(ROOT))
+                assertTrue(runCatching { turn.requireCurrent() }.isFailure)
+                for (sid in listOf(ROOT, null)) {
+                    val job = manager.executeAgentRequestStream("blocked", projectRoot = root, targetSessionId = sid,
+                        onAcceptance = { accepted += it })
+                    assertTrue(job.isCancelled)
+                    assertTrue(manager.showUsage(sid, root).isCancelled)
+                }
+                assertNull(manager.compactSession(ROOT, root))
+                assertEquals(listOf<String?>(null, null), accepted)
+            }
+            assertEquals(1, invocations.size)
+            assertEquals("old-state", database.chatSessionDao().getById(ROOT)?.workflowState)
+            assertNoNativeExecution()
+        } finally { releasePausedTurn() }
     }
 
     @Test

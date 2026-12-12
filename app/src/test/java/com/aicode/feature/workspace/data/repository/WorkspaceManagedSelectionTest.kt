@@ -16,7 +16,6 @@ import com.aicode.feature.agent.domain.tool.browser.BrowserManager
 import com.aicode.feature.agent.domain.tool.browser.BrowserDocumentLifetime
 import com.aicode.feature.agent.domain.tool.browser.BrowserConsoleEntry
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
-import com.aicode.feature.workspace.domain.FileAccessProvider
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentHashMap
@@ -207,8 +206,7 @@ class WorkspaceManagedSelectionTest {
         val token = requireNotNull(repository.browserWorkspaceToken.value)
         val state = registry.browserWorkspaceState
         Dispatchers.setMain(Dispatchers.Unconfined)
-        val browser = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), mockk<FileAccessProvider>(),
-            PathHomeResolver(mode, connection), state)
+        val browser = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), mockk(), state)
         val view = mockk<WebView>(relaxed = true)
         val type = BrowserManager::class.java.declaredClasses.single { it.simpleName == "TabHolder" }
         val holder = type.declaredConstructors.single { it.parameterCount == 16 }.apply { isAccessible = true }

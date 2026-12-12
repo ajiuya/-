@@ -368,17 +368,26 @@ class PluginWorkspaceRepositoryTest {
         }
         assertTrue(runCatching { repository.createWorkspace("child") }.exceptionOrNull() is IllegalStateException)
         assertTrue(runCatching { repository.deleteWorkspace(metadata) }.exceptionOrNull() is IllegalStateException)
-        coVerify(exactly = 0) { gateway.authorize(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            gateway.authorize(any(), any(), any(), any(), any(), any())
+            gateway.authorizeOperations(any(), any(), any(), any(), matchNullable { true })
+        }
         publish("register", command = true)
         directories.set(directories.open(publication, "new-push") {}, listOf(metadata))
         repository.initialize()
-        coEvery { gateway.authorize(any(), "Bash", any(), PluginApprovalOperation.EXECUTE_COMMAND, any(), any()) } throws
-            PluginHostException("USER_REJECTED", "Execution has no approval")
+        val args = buildJsonObject {
+            put("command", "reported"); put("projectPath", metadata.path); put("timeoutMs", 1000L); put("unbounded", false)
+            put("backendId", backendId); put("workspaceId", metadata.id)
+        }
+        coEvery {
+            gateway.authorizeOperations(match { it.workspaceRef == metadata.ref && it.workspacePath == metadata.path },
+                listOf("Bash" to args), PluginApprovalOperation.EXECUTE_COMMAND, any(), any())
+        } throws PluginHostException("USER_REJECTED", "Execution has no approval")
         val executable = executionFactory().freeze(runtimeOwner = owner)
         val failure = runCatching { withContext(executable) { commands.runCommandSync("reported", metadata.path, 1000) } }.exceptionOrNull()
         assertTrue(failure is PluginHostException)
         assertEquals("USER_REJECTED", (failure as PluginHostException).code)
-        coVerify(exactly = 1) { gateway.authorize(any(), "Bash", any(), PluginApprovalOperation.EXECUTE_COMMAND, any(), any()) }
+        coVerify(exactly = 1) { gateway.authorizeOperations(any(), any(), any(), any(), matchNullable { true }) }
         coVerify(exactly = 0) { runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
         verify(exactly = 0) { runtime.invokeStream(any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         assertNoNativeIo()

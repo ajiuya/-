@@ -66,6 +66,7 @@ class StreamRequestTimingTest {
 
     @Test
     fun queuedRequestWithoutAStartedEventCannotInferFirstContentFromTheQueueClock() = runTest {
+        val messageId = stream.messageId
         stream.onChunk(AIStreamChunk.RequestQueued(1))
         advance(5_000)
         stream.onChunk(AIStreamChunk.TextDelta("body"))
@@ -77,7 +78,7 @@ class StreamRequestTimingTest {
         assertNull(stream.admittedAtElapsed)
         assertNull(stream.ttfbElapsed)
         assertUnknownMetadata(stream)
-        assertEquals(listOf(AgentEvent.RequestQueued(1), AgentEvent.AssistantDelta("body")), events)
+        assertEquals(listOf(AgentEvent.RequestQueued(1), AgentEvent.AssistantDelta("body", messageId)), events)
     }
 
     @Test
@@ -227,6 +228,7 @@ class StreamRequestTimingTest {
             accumulator.onChunk(restart)
 
             assertEquals(expected, emitted.last())
+            assertNull(accumulator.finalResponse)
             assertUnknownMetadata(accumulator)
             assertNull(accumulator.ttfbElapsed)
             assertTrue(accumulator.text.isEmpty())

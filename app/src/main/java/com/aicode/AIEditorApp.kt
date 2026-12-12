@@ -25,6 +25,7 @@ import com.aicode.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aicode.feature.settings.data.repository.LanguageSettingsRepository
 import com.aicode.feature.settings.data.repository.LogSettingsRepository
 import com.aicode.feature.settings.data.remote.ModelMetadataService
+import com.aicode.feature.settings.presentation.component.SponsorImageLoader
 import com.aicode.feature.terminal.domain.KeepaliveWorker
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import dagger.hilt.android.HiltAndroidApp
@@ -474,6 +475,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         if (!clearAll && level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
         ThumbnailCache.trim(clearAll)
         com.aicode.feature.agent.presentation.component.LatexCache.trim(clearAll)
+        SponsorImageLoader.trimActive(clearAll)
         FileLogger.memoryCheckpoint(TAG, "trim-memory", details = "level=$level clearAll=$clearAll")
     }
 
@@ -483,6 +485,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         if (isCrashProcess(this)) return
         ThumbnailCache.trim(clearAll = true)
         com.aicode.feature.agent.presentation.component.LatexCache.trim(clearAll = true)
+        SponsorImageLoader.trimActive(clearAll = true)
         FileLogger.memoryCheckpoint(TAG, "low-memory")
     }
 

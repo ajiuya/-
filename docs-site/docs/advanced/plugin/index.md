@@ -23,7 +23,7 @@
 
 仓库插件构建工具与 JavaScript SDK 使用 Node.js 18 或更高版本；建议使用受支持的长期维护版本。开发环境和运行插件的手机环境分别准备：服务器上能构建，不代表手机本地容器已有解释器。
 
-在仓库根目录执行：
+**在仓库内开发**：插件类型检查（含模板源码）和示例构建使用仓库内的私有 SDK `0.1.1`。`build:plugins` 只构建 `plugins/samples` 下的示例，不构建独立模板。在仓库根目录执行：
 
 ```sh
 npm --prefix plugins ci --include=dev --no-audit --no-fund
@@ -37,6 +37,12 @@ npm --prefix plugins run build:plugins
 ```
 
 安装依赖会执行锁定包的安装逻辑，先核对仓库及锁文件。不要删除锁文件或更换依赖版本来掩盖构建失败。项目使用专用 Node 目录时，只在这些命令的运行环境中设置对应路径即可。
+
+**独立使用模板**：将整个 `plugins/template` 复制到仓库外，先确认所用包源能提供 `@jieapi/plugin-sdk@^0.2.0`，再按模板的 `package.json` 准备开发依赖。无需在旁边放置 `sdk` 目录。进入复制后的目录，依次运行 `npm run typecheck` 和 `npm run build`，检查 `dist/main.js`、`dist/pages/config.html` 及页面引用的资源。仓库内的检查通过不代表独立模板的依赖可从包源安装。
+
+调用 `aicode.context()` 后，先用 `'overlayId' in context` 区分浮层和普通页面。普通页面有 `contextKey`，但 `home` 和 `workspace` 可能都缺失；SSH 下还可能只有 `workspace`。即使所用 SDK 把目录标为必填，也要分别检查后再使用，不要根据 `home` 推算工作区路径。
+
+普通页面收到 `ui.lifecycle` 的隐藏通知后应暂停刷新，重新显示时再读取当前上下文和所需数据。文件通知可能合批；收到 `fs.changed` 的 `truncated: true` 时，请重新读取对应目录，不要只靠变更明细还原完整状态。异步调用的完成顺序可能不同，依赖前一步结果的操作应等待它完成。
 
 构建后检查清单引用的运行时入口和页面都存在，再打包插件目录。ZIP 根目录应直接包含清单，而不是在外面多包一层目录。GitHub 自动生成的源码压缩包不能直接当作插件安装包。
 

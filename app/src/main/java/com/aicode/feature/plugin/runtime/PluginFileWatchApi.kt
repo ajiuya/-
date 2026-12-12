@@ -27,10 +27,11 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal data class PluginFileWatchTarget(val path: String, val hostDirectory: File?, val execution: WorkspaceExecutionContext?, val checkCurrent: () -> Unit)
+internal data class PluginFileWatchTarget(val path: String, val hostDirectory: File?, val execution: WorkspaceExecutionContext?, val checkCurrent: () -> Unit,
+    val logicalPath: String = path)
 
 data class PluginFileWatchEvent(val sourceContext: PluginInvocationContext, val pageId: String, val subscriptionId: String, val batch: FileChangeBatch,
-    internal val handle: String, internal val generation: Long, val errorCode: String? = null)
+    internal val handle: String, internal val generation: Long, val errorCode: String? = null, val path: String = "")
 
 @Singleton
 class PluginFileWatchApi @Inject constructor(
@@ -54,19 +55,24 @@ class PluginFileWatchApi @Inject constructor(
     private val mutableEvents = MutableSharedFlow<PluginFileWatchEvent>(extraBufferCapacity = 0)
     val events: Flow<PluginFileWatchEvent> = mutableEvents.asSharedFlow()
 
-    suspend fun watch(context: PluginInvocationContext, pageId: String, params: JsonObject): JsonObject {
-        if (pageId.isBlank() || pageId.length > 128 || params.keys.any { it !in setOf("subscriptionId", "path", "recursive") }) invalid()
-        val id = string(params, "subscriptionId", 128)
-        val path = string(params, "path", 4096)
-        val recursive = params["recursive"]?.let { (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.booleanOrNull ?: invalid() } ?: false
+    suspend fun watch(context: PluginInvocationContext, pageId: String, params: JsonObject, pageOpen: () -> Boolean = { true }): JsonObject {
+        val request = context.stripContextKey(params)
+        if (pageId.isBlank() || pageId.length > 128 || request.keys.any { it !in setOf("subscriptionId", "path", "recursive") }) invalid()
+        val id = string(request, "subscriptionId", 128)
+        val path = string(request, "path", 4096)
+        val recursive = request["recursive"]?.let { (it as? JsonPrimitive)?.takeUnless { p -> p.isString }?.booleanOrNull ?: invalid() } ?: false
         context.checkIntegrity()
         val target = files.watchTarget(context, path)
+        if (target.hostDirectory == null && target.execution?.remoteSource == null) {
+            throw PluginHostException("WATCH_UNAVAILABLE", "This filesystem does not support directory watches")
+        }
         val arguments = buildJsonObject { put("path", target.path); put("operation", "watch"); put("recursive", recursive) }
         gateway.get().authorize(context, "list", arguments, PluginApprovalOperation.READ_FILES, arguments.toString())
         withContext(Dispatchers.IO + (target.execution ?: kotlin.coroutines.EmptyCoroutineContext)) { target.checkCurrent() }
         val key = pageId to id
         val entry = Subscription(context, pageId, id, target, recursive)
         synchronized(lock) {
+            if (!pageOpen()) throw PluginHostException("CONTEXT_CHANGED", "Page was closed")
             val existing = subscriptions[key]
             if (existing != null && existing.owner != entry.owner) throw PluginHostException("WATCH_NOT_FOUND", "Subscription belongs to another source")
             if (subscriptions.size >= 64 || subscriptions.values.count { it.owner == entry.owner } >= 16) throw PluginHostException("WATCH_LIMIT", "Plugin watch limit reached")
@@ -79,6 +85,12 @@ class PluginFileWatchApi @Inject constructor(
         }
         entry.observer!!.start()
         return buildJsonObject { put("subscriptionId", id) }
+    }
+
+    suspend fun unwatchRequest(context: PluginInvocationContext, pageId: String, params: JsonObject): JsonObject {
+        val request = context.stripContextKey(params)
+        if (request.keys != setOf("subscriptionId")) invalid()
+        return unwatch(context, pageId, string(request, "subscriptionId", 128))
     }
 
     suspend fun unwatch(context: PluginInvocationContext, pageId: String, subscriptionId: String): JsonObject {
@@ -118,13 +130,14 @@ class PluginFileWatchApi @Inject constructor(
             try {
             withContext(execution ?: kotlin.coroutines.EmptyCoroutineContext) {
                 entry.target.checkCurrent()
-                val batches = entry.target.hostDirectory?.let { hub.watchHostDir(it, entry.target.path, recursive = entry.recursive, filter = WatchFilter(followGitignore = false)) }
+                val batches = entry.target.hostDirectory?.let { hub.watchHostDir(it, entry.target.logicalPath, recursive = entry.recursive, filter = WatchFilter(followGitignore = false)) }
                     ?: hub.watchRemoteDir(requireNotNull(execution), entry.target.path, entry.recursive, WatchFilter(followGitignore = false))
                 try {
                     batches.collect { batch ->
                         entry.target.checkCurrent()
                         val current = synchronized(lock) { !entry.removed && entry.generation == generation && visibility[entry.pageId] != false }
-                        if (current) mutableEvents.emit(PluginFileWatchEvent(entry.context, entry.pageId, entry.id, batch, entry.handle, generation))
+                        if (current) mutableEvents.emit(PluginFileWatchEvent(entry.context, entry.pageId, entry.id,
+                            publicBatch(entry.target, batch), entry.handle, generation, path = entry.target.logicalPath))
                     }
                 } finally {
                     val job = currentCoroutineContext()[Job]
@@ -135,9 +148,32 @@ class PluginFileWatchApi @Inject constructor(
             catch (_: Exception) {
                 val current = synchronized(lock) { !entry.removed && entry.generation == generation }
                 if (current) mutableEvents.emit(PluginFileWatchEvent(entry.context, entry.pageId, entry.id,
-                    FileChangeBatch(emptyList(), truncated = true), entry.handle, generation, "WATCH_UNAVAILABLE"))
+                    FileChangeBatch(emptyList(), truncated = true), entry.handle, generation, "WATCH_UNAVAILABLE", entry.target.logicalPath))
             }
         }
+    }
+
+    private fun publicBatch(target: PluginFileWatchTarget, batch: FileChangeBatch): FileChangeBatch {
+        // FileChangeHub joins base + '/' + relative, including for the data:// scheme.
+        val logical = target.logicalPath
+        val root = if (target.hostDirectory != null) logical else target.path
+        val prefix = if (root == "data://") root else root.trimEnd('/') + "/"
+        val destination = if (logical == "data://") logical else logical.trimEnd('/') + "/"
+        var changed = false
+        val changes = batch.changes.map { change ->
+            val path = change.containerPath
+            val relative = when {
+                path == root -> ""
+                path.startsWith(prefix) -> path.removePrefix(prefix).trimStart('/')
+                else -> "" // Never forward an event outside the captured root.
+            }
+            val mapped = if (relative.isEmpty()) logical else destination + relative
+            if (mapped == path) change else {
+                changed = true
+                change.copy(containerPath = mapped)
+            }
+        }
+        return if (changed) batch.copy(changes = changes) else batch
     }
 
     private fun removeLocked(entry: Subscription) {

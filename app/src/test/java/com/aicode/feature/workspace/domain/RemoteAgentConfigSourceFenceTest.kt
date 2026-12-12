@@ -16,6 +16,7 @@ import io.mockk.verify
 import java.io.ByteArrayOutputStream
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -30,6 +31,8 @@ class RemoteAgentConfigSourceFenceTest {
     private val settings = mockk<ContainerSettingsRepository>()
     private val workspace = mockk<WorkspaceRepository>()
     private val mode = ExecutionModeHolder().apply { setMode(ExecutionMode.REMOTE_SSH) }
+    private val selection = MutableStateFlow(WorkspaceRepository.Selection(null))
+    private var configurationRevision = 0L
     private var selectionRevision = 0L
     private var profile = "a"
         set(value) { if (field != value) selectionRevision++; field = value }
@@ -41,6 +44,8 @@ class RemoteAgentConfigSourceFenceTest {
     private fun access(): RemoteSftpFileAccess {
         every { settings.activeProfileIdFlow } returns flow { emit(profile) }
         every { settings.activeProfileSelectionRevision } answers { selectionRevision }
+        every { settings.profileConfigurationRevision } answers { configurationRevision }
+        every { workspace.selection } returns selection
         every { workspace.currentPath() } answers { root }
         every { connection.config } returns RemoteConnectionConfig("host", username = "user", auth = RemoteAuth.Password("fixture"), remoteWorkspacePath = root)
         every { connection.remoteHome } answers { identity.home }
@@ -103,6 +108,33 @@ class RemoteAgentConfigSourceFenceTest {
         val third = access.agentConfigSourceIdentity()
         assertNotEquals(first, third)
         assertTrue(runCatching { withContext(old) { access.agentConfigSourceIdentity() } }.exceptionOrNull() is CancellationException)
+    }
+
+    @Test fun workspaceRoundTripModeRoundTripAndConfigurationRevisionRevokeWarmDefinitions() = runBlocking {
+        val access = access()
+        val changes = listOf<() -> Unit>(
+            {
+                root = "/second"
+                selection.value = WorkspaceRepository.Selection(null)
+                root = "/project"
+                selection.value = WorkspaceRepository.Selection(null)
+            },
+            { mode.setMode(ExecutionMode.LOCAL_PROOT); mode.setMode(ExecutionMode.REMOTE_SSH) },
+            { configurationRevision++ }
+        )
+        var first = snapshot(access)
+        changes.forEachIndexed { index, change ->
+            val captured = frozen(access)
+            change()
+            assertTrue(runCatching { withContext(captured) { snapshot(access) } }.exceptionOrNull() is CancellationException)
+            assertEquals(2 * (index + 1), batches)
+            body = "revision-$index"
+            val latest = snapshot(access)
+            assertNotEquals(first.identity, latest.identity)
+            assertEquals(body, latest.files.values.single())
+            first = latest
+        }
+        assertEquals(8, batches)
     }
 
     @Test fun sameHostReconnectUsesNewUuidAndNeverOldWarmResult() {

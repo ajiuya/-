@@ -1049,15 +1049,34 @@ class WorkflowRootSessionApprovalTest {
                 try {
                     val request = awaitRequest()
                     assertNull(request.sessionGrant)
+                    assertFalse(request.canAllowSession)
                     permissions.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
-                    val events = run.await()
-                    val result = events.filterIsInstance<AgentEvent.ToolCallFinished>().single()
+                    assertEquals(request, permissions.pendingById(request.id))
+                    assertFalse(run.isCompleted)
+                    permissions.resolve(request.id, PermissionChoice.REJECT)
+                    val result = run.await().filterIsInstance<AgentEvent.ToolCallFinished>().single()
+                    assertTrue(result.isError)
+                    assertTrue(result.result.contains("USER_REJECTED"))
+                    assertNull(permissions.pendingById(request.id))
+                } finally { run.cancelAndJoin() }
+
+                // 真实管理器忽略不可选的响应；另模拟非法返回，验证工作流的第二层检查。
+                mockkObject(permissions)
+                try {
+                    coEvery { permissions.awaitApproval(any()) } answers {
+                        val request = firstArg<PendingToolPermission>()
+                        assertNull(request.sessionGrant)
+                        assertFalse(request.canAllowSession)
+                        PermissionChoice.ALWAYS_SESSION
+                    }
+                    responses(AIResponse("host file", listOf(call(tool, 2, "touch /system/etc/hosts"))), AIResponse("done"))
+                    val result = collect().filterIsInstance<AgentEvent.ToolCallFinished>().single()
                     assertTrue(result.isError)
                     assertTrue(result.result.contains("INVALID_APPROVAL_CHOICE"))
                     assertTrue(issued.isEmpty())
                     assertTrue(executed.isEmpty())
                     assertTrue(allowed.isEmpty())
-                } finally { run.cancelAndJoin() }
+                } finally { unmockkObject(permissions) }
             }
         }
     }

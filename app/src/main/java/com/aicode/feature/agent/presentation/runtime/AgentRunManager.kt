@@ -26,6 +26,7 @@ import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
 import com.aicode.feature.agent.domain.memory.ProjectProgressCollector
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentImage
+import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
@@ -261,6 +262,21 @@ class AgentRunManager internal constructor(
     val startupError: StateFlow<String?> = _startupError.asStateFlow()
 
     private val admissionLock = Any()
+    private val backendJobFence = ExecutionBackendJobFence(admissionLock)
+
+    // A request can already be creating a session or persisting its queue entry before a
+    // session id is known. Register it before starting, then recheck at the handoff.
+    private fun trackSource(job: Job, source: Result<RunSource>?): Boolean = synchronized(admissionLock) {
+        val selected = source?.getOrNull()?.backendSelection ?: return@synchronized true
+        val publication = selected.publication ?: return@synchronized selected.id == null
+        backendRegistry?.selectionRevision == selected.revision && !publication.revoked &&
+            backendJobFence.track(job, publication)
+    }
+
+    private fun startForSource(job: Job, source: Result<RunSource>?) {
+        if (trackSource(job, source)) job.start() else job.cancel(CancellationException("Backend is switching"))
+    }
+
     private val admissionOwners = mutableMapOf<String, Job>()
     private val pendingRequestRegistrations = mutableMapOf<String, Pair<Job, CompletableDeferred<Unit>>>()
     private val rewindAdmissionGates = mutableMapOf<String, CompletableDeferred<Boolean>>()
@@ -298,7 +314,7 @@ class AgentRunManager internal constructor(
                 handoff.retainOwner && (commandOwners[sessionId] !== handoff.owner || sessionJobs[sessionId]?.isCompleted == false)
         if (job.isCancelled || job.isCompleted || sessionId in managedSessions || sessionId in deletedSessionIds ||
             sessionId in _stoppingSessions.value || !stopAllSettled.value ||
-            epoch != acceptanceEpoch || occupied) {
+            epoch != acceptanceEpoch || occupied || !trackSource(job, source)) {
             return@synchronized false
         }
         if (handoff?.retainOwner != true) admissionOwners[sessionId] = job
@@ -444,16 +460,16 @@ class AgentRunManager internal constructor(
     private fun advanceStatusGeneration(sessionId: String) = _statusGenerations.update {
         it + (sessionId to (it.getOrDefault(sessionId, 0L) + 1L))
     }
-    private val _streamingTexts = MutableStateFlow<Map<String, String?>>(emptyMap())
-    val streamingTexts: StateFlow<Map<String, String?>> = _streamingTexts.asStateFlow()
-    private val _streamingReasonings = MutableStateFlow<Map<String, String?>>(emptyMap())
-    val streamingReasonings: StateFlow<Map<String, String?>> = _streamingReasonings.asStateFlow()
-    private val _reasoningTimings = MutableStateFlow<Map<String, Pair<Long, Long?>>>(emptyMap())
-    val reasoningTimings: StateFlow<Map<String, Pair<Long, Long?>>> = _reasoningTimings.asStateFlow()
+    private val assistantStreams = AssistantStreamStore()
+    internal val assistantSnapshots = assistantStreams.snapshots
+    internal fun acknowledgeRendered(frame: AssistantStream) = assistantStreams.acknowledge(frame)
+
+    // 子会话摘要仍只消费正在输出的正文，不能把待 UI 交接的已落库消息算作新输出。
+    val streamingTexts = assistantSnapshots.map { sessions ->
+        sessions.mapNotNull { (sid, frames) -> frames.lastOrNull()?.takeIf { it.live }?.content?.let { sid to it } }.toMap()
+    }.stateIn(managerScope, SharingStarted.Eagerly, emptyMap())
     private val _reasoningDurations = MutableStateFlow<Map<String, Long>>(emptyMap())
     val reasoningDurations: StateFlow<Map<String, Long>> = _reasoningDurations.asStateFlow()
-    private val _reasoningCommits = MutableStateFlow<Map<String, String>>(emptyMap())
-    val reasoningCommits: StateFlow<Map<String, String>> = _reasoningCommits.asStateFlow()
     private val _requestQueueStates = MutableStateFlow<Map<String, RequestQueueState>>(emptyMap())
     val requestQueueStates: StateFlow<Map<String, RequestQueueState>> = _requestQueueStates.asStateFlow()
     private val _retryStates = MutableStateFlow<Map<String, RetryState?>>(emptyMap())
@@ -664,8 +680,6 @@ class AgentRunManager internal constructor(
         setGenerationSpeed(sessionId, null)
     }
 
-    fun streamingReasoningKey(sessionId: String): String = "reasoning:stream:$sessionId"
-
     private fun setAgentState(sessionId: String, state: AgentUIState) {
         _agentStates.value = _agentStates.value + (sessionId to state)
     }
@@ -766,15 +780,6 @@ class AgentRunManager internal constructor(
         if (speed != null && speed.tokensPerSecond <= 0.0) return
         _generationSpeeds.value = if (speed == null) _generationSpeeds.value - sessionId
             else _generationSpeeds.value + (sessionId to speed)
-    }
-
-    private fun setStreamingText(sessionId: String, text: String?) {
-        _streamingTexts.value = if (text == null) _streamingTexts.value - sessionId else _streamingTexts.value + (sessionId to text)
-    }
-
-    private fun setStreamingReasoning(sessionId: String, text: String?) {
-        if (text == null) _reasoningTimings.value -= sessionId
-        _streamingReasonings.value = if (text == null) _streamingReasonings.value - sessionId else _streamingReasonings.value + (sessionId to text)
     }
 
     private fun setRequestQueueState(sessionId: String, state: RequestQueueState?) {
@@ -1062,7 +1067,7 @@ class AgentRunManager internal constructor(
     )
 
     private fun flushPendingNotifications(sessionId: String, drainFence: QueueMutationFence) {
-        managerScope.launch {
+        val dispatch = managerScope.launch(start = CoroutineStart.LAZY) {
             if (!awaitReady(sessionId)) return@launch
             notificationDispatch.withLock {
                 if (pendingNotificationStops > 0 || sessionId in managedSessions || sessionId in deletedSessionIds || sessionId in planRejectedSessions || sessionId in _stoppingSessions.value) return@withLock
@@ -1098,6 +1103,7 @@ class AgentRunManager internal constructor(
                 }
             }
         }
+        startForSource(dispatch, drainFence.source)
     }
 
     private fun canStartRecovery(sessionId: String, reservation: Job? = null): Boolean {
@@ -1146,7 +1152,10 @@ class AgentRunManager internal constructor(
             return@synchronized
         }
         reservations.forEach { (sid, reservation) ->
-            check(admitSession(sid, reservation, source, epoch))
+            if (!admitSession(sid, reservation, source, epoch)) {
+                reservations.values.forEach { it.cancel() }
+                return@synchronized
+            }
         }
         _recoveryBusySessions.update { it + sessions }
         var entered = false
@@ -1193,7 +1202,7 @@ class AgentRunManager internal constructor(
                 _recoveryBusySessions.update { it - sessions }
             }
         }
-        batchJob.start()
+        startForSource(batchJob, source)
     } }
 
     private suspend fun resumePendingRecovery(
@@ -1470,7 +1479,7 @@ class AgentRunManager internal constructor(
             val initialFence = queueDrainFence(queueSessionId, source).copy(epoch = epoch)
             val registration = pendingRequestRegistrations[queueSessionId]?.second
             val rewindAdmission = rewindAdmissionGates[queueSessionId]
-            managerScope.launch {
+            val submissionJob = managerScope.launch(start = CoroutineStart.LAZY) {
                 beginQueueMutation(queueSessionId, source)
                 val fence = initialFence
                 fun isSubmissionCurrent(): Boolean = isQueueMutationCurrent(queueSessionId, fence) &&
@@ -1547,7 +1556,9 @@ class AgentRunManager internal constructor(
                         finishQueueMutation(queueSessionId, fence)
                     }
                 }
-            }.also { acceptance?.observe(it) }
+            }
+            acceptance?.observe(submissionJob)
+            startForSource(submissionJob, source)
         } else {
             executeAdmittedRequest(
                 request = request,
@@ -2036,139 +2047,99 @@ class AgentRunManager internal constructor(
                 acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance, handoff, onAdmitted)
         }
         val epoch = acceptanceEpoch
-        val job = managerScope.launch(start = CoroutineStart.LAZY) {
-            if (!awaitReady(targetSessionId)) return@launch
-            stopAllSettled.first { it }
-            if (epoch != acceptanceEpoch) return@launch
-            val sessionId = targetSessionId ?: requestAcceptance.withLock { ensureSession(projectRoot, source) }
-            if (sessionId.isBlank()) {
-                FileLogger.w(TAG, "工作区未就绪，跳过请求")
-                return@launch
-            }
-            val revision = admissionRevision ?: unresolvedRevisions.getOrDefault(sessionId, 0)
-            if (!isSessionFenceCurrent(sessionId, revision)) return@launch
-            val requestJob = requireNotNull(coroutineContext[Job])
-            if (targetSessionId == null && !admitSession(sessionId, requestJob, source, epoch,
-                    reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
-                    sessionJobs[sessionId] = requestJob
-                }) {
-                synchronized(admissionLock) {
-                    if (enqueueIfResolvedBusy && requestJob.isActive && epoch == acceptanceEpoch &&
-                        isSessionFenceCurrent(sessionId, revision) &&
-                        runCatching { checkSource(source.getOrThrow()) }.isSuccess && isSessionBusy(sessionId)) {
-                        enqueueCapturedRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
-                            inputAttachments, isAutoTrigger, persistUserMessage, sessionId, subAgentInstructionId, acceptance,
-                            QueueSubmissionFence(source, epoch, revision))
-                    } else acceptance?.invoke(null)
-                }
-                return@launch
-            }
-            if (resolved != null) {
-                requireSessionFence(sessionId, revision, projectRoot)
-                val command = runResolvedCommand(resolved, request, sessionId, projectRoot, currentFile, selectedCode, source,
-                    acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance,
-                    AdmissionHandoff(requestJob, retainOwner = false))
-                try {
-                    command.join()
-                } finally {
-                    withContext(NonCancellable) { if (!command.isCompleted) command.cancelAndJoin() }
-                }
-                return@launch
-            }
-            if (sessionJobs[sessionId] !== requestJob) return@launch
-            val queueDrainFence = rememberQueueDrainFence(sessionId, requestJob, source, epoch)
-            val currentSession = sessionUseCase.getSessionById(sessionId)
-            if (acceptedRecoveryRun == null && recoveryRequestId == null && !resuming && notificationSeqs.isNotEmpty() &&
-                agentNotificationCenter.peek(sessionId).none { it.seq in notificationSeqs }) return@launch
-            if (currentSession == null || currentSession.id != sessionId || currentSession.workspacePath != projectRoot ||
-                acceptedRecoveryRun != null && currentSession.executionGeneration != acceptedRecoveryRun.generation ||
-                epoch != acceptanceEpoch || sessionJobs[sessionId] !== requestJob) return@launch
-            requireSessionFence(sessionId, revision, currentSession.workspacePath, currentSession.executionGeneration)
-            suspend fun checkSessionIdentity() {
-                val latest = requireSessionFence(sessionId, revision, currentSession.workspacePath, currentSession.executionGeneration)
-                if (latest.workspaceRef != currentSession.workspaceRef || latest.workflowId != currentSession.workflowId) {
-                    throw CancellationException("Session workflow or workspace binding changed")
-                }
-                checkSessionSource(latest, source.getOrThrow())
-                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive) throw CancellationException("Session run owner changed")
-            }
-            if (expectedSubAgentEvent != null && !isCurrentSubAgentEvent(expectedSubAgentEvent)) {
-                subAgentEventBus.release(sessionId)
-                return@launch
-            }
-            if (currentSession.providerId.isNullOrBlank() || currentSession.model.isNullOrBlank()) {
-                val defaultProviderId = defaultModelSettingsRepository.getDefaultProviderId().takeIf { it.isNotBlank() }
-                val defaultModel = defaultModelSettingsRepository.getDefaultModel().takeIf { it.isNotBlank() }
-                checkSessionIdentity()
-                if (defaultProviderId != null && defaultModel != null) {
-                    sessionUseCase.updateProviderModel(sessionId, defaultProviderId, defaultModel)
-                    checkSessionIdentity()
-                }
-            }
-            checkSessionIdentity()
-            if (sessionJobs[sessionId] !== requestJob || epoch != acceptanceEpoch) return@launch
-            FileLogger.d(TAG, "stream start: sid=$sessionId prevState=${_agentStates.value[sessionId]} isAutoTrigger=$isAutoTrigger")
-            agentLiveNotificationManager.markSessionStarted(sessionId)
-            setAgentState(sessionId, AgentUIState.Streaming)
-            protectJob(requestJob)
-            if (!isAutoTrigger && persistUserMessage && notificationSeqs.isEmpty() && !request.startsWith(BACKGROUND_NOTIFICATION_PREFIX)) {
-                turnStartedElapsed[sessionId] = SystemClock.elapsedRealtime()
-            } else {
-                turnStartedElapsed.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
-            }
-            val isSubSession = currentSession.parentId != null
-            var latestAssistantBodyId: String? = null
-            val runMessageIds = linkedSetOf<String>()
-            var terminalInteractionRecorded = false
-            var turnSucceeded = false
-            var sawCompleted = false
-            var planRejected = false
-            var goalActiveAtTurn = false
-            var turnHadActivity = false
-            var pendingTitleRequest: (() -> Unit)? = null
-            val hasCustomWorkflow = currentSession.workflowId?.let {
+
+        // 每个请求独立持有跨阶段状态，避免取消处理区覆盖整个大协程的所有挂起点。
+        class AdmittedTurn(
+            private val sessionId: String,
+            private val revision: Long,
+            private val requestJob: Job,
+            private val currentSession: ChatSessionEntity,
+            private val queueDrainFence: QueueMutationFence,
+            private val checkSessionIdentity: suspend () -> Unit
+        ) {
+            private val root = currentSession.workspacePath
+            private val isSubSession = currentSession.parentId != null
+            private var latestAssistantBodyId: String? = null
+            private val runMessageIds = linkedSetOf<String>()
+            private var terminalInteractionRecorded = false
+            private var turnSucceeded = false
+            private var sawCompleted = false
+            private var failed = false
+            private var planRejected = false
+            private var goalActiveAtTurn = false
+            private var turnHadActivity = false
+            private var pendingTitleRequest: (() -> Unit)? = null
+            private val hasCustomWorkflow = currentSession.workflowId?.let {
                 it != com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID
             } == true
-            var workflowFinished = false
-            fun startPendingTitle() {
+            private var workflowFinished = false
+            private val isGoalTurn = !persistUserMessage
+            private var recoveryRun = acceptedRecoveryRun
+            private var acceptedRequestId = recoveryRequestId ?: acceptedRecoveryRun?.requestId
+            private var progressCollector: ProjectProgressCollector? = null
+            private var workflowInvocation: com.aicode.feature.plugin.runtime.PluginInvocationContext? = null
+            private var workflowExecution: com.aicode.feature.workspace.domain.WorkspaceExecutionContext? = null
+            private var pluginRecoveryStep: RecoveryStep? = null
+            private var workflowAgentContext: AgentContext? = null
+            private val pluginDeclaredTools = hashSetOf<String>()
+            private var progressOutcome = "interrupted"
+            private var recoveryOutcome = RecoveryStatus.INTERRUPTED
+
+            private fun startPendingTitle() {
                 if (hasCustomWorkflow && !workflowFinished) return
                 val start = pendingTitleRequest ?: return
                 pendingTitleRequest = null
                 start()
             }
-            val isGoalTurn = !persistUserMessage
-            var recoveryRun = acceptedRecoveryRun
-            var acceptedRequestId = recoveryRequestId ?: acceptedRecoveryRun?.requestId
-            var executionCapture = acceptedCapture
-            var progressCollector: ProjectProgressCollector? = null
-            var workflowInvocation: com.aicode.feature.plugin.runtime.PluginInvocationContext? = null
-            var workflowExecution: com.aicode.feature.workspace.domain.WorkspaceExecutionContext? = null
-            var pluginRecoveryStep: RecoveryStep? = null
-            var workflowAgentContext: AgentContext? = null
-            val pluginDeclaredTools = hashSetOf<String>()
-            var progressOutcome = "interrupted"
-            var recoveryOutcome = RecoveryStatus.INTERRUPTED
-            try {
-                val root = currentSession.workspacePath
+
+            suspend fun run() {
+                try {
+                    drive()
+                } catch (e: CancellationException) {
+                    onCancelled()
+                    throw e
+                } catch (e: Exception) {
+                    onFailure(e)
+                } finally {
+                    cleanup()
+                }
+            }
+
+            private suspend fun drive() {
                 val fixedSource = source.getOrThrow()
                 checkSessionSource(currentSession, fixedSource)
                 val inheritedProject = currentSession.parentId?.let(projectMemoryRuntimeBindings::get)
-                executionCapture = executionCapture ?: projectMemoryIdentityResolver.capture(root,
+                val executionCapture = acceptedCapture ?: projectMemoryIdentityResolver.capture(root,
                     projectMemoryJournal.sessionIdentity(sessionId) ?: inheritedProject?.identity, headless = isAutoTrigger || isSubSession)
                 checkSessionIdentity()
                 val sourceCapture = executionCapture?.let { freezeCapture(it, fixedSource) }
                     ?: throw IllegalStateException(context.getString(R.string.recovery_request_not_saved))
-                val baseCapture = ProjectMemoryCapture(sourceCapture.identity, sourceCapture.channelGeneration) {
-                    checkSessionIdentity()
-                    sourceCapture.assertCurrent()
-                    checkSessionIdentity()
-                }
-                val frozenCapture = if (expectedSubAgentEvent == null || acceptedRecoveryRun != null) baseCapture else ProjectMemoryCapture(
-                    baseCapture.identity, baseCapture.channelGeneration
-                ) {
-                    baseCapture.assertCurrent()
-                    if (!isCurrentSubAgentEvent(expectedSubAgentEvent)) throw CancellationException("Subagent parent execution changed")
-                }
+                val frozenCapture = bindTurnCapture(sourceCapture, checkSessionIdentity,
+                    expectedSubAgentEvent.takeIf { acceptedRecoveryRun == null })
+                val accepted = claimRequest(frozenCapture, fixedSource) ?: return
+                val ownedRun = requireNotNull(recoveryRun)
+                if (isSubSession) startSubAgent(ownedRun, frozenCapture)
+                val historyStartedNs = System.nanoTime()
+                FileLogger.memoryCheckpoint(TAG, "history.start",
+                    details = "operation=$historyStartedNs requestChars=${request.length} attachments=${inputAttachments.size}")
+                val history = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
+                FileLogger.memoryCheckpoint(TAG, "history.ready", elapsedMs = (System.nanoTime() - historyStartedNs) / 1_000_000,
+                    details = "operation=$historyStartedNs messages=${history.size}")
+                val isFirst = history.isEmpty()
+                val preparedModelRequest = if (resuming) {
+                    recoveryContinuationInput(requireNotNull(ownedRun.resumeSnapshot),
+                        requireNotNull(recoveryRepository.payload(accepted.id)), accepted.inputMessageId,
+                        history, todoItemDao.getBySessionOnce(sessionId).map { it.toDomain() })
+                } else modelRequest
+                val userMsgId = if (resuming) "resume_${ownedRun.id}" else accepted.inputMessageId
+                persistInput(accepted, ownedRun, userMsgId, isFirst, fixedSource, sourceCapture)
+                val agentContext = prepareWorkflow(accepted, ownedRun, userMsgId, history, frozenCapture, fixedSource,
+                    inheritedProject?.projectId)
+                collectWorkflow(preparedModelRequest, agentContext, ownedRun, frozenCapture)
+                finishTurn(ownedRun, frozenCapture)
+            }
+
+            private suspend fun claimRequest(frozenCapture: ProjectMemoryCapture, fixedSource: RunSource): RecoveryRequest? {
                 frozenCapture.assertCurrent()
                 val environment = recoveryCodec.encodeToString(frozenCapture.identity)
                 if (epoch != acceptanceEpoch || sessionId in deletedSessionIds) throw CancellationException("Request acceptance changed")
@@ -2196,12 +2167,13 @@ class AgentRunManager internal constructor(
                     throw CancellationException("Request acceptance changed")
                 }
                 recoveryRun = recoveryRun ?: recoveryRepository.claim(accepted.id, environment)
-                val ownedRun = recoveryRun ?: run {
+                val ownedRun = recoveryRun
+                if (ownedRun == null) {
                     recoveryRepository.awaitConfirmation(accepted.id)
                     if (sessionJobs[sessionId] === requestJob) setAgentState(sessionId, AgentUIState.Idle)
-                    return@launch
+                    return null
                 }
-                if (!recoveryRepository.isCurrent(ownedRun.id)) return@launch
+                if (!recoveryRepository.isCurrent(ownedRun.id)) return null
                 activeRecoveryRuns[sessionId] = ownedRun.id
                 if (fixedSource.workspaceRef?.backendKind == com.aicode.feature.workspace.domain.model.WorkspaceRef.BackendKind.PLUGIN) {
                     workflowExecution = workspaceExecutionContextFactory.freeze(frozenCapture,
@@ -2215,44 +2187,38 @@ class AgentRunManager internal constructor(
                     acceptance(sessionId)
                 }
                 if (resuming) fileVersions.beginRecovery(sessionId)
-                var failed = false
-                if (isSubSession) {
-                    val parentId = requireNotNull(currentSession.parentId)
-                    if (!subAgentEventBus.tryMarkStarted(sessionId)) {
-                        _subAgentWaitingSlots.value += sessionId
-                        try {
-                            while (!subAgentEventBus.tryMarkStarted(sessionId)) {
-                                delay(100)
-                                if (acceptedRecoveryRun != null) frozenCapture.assertCurrent()
-                            }
-                        } finally {
-                            _subAgentWaitingSlots.value -= sessionId
+                return accepted
+            }
+
+            private suspend fun startSubAgent(ownedRun: RecoveryRun, frozenCapture: ProjectMemoryCapture) {
+                val parentId = requireNotNull(currentSession.parentId)
+                if (!subAgentEventBus.tryMarkStarted(sessionId)) {
+                    _subAgentWaitingSlots.value += sessionId
+                    try {
+                        while (!subAgentEventBus.tryMarkStarted(sessionId)) {
+                            delay(100)
+                            if (acceptedRecoveryRun != null) frozenCapture.assertCurrent()
                         }
+                    } finally {
+                        _subAgentWaitingSlots.value -= sessionId
                     }
-                    frozenCapture.assertCurrent()
-                    subAgentEventBus.recordForDisplay(SubAgentEvent(
-                        subSessionId = sessionId,
-                        parentSessionId = parentId,
-                        type = SubAgentEventType.STARTED,
-                        instructionId = subAgentInstructionId,
-                        runId = ownedRun.id,
-                        generation = ownedRun.generation,
-                        parentGeneration = expectedSubAgentEvent?.parentGeneration
-                    ))
                 }
-                val historyStartedNs = System.nanoTime()
-                FileLogger.memoryCheckpoint(TAG, "history.start",
-                    details = "operation=$historyStartedNs requestChars=${request.length} attachments=${inputAttachments.size}")
-                val history = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
-                FileLogger.memoryCheckpoint(TAG, "history.ready", elapsedMs = (System.nanoTime() - historyStartedNs) / 1_000_000,
-                    details = "operation=$historyStartedNs messages=${history.size}")
-                val isFirst = history.isEmpty()
-                val preparedModelRequest = if (resuming) {
-                    recoveryContinuationInput(requireNotNull(ownedRun.resumeSnapshot),
-                        requireNotNull(recoveryRepository.payload(accepted.id)), accepted.inputMessageId,
-                        history, todoItemDao.getBySessionOnce(sessionId).map { it.toDomain() })
-                } else modelRequest
-                val userMsgId = if (resuming) "resume_${ownedRun.id}" else accepted.inputMessageId
+                frozenCapture.assertCurrent()
+                subAgentEventBus.recordForDisplay(SubAgentEvent(
+                    subSessionId = sessionId,
+                    parentSessionId = parentId,
+                    type = SubAgentEventType.STARTED,
+                    instructionId = subAgentInstructionId,
+                    runId = ownedRun.id,
+                    generation = ownedRun.generation,
+                    parentGeneration = expectedSubAgentEvent?.parentGeneration
+                ))
+            }
+
+            private suspend fun persistInput(
+                accepted: RecoveryRequest, ownedRun: RecoveryRun, userMsgId: String, isFirst: Boolean,
+                fixedSource: RunSource, sourceCapture: ProjectMemoryCapture
+            ) {
                 val persistedRequest = if (notificationSeqs.isNotEmpty() && !resuming) modelRequest else request
                 if (!persistUserMessage) {
                     Unit
@@ -2274,7 +2240,9 @@ class AgentRunManager internal constructor(
                     if (isFirst && !skipTitleUpdate) {
                         sessionUseCase.updateTitle(sessionId, sessionUseCase.deriveTitle(request))
                         pendingTitleRequest = {
-                            managerScope.launch {
+                            // This job can outlive the turn, or be requested by its non-cancellable cleanup.
+                            val titleJob = managerScope.launch(start = CoroutineStart.LAZY) {
+                                checkSource(fixedSource)
                                 requireSessionFence(sessionId, revision, currentSession.workspacePath, currentSession.executionGeneration)
                                 var titleInvocation: com.aicode.feature.plugin.runtime.PluginInvocationContext? = null
                                 try {
@@ -2309,10 +2277,13 @@ class AgentRunManager internal constructor(
                                         if (latest.workflowId != currentSession.workflowId || latest.workspaceRef != currentSession.workspaceRef) {
                                             throw CancellationException("Title workflow binding changed")
                                         }
+                                        currentCoroutineContext().ensureActive()
+                                        checkSource(fixedSource)
                                         sessionUseCase.updateTitle(sessionId, title)
                                     }
                                 } finally { titleInvocation?.close() }
                             }
+                            startForSource(titleJob, source)
                         }
                     }
                 } else {
@@ -2321,6 +2292,12 @@ class AgentRunManager internal constructor(
                 }
                 messagePersistenceUseCase.invalidateHistory(sessionId)
                 sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
+            }
+
+            private suspend fun prepareWorkflow(
+                accepted: RecoveryRequest, ownedRun: RecoveryRun, userMsgId: String, history: List<AgentMessage>,
+                frozenCapture: ProjectMemoryCapture, fixedSource: RunSource, inheritedProjectId: String?
+            ): AgentContext {
                 val sessionEntity = sessionUseCase.getSessionById(sessionId)
                 val sessionDomain = sessionEntity?.toDomain()
                 val agentDefinition = withContext(Dispatchers.IO) {
@@ -2333,7 +2310,7 @@ class AgentRunManager internal constructor(
                     projectMemorySessionCoordinator.resolve(sessionId, frozenCapture.identity,
                         if (resuming) recoveryRepository.payload(accepted.id)?.request.orEmpty() else request,
                         explicitRequest = !isAutoTrigger && persistUserMessage && !isSubSession,
-                        inheritedProjectId = inheritedProject?.projectId)
+                        inheritedProjectId = inheritedProjectId)
                 }
                 frozenCapture.assertCurrent()
                 val resumeContext = projectSelection.context
@@ -2414,11 +2391,16 @@ class AgentRunManager internal constructor(
                     )
                     agentContext = agentContext.copy(turn = turn)
                 }
-                workflowAgentContext = agentContext
+                if (pendingTitleRequest != null) workflowAgentContext = agentContext
+                goalActiveAtTurn = sessionDomain?.goalStatus == GoalStatus.ACTIVE
+                return agentContext
+            }
+
+            private suspend fun collectWorkflow(
+                preparedModelRequest: String, agentContext: AgentContext, ownedRun: RecoveryRun, frozenCapture: ProjectMemoryCapture
+            ) {
                 val isSub = isSubSession
-                val goalActive = sessionDomain?.goalStatus == GoalStatus.ACTIVE
-                goalActiveAtTurn = goalActive
-                val tools = effectiveSessionTools(agentDefinition, isSub, goalActive)
+                val tools = effectiveSessionTools(agentContext.agentDefinition, isSub, goalActiveAtTurn)
                 var currentReasoningStart: Long? = null
                 var currentReasoningEnd: Long? = null
                 fun finishReasoning() {
@@ -2426,7 +2408,9 @@ class AgentRunManager internal constructor(
                     if (currentReasoningEnd == null) {
                         val end = System.currentTimeMillis()
                         currentReasoningEnd = end
-                        _reasoningTimings.value += sessionId to (start to end)
+                        assistantStreams.active(sessionId)?.let { frame ->
+                            assistantStreams.update(sessionId, frame.streamId) { it.copy(timing = start to end) }
+                        }
                     }
                 }
                 agentWorkflow.executeEvents(
@@ -2455,7 +2439,7 @@ class AgentRunManager internal constructor(
                             setRetryState(sessionId, null)
                             setKeySwitchState(sessionId, null)
                             setRequestQueueState(sessionId, null)
-                            setStreamingText(sessionId, event.accumulated)
+                            assistantStreams.update(sessionId, event.messageId) { it.copy(content = event.accumulated) }
                         }
                         is AgentEvent.ReasoningDelta -> {
                             startPendingTitle()
@@ -2466,8 +2450,9 @@ class AgentRunManager internal constructor(
                                 currentReasoningStart = System.currentTimeMillis()
                                 currentReasoningEnd = null
                             }
-                            _reasoningTimings.value += sessionId to (currentReasoningStart!! to currentReasoningEnd)
-                            setStreamingReasoning(sessionId, event.accumulated)
+                            assistantStreams.update(sessionId, event.messageId) {
+                                it.copy(reasoning = event.accumulated, timing = requireNotNull(currentReasoningStart) to currentReasoningEnd)
+                            }
                         }
                         is AgentEvent.ToolCallPreparing -> {
                             startPendingTitle()
@@ -2493,8 +2478,7 @@ class AgentRunManager internal constructor(
                             currentReasoningStart = null
                             currentReasoningEnd = null
                             setRetryState(sessionId, RetryState(event.attempt, event.maxRetries, event.error))
-                            setStreamingText(sessionId, null)
-                            setStreamingReasoning(sessionId, null)
+                            assistantStreams.clearCurrent(sessionId)
                             setKeySwitchState(sessionId, null)
                             setRequestQueueState(sessionId, null)
                         }
@@ -2503,8 +2487,7 @@ class AgentRunManager internal constructor(
                             currentReasoningStart = null
                             currentReasoningEnd = null
                             setKeySwitchState(sessionId, KeySwitchState(event.newIndex, event.total))
-                            setStreamingText(sessionId, null)
-                            setStreamingReasoning(sessionId, null)
+                            assistantStreams.clearCurrent(sessionId)
                         }
                         is AgentEvent.CompactionStarted -> {
                             if (!acceptCompactionEvent(sessionId, requestJob, event)) return@collect
@@ -2513,8 +2496,7 @@ class AgentRunManager internal constructor(
                             setRetryState(sessionId, null)
                             setKeySwitchState(sessionId, null)
                             setRequestQueueState(sessionId, null)
-                            setStreamingText(sessionId, null)
-                            setStreamingReasoning(sessionId, null)
+                            assistantStreams.clearCurrent(sessionId)
                         }
                         is AgentEvent.CompactionProgress, is AgentEvent.CompactionFinished -> acceptCompactionEvent(sessionId, requestJob, event)
                         is AgentEvent.ContextUsage -> _contextUsages.value += sessionId to event
@@ -2529,13 +2511,11 @@ class AgentRunManager internal constructor(
                             val reasoningDuration = currentReasoningStart?.let { start -> currentReasoningEnd?.minus(start) }
                             currentReasoningStart = null
                             currentReasoningEnd = null
-                            _reasoningCommits.value += streamingReasoningKey(sessionId) to event.messageId
-                            setStreamingReasoning(sessionId, null)
-                            setStreamingText(sessionId, null)
                             if (event.toolCalls.isEmpty()) setPreparingTool(sessionId, null)
                             val normalized = if (event.content.hasVisibleContent()) event.content else ""
                             val reasoning = event.reasoning.takeIf { it.hasVisibleContent() }
                             val msgId = event.messageId
+                            val frame = assistantStreams.settle(sessionId, msgId, normalized, reasoning)
                             if (reasoningDuration != null && reasoningDuration > 0) _reasoningDurations.value += msgId to reasoningDuration
                             messagePersistenceUseCase.persist(
                                 sessionId,
@@ -2564,6 +2544,7 @@ class AgentRunManager internal constructor(
                                     step
                                 } else null
                             )
+                            assistantStreams.persisted(frame, messagePersistenceUseCase.latestAssignedTimestamp)
                             if (event.inputTokens > 0 || event.outputTokens > 0) {
                                 _llmCallEvents.tryEmit(LlmCallEvent(sessionId, event.inputTokens, event.outputTokens, event.cachedInputTokens))
                                 runCatching {
@@ -2611,7 +2592,7 @@ class AgentRunManager internal constructor(
                             turnHadActivity = true
                             val msgId = "tool_${event.id}"
                             runMessageIds += msgId
-                            setStreamingText(sessionId, null)
+                            assistantStreams.clearCurrent(sessionId)
                             setPreparingTool(sessionId, null)
                             toolArgsByMsgId[msgId] = event.argsPreview
                             messagePersistenceUseCase.persist(sessionId, MessageRole.TOOL,
@@ -2714,7 +2695,10 @@ class AgentRunManager internal constructor(
                         }
                     }
                 }
-                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive || sessionId in deletedSessionIds) return@launch
+            }
+
+            private suspend fun finishTurn(ownedRun: RecoveryRun, frozenCapture: ProjectMemoryCapture) {
+                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive || sessionId in deletedSessionIds) return
                 turnSucceeded = sawCompleted && !failed && !planRejected
                 if (turnSucceeded) {
                     if (acceptedRecoveryRun != null) frozenCapture.assertCurrent()
@@ -2734,15 +2718,17 @@ class AgentRunManager internal constructor(
                     recoveryOutcome = RecoveryStatus.COMPLETED
                 }
                 sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
-                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive || sessionId in deletedSessionIds) return@launch
+                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive || sessionId in deletedSessionIds) return
                 val finishedState = _agentStates.value[sessionId]
                 if (!failed && !planRejected && (finishedState is AgentUIState.Loading || finishedState is AgentUIState.Streaming)) {
                     agentLiveNotificationManager.markCompletionOutcome(sessionId, failed = false)
                     setAgentState(sessionId, AgentUIState.Result(WorkflowStatus.SUCCESS))
                     _completedSessions.value += sessionId
                 }
-                setStreamingText(sessionId, null)
-            } catch (e: CancellationException) {
+                assistantStreams.clearCurrent(sessionId)
+            }
+
+            private suspend fun onCancelled() {
                 val cancelledState = _agentStates.value[sessionId]
                 val isOwnJob = sessionJobs[sessionId] === requestJob
                 val recordedStop = externallyRecordedSubAgentStops.remove(sessionId)
@@ -2766,9 +2752,13 @@ class AgentRunManager internal constructor(
                     setAgentState(sessionId, AgentUIState.Idle)
                     _completedSessions.value -= sessionId
                 }
-                if (goalActiveAtTurn) managerScope.launch { runCatching { sessionUseCase.updateGoalStatus(sessionId, GoalStatus.PAUSED) } }
-                throw e
-            } catch (e: Exception) {
+                if (goalActiveAtTurn) {
+                    val stoppedSessionId = sessionId
+                    managerScope.launch { runCatching { sessionUseCase.updateGoalStatus(stoppedSessionId, GoalStatus.PAUSED) } }
+                }
+            }
+
+            private suspend fun onFailure(e: Exception) {
                 progressOutcome = "failed"
                 recoveryOutcome = RecoveryStatus.FAILED
                 if (goalActiveAtTurn && sessionJobs[sessionId] === requestJob) sessionUseCase.updateGoalStatus(sessionId, GoalStatus.BLOCKED)
@@ -2788,7 +2778,9 @@ class AgentRunManager internal constructor(
                         ), finish = { recoveryRun?.let { recoveryRepository.finish(it.id, RecoveryStatus.FAILED) } ?: true })
                     }
                 }
-            } finally {
+            }
+
+            private suspend fun cleanup() {
                 withContext(NonCancellable) {
                     workflowFinished = true
                     startPendingTitle()
@@ -2811,15 +2803,12 @@ class AgentRunManager internal constructor(
                         _runningTools.value -= sessionId
                         _preparingToolArguments.value -= sessionId
                         _toolExecutionStarts.value -= sessionId
-                        setStreamingText(sessionId, null)
-                        setStreamingReasoning(sessionId, null)
+                        assistantStreams.clearCurrent(sessionId)
                         setPreparingTool(sessionId, null)
                         setCompacting(sessionId, false)
                         setRetryState(sessionId, null)
                         setKeySwitchState(sessionId, null)
                         setRequestQueueState(sessionId, null)
-                        val timing = _reasoningTimings.value[sessionId]
-                        if (timing != null && timing.second == null) _reasoningTimings.value += sessionId to (timing.first to System.currentTimeMillis())
                         if (sessionId !in _stoppingSessions.value && sessionId !in deletedSessionIds) {
                             if (planRejected) processNextInQueue(sessionId, queueDrainFence)
                             if (notificationSeqs.isEmpty() || agentNotificationCenter.peek(sessionId).none { it.seq in notificationSeqs }) flushPendingNotifications(sessionId, queueDrainFence)
@@ -2834,9 +2823,92 @@ class AgentRunManager internal constructor(
                 }
             }
         }
+
+        val job = managerScope.launch(start = CoroutineStart.LAZY) {
+            if (!awaitReady(targetSessionId)) return@launch
+            stopAllSettled.first { it }
+            if (epoch != acceptanceEpoch) return@launch
+            val sessionId = targetSessionId ?: requestAcceptance.withLock { ensureSession(projectRoot, source) }
+            if (sessionId.isBlank()) {
+                FileLogger.w(TAG, "工作区未就绪，跳过请求")
+                return@launch
+            }
+            val revision = admissionRevision ?: unresolvedRevisions.getOrDefault(sessionId, 0)
+            if (!isSessionFenceCurrent(sessionId, revision)) return@launch
+            val requestJob = requireNotNull(coroutineContext[Job])
+            if (targetSessionId == null && !admitSession(sessionId, requestJob, source, epoch,
+                    reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
+                    sessionJobs[sessionId] = requestJob
+                }) {
+                synchronized(admissionLock) {
+                    if (enqueueIfResolvedBusy && requestJob.isActive && epoch == acceptanceEpoch &&
+                        isSessionFenceCurrent(sessionId, revision) &&
+                        runCatching { checkSource(source.getOrThrow()) }.isSuccess && isSessionBusy(sessionId)) {
+                        enqueueCapturedRequest(request, modelRequest, currentFile, selectedCode, projectRoot, inputImages,
+                            inputAttachments, isAutoTrigger, persistUserMessage, sessionId, subAgentInstructionId, acceptance,
+                            QueueSubmissionFence(source, epoch, revision))
+                    } else acceptance?.invoke(null)
+                }
+                return@launch
+            }
+            if (resolved != null) {
+                requireSessionFence(sessionId, revision, projectRoot)
+                val command = runResolvedCommand(resolved, request, sessionId, projectRoot, currentFile, selectedCode, source,
+                    acceptedRecoveryRun, acceptedCapture, recoveryRequestId, acceptance,
+                    AdmissionHandoff(requestJob, retainOwner = false))
+                try {
+                    command.join()
+                } finally {
+                    withContext(NonCancellable) { if (!command.isCompleted) command.cancelAndJoin() }
+                }
+                return@launch
+            }
+            if (sessionJobs[sessionId] !== requestJob) return@launch
+            val queueDrainFence = rememberQueueDrainFence(sessionId, requestJob, source, epoch)
+            val currentSession = sessionUseCase.getSessionById(sessionId)
+            if (acceptedRecoveryRun == null && recoveryRequestId == null && !resuming && notificationSeqs.isNotEmpty() &&
+                agentNotificationCenter.peek(sessionId).none { it.seq in notificationSeqs }) return@launch
+            if (currentSession == null || currentSession.id != sessionId || currentSession.workspacePath != projectRoot ||
+                acceptedRecoveryRun != null && currentSession.executionGeneration != acceptedRecoveryRun.generation ||
+                epoch != acceptanceEpoch || sessionJobs[sessionId] !== requestJob) return@launch
+            requireSessionFence(sessionId, revision, currentSession.workspacePath, currentSession.executionGeneration)
+            suspend fun checkSessionIdentity() {
+                val latest = requireSessionFence(sessionId, revision, currentSession.workspacePath, currentSession.executionGeneration)
+                if (latest.workspaceRef != currentSession.workspaceRef || latest.workflowId != currentSession.workflowId) {
+                    throw CancellationException("Session workflow or workspace binding changed")
+                }
+                checkSessionSource(latest, source.getOrThrow())
+                if (sessionJobs[sessionId] !== requestJob || !requestJob.isActive) throw CancellationException("Session run owner changed")
+            }
+            if (expectedSubAgentEvent != null && !isCurrentSubAgentEvent(expectedSubAgentEvent)) {
+                subAgentEventBus.release(sessionId)
+                return@launch
+            }
+            if (currentSession.providerId.isNullOrBlank() || currentSession.model.isNullOrBlank()) {
+                val defaultProviderId = defaultModelSettingsRepository.getDefaultProviderId().takeIf { it.isNotBlank() }
+                val defaultModel = defaultModelSettingsRepository.getDefaultModel().takeIf { it.isNotBlank() }
+                checkSessionIdentity()
+                if (defaultProviderId != null && defaultModel != null) {
+                    sessionUseCase.updateProviderModel(sessionId, defaultProviderId, defaultModel)
+                    checkSessionIdentity()
+                }
+            }
+            checkSessionIdentity()
+            if (sessionJobs[sessionId] !== requestJob || epoch != acceptanceEpoch) return@launch
+            FileLogger.d(TAG, "stream start: sid=$sessionId prevState=${_agentStates.value[sessionId]} isAutoTrigger=$isAutoTrigger")
+            agentLiveNotificationManager.markSessionStarted(sessionId)
+            setAgentState(sessionId, AgentUIState.Streaming)
+            protectJob(requestJob)
+            if (!isAutoTrigger && persistUserMessage && notificationSeqs.isEmpty() && !request.startsWith(BACKGROUND_NOTIFICATION_PREFIX)) {
+                turnStartedElapsed[sessionId] = SystemClock.elapsedRealtime()
+            } else {
+                turnStartedElapsed.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+            }
+            AdmittedTurn(sessionId, revision, requestJob, currentSession, queueDrainFence, ::checkSessionIdentity).run()
+        }
         acceptance?.observe(job)
         if (targetSessionId == null) {
-            job.start()
+            startForSource(job, source)
         } else if (!admitSession(targetSessionId, job, source, epoch, handoff, notificationSeqs,
                 reserveRequestOrder = acceptedRecoveryRun == null && recoveryRequestId == null) {
                 sessionJobs[targetSessionId] = job
@@ -2846,6 +2918,22 @@ class AgentRunManager internal constructor(
             return@withRequestAcceptance rejectedAdmission(acceptance)
         }
         job
+    }
+
+    // 项目记忆绑定可能长于本轮任务，校验闭包不能持有整个 AdmittedTurn 和历史消息。
+    private fun bindTurnCapture(
+        sourceCapture: ProjectMemoryCapture, checkSessionIdentity: suspend () -> Unit, parentEvent: SubAgentEvent?
+    ): ProjectMemoryCapture {
+        val baseCapture = ProjectMemoryCapture(sourceCapture.identity, sourceCapture.channelGeneration) {
+            checkSessionIdentity()
+            sourceCapture.assertCurrent()
+            checkSessionIdentity()
+        }
+        if (parentEvent == null) return baseCapture
+        return ProjectMemoryCapture(baseCapture.identity, baseCapture.channelGeneration) {
+            baseCapture.assertCurrent()
+            if (!isCurrentSubAgentEvent(parentEvent)) throw CancellationException("Subagent parent execution changed")
+        }
     }
 
     fun resolveToolPermission(id: String, choice: PermissionChoice) {
@@ -2864,6 +2952,10 @@ class AgentRunManager internal constructor(
         if (planApprovalManager.resolve(id, PlanApprovalDecision(approved, if (approved) "" else feedback)) && rejectedSession != null) {
             markPlanRejected(rejectedSession, rejectedRun)
         }
+    }
+
+    suspend fun retireBackend(publication: ExecutionBackendRegistry.Publication, action: suspend () -> Unit) {
+        backendJobFence.retire(publication, action)
     }
 
     fun stopAllAndCloseTerminal() {
@@ -2925,9 +3017,7 @@ class AgentRunManager internal constructor(
         sessionJobs.clear()
         _runningCommandSessions.value = emptySet()
         _agentStates.value = _agentStates.value.mapValues { AgentUIState.Idle }
-        _streamingTexts.value = emptyMap()
-        _streamingReasonings.value = emptyMap()
-        _reasoningTimings.value = emptyMap()
+        assistantStreams.clearAll()
         _runningTools.value = emptyMap()
         _retryStates.value = emptyMap()
         _requestQueueStates.value = emptyMap()
@@ -2960,8 +3050,7 @@ class AgentRunManager internal constructor(
         val runningTools = _runningTools.value[sessionId]?.values?.toList() ?: emptyList()
         val toolStartsAtStop = _toolExecutionStarts.value[sessionId].orEmpty()
         val stoppedElapsed = SystemClock.elapsedRealtime()
-        val streamingText = _streamingTexts.value[sessionId]
-        val streamingReasoning = _streamingReasonings.value[sessionId]
+        val partialReply = assistantStreams.active(sessionId)
         val pendingPermission = toolPermissionManager.pendingForSession(sessionId)
         val recoveryAtStop = activeRecoveryRuns[sessionId]
         val stoppedText = context.getString(R.string.agent_stopped_by_user)
@@ -2994,11 +3083,12 @@ class AgentRunManager internal constructor(
                         )
                         toolArgsByMsgId.remove(running.messageId)
                     }
-                } else if (recoveryAtStop == null && (!streamingText.isNullOrEmpty() || !streamingReasoning.isNullOrEmpty())) {
-                    val partial = (streamingText ?: "").trimEnd()
+                } else if (recoveryAtStop == null && partialReply != null &&
+                    (!partialReply.content.isNullOrEmpty() || !partialReply.reasoning.isNullOrEmpty())) {
+                    val partial = partialReply.content.orEmpty().trimEnd()
                     val content = if (partial.isNotEmpty()) "$partial\n\n$stoppedText" else stoppedText
                     messagePersistenceUseCase.persist(sessionId = sessionId, role = MessageRole.ASSISTANT,
-                        content = content, reasoning = streamingReasoning?.takeIf { it.hasVisibleContent() })
+                        id = partialReply.streamId, content = content, reasoning = partialReply.reasoning?.takeIf { it.hasVisibleContent() })
                 }
                 if (recoveryAtStop == null && pendingPermission != null) {
                     messagePersistenceUseCase.persist(
@@ -3015,8 +3105,7 @@ class AgentRunManager internal constructor(
                 if (sessionExists && sessionJobs[sessionId]?.isCompleted != false) {
                     setAgentState(sessionId, AgentUIState.Idle)
                     _runningTools.value -= sessionId
-                    setStreamingText(sessionId, null)
-                    setStreamingReasoning(sessionId, null)
+                    assistantStreams.clearCurrent(sessionId)
                     setCompacting(sessionId, false)
                     setRetryState(sessionId, null)
                 }
@@ -3060,8 +3149,7 @@ class AgentRunManager internal constructor(
         sessionJobs[sessionId]?.cancel()
         sessionJobs.remove(sessionId)
         _agentStates.value -= sessionId
-        _streamingTexts.value -= sessionId
-        setStreamingReasoning(sessionId, null)
+        assistantStreams.clearSession(sessionId)
         _runningTools.value -= sessionId
         _retryStates.value -= sessionId
         setRequestQueueState(sessionId, null)
@@ -3268,10 +3356,7 @@ class AgentRunManager internal constructor(
         _toolExecutionStarts.value -= id
         _preparingTools.value -= id
         _runningTools.value -= id
-        _streamingTexts.value -= id
-        setStreamingReasoning(id, null)
-        _reasoningCommits.value -= id
-        _reasoningTimings.value -= id
+        assistantStreams.clearSession(id)
         _reasoningDurations.value -= id
         _retryStates.value -= id
         _keySwitchStates.value -= id
@@ -3373,6 +3458,7 @@ class AgentRunManager internal constructor(
             var completed = false
             val drainFence = queueDrainFence(sessionId, source)
             try {
+                if (!trackSource(requireNotNull(coroutineContext[Job]), source)) return@async null
                 jobs.forEach { it.cancel() }
                 val expected = try {
                     if (!awaitReady(sessionId)) return@async null
@@ -3394,8 +3480,7 @@ class AgentRunManager internal constructor(
                 sessionJobs.remove(sessionId)
                 setAgentState(sessionId, AgentUIState.Idle)
                 _runningTools.value -= sessionId
-                setStreamingText(sessionId, null)
-                setStreamingReasoning(sessionId, null)
+                assistantStreams.clearSession(sessionId)
                 setCompacting(sessionId, false)
                 clearContextUsage(sessionId)
                 setGenerationSpeed(sessionId, null)
@@ -3467,20 +3552,21 @@ class AgentRunManager internal constructor(
             val workflow = workflowRegistry?.resolve(session.workflowId, agentWorkflow) ?: agentWorkflow
             val estimate = workflow.estimateContextUsage(snapshot,
                 effectiveSessionTools(definition, session.parentId != null, domain.goalStatus == GoalStatus.ACTIVE)) ?: return
+            // The history read can suspend across a source change, including an A → B → A round trip.
+            val unchanged = agentMessageDao.getMessagesBySessionOnce(sid) == before
             val current = requireSessionFence(sid, revision, session.workspacePath, session.executionGeneration)
+            currentCoroutineContext().ensureActive()
             checkSessionSource(current, source)
-            if (current.providerId != session.providerId || current.model != session.model || current.workflowId != session.workflowId ||
-                agentMessageDao.getMessagesBySessionOnce(sid) != before) return
-            if (_rewindContextUsages.value[sid] === calculating) {
-                _rewindContextUsages.update { it + (sid to RewindContextUsage.Ready(estimate, session.workspaceRef,
-                    session.workspacePath, session.executionGeneration)) }
-            }
+            if (!unchanged || current.providerId != session.providerId || current.model != session.model ||
+                current.workflowId != session.workflowId || current.workspaceRef != session.workspaceRef) return
+            val ready = RewindContextUsage.Ready(estimate, session.workspaceRef, session.workspacePath, session.executionGeneration)
+            _rewindContextUsages.update { if (it[sid] === calculating) it + (sid to ready) else it }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             FileLogger.w(TAG, "Context usage estimate after rewind is unavailable", failure)
         } finally {
-            if (_rewindContextUsages.value[sid] === calculating) _rewindContextUsages.update { it - sid }
+            _rewindContextUsages.update { if (it[sid] === calculating) it - sid else it }
         }
     }
 
@@ -3550,7 +3636,11 @@ class AgentRunManager internal constructor(
                 }
             }
         }
-        if (sessionId != null && !registerLocalCommand(sessionId, job, source, epoch)) {
+        if (sessionId == null) {
+            startForSource(job, source)
+            return job
+        }
+        if (!registerLocalCommand(sessionId, job, source, epoch)) {
             job.cancel()
             return job
         }
@@ -3560,6 +3650,7 @@ class AgentRunManager internal constructor(
 
     private fun registerLocalCommand(sid: String, job: Job, source: Result<RunSource>, epoch: Long): Boolean = synchronized(admissionLock) {
         if (job.isCancelled || job.isCompleted || sid in managedSessions || sid in deletedSessionIds || sid in _stoppingSessions.value || epoch != acceptanceEpoch) return@synchronized false
+        if (!trackSource(job, source)) return@synchronized false
         localCommandJobs.getOrPut(sid) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(job)
         _runningCommandSessions.update { it + sid }
         val fence = queueDrainFence(sid, source).copy(epoch = epoch)

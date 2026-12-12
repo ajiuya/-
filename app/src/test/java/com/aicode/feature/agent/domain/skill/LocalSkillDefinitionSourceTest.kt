@@ -19,7 +19,6 @@ import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.ProjectAicodeRoot
 import com.aicode.feature.workspace.domain.AgentConfigSnapshot
 import com.aicode.feature.workspace.domain.RemoteAgentConfigCache
-import com.aicode.feature.workspace.domain.RemoteAgentConfigProfile
 import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
@@ -184,8 +183,7 @@ class LocalSkillDefinitionSourceTest {
                 else emptyMap()
             AgentConfigSnapshot("unchanged-backend-identity", "snapshot", files)
         }
-        val remoteSource = RemoteSftpFileAccess.ExecutionSource(connection, f.first.path,
-            RemoteAgentConfigProfile(f.profile.id, f.selectionRevision.value))
+        val remoteSource = RemoteSftpFileAccess.ExecutionSource(connection, f.first.path, f.remoteCache.captureProfile())
         val execution = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "remote", f.backend, null, remoteSource) { }
         coEvery { f.factory.freeze(any(), any(), any()) } returns execution
         val published = f.repository.readDefinitionSnapshot(f.factory)

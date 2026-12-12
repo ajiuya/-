@@ -7,12 +7,15 @@ import com.aicode.feature.agent.domain.container.ContainerNotInitializedExceptio
 import com.aicode.feature.plugin.domain.PluginJson
 import com.aicode.feature.plugin.runtime.PluginProcessException
 import com.aicode.feature.plugin.runtime.PluginHostException
+import com.aicode.feature.plugin.runtime.FileContextKeyMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -31,59 +34,93 @@ internal class PluginPageBridge(
     private val checkCurrent: () -> Unit,
     private val call: suspend (String, JsonObject) -> JsonElement,
     private val onInvalid: () -> Unit,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val postReply: (String) -> Unit = { webView.evaluateJavascript(it, null) }
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
     private val generation = AtomicLong()
-    private val activeIds = mutableSetOf<String>()
+    private class Request(val id: String, val method: String, val params: JsonObject)
+    private val admission = Mutex()
+    // 只串行到首次挂起；较慢的完整性校验不能使后到的请求抢先进入宿主。
+    private val orderedCalls = ioDispatcher.limitedParallelism(1)
+    private val busyThrough = mutableMapOf<String, Long>()
+    private var received = 0L
+    private var inFlight = 0
 
     fun onMessage(view: WebView, sourceOrigin: Uri, mainFrame: Boolean, message: String) {
         if (closed.get() || view !== webView || !mainFrame || !assets.isOrigin(sourceOrigin) ||
             !assets.isEntry(view.url) || message.length > 64 * 1024
         ) return
-        val request = try { PluginJson.parse(message, maxDepth = 32) as? JsonObject } catch (_: Exception) { null } ?: return
-        val idValue = request["id"] as? JsonPrimitive ?: return
-        if ((!idValue.isString && (idValue === JsonNull || idValue.booleanOrNull != null)) ||
-            idValue.content.isBlank() || idValue.content.length > 128
-        ) return
-        val id = idValue.content
-        if (id in activeIds || activeIds.size >= 32) return
-        val method = (request["method"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return
-        if (method.isBlank() || method.length > 128) return
-        val params = request["params"] as? JsonObject ?: return
+        if (!scope.isActive || inFlight >= 32) return
         val owner = generation.get()
-        activeIds += id
+        val sequence = ++received
+        inFlight++
         scope.launch {
             try {
-                val response = withContext(ioDispatcher) {
-                    checkOpen(owner)
-                    checkCurrent()
-                    checkOpen(owner)
-                    val result = call(method, params)
-                    checkOpen(owner)
-                    checkCurrent()
-                    buildJsonObject { put("ok", true); put("data", result) }
+                val request = admission.withLock {
+                    if (closed.get()) return@launch
+                    val parsed = withContext(ioDispatcher) { parse(message) } ?: return@launch
+                    if (closed.get() || generation.get() != owner || !assets.isEntry(view.url)) return@launch
+                    busyThrough.values.removeAll { it < sequence }
+                    if (parsed.id in busyThrough) return@launch
+                    busyThrough[parsed.id] = Long.MAX_VALUE
+                    parsed
                 }
-                deliver(owner, id, response)
-            } catch (cancelled: CancellationException) {
-                if (!isActive) throw cancelled
-                if (!closed.get() && generation.get() == owner) onInvalid()
-            } catch (_: PluginCaptureException) {
-                onInvalid()
-            } catch (failure: PluginProcessException) {
-                if (failure.code in STALE_CODES) onInvalid()
-                else deliver(owner, id, error(failure.code, method))
-            } catch (failure: PluginHostException) {
-                if (failure.code in STALE_CODES) onInvalid()
-                else deliver(owner, id, error(failure.code, method))
-            } catch (_: ContainerNotInitializedException) {
-                deliver(owner, id, error(ContainerNotInitializedException.CODE, method))
-            } catch (_: Exception) {
-                deliver(owner, id, error("INTERNAL", method))
+                try {
+                    execute(owner, request.id, request.method, request.params)
+                } finally {
+                    // 解析期间原调用可能已结束，已收到但尚未解析的同 ID 请求仍是重复请求。
+                    busyThrough[request.id] = received
+                }
             } finally {
-                activeIds -= id
+                inFlight--
             }
         }
+    }
+
+    private fun parse(message: String): Request? {
+        val request = try { PluginJson.parse(message, maxDepth = 32) as? JsonObject } catch (_: Exception) { null } ?: return null
+        val id = request["id"] as? JsonPrimitive ?: return null
+        if ((!id.isString && (id === JsonNull || id.booleanOrNull != null)) ||
+            id.content.isBlank() || id.content.length > 128
+        ) return null
+        val method = (request["method"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        if (method.isBlank() || method.length > 128) return null
+        return Request(id.content, method, request["params"] as? JsonObject ?: return null)
+    }
+
+    private suspend fun execute(owner: Long, id: String, method: String, params: JsonObject) {
+        try {
+            val response = withContext(orderedCalls) {
+                checkOpen(owner)
+                checkCurrent()
+                checkOpen(owner)
+                val result = call(method, params)
+                checkOpen(owner)
+                checkCurrent()
+                buildJsonObject { put("ok", true); put("data", result) }
+            }
+            deliver(owner, id, response)
+        } catch (cancelled: CancellationException) {
+            if (!scope.isActive) throw cancelled
+            invalidate(owner)
+        } catch (_: PluginCaptureException) {
+            invalidate(owner)
+        } catch (failure: PluginProcessException) {
+            if (failure.code in STALE_CODES) invalidate(owner)
+            else deliver(owner, id, error(failure.code, method))
+        } catch (failure: PluginHostException) {
+            if (failure.code in STALE_CODES && failure !is FileContextKeyMismatch) invalidate(owner)
+            else deliver(owner, id, error(failure.code, method))
+        } catch (_: ContainerNotInitializedException) {
+            deliver(owner, id, error(ContainerNotInitializedException.CODE, method))
+        } catch (_: Exception) {
+            deliver(owner, id, error("INTERNAL", method))
+        }
+    }
+
+    private fun invalidate(owner: Long) {
+        if (scope.isActive && !closed.get() && generation.get() == owner) onInvalid()
     }
 
     private fun checkOpen(owner: Long) {
@@ -92,17 +129,18 @@ internal class PluginPageBridge(
 
     private suspend fun deliver(owner: Long, id: String, response: JsonObject) {
         if (!scope.isActive || closed.get() || generation.get() != owner) return
-        try {
-            withContext(ioDispatcher) { checkCurrent() }
+        val script = try {
+            withContext(ioDispatcher) { replyScript(id, response).also { checkCurrent() } }
         } catch (cancelled: CancellationException) {
-            if (scope.isActive) onInvalid() else throw cancelled
+            if (!scope.isActive) throw cancelled
+            invalidate(owner)
             return
         } catch (_: Exception) {
-            onInvalid()
+            invalidate(owner)
             return
         }
         if (scope.isActive && !closed.get() && generation.get() == owner && assets.isEntry(webView.url)) {
-            webView.evaluateJavascript(replyScript(id, response), null)
+            postReply(script)
         }
     }
 
@@ -127,9 +165,10 @@ internal class PluginPageBridge(
 
     companion object {
         private val STALE_CODES = setOf("STALE_CAPTURE", "CONTENT_CHANGED", "STALE_CONTEXT", "CONTEXT_CHANGED", "PLUGIN_DISABLED", "NOT_INSTALLED")
+        internal fun quote(value: String): String = JsonPrimitive(value).toString()
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
         internal fun replyScript(id: String, response: JsonObject): String {
-            fun quote(value: String): String = JsonPrimitive(value).toString()
-                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
             return "window.__aicodeResolve && window.__aicodeResolve(${quote(id)},${quote(response.toString())});"
         }
     }

@@ -72,22 +72,32 @@ internal fun NativePluginPage(
     onClose: () -> Unit,
     embedded: Boolean = false
 ) {
+    val cache = LocalPluginPageWarmCache.current
+    DisposableEffect(cache) {
+        cache?.viewerEntered()
+        onDispose { cache?.viewerLeft() }
+    }
     var invocation by remember(capture, page) { mutableStateOf<PluginInvocationContext?>(null) }
     var initializationProblem by remember(capture, page) { mutableStateOf<PluginProblem?>(null) }
     var errorRes by remember(capture, page) { mutableStateOf<Int?>(null) }
     val latestCaptureContext by rememberUpdatedState(captureContext)
     val latestCall by rememberUpdatedState(call)
+    DisposableEffect(capture, page) { onDispose { invocation?.close() } }
     LaunchedEffect(capture, page) {
+        var opening: PluginInvocationContext? = null
         try {
             invocation = withContext(Dispatchers.IO) {
                 capture.checkCurrent()
-                latestCaptureContext(capture).also { it.checkCurrent(); capture.checkCurrent() }
+                latestCaptureContext(capture).also { opening = it; it.checkCurrent(); capture.checkCurrent() }
             }
+            opening = null
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
             initializationProblem = pluginPageInitializationProblem(cancelled)
         } catch (failure: Exception) {
             initializationProblem = pluginPageInitializationProblem(failure)
+        } finally {
+            opening?.close()
         }
     }
     val content: @Composable () -> Unit = {
@@ -147,45 +157,49 @@ private fun ActivePluginPage(
     val latestTheme by rememberUpdatedState(theme)
     val latestCall by rememberUpdatedState(call)
     var subscriptions by remember(capture, page, invocation) { mutableStateOf<PluginPageFileSubscriptions?>(null) }
+    val cache = LocalPluginPageWarmCache.current
     val session = remember(capture, page, invocation) {
         PluginPageSession(context, capture, page, dark, invocation::checkCurrent,
             { method, params ->
                 when (method) {
-                    "ui.close" -> { withContext(Dispatchers.Main.immediate) { latestClose() }; JsonNull }
+                    "ui.close" -> {
+                        withContext(Dispatchers.Main.immediate) { invocation.checkCurrent(); latestClose() }
+                        JsonNull
+                    }
                     "ui.overlay" -> {
-                        withContext(Dispatchers.Main.immediate) { modalOverlay = resources.overlays.update(overlayOwner, params) }
+                        withContext(Dispatchers.Main.immediate) {
+                            invocation.checkCurrent()
+                            modalOverlay = resources.overlays.update(overlayOwner, params)
+                        }
                         JsonNull
                     }
                     "fs.watch", "fs.unwatch" -> subscriptions?.call(method, params)
                         ?: throw com.aicode.feature.plugin.runtime.PluginHostException("CONTEXT_CHANGED", "Page subscriptions are not attached")
                     else -> latestCall(method, params)
                 }
-            }, { latestError(it) }, { latestTheme })
+            }, { latestError(it) }, { latestTheme }, warmView = cache?.take(capture, page, dark))
     }
     DisposableEffect(session) {
         val owned = PluginPageFileSubscriptions(resources.watches, invocation, scope, session::postEvent)
         subscriptions = owned
-        session.start()
         onDispose { resources.overlays.close(overlayOwner); subscriptions = null; owned.close(); session.close(); invocation.close() }
     }
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(owner, session) {
-        val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
-            override fun onStart(owner: androidx.lifecycle.LifecycleOwner) { subscriptions?.setVisible(true); session.webView.onResume() }
-            override fun onStop(owner: androidx.lifecycle.LifecycleOwner) { subscriptions?.setVisible(false); session.webView.onPause() }
+        val visibility = session.observePage(owner.lifecycle, invocation.contextKey, { subscriptions?.setVisible(it) }) {
+            cache?.opened(capture, page, dark)
         }
-        owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer) }
+        onDispose { visibility.close() }
     }
     BackHandler {
-        session.webView.evaluateJavascript("window.__aicodeBack ? window.__aicodeBack() : false") { consumed ->
-            if (consumed != "true") { if (modalOverlay) { resources.overlays.close(overlayOwner); modalOverlay = false } else latestClose() }
+        session.dispatchBack {
+            if (modalOverlay) { resources.overlays.close(overlayOwner); modalOverlay = false } else latestClose()
         }
     }
     LaunchedEffect(session, invocation) {
         invocation.changes.collect {
             try {
-                invocation.checkCurrent()
+                withContext(Dispatchers.IO) { invocation.checkCurrent() }
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 session.fail(R.string.plugin_page_reopen)

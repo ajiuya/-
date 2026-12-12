@@ -11,7 +11,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-internal data class RemoteAgentConfigProfile(val id: String, val epoch: Long)
+internal data class RemoteAgentConfigProfile(
+    val id: String,
+    val epoch: Long,
+    val configurationRevision: Long = 0,
+    val modeRevision: Long = 0,
+    val workspaceSelection: String = ""
+)
 
 internal data class RemoteAgentConfigServer(val host: String, val port: Int, val username: String, val home: String)
 
@@ -24,9 +30,19 @@ internal data class RemoteAgentConfigKey(
     val root: String,
     val remoteRoot: String
 ) {
+    // 跨进程只复用正文；菜单和在途任务的 identity 仍包含实际连接与配置代次。
+    val diskIdentity: String by lazy {
+        RemoteAgentConfigProtocol.sha256(
+            listOf("agent-config-v1", server.host, server.port.toString(), server.username, server.home,
+                workspace, profile.id, kind.name, root, remoteRoot)
+                .joinToString("") { "${it.toByteArray(Charsets.UTF_8).size}:$it" }.toByteArray(Charsets.UTF_8)
+        )
+    }
+
     val identity: String = RemoteAgentConfigProtocol.sha256(
         listOf(server.host, server.port.toString(), server.username, server.home, connection.generation.toString(),
-            workspace, profile.id, profile.epoch.toString(), kind.name, root, remoteRoot)
+            workspace, profile.id, profile.epoch.toString(), profile.configurationRevision.toString(),
+            profile.modeRevision.toString(), profile.workspaceSelection, kind.name, root, remoteRoot)
             .joinToString("") { "${it.toByteArray(Charsets.UTF_8).size}:$it" }.toByteArray(Charsets.UTF_8)
     )
 }
@@ -44,7 +60,8 @@ internal class RemoteAgentConfigCacheEngine(
     private val freshnessMillis: Long = 2000,
     private val maxEntries: Int = 24,
     private val maxBytes: Long = 64L * 1024 * 1024,
-    private val maxFlights: Int = 4
+    private val maxFlights: Int = 4,
+    private val store: RemoteAgentConfigDiskStore? = null
 ) {
     private data class State(
         val snapshot: AgentConfigSnapshot,
@@ -65,6 +82,7 @@ internal class RemoteAgentConfigCacheEngine(
 
     private val lock = Any()
     private val entries = LinkedHashMap<RemoteAgentConfigKey, Entry>(16, 0.75f, true)
+    private var activeFlights = 0
     @Volatile var revision: Long = 0
         private set
 
@@ -82,11 +100,14 @@ internal class RemoteAgentConfigCacheEngine(
                 transport.checkIdentity(key)
                 return state.snapshot
             }
-            (entry.flight ?: run {
-                if (entries.values.count { it.flight != null } >= maxFlights) throw IOException("Too many remote configuration batches in flight")
-                val token = entry.token
+            (entry.flight?.takeUnless { it.result.isCompleted } ?: run {
                 entry.checkedAt = Long.MIN_VALUE
+                if (activeFlights >= maxFlights) throw IOException("Too many remote configuration batches in flight")
+                val token = entry.token
                 val deferred = scope.async(start = CoroutineStart.LAZY) { refresh(key, entry, token, state) }
+                // 失效时立即摘除，但通道和磁盘清理真正结束后才归还额度。
+                activeFlights++
+                deferred.invokeOnCompletion { synchronized(lock) { activeFlights-- } }
                 Flight(deferred).also { entry.flight = it }
             }).also { it.waiters++ }
         }
@@ -100,31 +121,38 @@ internal class RemoteAgentConfigCacheEngine(
             }
             return snapshot
         } finally {
-            synchronized(lock) {
+            val cancel = synchronized(lock) {
                 flight.waiters--
                 val entry = entries[key]
+                val abandoned = flight.waiters == 0 && !flight.result.isCompleted
                 if (flight.waiters == 0 && entry?.flight === flight) {
+                    if (abandoned) entry.token++
                     entry.flight = null
-                    if (!flight.result.isCompleted) flight.result.cancel()
                     if (entry.state == null) entries.remove(key)
                 }
                 trim()
+                abandoned
             }
+            if (cancel) flight.result.cancel()
         }
     }
 
     fun invalidate(server: RemoteAgentConfigServer, path: String, roots: List<String> = emptyList()) {
+        val cancelled = mutableListOf<Flight>()
         synchronized(lock) {
             if (roots.none { overlaps(it, path) } && entries.keys.none { it.server == server && overlaps(it.remoteRoot, path) }) return
             revision++
             entries.forEach { (key, entry) ->
                 if (key.server == server && overlaps(key.remoteRoot, path)) {
                     entry.token++
+                    entry.flight?.let(cancelled::add)
+                    entry.flight = null
                     entry.state = null
                     entry.checkedAt = Long.MIN_VALUE
                 }
             }
         }
+        cancelled.forEach { it.result.cancel(CancellationException("Remote configuration invalidated")) }
     }
 
     private suspend fun refresh(key: RemoteAgentConfigKey, entry: Entry, token: Long, previous: State?): AgentConfigSnapshot {
@@ -136,14 +164,22 @@ internal class RemoteAgentConfigCacheEngine(
         }
         currentCoroutineContext().ensureActive()
         check()
-        val manifest = transport.manifest(key)
+        val manifest = transport.manifest(key).toMap()
         currentCoroutineContext().ensureActive()
         check()
-        val changed = manifest.filter { (path, fingerprint) -> previous?.fingerprints?.get(path) != fingerprint }
+        val cached = if (previous == null && store != null) {
+            store.load(key, manifest).also {
+                currentCoroutineContext().ensureActive()
+                check()
+            }
+        } else null
+        val changed = manifest.filter { (path, fingerprint) ->
+            previous?.fingerprints?.get(path) != fingerprint && cached?.bodies?.containsKey(path) != true
+        }
         val fetched = if (changed.isEmpty()) emptyMap() else transport.bodies(key, changed)
         if (fetched.keys != changed.keys) throw IOException("Incomplete remote configuration bodies")
         val contents = manifest.keys.associateWith { path -> fetched[path] ?: previous?.contents?.get(path)
-            ?: throw IOException("Missing remote configuration body") }
+            ?: cached?.bodies?.get(path) ?: throw IOException("Missing remote configuration body") }
         contents.forEach { (path, content) ->
             val bytes = content.toByteArray(Charsets.UTF_8)
             val expected = manifest.getValue(path)
@@ -156,11 +192,21 @@ internal class RemoteAgentConfigCacheEngine(
             manifest.toSortedMap().forEach { (path, fp) -> append(path.length).append(':').append(path).append(':').append(fp.sha256).append(':').append(fp.size) }
         }.toByteArray(Charsets.UTF_8))
         val files = Collections.unmodifiableMap(contents.mapKeys { (path, _) -> key.root.trimEnd('/') + "/" + path })
-        val state = State(AgentConfigSnapshot(key.identity, revision, files), manifest.toMap(), contents)
+        val state = State(AgentConfigSnapshot(key.identity, revision, files), manifest, contents)
         if (state.bytes > maxBytes) throw IOException("Remote configuration snapshot exceeds memory limit")
         val context = currentCoroutineContext()
         context.ensureActive()
         check()
+        if (previous?.fingerprints != manifest && cached?.complete != true) {
+            store?.save(key, manifest, contents) { move ->
+                // 加密、写入、同步和淘汰不占用内存缓存锁；仅将原子替换和失效线性化。
+                synchronized(lock) {
+                    context.ensureActive()
+                    check()
+                    move()
+                }
+            }
+        }
         synchronized(lock) {
             context.ensureActive()
             check()

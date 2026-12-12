@@ -31,7 +31,7 @@
         </svg>
       </aicode-icon-button>
       <button v-if="view === 'edit'" class="aicode-text-button"
-        :disabled="saving || !!conflict || contextKey === null" @click="save">保存</button>
+        :disabled="saving || !!conflict || !contextReady || !!contextError" @click="save">保存</button>
     </header>
 
     <div class="page-content">
@@ -169,6 +169,7 @@ interface MemoryData {
   contextConflict: boolean;
   editEpoch: number | null;
   contextKey: string | null;
+  contextReady: boolean;
   contextEpoch: number;
   contextRequest: number;
   contextError: string;
@@ -177,7 +178,8 @@ interface MemoryData {
   pendingScopes: Record<string, boolean>;
   scopeVersions: { global: number; project: number };
   refreshPromise: Promise<unknown> | null;
-  watchStops: Array<() => void>;
+  watchStops: Array<() => Promise<void>>;
+  watchStarted: boolean;
   eventsStop: (() => void) | null;
   backStop: (() => void) | null;
   disposed: boolean;
@@ -186,7 +188,38 @@ interface MemoryData {
 }
 
 var GLOBAL_ROOT = '';
-    var PROJECT_ROOT = '';
+var PROJECT_ROOT = '';
+var CONTROL_CHARACTERS = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+function isValidContextString(value) {
+  return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHARACTERS.test(value);
+}
+
+function isValidContextKey(value) {
+  return isValidContextString(value) && value.length <= 4096 &&
+    value.indexOf('/') < 0 && value.indexOf(String.fromCharCode(92)) < 0;
+}
+
+function normalizeContextPath(value) {
+  if (value === '/') return '/';
+  if (!isValidContextString(value) || value.split(String.fromCharCode(92)).length > 1) return null;
+  if (value.endsWith('/')) value = value.slice(0, -1);
+  if (!isValidContextString(value) || value.length > 4096 || value !== value.trim() || !value.startsWith('/')) {
+    return null;
+  }
+  var path = value;
+  if (!path) path = '/';
+  var segments = path.split('/').slice(1);
+  if (segments.some(function (segment) {
+    return !segment || segment !== segment.trim() || segment === '.' || segment === '..' ||
+      segment.indexOf(':') >= 0 || segment.toLowerCase().startsWith('.aicode-transfer-');
+  })) return null;
+  return path;
+}
+
+function memoryRoot(path) {
+  return (path === '/' ? '' : path) + '/.aicode/memory';
+}
 
 export default defineComponent({
       data(): MemoryData {
@@ -208,6 +241,7 @@ export default defineComponent({
           contextConflict: false,
           editEpoch: null,
           contextKey: null,
+          contextReady: false,
           contextEpoch: 0,
           contextRequest: 0,
           contextError: '',
@@ -217,6 +251,7 @@ export default defineComponent({
           scopeVersions: { global: 0, project: 0 },
           refreshPromise: null,
           watchStops: [],
+          watchStarted: false,
           eventsStop: null,
           backStop: null,
           disposed: false,
@@ -304,21 +339,38 @@ export default defineComponent({
           };
         },
         isCurrent: function (epoch) {
-          return !this.disposed && this.contextKey !== null && this.contextEpoch === epoch;
+          return !this.disposed && this.contextReady && this.contextKey !== null &&
+            !this.contextError && this.contextEpoch === epoch;
         },
-        refreshContext: async function () {
+        refreshContext: async function (expectedKey, loadMode) {
           var request = ++this.contextRequest;
           try {
             var context = await aicode.context();
             if (this.disposed || request !== this.contextRequest) return false;
-            if (typeof context.contextKey !== 'string') throw new Error('无法获取页面上下文');
-            GLOBAL_ROOT = context.home + '/.aicode/memory';
-            PROJECT_ROOT = context.workspace + '/.aicode/memory';
+            if (!context || !isValidContextKey(context.contextKey)) throw new Error('页面上下文无效');
+            var home = normalizeContextPath(context.home);
+            var workspace = normalizeContextPath(context.workspace);
+            if (!home || !workspace) throw new Error('页面上下文无效');
+            if (expectedKey !== undefined && context.contextKey !== expectedKey) {
+              throw new Error('页面上下文已变化，请刷新页面后重试');
+            }
+            GLOBAL_ROOT = memoryRoot(home);
+            PROJECT_ROOT = memoryRoot(workspace);
             this.contextError = '';
-            if (this.setContext(context.contextKey)) this.loadAll();
+            var contextChanged = this.setContext(context.contextKey);
+            this.contextReady = true;
+            this.watchScopes();
+            if (loadMode === 'always' || (loadMode !== 'never' && contextChanged)) this.loadAll();
             return true;
           } catch (e) {
             if (!this.disposed && request === this.contextRequest) {
+              this.contextReady = false;
+              GLOBAL_ROOT = '';
+              PROJECT_ROOT = '';
+              this.stopWatching();
+              this.pendingScopes = {};
+              this.refreshPromise = null;
+              if (expectedKey === undefined) this.setContext(null);
               this.contextError = '读取页面上下文失败：' + ((e && e.message) || e);
             }
             return false;
@@ -354,30 +406,42 @@ export default defineComponent({
               this.notice = '工作区或执行环境已切换。';
             }
           }
-          this.watchScopes();
           return true;
         },
         handleLifecycle: function (event) {
           if (this.disposed || !event || event.name !== 'ui.lifecycle' || !event.payload) return;
           var payload = event.payload;
-          if (typeof payload.contextKey !== 'string') return;
           this.contextRequest++;
+          this.contextReady = false;
+          GLOBAL_ROOT = '';
+          PROJECT_ROOT = '';
+          if (!isValidContextKey(payload.contextKey)) {
+            this.setContext(null);
+            this.contextError = '读取页面上下文失败：页面上下文无效';
+            return;
+          }
+          if (payload.contextKey !== this.contextKey) this.setContext(payload.contextKey);
           this.contextError = '';
-          this.setContext(payload.contextKey);
-          if (payload.visible) this.loadAll();
+          if (payload.visible) this.refreshContext(payload.contextKey, 'always');
         },
         stopWatching: function () {
           this.watchStops.forEach(function (stop) { stop().catch(function () {}); });
           this.watchStops = [];
+          this.watchStarted = false;
         },
         watchScopes: function () {
+          if (!this.isCurrent(this.contextEpoch) || this.watchStarted) return;
+          this.watchStarted = true;
+          var stops = this.watchStops;
           var self = this;
           var epoch = this.contextEpoch;
+          var contextKey = this.contextKey;
           this.watchErrors = { global: '', project: '' };
           ['global', 'project'].forEach(async function (scope) {
+            if (!self.isCurrent(epoch)) return;
             try {
-              var stop = await aicode.fs.watch(self.rootFor(scope), { recursive: false }, function (payload) {
-                if (!self.isCurrent(epoch)) return;
+              var stop = await aicode.fs.watch(self.rootFor(scope), { recursive: false, contextKey: contextKey }, function (payload) {
+                if (stops !== self.watchStops || !self.isCurrent(epoch)) return;
                 if (payload && payload.contextKey != null && payload.contextKey !== self.contextKey) return;
                 if (payload && payload.error) {
                   self.watchErrors[scope] = self.scopeLabel(scope) + '记忆文件订阅失败：' +
@@ -387,18 +451,22 @@ export default defineComponent({
                 self.watchErrors[scope] = '';
                 self.requestRefresh([scope]);
               });
-              if (self.isCurrent(epoch)) self.watchStops.push(stop);
+              if (!self.disposed && stops === self.watchStops) stops.push(stop);
               else await stop().catch(function () {});
             } catch (e) {
-              if (self.isCurrent(epoch)) {
+              if (!self.disposed && stops === self.watchStops) {
                 self.watchErrors[scope] = self.scopeLabel(scope) + '记忆文件订阅失败：' + ((e && e.message) || e);
               }
             }
           });
         },
-        readMemory: async function (scope, fileName) {
+        readMemory: async function (scope, fileName, epoch) {
+          var contextEpoch = epoch == null ? this.contextEpoch : epoch;
+          if (!this.isCurrent(contextEpoch)) return null;
+          var contextKey = this.contextKey;
           try {
-            var read = await aicode.fs.read(this.rootFor(scope) + '/' + fileName, { contextKey: this.contextKey });
+            var read = await aicode.fs.read(this.rootFor(scope) + '/' + fileName, { contextKey: contextKey });
+            if (!this.isCurrent(contextEpoch)) return null;
             return this.parseMemory(read.content, fileName, scope);
           } catch (e) {
             if (e && e.code === 'NOT_FOUND') return null;
@@ -406,9 +474,12 @@ export default defineComponent({
           }
         },
         listScope: async function (scope, epoch) {
+          if (!this.isCurrent(epoch)) return [];
+          var contextKey = this.contextKey;
+          var root = this.rootFor(scope);
           var result;
           try {
-            result = await aicode.fs.list(this.rootFor(scope), { contextKey: this.contextKey });
+            result = await aicode.fs.list(root, { contextKey: contextKey });
           } catch (e) {
             if (e && e.code === 'NOT_FOUND') return [];
             throw e;
@@ -419,7 +490,7 @@ export default defineComponent({
           var loaded = [];
           for (var i = 0; i < files.length; i++) {
             if (!this.isCurrent(epoch)) return [];
-            var item = await this.readMemory(scope, files[i].name);
+            var item = await this.readMemory(scope, files[i].name, epoch);
             if (item) loaded.push(item);
           }
           loaded.sort(function (a, b) {
@@ -458,7 +529,7 @@ export default defineComponent({
           return true;
         },
         requestRefresh: function (scopes) {
-          if (this.disposed || this.contextKey === null) return Promise.resolve();
+          if (!this.isCurrent(this.contextEpoch)) return Promise.resolve();
           var self = this;
           scopes.forEach(function (scope) {
             self.pendingScopes[scope] = true;
@@ -536,7 +607,8 @@ export default defineComponent({
           this.view = 'detail';
         },
         openEdit: function (item) {
-          if (this.contextKey === null || this.disposed || (item && !this.isCurrent(item.contextEpoch))) return;
+          if (!this.contextReady || this.contextKey === null || this.disposed ||
+              (item && !this.isCurrent(item.contextEpoch))) return;
           this.editingItem = item;
           this.editEpoch = this.contextEpoch;
           this.contextConflict = false;
@@ -578,7 +650,7 @@ export default defineComponent({
           this.error = '';
           try {
             if (!await this.checkContext(epoch)) return;
-            var latest = await this.readMemory(item.scope, item.fileName);
+            var latest = await this.readMemory(item.scope, item.fileName, epoch);
             if (!this.isCurrent(epoch)) return;
             if (latest) {
               this.openEdit(latest);
@@ -630,7 +702,7 @@ export default defineComponent({
           try {
             if (!await this.checkContext(epoch)) return;
             if (this.editingItem) {
-              var latest = await this.readMemory(targetScope, fileName);
+              var latest = await this.readMemory(targetScope, fileName, epoch);
               if (!this.isCurrent(epoch) || !this.checkBaseline(latest)) return;
             }
             if (!this.isCurrent(epoch) || this.conflict) return;

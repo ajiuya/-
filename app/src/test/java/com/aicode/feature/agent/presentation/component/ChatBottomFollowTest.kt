@@ -47,6 +47,8 @@ import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.ChatMessagesState
 import com.aicode.feature.agent.presentation.ChatNotificationTimelineEvent
 import com.aicode.feature.agent.presentation.MessageRole
+import com.aicode.feature.agent.presentation.runtime.AssistantStream
+import com.aicode.feature.agent.presentation.runtime.AssistantStreamStore
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -535,12 +537,43 @@ class ChatBottomFollowTest {
     }
 
     @Test
+    fun roomRecompositionInsideTheThrottleWindowCannotRetainACancelledFrameAcrossSessions() {
+        val store = AssistantStreamStore()
+        var sid by mutableStateOf("a")
+        var lastId by mutableStateOf("first")
+        var visible = emptyList<AssistantStream>()
+        withList(effect = {
+            val frames = rememberAssistantFrames(store.snapshots, sid, true, lastId)
+            SideEffect { visible = frames }
+        }, rows = { item { PixelRow(30) } }) {
+            assertTrue(visible.isEmpty())
+            store.update("a", "attempt") { it.copy(content = "transient") }
+            lastId = "room-row"
+            settle()
+            assertEquals("attempt", visible.single().streamId)
+            store.clearCurrent("a")
+            runCurrentTasks()
+            kotlinx.coroutines.delay(65)
+            settle()
+            assertTrue(visible.isEmpty())
+            store.update("a", "next") { it.copy(content = "same") }
+            store.update("b", "other") { it.copy(content = "same") }
+            sid = "b"
+            settle()
+            assertEquals("other", visible.single().streamId)
+            sid = "a"
+            settle()
+            assertEquals("next", visible.single().streamId)
+        }
+    }
+
+    @Test
     fun playbackPersistenceKeepsThePermanentTailAndHistoryAnchorBeforeFollowingNavigationFooter() {
         val initial = List(24) { AgentUIMessage("history-$it", MessageRole.USER, "history", timestamp = it.toLong()) }
         var messages by mutableStateOf(initial)
         var playback by mutableStateOf(reconcileChatTypewriters(
             ChatTypewriterState(initialized = true, seenMessageIds = initial.mapTo(hashSetOf()) { it.id }),
-            initial, "answer", "reasoning"
+            initial, listOf(AssistantStream("session", "persisted", "answer", "reasoning")), "session"
         ))
         var kind by mutableStateOf(TailKind.STREAMING)
         withList(rows = {
@@ -560,7 +593,7 @@ class ChatBottomFollowTest {
             val oldKey = playback.entries.single().key
             val saved = AgentUIMessage("persisted", MessageRole.ASSISTANT, "answer", timestamp = 25L, reasoning = "reasoning")
             messages = initial + saved
-            playback = reconcileChatTypewriters(playback, messages, null, null)
+            playback = reconcileChatTypewriters(playback, messages, emptyList(), "session")
             kind = TailKind.COMPACTING
             settle()
             assertEquals(anchor, position)

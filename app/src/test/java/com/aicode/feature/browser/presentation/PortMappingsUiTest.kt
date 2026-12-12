@@ -29,9 +29,18 @@ import com.aicode.feature.agent.domain.container.PortMapping
 import com.aicode.feature.agent.domain.container.PortMappingError
 import com.aicode.feature.agent.domain.container.PortMappingState
 import com.aicode.feature.agent.domain.container.PortMappingStatus
+import com.aicode.feature.agent.domain.container.SshPortMappingManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserState
+import com.aicode.feature.agent.domain.tool.browser.BrowserTabState
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import io.mockk.every
+import io.mockk.mockk
 import java.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -242,10 +251,58 @@ class PortMappingsUiTest {
         assertTrue(closed.isEmpty())
     }
 
+    @Test(timeout = 30_000)
+    fun browserAddressUaMenuAndTabsResetOnNewTokenEvenWhenTheTabIdAndWorkspaceNameAreReused() {
+        val ref = WorkspaceRef.nativeLocal("local", "/first/same")
+        val workspace = BrowserWorkspaceState().apply { activate(ref, Any()) }
+        val browserState = MutableStateFlow(BrowserState(tabs = listOf(BrowserTabState("same", title = "Page")),
+            activeTabId = "same", workspaceToken = workspace.token.value, currentUserAgent = "initial UA"))
+        val manager = mockk<BrowserManager>(relaxed = true)
+        every { manager.state } returns browserState
+        val mappings = mockk<SshPortMappingManager>()
+        every { mappings.state } returns MutableStateFlow(PortMappingState())
+        render(browser = BrowserViewModel(manager, mappings)) {
+            suspend fun replace() {
+                workspace.invalidate()
+                workspace.drainAndClear()
+                workspace.activate(ref.copy(workspaceId = "/second/same"), Any())
+                workspace.invalidate()
+                workspace.drainAndClear()
+                workspace.activate(ref, Any())
+                browserState.value = browserState.value.copy(workspaceToken = workspace.token.value)
+                pump(12)
+                assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+                assertFalse(nodes().any { it.config.contains(SemanticsActions.SetText) })
+            }
+            clickBrowser("Page")
+            typeBrowserDraft("old address")
+            replace()
+            clickBrowser("1")
+            assertTrue(hasText(text(R.string.browser_tabs_count, 1)))
+            replace()
+            clickBrowser(text(R.string.browser_menu))
+            clickBrowser(text(R.string.browser_ua_section))
+            assertTrue(hasText(text(R.string.browser_ua_custom)))
+            replace()
+            clickBrowser(text(R.string.browser_menu))
+            assertTrue(hasText(text(R.string.browser_menu_title)))
+            clickBrowser(text(R.string.browser_ua_section))
+            clickBrowser(text(R.string.browser_ua_custom))
+            typeBrowserDraft("old UA")
+            replace()
+            clickBrowser(text(R.string.browser_menu))
+            clickBrowser(text(R.string.browser_ua_section))
+            clickBrowser(text(R.string.browser_ua_custom))
+            assertEquals("initial UA", nodes().single { it.config.contains(SemanticsActions.SetText) }
+                .config[SemanticsProperties.EditableText].text)
+        }
+    }
+
     private class MappingUi(
         private val activity: ComponentActivity,
         private val view: ComposeView,
         private val useSheet: Boolean,
+        private val browserScreen: Boolean,
         private val advanceFrame: () -> Unit
     ) {
         var state by mutableStateOf(PortMappingState(remoteMode = true, available = true))
@@ -258,10 +315,27 @@ class PortMappingsUiTest {
 
         fun text(resource: Int, vararg arguments: Any): String = activity.getString(resource, *arguments)
         fun pump(count: Int = 1) = repeat(count) { advanceFrame() }
-        private fun root(): ViewRootForTest = requireNotNull(if (useSheet) {
+        private fun root(): ViewRootForTest = requireNotNull(if (useSheet || browserScreen) {
             ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let(::findRoot)
+                ?: if (browserScreen) findRoot(view) else null
         } else findRoot(view))
-        private fun nodes(merged: Boolean = true) = root().semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged)
+        fun nodes(merged: Boolean = true) = root().semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged)
+        fun clickBrowser(label: String) {
+            val node = nodes().single {
+                it.config.contains(SemanticsActions.OnClick) &&
+                    (label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() ||
+                        it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { value -> value.text == label })
+            }
+            assertTrue(requireNotNull(node.config[SemanticsActions.OnClick].action).invoke())
+            pump(24)
+        }
+        fun typeBrowserDraft(text: String) {
+            val node = nodes().single { it.config.contains(SemanticsActions.SetText) }
+            assertTrue(requireNotNull(node.config[SemanticsActions.SetText].action).invoke(AnnotatedString(text)))
+            pump(6)
+            assertEquals(text, nodes().single { it.config.contains(SemanticsActions.SetText) }
+                .config[SemanticsProperties.EditableText].text)
+        }
         fun hasText(text: String): Boolean = nodes(merged = false).any {
             it.config.getOrNull(SemanticsProperties.Text)?.any { value -> value.text == text } == true
         }
@@ -302,7 +376,11 @@ class PortMappingsUiTest {
         }
     }
 
-    private fun render(useSheet: Boolean = false, inspect: MappingUi.() -> Unit) = runTest(timeout = 20.seconds) {
+    private fun render(
+        useSheet: Boolean = false,
+        browser: BrowserViewModel? = null,
+        inspect: suspend MappingUi.() -> Unit
+    ) = runTest(timeout = 20.seconds) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
         val view = ComposeView(activity)
@@ -319,7 +397,7 @@ class PortMappingsUiTest {
             window.layout(0, 0, window.measuredWidth, window.measuredHeight)
             findRoot(window)?.measureAndLayoutForTest()
         }
-        val ui = MappingUi(activity, view, useSheet) {
+        val ui = MappingUi(activity, view, useSheet, browser != null) {
             looper.idleFor(Duration.ofMillis(16))
             testScheduler.advanceTimeBy(16)
             Snapshot.sendApplyNotifications()
@@ -334,7 +412,9 @@ class PortMappingsUiTest {
             view.setContent {
                 CompositionLocalProvider(LocalDensity provides Density(1f)) {
                     AIEditorTheme(darkTheme = false) {
-                        if (useSheet) {
+                        if (browser != null) {
+                            BrowserScreen(browser, onNavigateBack = {})
+                        } else if (useSheet) {
                             if (ui.sheetVisible) {
                                 PortMappingsSheet(
                                     state = ui.state,

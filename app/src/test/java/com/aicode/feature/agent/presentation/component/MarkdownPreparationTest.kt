@@ -100,7 +100,7 @@ class MarkdownPreparationTest {
         Runtime(this).use { runtime ->
             runtime.setContent {
                 CompositionLocalProvider(LocalLifecycleOwner provides owner) {
-                    displayed = rememberMarkdownPreparation(text, cache, 16f, 1, dispatcher) { raw, _ ->
+                    displayed = rememberMarkdownPreparation(text, cache, 16f, 1, dispatcher, streamKey = "reply:content") { raw, _ ->
                         started += raw
                         delay(80L)
                         MarkdownPreparation(prepared(raw))
@@ -152,6 +152,143 @@ class MarkdownPreparationTest {
             runtime.flush()
             assertEquals("new response", displayed.content!!.raw)
             assertFalse(published.contains("old response"))
+        }
+    }
+
+    @Test
+    fun switchingStreamsDoesNotPublishThePreviousPrefixOrItsInFlightUpdate() = runTest(dispatcher) {
+        val owner = Owner()
+        val cache = MarkdownRenderCache()
+        var text by mutableStateOf("common")
+        var streamKey by mutableStateOf("first:content")
+        var displayed = MarkdownPreparation()
+        Runtime(this).use { runtime ->
+            runtime.setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    displayed = rememberMarkdownPreparation(text, cache, 16f, 1, dispatcher, streamKey) { raw, _ ->
+                        delay(80L)
+                        MarkdownPreparation(prepared(raw))
+                    }
+                }
+            }
+            advanceTimeBy(90L)
+            runtime.flush()
+            assertEquals("common", displayed.content!!.raw)
+            text += " prefix"
+            runtime.flush()
+            advanceTimeBy(30L)
+            streamKey = "second:content"
+            text += " continued"
+            runtime.flush()
+            assertNull(displayed.content)
+            advanceTimeBy(60L)
+            runtime.flush()
+            assertNull(displayed.content)
+            advanceTimeBy(30L)
+            runtime.flush()
+            assertEquals(text, displayed.content!!.raw)
+        }
+    }
+
+    @Test
+    fun matchingHistoryRowResumesTheDisplayedPrefixAfterTheTailSlotIsDisposed() = runTest(dispatcher) {
+        val owner = Owner()
+        val cache = MarkdownRenderCache()
+        val streamKey = "stream:7:content"
+        val prefix = prepared("tail")
+        val full = prepared("tail continued")
+        var tail = MarkdownPreparation()
+        Runtime(this).use { runtime ->
+            runtime.setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    tail = rememberMarkdownPreparation(prefix.raw, cache, 16f, 1, dispatcher, streamKey) { _, _ ->
+                        MarkdownPreparation(prefix)
+                    }
+                }
+            }
+            assertSame(prefix, tail.content)
+        }
+        var row = MarkdownPreparation()
+        Runtime(this).use { runtime ->
+            runtime.setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    row = rememberMarkdownPreparation(full.raw, cache, 16f, 1, dispatcher, streamKey) { _, previous ->
+                        assertSame(prefix, previous)
+                        delay(80L)
+                        MarkdownPreparation(full)
+                    }
+                }
+            }
+            assertSame(prefix, row.content)
+            advanceTimeBy(90L)
+            runtime.flush()
+            assertSame(full, row.content)
+        }
+    }
+
+    @Test
+    fun historyFramesCanOnlyBeReusedForTheExactTextAndStyle() {
+        val cache = MarkdownRenderCache()
+        val history = prepared("common prefix")
+        cache.rememberDisplayed(history)
+        assertSame(history, cache.displayedPrefix(history.raw, 16f, 1))
+        assertNull(cache.displayedPrefix(history.raw, 16f, 2))
+        assertNull(cache.displayedPrefix(history.raw + " longer", 16f, 1))
+        assertNull(cache.displayedPrefix(history.raw + " longer", 16f, 1, "reply:content"))
+    }
+
+    @Test
+    fun finalParseFailureRendersAndReportsTheFullTextInsteadOfThePreviousPrefix() {
+        val previous = prepared("first")
+        val full = "first **final**"
+        val failed = MarkdownPreparation(previous, failed = true, failedSource = full)
+        val streaming = MarkdownRenderFrame(failed, full, "reply:content", hasLoading = false)
+        assertSame(previous, streaming.prepared)
+        assertEquals(previous.raw, streaming.renderedSource)
+        for (hasLoading in listOf(false, true)) {
+            val final = MarkdownRenderFrame(failed, full, null, hasLoading)
+            assertNull(final.prepared)
+            assertEquals(full, final.renderedSource)
+        }
+        val pending = MarkdownRenderFrame(MarkdownPreparation(previous), full, null, hasLoading = false)
+        assertSame(previous, pending.prepared)
+        assertEquals(previous.raw, pending.renderedSource)
+    }
+
+    @Test
+    fun unavailablePreparationRetainsOnlyTheCurrentPlaybackFrameThroughHandoff() = runTest(dispatcher) {
+        val owner = Owner()
+        val cache = MarkdownRenderCache()
+        val frame = prepared("first")
+        var text by mutableStateOf(frame.raw)
+        var streamKey by mutableStateOf<String?>("reply:content")
+        var displayed = MarkdownPreparation()
+        Runtime(this).use { runtime ->
+            runtime.setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                    displayed = rememberMarkdownPreparation(text, cache, 16f, 1, dispatcher, streamKey) { raw, _ ->
+                        if (raw == frame.raw) MarkdownPreparation(frame) else MarkdownPreparation(failed = true)
+                    }
+                }
+            }
+            assertSame(frame, displayed.content)
+            text += " final"
+            runtime.flush()
+            assertTrue(displayed.failed)
+            assertSame(frame, displayed.content)
+            assertSame(frame, cache.displayedPrefix(text, 16f, 1, "reply:content"))
+            assertNull(cache.displayedPrefix(text, 16f, 1, "reply:reasoning"))
+            assertNull(cache.displayedPrefix(text, 16f, 1))
+            assertNull(cache.displayedPrefix(text, 20f, 1, "reply:content"))
+            streamKey = null
+            runtime.flush()
+            assertSame(frame, displayed.content)
+            val final = MarkdownRenderFrame(displayed, text, streamKey, hasLoading = false)
+            assertNull(final.prepared)
+            assertEquals(text, final.renderedSource)
+            streamKey = "other:content"
+            runtime.flush()
+            assertNull(displayed.content)
         }
     }
 

@@ -44,6 +44,7 @@ import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionSelectionStore
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.presentation.runtime.AssistantStream
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
 import com.aicode.feature.agent.domain.tool.question.UserQuestionAnswer
@@ -537,8 +538,6 @@ class AIAgentViewModel @Inject constructor(
     fun setReasoningExpanded(messageId: String, expanded: Boolean) {
         reasoningExpansionOverrides[messageId] = expanded
     }
-
-    fun streamingReasoningKey(sessionId: String): String = "reasoning:stream:$sessionId"
 
     /** 思考过程耗时（毫秒）：key = 助手消息 id。记录流式思考的实际耗时，供落库后的卡片展示一位小数秒数。 */
     val reasoningDurations = mutableStateMapOf<String, Long>()
@@ -1254,7 +1253,8 @@ class AIAgentViewModel @Inject constructor(
                     loaded = true,
                     hasMore = list.size >= limit,
                     isLoadingMore = false,
-                    limit = limit
+                    limit = limit,
+                    pageStartTimestamp = if (list.size >= limit) list.firstOrNull()?.timestamp else null
                 )
             }.flowOn(Dispatchers.Default)
                 .onEach { loadedMessageLimits[id] = limit }
@@ -1351,25 +1351,18 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    val streamingText: StateFlow<String?> = _currentSessionId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(null)
-            else agentRunManager.streamingTexts.map { it[id] }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    internal val assistantSnapshots = agentRunManager.assistantSnapshots
 
-    val reasoningTiming: StateFlow<Pair<Long, Long?>?> = _currentSessionId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(null) else agentRunManager.reasoningTimings.map { it[id] }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    internal fun acknowledgeRendered(frame: AssistantStream) {
+        if (_currentSessionId.value == frame.sessionId) agentRunManager.acknowledgeRendered(frame)
+    }
 
-    val streamingReasoning: StateFlow<String?> = _currentSessionId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(null)
-            else agentRunManager.streamingReasonings.map { it[id] }
-        }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    // Legacy text-only consumers do not own the UI handoff. The panel reads one atomic snapshot instead.
+    private val activeAssistant = combine(_currentSessionId, assistantSnapshots) { id, snapshots ->
+        snapshots[id]?.lastOrNull()?.takeIf { it.live }
+    }
+    val streamingText = activeAssistant.map { it?.content }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val streamingReasoning = activeAssistant.map { it?.reasoning }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val retryState: StateFlow<RetryState?> = _currentSessionId
         .flatMapLatest { id ->
@@ -1800,27 +1793,18 @@ class AIAgentViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            var lastHandledCommits = emptyMap<String, String>()
-            var previousTimingSessions = emptySet<String>()
-            combine(agentRunManager.reasoningCommits, agentRunManager.reasoningTimings) { _, _ -> Unit }
-                .collect {
-                    val commits = agentRunManager.reasoningCommits.value
-                    val timings = agentRunManager.reasoningTimings.value
-                    commits.forEach { (streamKey, messageId) ->
-                        if (lastHandledCommits[streamKey] != messageId) {
-                            val sid = streamKey.removePrefix("reasoning:stream:")
-                            reasoningExpansionOverrides.remove(streamKey)?.let { expanded ->
-                                reasoningExpansionOverrides[messageId] = expanded
-                            }
-                            reasoningScrollStates.moveIfPresent(sid, streamKey, messageId)
+            assistantSnapshots.collect { sessions ->
+                sessions.values.forEach { frames ->
+                    for (frame in frames) {
+                        // Legacy plugin deltas get their authoritative row ID only at assistant.message.
+                        val id = frame.messageId ?: continue
+                        if (id != frame.streamId) {
+                            reasoningExpansionOverrides.remove(frame.streamId)?.let { reasoningExpansionOverrides[id] = it }
+                            reasoningScrollStates.moveIfPresent(frame.sessionId, frame.streamId, id)
                         }
                     }
-                    (previousTimingSessions - timings.keys).forEach { sid ->
-                        reasoningExpansionOverrides.remove(streamingReasoningKey(sid))
-                    }
-                    lastHandledCommits = commits
-                    previousTimingSessions = timings.keys
                 }
+            }
         }
     }
 
@@ -1988,7 +1972,7 @@ class AIAgentViewModel @Inject constructor(
 
     private fun clearSessionUiState(sessionId: String, permanently: Boolean) {
         reasoningScrollStates.removeSession(sessionId)
-        reasoningExpansionOverrides.remove(streamingReasoningKey(sessionId))
+        assistantSnapshots.value[sessionId].orEmpty().forEach { reasoningExpansionOverrides.remove(it.streamId) }
         turnMessageKeys.remove(sessionId)?.values?.toSet()?.forEach(turnExpansionOverrides::remove)
         inputDraftRevisions[sessionId] = (inputDraftRevisions[sessionId] ?: 0L) + 1
         if (permanently) attachmentDraftController.removeSession(sessionId)

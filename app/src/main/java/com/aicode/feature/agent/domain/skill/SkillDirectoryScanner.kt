@@ -2,7 +2,11 @@ package com.aicode.feature.agent.domain.skill
 
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.workspace.domain.AgentConfigKind
+import com.aicode.feature.workspace.domain.AgentConfigParseCache
 import com.aicode.feature.workspace.domain.FileAccessProvider
+import com.aicode.feature.workspace.domain.agentConfigTextBytes
+import com.aicode.feature.workspace.domain.agentConfigToolBytes
+import java.util.Collections
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -18,6 +22,10 @@ object SkillDirectoryScanner {
     private const val MAX_DEPTH = 4
     private const val SKILL_FILE = "SKILL.md"
     private const val CLAUDE_FILE = "CLAUDE.md"
+    private val parsedSnapshots = AgentConfigParseCache<Skill> { skill ->
+        agentConfigTextBytes(skill.name, skill.description, skill.dirPath, skill.instructions) +
+            agentConfigToolBytes(skill.requiredTools)
+    }
 
     /**
      * 扫描 [root] 目录下所有合法技能，按名称排序。
@@ -26,10 +34,13 @@ object SkillDirectoryScanner {
      */
     fun scan(provider: FileAccessProvider, root: String, forceRefresh: Boolean = false): List<Skill> {
         provider.agentConfigSnapshot(root, AgentConfigKind.SKILLS, forceRefresh)?.let { snapshot ->
-            return snapshot.files.map { (path, text) ->
-                val dir = path.substringBeforeLast('/')
-                SkillParser.parseText(text, dir.substringAfterLast('/').ifBlank { dir }).copy(dirPath = dir)
-            }.sortedBy { it.name.lowercase() }
+            return parsedSnapshots.get(root, snapshot) { files ->
+                files.map { (path, text) ->
+                    val dir = path.substringBeforeLast('/')
+                    val skill = SkillParser.parseText(text, dir.substringAfterLast('/').ifBlank { dir })
+                    skill.copy(dirPath = dir, requiredTools = Collections.unmodifiableList(skill.requiredTools.toList()))
+                }.sortedBy { it.name.lowercase() }
+            }
         }
         return runCatching {
             val dirs = provider.listFilesRecursive(root, MAX_DEPTH)

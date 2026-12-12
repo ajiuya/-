@@ -65,6 +65,63 @@ class PluginRuntimeManagerTest {
             assertTrue(process.isAlive)
         } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
     }
+    @Test(timeout = 20_000) fun residentRetainsOnlyTheTimedOutRequestIdAndNeverRestartsForTheNextOutboundCall() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins)
+        val factory = PluginFakeProcessFactory()
+        val runtime = PluginRuntimeManager(plugins, factory)
+        val context = context()
+        try {
+            val slow = async { failure {
+                runtime.invoke(capture, requireNotNull(capture.content.runtime), "run", empty, context, { _, _ -> empty }, timeoutMs = 1_000)
+            } }
+            val process = withTimeout(5_000) { factory.started.receive() }
+            val first = process.message()
+            val queued = async { invoke(runtime, capture, context) }
+            val timeout = slow.await()
+            assertTrue(timeout is IsolatedPluginTimeout)
+            assertEquals("PLUGIN_TIMEOUT", timeout.code)
+            val second = process.message()
+            assertNotEquals(first["id"], second["id"])
+            process.send(buildJsonObject {
+                put("jsonrpc", "2.0"); put("id", first.getValue("id")); put("result", "late")
+            })
+            answer(process, second)
+            assertEquals(JsonPrimitive("done"), queued.await())
+            assertEquals(1, factory.launches.size)
+            assertTrue(process.isAlive)
+            assertTrue(runtime.closePluginAndAwait(capture.id))
+            assertFalse(process.isAlive)
+            assertTrue(process.stdinClosed.get() && process.outputClosed.get() && process.errorClosed.get())
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
+    @Test(timeout = 20_000) fun nonresidentDeadlineAndResidentRemoteTimeoutCodeBothRetireTheProcess() = runBlocking<Unit> {
+        val plugins = plugins()
+        val factory = PluginFakeProcessFactory()
+        val runtime = PluginRuntimeManager(plugins, factory)
+        try {
+            for (resident in listOf(false, true)) {
+                val capture = active(plugins, if (resident) "sample.resident" else "sample.once", resident)
+                val slow = async { failure {
+                    runtime.invoke(capture, requireNotNull(capture.content.runtime), "run", empty, context(), { _, _ -> empty }, timeoutMs = 1_000)
+                } }
+                val process = withTimeout(5_000) { factory.started.receive() }
+                val first = process.message()
+                if (resident) process.send(buildJsonObject {
+                    put("jsonrpc", "2.0"); put("id", first.getValue("id"))
+                    put("error", buildJsonObject { put("code", "PLUGIN_TIMEOUT") })
+                })
+                val failure = slow.await()
+                assertEquals("PLUGIN_TIMEOUT", failure.code)
+                assertFalse(failure is IsolatedPluginTimeout)
+                withTimeout(5_000) { runtime.awaitClosed() }
+                assertFalse(process.isAlive)
+                assertTrue(process.stdinClosed.get() && process.outputClosed.get() && process.errorClosed.get())
+            }
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
     @Test(timeout = 20_000) fun newAuthoritySameWorkspaceAndSessionRestartsResident() = runBlocking<Unit> {
         val plugins = plugins()
         val capture = active(plugins)

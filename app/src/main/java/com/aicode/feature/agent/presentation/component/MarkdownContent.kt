@@ -85,7 +85,21 @@ internal fun formatTokenCount(tokens: Long): String = when {
     else -> tokens.toString()
 }
 
-internal data class MarkdownPreparation(val content: PreparedMarkdown? = null, val failed: Boolean = false)
+internal data class MarkdownPreparation(
+    val content: PreparedMarkdown? = null,
+    val failed: Boolean = false,
+    val failedSource: String? = null,
+)
+
+internal class MarkdownRenderFrame(
+    preparation: MarkdownPreparation,
+    text: String,
+    streamKey: String?,
+    hasLoading: Boolean,
+) {
+    val prepared = preparation.content?.takeUnless { preparation.failed && streamKey == null }
+    val renderedSource = prepared?.raw ?: text.takeIf { preparation.failed && (streamKey == null || !hasLoading) }
+}
 
 @Composable
 internal fun rememberMarkdownPreparation(
@@ -94,9 +108,10 @@ internal fun rememberMarkdownPreparation(
     textSizePx: Float,
     colorArgb: Int,
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    streamKey: String? = null,
     prepare: suspend (String, PreparedMarkdown?) -> MarkdownPreparation = { raw, previous ->
         val processed = MarkdownPreprocessor.resolve(raw)
-        when (val parsed = cache.resolve(processed)) {
+        when (val parsed = cache.resolve(processed, streamKey)) {
             is MarkdownParseState.Success -> {
                 val resources = LatexCache.prepare(parsed.content, textSizePx, colorArgb, previous)
                 MarkdownPreparation(PreparedMarkdown(raw, parsed, resources.layouts, resources.bitmaps, textSizePx, colorArgb))
@@ -107,10 +122,12 @@ internal fun rememberMarkdownPreparation(
 ): MarkdownPreparation {
     val latestText by rememberUpdatedState(text)
     val latestPrepare by rememberUpdatedState(prepare)
-    var result by remember(cache, textSizePx, colorArgb) {
-        mutableStateOf(MarkdownPreparation(cache.displayedPrefix(text, textSizePx, colorArgb)))
+    val handoff = remember(cache, textSizePx, colorArgb) { mutableStateOf<PreparedMarkdown?>(null) }
+    var result by remember(handoff, streamKey) {
+        val previous = if (streamKey == null) handoff.value?.takeIf { text.startsWith(it.raw) } else null
+        mutableStateOf(MarkdownPreparation(cache.displayedPrefix(text, textSizePx, colorArgb, streamKey) ?: previous))
     }
-    UiWorkEffect(cache, textSizePx, colorArgb, dispatcher) {
+    UiWorkEffect(cache, textSizePx, colorArgb, dispatcher, streamKey) {
         // 允许在途前缀完成；逐字取消会让慢排版在持续流中无法发布。
         snapshotFlow { latestText }.collect { raw ->
             val previous = result.content?.takeIf { raw.startsWith(it.raw) }
@@ -118,12 +135,14 @@ internal fun rememberMarkdownPreparation(
             val prepared = withContext(dispatcher) { prepareInput(raw, previous) }
             currentCoroutineContext().ensureActive()
             if (latestText.startsWith(raw)) {
-                prepared.content?.let(cache::rememberDisplayed)
-                result = prepared.copy(content = prepared.content ?: previous)
+                prepared.content?.let { cache.rememberDisplayed(it, streamKey) }
+                result = prepared.copy(content = prepared.content ?: previous, failedSource = raw.takeIf { prepared.failed })
             }
         }
     }
-    return result.copy(content = result.content?.takeIf { text.startsWith(it.raw) })
+    val visible = result.content?.takeIf { text.startsWith(it.raw) }
+    SideEffect { handoff.value = visible.takeIf { streamKey != null } }
+    return result.copy(content = visible, failed = result.failed && result.failedSource == text)
 }
 
 @Composable
@@ -139,6 +158,7 @@ internal fun MarkdownContent(
      *  才能触发懒加载），避免超大 md 一次性全量组合/测量造成的卡顿。 */
     lazyScroll: Boolean = false,
     lazyListState: LazyListState? = null,
+    streamKey: String? = null,
     onRendered: ((String) -> Unit)? = null,
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -192,14 +212,14 @@ internal fun MarkdownContent(
 
     val highlightTheme = remember(isDark) { SyntaxThemes.atom(darkMode = isDark) }
     val renderCache = cache ?: remember { MarkdownRenderCache() }
-    val highlightOwner = remember(renderCache) { Any() }
+    val highlightOwner = remember(renderCache, streamKey) { Any() }
     val baseTransformer = LocalMarkdownImageTransformer.current
     val density = LocalDensity.current
     val textSizePx = with(density) { body.fontSize.toPx() }
     val colorArgb = color.toArgb()
-    val preparation = rememberMarkdownPreparation(text, renderCache, textSizePx, colorArgb)
-    val prepared = preparation.content
-    val parseFailed = preparation.failed
+    val preparation = rememberMarkdownPreparation(text, renderCache, textSizePx, colorArgb, streamKey = streamKey)
+    val frame = MarkdownRenderFrame(preparation, text, streamKey, hasLoading = loading != null)
+    val prepared = frame.prepared
     val mathTransformer = remember(baseTransformer, prepared) {
         MathImageTransformer(baseTransformer, prepared?.layouts.orEmpty(), prepared?.bitmaps.orEmpty())
     }
@@ -209,7 +229,7 @@ internal fun MarkdownContent(
     ) {
         val renderState = prepared?.state
         // 打字进度追平时，异步排版仍可能展示上一版前缀。
-        val renderedSource = prepared?.raw ?: text.takeIf { loading == null && parseFailed }
+        val renderedSource = frame.renderedSource
         SideEffect { renderedSource?.let { onRendered?.invoke(it) } }
 
         if (renderState != null) {
@@ -306,14 +326,14 @@ internal fun MarkdownContent(
                 components = mdComponents,
                 success = successRenderer,
             )
-        } else if (loading != null) {
-            loading()
-        } else if (parseFailed) {
+        } else if (renderedSource != null) {
             PlainMarkdownText(
-                text = text,
+                text = renderedSource,
                 color = color,
                 modifier = modifier
             )
+        } else if (loading != null) {
+            loading()
         }
     }
 }

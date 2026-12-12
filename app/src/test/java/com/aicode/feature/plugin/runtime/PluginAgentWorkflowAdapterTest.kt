@@ -239,6 +239,22 @@ class PluginAgentWorkflowAdapterTest {
         assertEquals(AgentEvent.Completed, result.last())
     }
 
+    @Test fun retryAndKeySwitchDiscardBothBuffersBeforeTheNextResponse() = runBlocking<Unit> {
+        stream(event(0, "assistant.delta") { put("text", "old") },
+            event(1, "reasoning.delta") { put("text", "discarded") },
+            event(2, "retrying") { put("attempt", 1); put("maxRetries", 2) },
+            event(3, "assistant.delta") { put("text", "retry") },
+            event(4, "reasoning.delta") { put("text", "retried reasoning") },
+            event(5, "keySwitched") { put("newIndex", 1); put("total", 2) },
+            event(6, "assistant.delta") { put("text", "new") }, event(7, "completed"))
+        val result = adapter.executeEvents("request", context, emptyList()).toList()
+        assertEquals(listOf("old", "retry", "new"), result.filterIsInstance<AgentEvent.AssistantDelta>().map { it.accumulated })
+        assertEquals(listOf("discarded", "retried reasoning"), result.filterIsInstance<AgentEvent.ReasoningDelta>().map { it.accumulated })
+        val final = result.filterIsInstance<AgentEvent.AssistantText>().single()
+        assertEquals("new", final.content)
+        assertEquals("", final.reasoning)
+    }
+
     @Test fun reasoningOnlyCompletionCommitsReasoningWithoutInventingTextOrUsage() = runBlocking<Unit> {
         stream(event(0, "reasoning.delta") { put("text", "Analysis only") }, event(1, "completed"))
         val result = adapter.executeEvents("request", context, emptyList()).toList()

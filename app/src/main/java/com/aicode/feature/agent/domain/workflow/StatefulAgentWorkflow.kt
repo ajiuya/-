@@ -923,7 +923,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 if (baselineUsage > 0) baselineUsage else request.predictedInput, request.inputBudget, baselineUsage <= 0
             )
             send(responseContextUsage)
-            val responseMessageId = UUID.randomUUID().toString()
+            val responseMessageId = stream.messageId
             val responseWithReasoning = if (stream.reasoning.isNotEmpty()) {
                 aiResponse.copy(reasoning = stream.reasoning.toString())
             } else aiResponse
@@ -1091,6 +1091,7 @@ class StatefulAgentWorkflow @Inject constructor(
                     partial,
                     emptyList(),
                     reasoning,
+                    messageId = stream.messageId,
                     contextUsage = AgentEvent.ContextUsage(request.predictedInput, request.inputBudget, true),
                     contextBreakdown = request.requestBreakdown,
                     recoveryStep = request.recoveryStep
@@ -1169,7 +1170,8 @@ class StatefulAgentWorkflow @Inject constructor(
             hookToolCalls++
             val checkResult = try {
                 if (mutation.denied) PermissionCheckResult(false, mutation.reason ?: "Plugin rejected this tool call", "PLUGIN_DENIED")
-                else requestPermissionIfNeeded(tool, effect.toolCall.id, effectiveCall.arguments, argsPreview, currentContext)
+                else requestPermissionIfNeeded(tool, effect.toolCall.id, effectiveCall.arguments, argsPreview, currentContext,
+                    delegated = mutation.delegation != null)
             } catch (_: ExecutionSourceChangedException) {
                 PermissionCheckResult(false, appContext.getString(R.string.tool_execution_source_changed), "EXECUTION_SOURCE_CHANGED")
             }
@@ -1323,8 +1325,10 @@ class StatefulAgentWorkflow @Inject constructor(
                         withContext(execution) {
                             context.projectMemoryCapture?.assertCurrent()
                             val tool = toolRegistry.forInvocation(toolCall.name, tools)
+                            val delegation = delegations[toolCall.id]
                             val verdict = tool?.let {
-                                freezePermissionEvaluation(policyEngine.evaluate(it.name, toolCall.arguments, context.sessionId, execution))
+                                freezePermissionEvaluation(policyEngine.evaluate(it.name, toolCall.arguments, context.sessionId, execution,
+                                    delegated = delegation != null))
                             }
                             // A lost native channel invalidates the queued permit, unlike an explicit policy DENY.
                             if (verdict?.channelUnavailable == true) throw ExecutionSourceChangedException()
@@ -1344,7 +1348,6 @@ class StatefulAgentWorkflow @Inject constructor(
                             pluginHooks.observe(PluginHookEvents.AGENT_TOOL_STARTED, executionContext, buildJsonObject {
                                 put("callId", toolCall.id); put("toolName", toolCall.name)
                             })
-                            val delegation = delegations[toolCall.id]
                             if (verdict?.verdict != ToolPermissionPolicyEngine.Verdict.DENY && toolCall.name in setOf("editFile", "writeFile")) {
                                 (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { path ->
                                     context.sessionId?.let { checkpointManager.beforeFileModified(it, path) }
@@ -1435,6 +1438,8 @@ class StatefulAgentWorkflow @Inject constructor(
         /** 累积思考内容。 */
         val reasoning = StringBuilder()
 
+        var messageId: String = UUID.randomUUID().toString()
+            private set
         var finalResponse: AIResponse? = null
         var ttfbElapsed: Long? = null
         var admittedAtElapsed: Long? = callStartElapsed
@@ -1549,6 +1554,8 @@ class StatefulAgentWorkflow @Inject constructor(
 
         /** 重试/换 Key 后重放：丢弃已推送内容，避免新旧文本拼接。 */
         private fun reset() {
+            messageId = UUID.randomUUID().toString()
+            finalResponse = null
             speed.reset()
             requestDurationMillis = null
             completedRequestDurationMillis = null
@@ -1566,13 +1573,13 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun flushText() {
             if (!textDirty) return
             textDirty = false
-            emit(AgentEvent.AssistantDelta(materialize(text)))
+            emit(AgentEvent.AssistantDelta(materialize(text), messageId))
         }
 
         private suspend fun flushReasoning() {
             if (!reasoningDirty) return
             reasoningDirty = false
-            emit(AgentEvent.ReasoningDelta(materialize(reasoning)))
+            emit(AgentEvent.ReasoningDelta(materialize(reasoning), messageId))
         }
     }
 
@@ -1882,14 +1889,15 @@ class StatefulAgentWorkflow @Inject constructor(
         callId: String,
         arguments: Map<String, JsonElement>,
         argsPreview: String,
-        context: AgentContext
+        context: AgentContext,
+        delegated: Boolean
     ): PermissionCheckResult {
         val sessionId = context.sessionId
         if (tool == null) {
             return PermissionCheckResult(true)
         }
 
-        val eval = freezePermissionEvaluation(policyEngine.evaluate(tool.name, arguments, sessionId, null))
+        val eval = freezePermissionEvaluation(policyEngine.evaluate(tool.name, arguments, sessionId, null, delegated))
         if (eval.verdict == ToolPermissionPolicyEngine.Verdict.DENY) {
             val reason = eval.denyReason ?: "该工具被项目安全规则策略禁止执行"
             return PermissionCheckResult(false, reason, "SYSTEM_DENIED")
