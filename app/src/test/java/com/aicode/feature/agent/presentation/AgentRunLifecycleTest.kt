@@ -19,6 +19,7 @@ import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryToolCall
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionUseCase
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
 import com.aicode.feature.agent.domain.subagent.SubAgentEventType
@@ -40,6 +41,7 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.slot
+import io.mockk.spyk
 import io.mockk.unmockkObject
 import io.mockk.verify
 import java.lang.reflect.Modifier
@@ -57,6 +59,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
@@ -158,6 +161,10 @@ class AgentRunLifecycleTest {
         assertSame(owner, fixture.jobs[PARENT])
         assertEquals("body before UI destruction", first.streamingText.value)
         assertEquals("reasoning before UI destruction", first.streamingReasoning.value)
+        val initialFrame = first.assistantSnapshots.value.getValue(PARENT).single()
+        assertEquals(first.streamingReasoning.value, initialFrame.reasoning)
+        assertEquals(first.streamingText.value, initialFrame.content)
+        assertTrue(initialFrame.live)
         assertEquals(listOf(RunningToolOutput("tool_running", "command output", "Bash", "pwd")), first.runningToolPreviewSnapshot.value.second)
         assertSame(approval, first.pendingToolPermission.value)
         assertEquals(setOf(PARENT), first.awaitingPermissionSessionIds.value)
@@ -180,6 +187,7 @@ class AgentRunLifecycleTest {
         assertEquals(AgentUIState.Streaming, second.agentState.value)
         assertEquals("body before UI destruction", second.streamingText.value)
         assertEquals("reasoning before UI destruction", second.streamingReasoning.value)
+        assertSame(initialFrame, second.assistantSnapshots.value.getValue(PARENT).single())
         assertEquals(PARENT to listOf(RunningToolOutput("tool_running", "command output", "Bash", "pwd")), second.runningToolPreviewSnapshot.value)
         assertSame(approval, second.pendingToolPermission.value)
         assertEquals(setOf(PARENT), second.approvalSessionIds.value)
@@ -619,6 +627,170 @@ class AgentRunLifecycleTest {
         owner.cancelAndJoin()
         producerCancelled.await()
         assertTrue(owner.isCancelled)
+    }
+
+    @Test
+    fun stopAgentBeforeFirstTokenIsIdempotentAndAllowsAnotherSend() = runTest(dispatcher, timeout = 15.seconds) {
+        val ledger = openStopSession()
+        val first = startInterruptibleRun("waiting for first token")
+        assertTrue(vm.assistantSnapshots.value[PARENT].isNullOrEmpty())
+
+        vm.stopAgent()
+        assertTrue(PARENT in fixture.manager.stoppingSessions.value)
+        vm.stopAgent()
+        assertInterrupted(ledger, first)
+
+        every { fixture.workflow.executeEvents("send again", any(), any()) } returns flowOf(AgentEvent.Completed)
+        val next = vm.executeAgentRequestStream("send again")
+        next.join()
+        runCurrent()
+        assertNotSame(first.owner, next)
+        assertFalse(next.isCancelled)
+        assertEquals(listOf("INTERRUPTED", "COMPLETED"), ledger.requests.values.map { it.status })
+        assertEquals("COMPLETED", ledger.runs.values.single { it.id != first.runId }.status)
+        assertTrue(PARENT in vm.completedSessions.value)
+        assertEquals(AgentUIState.Idle, vm.agentState.value)
+        assertTrue(fixture.jobs.isEmpty())
+        verify(exactly = 2) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun stopAgentClearsOnlyTheSelectedReasoningOrTextStream() = runTest(dispatcher, timeout = 15.seconds) {
+        val ledger = openStopSession()
+        val parent = startInterruptibleRun("parent reply") {
+            emit(AgentEvent.ReasoningDelta("parent reasoning", "parent-frame"))
+            emit(AgentEvent.AssistantDelta("partial body", "parent-frame"))
+        }
+        vm.streamingText.first { it == "partial body" }
+        val frame = vm.assistantSnapshots.value.getValue(PARENT).single()
+        assertTrue(frame.live)
+        assertEquals("parent reasoning", frame.reasoning)
+
+        vm.selectSession(CHILD)
+        val child = startInterruptibleRun("child reasoning") {
+            emit(AgentEvent.ReasoningDelta("still thinking", "child-frame"))
+        }
+        vm.streamingReasoning.first { it == "still thinking" }
+        assertNull(vm.streamingText.value)
+        vm.stopAgent()
+        assertInterrupted(ledger, child)
+        coVerify(exactly = 1) { fixture.journal.record(match { it.subSessionId == CHILD && it.type == SubAgentEventType.STOPPED }, any()) }
+        assertTrue(parent.owner.isActive)
+        assertFalse(parent.cancelled.isCompleted)
+        assertSame(parent.owner, fixture.jobs[PARENT])
+        assertSame(frame, vm.assistantSnapshots.value.getValue(PARENT).single())
+        assertEquals("RUNNING", ledger.runs.getValue(parent.runId).status)
+
+        vm.selectSession(PARENT)
+        vm.streamingText.first { it == "partial body" }
+        vm.stopAgent()
+        assertInterrupted(ledger, parent)
+        assertTrue(fixture.jobs.isEmpty())
+        verify(exactly = 2) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun stopAgentDuringToolExecutionRetiresTheRunningPlaceholder() = runTest(dispatcher, timeout = 15.seconds) {
+        val ledger = openStopSession()
+        val repository = fixture.recoveryRepository
+        val call = ToolCall("busy", "Bash", emptyMap())
+        val run = startInterruptibleRun("run tool") { runId ->
+            val persisted = CompletableDeferred<Unit>()
+            emit(AgentEvent.AssistantText("", toolCalls = listOf(call), messageId = "tool-declaration",
+                recoveryStep = checkNotNull(repository.beginStep(runId)), persisted = persisted))
+            persisted.await()
+            emit(AgentEvent.ToolCallStarted(call.id, call.name, "{}"))
+            fixture.manager.runningTools.first { it[PARENT]?.get("tool_busy") != null }
+            check(repository.markToolStarted(runId, call.id))
+            emit(AgentEvent.ToolExecutionStarted(call.id, startedAtMs = 100L, startedElapsedMs = 20L))
+            emit(AgentEvent.ToolCallProgress(call.id, call.name, "partial output"))
+        }
+        vm.runningToolPreviewSnapshot.first { it.second.singleOrNull()?.text == "partial output" }
+        assertEquals(mapOf("tool_busy" to 20L), fixture.manager.toolExecutionStarts.value[PARENT])
+        assertEquals("STARTED", ledger.tools.getValue(run.runId to call.id).status)
+        assertTrue(ledger.messages.getValue("tool_busy").content.startsWith(SessionUseCase.PENDING_TOOL_MARKER))
+
+        vm.stopAgent()
+        assertInterrupted(ledger, run)
+        assertEquals("UNKNOWN", ledger.tools.getValue(run.runId to call.id).status)
+        val result = ledger.messages.getValue("tool_busy")
+        assertTrue(result.isError)
+        assertFalse(result.content.startsWith(SessionUseCase.PENDING_TOOL_MARKER))
+        verify(exactly = 1) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    private suspend fun TestScope.openStopSession(): RecoveryDaoFixture {
+        fixture.closeUi()
+        fixture.closeProcessOwner().join()
+        val ledger = RecoveryDaoFixture()
+        val repository = RecoveryRepository(ledger.dao)
+        fixture = SubAgentViewModelQueueFixture(context, recovery = repository, permissionManager = permissions,
+            dependencyOverrides = { original ->
+                val persistence = MessagePersistenceUseCase(original.agentMessageDao, mockk(relaxed = true), repository)
+                spyk(original).also { every { it.messagePersistenceUseCase } returns persistence }
+            }, configureBeforeStart = {
+                sessionRows.values.forEach(ledger::putSession)
+                coEvery { messages.getMessagesBySessionOnce(any()) } answers {
+                    val sessionId = firstArg<String>()
+                    ledger.messages.values.filter { it.sessionId == sessionId }
+                }
+            })
+        openSession()
+        observeProjection(vm)
+        return ledger
+    }
+
+    private class InterruptibleRun(val owner: Job, val runId: String, val cancelled: CompletableDeferred<Unit>)
+
+    private suspend fun TestScope.startInterruptibleRun(
+        request: String,
+        events: suspend FlowCollector<AgentEvent>.(String) -> Unit = {}
+    ): InterruptibleRun {
+        val waiting = CompletableDeferred<String>()
+        val cancelled = CompletableDeferred<Unit>()
+        every { fixture.workflow.executeEvents(request, any(), any()) } answers {
+            val runId = requireNotNull(secondArg<AgentContext>().recoveryRunId)
+            flow<AgentEvent> {
+                events(runId)
+                waiting.complete(runId)
+                try {
+                    awaitCancellation()
+                } catch (e: CancellationException) {
+                    cancelled.complete(Unit)
+                    throw e
+                }
+            }
+        }
+        val owner = vm.executeAgentRequestStream(request)
+        val runId = waiting.await()
+        runCurrent()
+        assertSame(owner, fixture.jobs[requireNotNull(vm.currentSessionId.value)])
+        assertEquals(AgentUIState.Streaming, vm.agentState.value)
+        assertFalse(cancelled.isCompleted)
+        return InterruptibleRun(owner, runId, cancelled)
+    }
+
+    private suspend fun TestScope.assertInterrupted(ledger: RecoveryDaoFixture, run: InterruptibleRun) {
+        val sid = requireNotNull(vm.currentSessionId.value)
+        run.owner.join()
+        fixture.manager.stoppingSessions.first { sid !in it }
+        runCurrent()
+        assertTrue(run.owner.isCancelled)
+        assertTrue(run.cancelled.isCompleted)
+        val row = ledger.runs.getValue(run.runId)
+        assertEquals(sid, row.sessionId)
+        assertEquals("INTERRUPTED", row.status)
+        assertEquals("INTERRUPTED", ledger.requests.getValue(row.requestId).status)
+        assertEquals(1, ledger.writes.count { it == "request:${row.requestId}:INTERRUPTED" })
+        assertNull(fixture.jobs[sid])
+        assertFalse(vm.isStopping.value)
+        assertFalse(sid in vm.completedSessions.value)
+        assertEquals(AgentUIState.Idle, vm.agentState.value)
+        assertTrue(vm.assistantSnapshots.value[sid].orEmpty().none { it.live })
+        assertNull(vm.streamingText.value)
+        assertNull(vm.streamingReasoning.value)
+        assertEquals(sid to emptyList<RunningToolOutput>(), vm.runningToolPreviewSnapshot.value)
+        assertTrue(fixture.manager.toolExecutionStarts.value[sid].isNullOrEmpty())
     }
 
     private fun openSession() {

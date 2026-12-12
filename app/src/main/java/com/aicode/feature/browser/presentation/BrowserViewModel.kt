@@ -7,6 +7,7 @@ import com.aicode.R
 import com.aicode.feature.agent.domain.container.PortMappingError
 import com.aicode.feature.agent.domain.container.SshPortMappingManager
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,16 +47,25 @@ class BrowserViewModel @Inject constructor(
         portMappingAddress(id)?.let(copy)
     }
 
-    fun openPortMapping(id: String) {
+    fun openPortMapping(id: String, token: BrowserWorkspaceToken?, tabId: String? = null) {
+        if (token == null) return
         // 与 navigate 的 Main 调度器一致，避免地址复核后再排队切换线程。
         viewModelScope.launch(Dispatchers.Main) {
-            val address = portMappingAddress(id) ?: return@launch
-            try {
-                browserManager.navigate(address)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                messages.trySend(R.string.port_mapping_error_connection_failed)
+            browserManager.withWorkspace<Unit>(token) {
+                val address = portMappings.address(id)
+                browserManager.requireWorkspace(token)
+                if (address == null) {
+                    messages.trySend(R.string.port_mapping_error_connection_changed)
+                    return@withWorkspace
+                }
+                try {
+                    browserManager.navigate(address, tabId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    browserManager.requireWorkspace(token)
+                    messages.trySend(R.string.port_mapping_error_connection_failed)
+                }
             }
         }
     }

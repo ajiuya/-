@@ -35,6 +35,8 @@ import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
+import com.aicode.feature.agent.domain.provider.RetryErrorInfo
+import com.aicode.feature.agent.domain.provider.RetryErrorKind
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
@@ -963,6 +965,10 @@ class WorkflowToolTimingTest {
             val events = mutableListOf<AgentEvent>()
             collect(emptyList(), events)
             assertTrue(events.none { it is AgentEvent.GenerationSpeed || it is AgentEvent.Failed })
+            val reply = events.filterIsInstance<AgentEvent.AssistantText>().single()
+            assertEquals("done", reply.content)
+            val expected = if (textDelta) listOf(AgentEvent.AssistantDelta("whole buffered response", reply.messageId)) else emptyList()
+            assertEquals(expected, events.filterIsInstance<AgentEvent.AssistantDelta>())
             assertTrue(events.any { it is AgentEvent.Completed })
         }
     }
@@ -1490,12 +1496,57 @@ class WorkflowToolTimingTest {
 
             val partial = events.filterIsInstance<AgentEvent.AssistantText>().single()
             assertEquals("Current partial answer", partial.content)
+            assertEquals(partial.messageId, events.filterIsInstance<AgentEvent.AssistantDelta>().single().messageId)
             assertTrue(partial.messageId != historicalAssistant.id)
             val finished = events.filterIsInstance<AgentEvent.TurnFinished>().single()
             assertEquals(partial.messageId, finished.messageId)
             assertEquals(800L, finished.durationMs)
             assertEquals(1, events.filterIsInstance<AgentEvent.Failed>().size)
             verify(exactly = 1) { anyConstructed<OpenAIAdapter>().completeStream(any(), any(), any(), any()) }
+        }
+    }
+
+    @Test
+    fun identicalRepliesUseDistinctMessageIdsAcrossRetryKeySwitchAndContinuation() = runBlocking {
+        withTimeout(10_000) {
+            val snapshot = startRecovery("identical-replies")
+            val runId = requireNotNull(snapshot.recoveryRunId)
+            val reasoning = AIStreamChunk.ReasoningDelta("thinking")
+            val text = AIStreamChunk.TextDelta("same")
+            every { anyConstructed<OpenAIAdapter>().completeStream(any(), any(), any(), any()) } answers {
+                modelRequests += secondArg<List<AgentMessage>>().toList()
+                if (modelRequests.size == 1) {
+                    flowOf(
+                        reasoning, text, AIStreamChunk.Retrying(1, 3, RetryErrorInfo(RetryErrorKind.TIMEOUT)),
+                        reasoning, text, AIStreamChunk.KeySwitched(2, 2),
+                        reasoning, text, AIStreamChunk.Final(AIResponse("same", stopReason = "length"))
+                    )
+                } else {
+                    flowOf(reasoning, text, AIStreamChunk.Final(AIResponse("same")))
+                }
+            }
+
+            val events = collectRecovery(snapshot)
+
+            assertTrue(events.none { it is AgentEvent.Failed })
+            val deltas = events.filterIsInstance<AgentEvent.AssistantDelta>()
+            val ids = deltas.map { requireNotNull(it.messageId) }
+            assertEquals(4, ids.size)
+            assertEquals(4, ids.toSet().size)
+            assertEquals(ids.map { AgentEvent.AssistantDelta("same", it) }, deltas)
+            assertEquals(ids.map { AgentEvent.ReasoningDelta("thinking", it) }, events.filterIsInstance<AgentEvent.ReasoningDelta>())
+            val replies = events.filterIsInstance<AgentEvent.AssistantText>()
+            assertEquals(ids.takeLast(2), replies.map { it.messageId })
+            assertEquals(listOf("same", "same"), replies.map { it.content })
+            assertEquals(listOf(RecoveryStep(1, 2), RecoveryStep(2, 0)), replies.map { it.recoveryStep })
+            assertEquals(listOf(true, true, true, true), draftSaves)
+            val stored = recoveryLedger.messages.filterValues { it.role == MessageRole.ASSISTANT.name }
+            assertEquals(ids.takeLast(2).toSet(), stored.keys)
+            assertEquals(2, modelRequests.size)
+            val replayed = modelRequests.last().filterIsInstance<AgentMessage.AssistantMessage>().single()
+            assertEquals(replies.first().messageId, replayed.id)
+            assertEquals(replies.last().messageId, events.filterIsInstance<AgentEvent.TurnFinished>().single().messageId)
+            assertTrue(recovery.finish(runId, RecoveryStatus.COMPLETED))
         }
     }
 
@@ -1532,6 +1583,7 @@ class WorkflowToolTimingTest {
             assertEquals(listOf(true, true), draftSaves)
             assertEquals("First second third", events.filterIsInstance<AgentEvent.AssistantDelta>().last().accumulated)
             val assistant = events.filterIsInstance<AgentEvent.AssistantText>().single()
+            assertEquals(List(3) { assistant.messageId }, events.filterIsInstance<AgentEvent.AssistantDelta>().map { it.messageId })
             assertEquals("First second third", recoveryLedger.messages.getValue(assistant.messageId).content)
             assertEquals(RecoveryStep(1, 0), assistant.recoveryStep)
             assertFalse(recoveryLedger.drafts.containsKey(runId))
@@ -1946,6 +1998,31 @@ class WorkflowToolTimingTest {
             assertEquals(original, modelRequests.last().filterIsInstance<AgentMessage.AssistantMessage>().single().toolCalls.single().arguments)
             assertEquals(finalArgs.toString(), events.filterIsInstance<AgentEvent.ToolCallFinished>().single().argsPreview)
             coVerify(exactly = 1) { permissions.awaitApproval(any()) }
+        }
+    }
+
+    @Test fun delegatedShellPreservesItsOriginThroughInitialAndFrozenPolicyChecks() = runBlocking<Unit> {
+        withTimeout(10_000) {
+            val tool = GatedTool("Bash")
+            register(tool)
+            val args = JsonObject(mapOf("command" to JsonPrimitive("printf ready >/dev/stdout")))
+            val delegation = mockk<com.aicode.feature.plugin.runtime.PluginToolDelegation>()
+            coEvery { hooks.beforeTool(any(), any(), any()) } returns
+                com.aicode.feature.plugin.runtime.PluginBeforeTool(args, delegation = delegation)
+            coEvery { policy.evaluate(tool.name, args, context.sessionId, null, delegated = true) } returns
+                ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.ALLOW)
+            coEvery { policy.evaluate(tool.name, args, context.sessionId, match { it != null }, delegated = true) } returns
+                ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.DENY, "Denied at execution")
+            responses(AIResponse("", listOf(ToolCall("delegated", tool.name, args))), AIResponse("done"))
+            val events = mutableListOf<AgentEvent>()
+            collect(listOf(tool), events)
+            assertTrue(events.filterIsInstance<AgentEvent.ToolCallFinished>().single().result.contains("SYSTEM_DENIED"))
+            assertFalse(tool.entered.isCompleted)
+            coVerify(exactly = 1) { policy.evaluate(tool.name, args, context.sessionId, null, delegated = true) }
+            coVerify(exactly = 1) {
+                policy.evaluate(tool.name, args, context.sessionId, match { it === capturedExecutions.single() }, delegated = true)
+            }
+            coVerify(exactly = 0) { hooks.executeDelegated(any(), any(), any(), any()) }
         }
     }
 

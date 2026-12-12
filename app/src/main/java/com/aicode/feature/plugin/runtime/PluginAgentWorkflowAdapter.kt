@@ -91,7 +91,7 @@ class PluginAgentWorkflowAdapter(
                             state.messages.add(messageId)
                             state.checkBudget()
                             send(AgentEvent.AssistantText(state.text.toString(), reasoning = state.reasoning.toString(), messageId = messageId))
-                            state.text.setLength(0); state.reasoning.setLength(0)
+                            state.resetAssistant()
                         }
                         if (mapped != null) {
                             send(mapped)
@@ -242,7 +242,7 @@ class PluginAgentWorkflowAdapter(
                     inputTokens = count("inputTokens"), outputTokens = count("outputTokens"), cachedInputTokens = count("cachedInputTokens"),
                     thinkingBlocksJson = text("thinkingBlocksJson").orEmpty(), messageId = id)
                 persistState(event, turn)
-                state.text.setLength(0); state.reasoning.setLength(0)
+                state.resetAssistant()
                 result
             }
             "tool.preparing" -> AgentEvent.ToolCallPreparing(PluginConversationJson.string(event, "toolName", 128))
@@ -271,8 +271,14 @@ class PluginAgentWorkflowAdapter(
                     PluginConversationJson.boolean(event, "isError") ?: (text("status", 32) == "error"), text("argsPreview"),
                     actionTitle = text("actionTitle", 200))
             }
-            "retrying" -> AgentEvent.Retrying(count("attempt"), count("maxRetries"), RetryErrorInfo(RetryErrorKind.UNKNOWN))
-            "keySwitched" -> AgentEvent.KeySwitched(count("newIndex"), count("total"))
+            "retrying" -> {
+                state.resetAssistant()
+                AgentEvent.Retrying(count("attempt"), count("maxRetries"), RetryErrorInfo(RetryErrorKind.UNKNOWN))
+            }
+            "keySwitched" -> {
+                state.resetAssistant()
+                AgentEvent.KeySwitched(count("newIndex"), count("total"))
+            }
             "contextUsage" -> AgentEvent.ContextUsage(count("inputTokens"), count("inputBudget"), PluginConversationJson.boolean(event, "estimated") ?: false)
             "compaction.started" -> AgentEvent.CompactionStarted(count("estimatedTokens"), compactionId(event, turn))
             "compaction.finished" -> { persistState(event, turn); AgentEvent.CompactionFinished(compactionId(event, turn)) }
@@ -347,6 +353,7 @@ class PluginAgentWorkflowAdapter(
         val tools = linkedMapOf<String, ToolState>()
         val messages = mutableSetOf<String>()
         val finishedTools = mutableSetOf<String>()
+        fun resetAssistant() { text.setLength(0); reasoning.setLength(0) }
         fun checkBudget() {
             if (text.length + reasoning.length + tools.values.sumOf { it.output.length } > 512 * 1024 ||
                 messages.size + finishedTools.size > 1000) throw PluginHostException("PLUGIN_OUTPUT_LIMIT", "Workflow output exceeded its limit")

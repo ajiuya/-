@@ -1,10 +1,13 @@
 package com.aicode.feature.workspace.domain
 
+import android.content.Context
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
 import java.io.IOException
 import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
@@ -29,22 +32,41 @@ import kotlinx.coroutines.withTimeout
 import net.schmizz.sshj.connection.channel.direct.Session
 
 @Singleton
-class RemoteAgentConfigCache @Inject constructor(
+class RemoteAgentConfigCache internal constructor(
     private val connection: RemoteSshConnection,
     private val settings: ContainerSettingsRepository,
     private val modeHolder: ExecutionModeHolder,
-    private val workspace: WorkspaceRepository
+    private val workspace: WorkspaceRepository,
+    store: RemoteAgentConfigDiskStore? = null
 ) {
+    @Inject constructor(
+        @ApplicationContext context: Context,
+        connection: RemoteSshConnection,
+        settings: ContainerSettingsRepository,
+        modeHolder: ExecutionModeHolder,
+        workspace: WorkspaceRepository
+    ) : this(connection, settings, modeHolder, workspace,
+        RemoteAgentConfigDiskStore({ File(context.cacheDir, "remote-agent-config") }))
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val transport = SshAgentConfigTransport(connection, ::checkKey)
-    private val engine = RemoteAgentConfigCacheEngine(transport, scope)
+    private val transport = SshAgentConfigTransport(connection, ::checkGeneration)
+    private val engine = RemoteAgentConfigCacheEngine(transport, scope, store = store)
     internal val definitionRevision: Long get() = engine.revision
 
     internal fun captureProfile(): RemoteAgentConfigProfile = runBlocking(WorkspaceExecutionContext.blockingContext() + Dispatchers.IO) {
         val revision = settings.activeProfileSelectionRevision
+        val configuration = settings.profileConfigurationRevision
+        val mode = modeHolder.modeSelectionRevision
+        val selection = workspace.selection.value.id
         val id = settings.activeProfileIdFlow.first()
-        if (revision != settings.activeProfileSelectionRevision) throw CancellationException("Remote profile selection changed")
-        RemoteAgentConfigProfile(id, revision)
+        RemoteAgentConfigProfile(id, revision, configuration, mode, selection).also(::checkRevisions)
+    }
+
+    private fun checkRevisions(profile: RemoteAgentConfigProfile) {
+        if (settings.activeProfileSelectionRevision != profile.epoch ||
+            settings.profileConfigurationRevision != profile.configurationRevision ||
+            modeHolder.modeSelectionRevision != profile.modeRevision || workspace.selection.value.id != profile.workspaceSelection
+        ) throw CancellationException("Remote profile or workspace selection changed")
     }
 
     internal fun sourceIdentity(source: RemoteSftpFileAccess.ExecutionSource): String {
@@ -89,12 +111,19 @@ class RemoteAgentConfigCache @Inject constructor(
     }
 
     private fun checkKey(key: RemoteAgentConfigKey) {
+        checkGeneration(key)
+        if (captureProfile() != key.profile) throw CancellationException("Remote profile changed")
+        checkGeneration(key)
+    }
+
+    private fun checkGeneration(key: RemoteAgentConfigKey) {
+        checkRevisions(key.profile)
         if (modeHolder.currentMode() != ExecutionMode.REMOTE_SSH) throw CancellationException("Remote definition execution mode changed")
         connection.checkIdentity(key.connection)
         val config = connection.config ?: throw CancellationException("SSH configuration unavailable")
         val selected = workspace.currentPath().takeIf { it.isNotBlank() && it != "/" } ?: config.remoteWorkspacePath.trimEnd('/')
         if (key.server != RemoteAgentConfigServer(config.host, config.port, config.username, key.connection.home) ||
-            key.workspace != normalizeWorkspace(selected, key.connection.home) || captureProfile() != key.profile
+            key.workspace != normalizeWorkspace(selected, key.connection.home)
         ) throw CancellationException("Remote definition source changed")
         connection.checkIdentity(key.connection)
     }
@@ -159,7 +188,16 @@ internal class SshAgentConfigTransport(
                 val ioCancellation = owner.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
                     if (cause != null) runCatching { close() }
                 }
-                fun check() { owner.ensureActive(); checkIdentity(key) }
+                fun check() {
+                    owner.ensureActive()
+                    try {
+                        checkIdentity(key)
+                    } catch (changed: CancellationException) {
+                        // 单个 async 的取消不会自动唤醒另一条阻塞的流。
+                        job.cancel(changed)
+                        throw changed
+                    }
+                }
                 try {
                     val output = async(Dispatchers.IO) {
                         try { channel.inputStream.use { RemoteAgentConfigProtocol.readLimited(it, limit, ::check) } } catch (failure: IOException) {

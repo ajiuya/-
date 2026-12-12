@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.permission.ShellCommandParser.BlockerKind
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootCommandManager
@@ -111,10 +112,11 @@ class ToolPermissionPolicyEngine @Inject constructor(
         toolName: String,
         args: Map<String, JsonElement>,
         sessionId: String? = null,
-        execution: WorkspaceExecutionContext? = null
+        execution: WorkspaceExecutionContext? = null,
+        delegated: Boolean = false
     ): EvalResult {
         val rules = rulesRepo.loadEffectiveForCurrentProject()
-        return evaluateRules(toolName, args, sessionId, rules) { capturePermissionSource(toolName, execution) }
+        return evaluateRules(toolName, args, sessionId, rules) { capturePermissionSource(toolName, execution, delegated) }
     }
 
     suspend fun evaluatePlugin(
@@ -157,8 +159,8 @@ class ToolPermissionPolicyEngine @Inject constructor(
             return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_permission_rule_denied))
         }
         val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase()
-        val shellTool = toolName == "Bash" || toolName == SHIZUKU_TOOL || toolName == ROOT_TOOL ||
-            (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
+        val bashOrTerminal = toolName == "Bash" || (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
+        val shellTool = bashOrTerminal || toolName == SHIZUKU_TOOL || toolName == ROOT_TOOL
         val commandKey = if (toolName == TERMINAL_TOOL && action == "send") "input" else "command"
         val command = if (shellTool) (args[commandKey] as? JsonPrimitive)?.takeIf { it.isString }?.content else null
         val executableSegments = command?.let(ShellCommandParser::executableSegments).orEmpty()
@@ -250,7 +252,12 @@ class ToolPermissionPolicyEngine @Inject constructor(
         if (command == null) return EvalResult(Verdict.ALLOW, permissionSource = source)
 
         sourceCapture.checkCurrent()
-        val analysis = ShellCommandParser.analyze(command)
+        val analysis = ShellCommandParser.analyze(
+            command,
+            allowStandardStreamRedirects = bashOrTerminal &&
+                (source.namespace == PermissionNamespace.PROOT_GUEST || source.namespace == PermissionNamespace.REMOTE) &&
+                sourceCapture.isNativeChat()
+        )
         val safetyReason = checkCatastrophicRm(executableSegments) ?: if (!analysis.analyzable && looksDestructive(command, analysis, executableSegments)) {
             val constructs = analysis.blockers.joinToString("\n") { blocker ->
                 val resource = when (blocker.kind) {
@@ -300,9 +307,15 @@ class ToolPermissionPolicyEngine @Inject constructor(
         }.copy(permissionSource = source)
     }
 
-    private data class CapturedPermissionSource(val value: PermissionSource, val checkCurrent: () -> Unit)
+    private data class CapturedPermissionSource(
+        val value: PermissionSource,
+        val checkCurrent: () -> Unit,
+        val isNativeChat: () -> Boolean = { false }
+    )
 
-    private suspend fun capturePermissionSource(toolName: String, execution: WorkspaceExecutionContext?): CapturedPermissionSource {
+    private suspend fun capturePermissionSource(
+        toolName: String, execution: WorkspaceExecutionContext?, delegated: Boolean
+    ): CapturedPermissionSource {
         // Explicit host channels are independent of the currently selected guest/workspace.
         if (toolName == ROOT_TOOL || toolName == SHIZUKU_TOOL) {
             return CapturedPermissionSource(PermissionSource(PermissionNamespace.HOST), {})
@@ -359,7 +372,14 @@ class ToolPermissionPolicyEngine @Inject constructor(
                 namespace, mode, revision, profile?.selectedProfileId, profile?.selectionRevision,
                 profile?.configurationRevision, active?.id, active?.localRuntime, active?.chrootInstance,
                 workspaceSelection?.id, workspacePath, remote?.generation?.toString()
-            ), checkCurrent
+            ), checkCurrent,
+            // 前台插件也会通过原生工作区进入 evaluate，命名空间本身不能证明调用者。
+            isNativeChat = {
+                !delegated && (execution == null || execution.runtimeOwner?.kind == RuntimeOwnerKind.AGENT) &&
+                    execution?.workspaceRef?.backendKind != WorkspaceRef.BackendKind.PLUGIN &&
+                    workspaceBefore?.workspace?.type != WorkspaceType.PLUGIN &&
+                    workspaceBefore?.workspace?.ref?.backendKind != WorkspaceRef.BackendKind.PLUGIN
+            }
         )
     }
 

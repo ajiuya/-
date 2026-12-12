@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,6 +88,9 @@ import com.aicode.core.ui.SwipeToDeleteRow
 import com.aicode.core.ui.dialogTextFieldColors
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.browser.BrowserDialog
+import com.aicode.feature.agent.domain.tool.browser.BrowserManager
+import com.aicode.feature.agent.domain.tool.browser.BrowserState
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken
 import com.aicode.feature.agent.domain.tool.browser.BrowserTabState
 import com.aicode.feature.agent.domain.tool.browser.BrowserUserAgentPreset
 import com.aicode.feature.settings.presentation.component.SettingsDivider
@@ -121,13 +125,14 @@ private const val TAG = "BrowserScreen"
  * 未捕获会直接让 UI 协程崩溃。失败信息已由 BrowserManager 写入 tab.error 展示给用户，这里仅记录日志。
  */
 private fun CoroutineScope.launchBrowserOp(
-    manager: com.aicode.feature.agent.domain.tool.browser.BrowserManager,
-    token: com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken?,
-    block: suspend () -> Unit
+    manager: BrowserManager,
+    token: BrowserWorkspaceToken?,
+    block: suspend (BrowserWorkspaceToken) -> Unit
 ) {
+    if (token == null) return
     launch {
         try {
-            manager.withWorkspace(token) { block() }
+            manager.withWorkspace(token) { block(token) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -136,16 +141,30 @@ private fun CoroutineScope.launchBrowserOp(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel,
     onNavigateBack: () -> Unit,
     embedded: Boolean = false
 ) {
+    val state = viewModel.browserManager.state.collectAsStateWithLifecycle().value
+    key(state.workspaceToken) {
+        BrowserWorkspaceScreen(viewModel, state, onNavigateBack, embedded)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BrowserWorkspaceScreen(
+    viewModel: BrowserViewModel,
+    state: BrowserState,
+    onNavigateBack: () -> Unit,
+    embedded: Boolean
+) {
     val browserManager = viewModel.browserManager
-    val state by browserManager.state.collectAsStateWithLifecycle()
     val portMappingState by viewModel.portMappingState.collectAsStateWithLifecycle()
+    val workspaceToken = state.workspaceToken
+    val activeTabId = state.activeTabId
     val activeTab = state.activeTab
     val scope = rememberCoroutineScope()
 
@@ -172,12 +191,7 @@ fun BrowserScreen(
 
     var showCustomUaDialog by rememberSaveable { mutableStateOf(false) }
 
-    var isEditingAddress by rememberSaveable { mutableStateOf(false) }
-
-    // 标签页切换时退出编辑态
-    LaunchedEffect(state.activeTabId) {
-        isEditingAddress = false
-    }
+    var isEditingAddress by rememberSaveable(activeTabId) { mutableStateOf(false) }
 
     // 拦截物理/手势返回键：若处于地址栏编辑态，优先退出编辑态
     BackHandler(enabled = isEditingAddress) {
@@ -186,12 +200,16 @@ fun BrowserScreen(
 
     // 网页对话框：面板可见时交给用户处理（UI 优先，AI 的 dialog action 会被拒）
     state.pendingDialog?.let { dialog ->
-        BrowserJsDialog(
-            dialog = dialog,
-            onResolve = { accept, text ->
-                scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.resolveDialogFromUi(accept, text) }
-            }
-        )
+        key(activeTabId, dialog) {
+            BrowserJsDialog(
+                dialog = dialog,
+                onResolve = { accept, text ->
+                    scope.launchBrowserOp(browserManager, workspaceToken) {
+                        browserManager.resolveDialogFromUi(accept, text, activeTabId, dialog)
+                    }
+                }
+            )
+        }
     }
 
     Scaffold(
@@ -199,7 +217,7 @@ fun BrowserScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             BrowserTopBar(
-                tabId = state.activeTabId,
+                tabId = activeTabId,
                 title = activeTab?.title.orEmpty(),
                 url = activeTab?.url.orEmpty(),
                 loading = activeTab?.loading == true,
@@ -207,10 +225,23 @@ fun BrowserScreen(
                 onEditingChange = { isEditingAddress = it },
                 embedded = embedded,
                 onNavigateBack = onNavigateBack,
-                onReload = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.reload() } },
+                onReload = { scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.reload(activeTabId) } },
                 onNavigate = { url ->
                     isEditingAddress = false
-                    scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.navigate(url) }
+                    scope.launchBrowserOp(browserManager, workspaceToken) { source ->
+                        try {
+                            browserManager.navigate(url, activeTabId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!browserManager.isLocalPathInput(url)) throw e
+                            browserManager.requireWorkspace(source)
+                            val latest = browserManager.state.value
+                            if (latest.activeTabId == activeTabId && latest.error == null) {
+                                Toast.makeText(context, R.string.file_browser_operation_failed, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 }
             )
         },
@@ -221,9 +252,9 @@ fun BrowserScreen(
                 tabsCount = state.tabs.size,
                 hasActiveSettings = state.nightMode || state.devToolsOpen || state.userAgentPreset != BrowserUserAgentPreset.DEFAULT,
                 embedded = embedded,
-                onGoBack = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.goBack() } },
-                onGoForward = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.goForward() } },
-                onNewTab = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.newTab() } },
+                onGoBack = { scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.goBack(activeTabId) } },
+                onGoForward = { scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.goForward(activeTabId) } },
+                onNewTab = { scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.newTab() } },
                 onOpenTabs = { showTabsSheet = true },
                 onOpenMenu = { showMenuSheet = true }
             )
@@ -276,7 +307,7 @@ fun BrowserScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Spacer(Modifier.height(Spacing.sm))
-                        IconButton(onClick = { scope.launchBrowserOp(browserManager, state.workspaceToken) { browserManager.reload() } }) {
+                        IconButton(onClick = { scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.reload(activeTabId) } }) {
                             Icon(
                                 FeatherIcons.RefreshCw,
                                 contentDescription = stringResource(R.string.browser_reload),
@@ -346,7 +377,7 @@ fun BrowserScreen(
                     )
                     IconButton(
                         onClick = {
-                            scope.launchBrowserOp(browserManager, state.workspaceToken) {
+                            scope.launchBrowserOp(browserManager, workspaceToken) {
                                 browserManager.newTab()
                                 showTabsSheet = false
                             }
@@ -367,13 +398,13 @@ fun BrowserScreen(
                             tab = tab,
                             selected = tab.id == state.activeTabId,
                             onClick = {
-                                scope.launchBrowserOp(browserManager, state.workspaceToken) {
+                                scope.launchBrowserOp(browserManager, workspaceToken) {
                                     browserManager.selectTab(tab.id)
                                     showTabsSheet = false
                                 }
                             },
                             onClose = {
-                                scope.launchBrowserOp(browserManager, state.workspaceToken) {
+                                scope.launchBrowserOp(browserManager, workspaceToken) {
                                     browserManager.closeTab(tab.id)
                                 }
                             }
@@ -394,16 +425,19 @@ fun BrowserScreen(
             customUserAgent = state.customUserAgent,
             onDismiss = { showMenuSheet = false },
             onOpenPortMappings = {
-                scope.launch {
+                scope.launchBrowserOp(browserManager, workspaceToken) { source ->
                     menuSheetState.hide()
+                    browserManager.requireWorkspace(source)
                     showMenuSheet = false
                     showPortMappingsSheet = true
                 }
             },
-            onToggleNightMode = { browserManager.toggleNightMode() },
+            onToggleNightMode = {
+                scope.launchBrowserOp(browserManager, workspaceToken) { browserManager.toggleNightMode() }
+            },
             onToggleDevTools = {
-                scope.launchBrowserOp(browserManager, state.workspaceToken) {
-                    browserManager.toggleDevTools()
+                scope.launchBrowserOp(browserManager, workspaceToken) {
+                    browserManager.toggleDevTools(activeTabId)
                 }
             },
             onSelectUaPreset = { preset ->
@@ -411,7 +445,7 @@ fun BrowserScreen(
                     showMenuSheet = false
                     showCustomUaDialog = true
                 } else {
-                    scope.launchBrowserOp(browserManager, state.workspaceToken) {
+                    scope.launchBrowserOp(browserManager, workspaceToken) {
                         browserManager.setUserAgent(preset, reloadCurrent = true)
                     }
                     showMenuSheet = false
@@ -426,7 +460,7 @@ fun BrowserScreen(
             onDismiss = { showPortMappingsSheet = false },
             onAdd = viewModel::addPortMapping,
             onOpen = { id ->
-                viewModel.openPortMapping(id)
+                viewModel.openPortMapping(id, workspaceToken, activeTabId)
                 showPortMappingsSheet = false
             },
             onCopy = { id ->
@@ -445,7 +479,7 @@ fun BrowserScreen(
             onDismiss = { showCustomUaDialog = false },
             onConfirm = { customUa ->
                 showCustomUaDialog = false
-                scope.launchBrowserOp(browserManager, state.workspaceToken) {
+                scope.launchBrowserOp(browserManager, workspaceToken) {
                     browserManager.setUserAgent(
                         preset = BrowserUserAgentPreset.CUSTOM,
                         customUa = customUa,
@@ -479,17 +513,12 @@ private fun BrowserTopBar(
     onReload: () -> Unit,
     onNavigate: (String) -> Unit
 ) {
-    var addressInput by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+    var addressInput by rememberSaveable(tabId, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(url))
     }
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-
-    // 标签页切换或新建时，重置输入框内容
-    LaunchedEffect(tabId) {
-        addressInput = TextFieldValue(url, selection = TextRange(0, url.length))
-    }
 
     // 当非编辑态下 URL 变更时同步
     LaunchedEffect(url, isEditing) {

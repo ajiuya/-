@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.net.Uri
+import android.os.Environment
 import android.os.Looper
 import android.util.Base64
 import android.view.ContextThemeWrapper
@@ -16,11 +18,19 @@ import android.webkit.WebViewClient
 import androidx.test.core.app.ApplicationProvider
 import androidx.webkit.WebViewFeature
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.container.BackendCapabilities
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.NativeExecutionBackend
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.FileAccessProvider
-import com.aicode.feature.workspace.domain.PathHomeResolver
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.clearMocks
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -30,6 +40,7 @@ import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import io.mockk.verifyOrder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,12 +62,16 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -71,6 +86,7 @@ class BrowserManagerLifetimeTest {
     private lateinit var manager: BrowserManager
     private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
     private lateinit var files: FileAccessProvider
+    private val executionFactory = mockk<WorkspaceExecutionContextFactory>()
     private lateinit var tab: FakeTab
     private val allocations = mutableListOf<Bitmap>()
 
@@ -90,7 +106,7 @@ class BrowserManagerLifetimeTest {
             callOriginal().also { allocations += it }
         }
         files = mockk(relaxed = true)
-        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), files, mockk<PathHomeResolver>(), workspace)
+        manager = BrowserManager(ApplicationProvider.getApplicationContext<Context>(), { executionFactory }, workspace)
         tab = addTab("existing")
     }
 
@@ -125,6 +141,204 @@ class BrowserManagerLifetimeTest {
         assertTrue(manager.listTabs().any { it.id == id })
         assertTrue(manager.closeTab(id))
         assertFalse(manager.listTabs().any { it.id == id })
+    }
+
+    @Test
+    fun uiLocalNavigationInstallsOneFrozenExecutionAndNeverUsesItForWebAddresses() = runTest(dispatcher) {
+        val path = "/etc/page one.html"
+        val host = File("/fixture/frozen/page one.html")
+        val token = requireNotNull(workspace.token.value)
+        lateinit var captured: WorkspaceExecutionContext
+        coEvery { executionFactory.freezeForPaths(listOf(path), runtimeOwner = any(), checkSource = any()) } coAnswers {
+            val owner = arg<RuntimeOwner>(2)
+            assertEquals(RuntimeOwnerKind.FILE, owner.kind)
+            WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "frozen", files, null, null,
+                runtimeOwner = owner, checkSource = arg(3)).also { captured = it }
+        }
+        every { files.copyToLocal(path) } answers {
+            assertSame(captured, WorkspaceExecutionContext.current())
+            assertFalse(Thread.holdsLock(workspace.lock))
+            host
+        }
+        completeLoadsImmediately()
+        val fileUrl = manager.withWorkspace(token) { manager.navigate("file:///etc/page%20one.html", tab.id) }
+        assertEquals(Uri.fromFile(host).toString(), fileUrl)
+        assertTrue(runCatching { captured.checkCurrent() }.exceptionOrNull() is CancellationException)
+        val web = "http://127.0.0.1:3100"
+        assertEquals(web, manager.withWorkspace(token) { manager.navigate(web, tab.id) })
+        coVerify(exactly = 1) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+        verify(exactly = 1) { files.copyToLocal(path) }
+        verifyOrder { tab.view.loadUrl(fileUrl); tab.view.loadUrl(web) }
+        assertTrue(workspace.isCurrent(token))
+    }
+
+    @Test
+    fun resubmittingWorkspaceFileAddressRefreezesTheLogicalPathAndNeverAuthorizesItsPrivateUri() = runTest(dispatcher) {
+        val path = "~/workspace/index.html"
+        val first = File("/data/user/0/com.aicode/files/projects/one/index.html")
+        val second = File("/data/user/0/com.aicode/cache/fresh/index.html")
+        val token = requireNotNull(workspace.token.value)
+        val old = tab
+        manager.selectTab(tab.id)
+        coEvery { executionFactory.freezeForPaths(listOf(path), runtimeOwner = any(), checkSource = any()) } coAnswers {
+            WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "ui", files, null, null, checkSource = arg(3))
+        }
+        every { files.copyToLocal(path) } returnsMany listOf(first, second)
+        completeLoadsImmediately()
+        manager.withWorkspace(token) { manager.navigate(path, old.id) }
+        val address = manager.state.value.url
+        assertEquals(path, address)
+        assertEquals(path, manager.listTabs().single().url)
+        manager.withWorkspace(token) { manager.navigate(address, old.id) }
+        assertEquals(path, manager.getUrl(old.id))
+        verifyOrder { old.view.loadUrl(Uri.fromFile(first).toString()); old.view.loadUrl(Uri.fromFile(second).toString()) }
+        val privateUrl = Uri.fromFile(first).toString()
+        val rejected = runCatching { manager.withWorkspace(token) { manager.navigate(privateUrl, old.id) } }
+        assertTrue(rejected.exceptionOrNull() is IllegalArgumentException)
+        verify(exactly = 2) { files.copyToLocal(path) }
+        coVerify(exactly = 2) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+        val web = "https://example.invalid/next"
+        manager.withWorkspace(token) { manager.navigate(web, old.id) }
+        assertEquals(web, manager.state.value.url)
+        old.client.doUpdateVisitedHistory(old.view, "$privateUrl#anchor", false)
+        assertEquals(path, manager.state.value.url)
+        workspace.invalidate()
+        workspace.drainAndClear()
+        workspace.activate(null, Any())
+        tab = addTab(old.id)
+        manager.selectTab(tab.id)
+        old.client.onPageStarted(old.view, privateUrl, null)
+        assertEquals("about:blank", manager.state.value.url)
+        tab.client.doUpdateVisitedHistory(tab.view, privateUrl, false)
+        assertFalse(manager.state.value.url.contains("/data/user"))
+        assertFalse(manager.state.value.url.contains(path))
+        verify(exactly = 0) { tab.view.loadUrl(any<String>()) }
+    }
+
+    @Test
+    fun sourceReplacementDuringBlockedUiCopyNeverLoadsOrRecapturesTheSamePublishedBackend() = runTest(dispatcher) {
+        val ref = WorkspaceRef.nativeSsh("test.invalid", 22, "user", "/same")
+        val registry = ExecutionBackendRegistry(workspace)
+        val backend = NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID,
+            ref.backendInstanceId, "SSH", BackendCapabilities(), mockk(), mockk(), null)
+        val initial = registry.publish(backend, Any()) {}
+        assertTrue(registry.setActiveBackend(backend.id))
+        workspace.drainAndClear()
+        workspace.activate(ref, Any(), registry.selectionRevision, initial)
+        val old = addTab("same-tab")
+        val token = requireNotNull(workspace.token.value)
+        val path = "~/workspace/index.html"
+        val replacement = mockk<FileAccessProvider>()
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val captured = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "first", files, null, null,
+            workspaceRef = ref, checkSource = initial::checkCurrent)
+        val fresh = WorkspaceExecutionContext(ExecutionMode.REMOTE_SSH, "second", replacement, null, null,
+            workspaceRef = ref) {}
+        coEvery { executionFactory.freezeForPaths(listOf(path), runtimeOwner = any(), checkSource = any()) } returnsMany
+            listOf(captured, fresh)
+        every { files.copyToLocal(path) } answers {
+            assertSame(captured, WorkspaceExecutionContext.current())
+            entered.complete(Unit)
+            check(release.await(5, TimeUnit.SECONDS))
+            File("/fixture/old-source.html")
+        }
+        val pending = launch { manager.withWorkspace(token) { manager.navigate(path, old.id) } }
+        try {
+            runCurrent()
+            entered.await()
+            val next = registry.publish(backend, Any()) {}
+            val cleanup = async { workspace.drainAndClear() }
+            runCurrent()
+            assertFalse(cleanup.isCompleted)
+            assertFalse(workspace.isCurrent(token))
+            release.countDown()
+            cleanup.await()
+            assertTrue(pending.isCancelled)
+            assertTrue(old.lifetime.destroyed)
+            workspace.activate(ref, Any(), registry.selectionRevision, next)
+            tab = addTab(old.id)
+            val replayed = runCatching { manager.withWorkspace(token) { manager.navigate(path, old.id) } }
+            assertTrue(replayed.exceptionOrNull() is StaleBrowserWorkspaceException)
+            coVerify(exactly = 1) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+            verify(exactly = 1) { files.copyToLocal(path) }
+            verify(exactly = 0) { replacement.copyToLocal(any()); old.view.loadUrl(any<String>()); tab.view.loadUrl(any<String>()) }
+        } finally {
+            release.countDown()
+            pending.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun copyFailureOrExpiredExecutionDoesNotFallBackToTheOriginalUrlOrAnotherBackend() = runTest(dispatcher) {
+        val token = requireNotNull(workspace.token.value)
+        val path = "/etc/page.html"
+        var current = true
+        val capture = WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "frozen", files, null, null) {
+            if (!current) throw CancellationException("Execution expired")
+        }
+        coEvery { executionFactory.freezeForPaths(listOf(path), runtimeOwner = any(), checkSource = any()) } returns capture
+        every { files.copyToLocal(path) } throws IOException("Unavailable")
+        val failure = runCatching { manager.withWorkspace(token) { manager.navigate(path, tab.id) } }
+        assertTrue(failure.exceptionOrNull() is IOException)
+        every { files.copyToLocal(path) } answers {
+            current = false
+            File("/fixture/expired.html")
+        }
+        val expired = runCatching { manager.withWorkspace(token) { manager.navigate("file://$path", tab.id) } }
+        assertTrue(expired.exceptionOrNull() is CancellationException)
+        assertTrue(workspace.isCurrent(token))
+        verify(exactly = 0) { tab.view.loadUrl(any<String>()) }
+        verify(exactly = 2) { files.copyToLocal(path) }
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun explicitSharedFileIsUiOnlyAndCannotFallThroughToSshOrFollowLinks() = runTest(dispatcher) {
+        val temporary = TemporaryFolder().apply { create() }
+        mockkStatic(Environment::class)
+        try {
+            every { Environment.getExternalStorageDirectory() } returns temporary.root
+            val downloads = temporary.newFolder("Download")
+            val file = File(downloads, "page one.html").apply { writeText("page") }
+            val link = File(downloads, "linked.html")
+            Files.createSymbolicLink(link.toPath(), file.toPath())
+            val url = Uri.fromFile(file).toString()
+            val token = requireNotNull(workspace.token.value)
+            completeLoadsImmediately()
+            assertEquals(url, manager.withWorkspace(token) { manager.navigate(url, tab.id) })
+            for (rejected in listOf(link, File(downloads, "missing.html"), downloads,
+                File(downloads, "../Download/page one.html"), File(temporary.root, "Android/data/private.html"),
+                File("/storage/emulated/999/Download/page.html"), File("/data/user/0/test/private.html"))) {
+                val result = runCatching {
+                    manager.withWorkspace(token) { manager.navigate(Uri.fromFile(rejected).toString(), tab.id) }
+                }
+                assertTrue("$rejected: ${result.exceptionOrNull()}", result.exceptionOrNull() is IllegalArgumentException)
+            }
+            val bound = requireNotNull(workspace.bind(WorkspaceExecutionContext(
+                ExecutionMode.REMOTE_SSH, "tool", files, null, null) {}))
+            val agentFile = File("/fixture/agent.html")
+            every { files.copyToLocal(file.path) } answers {
+                assertSame(bound.execution, WorkspaceExecutionContext.current())
+                agentFile
+            }
+            assertEquals(Uri.fromFile(agentFile).toString(), manager.withWorkspace(bound) { manager.navigate(url, tab.id) })
+            verify(exactly = 1) { files.copyToLocal(file.path) }
+            verify(exactly = 2) { tab.view.loadUrl(any<String>()) }
+            coVerify(exactly = 0) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+        } finally {
+            unmockkStatic(Environment::class)
+            temporary.delete()
+        }
+    }
+
+    private fun completeLoadsImmediately() {
+        every { tab.view.loadUrl(any<String>()) } answers {
+            val url = firstArg<String>()
+            startPage(tab, url)
+            tab.client.onPageFinished(tab.view, url)
+            tab.callbacks.last().onReceiveValue("\"loaded\"")
+        }
     }
 
     @Test

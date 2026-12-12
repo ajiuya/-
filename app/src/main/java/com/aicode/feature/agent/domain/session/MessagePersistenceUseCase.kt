@@ -76,6 +76,9 @@ class MessagePersistenceUseCase @Inject constructor(
     @Volatile
     private var lastTimestamp = 0L
 
+    /** 只用于判断已提交回复是否早于整个分页窗口；不用于匹配消息身份。 */
+    internal val latestAssignedTimestamp: Long get() = lastTimestamp
+
     @Synchronized
     fun nextTimestamp(): Long {
         val now = System.currentTimeMillis()

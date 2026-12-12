@@ -7,6 +7,7 @@ import android.os.Looper
 import android.view.ContextThemeWrapper
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -17,8 +18,10 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.webkit.WebViewFeature
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.FileAccessProvider
-import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
@@ -33,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -87,7 +91,7 @@ class BrowserLifecycleTest {
         every { WebViewFeature.isFeatureSupported(any()) } returns false
         context = ApplicationProvider.getApplicationContext()
         files = mockk(relaxed = true)
-        manager = BrowserManager(context, files, mockk<PathHomeResolver>(), workspace)
+        manager = BrowserManager(context, mockk(), workspace)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
 
@@ -183,6 +187,184 @@ class BrowserLifecycleTest {
         companion object {
             var onConstruct: ((WebView) -> Unit)? = null
         }
+    }
+
+    @Test
+    fun mountedTabsAreReplacedAfterSameNameRoundTripAndDelayedNightModeClicksCannotToggleTheReplacement() {
+        val first = WorkspaceRef.nativeLocal("local", "/first/same")
+        val second = WorkspaceRef.nativeLocal("local", "/second/same")
+        val panel = FrameLayout(context)
+        fun switchTo(ref: WorkspaceRef) {
+            val switch = scope.async {
+                workspace.invalidate()
+                workspace.drainAndClear()
+                workspace.activate(ref, Any())
+            }
+            main.idle()
+            switch.getCompleted()
+        }
+        switchTo(first)
+        manager.attachContainerView(panel)
+        val original = manager.state.value
+        val originalView = panel.getChildAt(0)
+        val configured = scope.async {
+            manager.withWorkspace(original.workspaceToken) {
+                manager.setUserAgent(BrowserUserAgentPreset.DESKTOP_PC, reloadCurrent = false)
+                manager.toggleNightMode()
+            }
+        }
+        main.idle()
+        configured.getCompleted()
+        assertTrue(manager.state.value.nightMode)
+        switchTo(second)
+        switchTo(first)
+        val replacement = manager.state.value
+        assertEquals(first, replacement.workspaceToken?.workspaceRef)
+        assertNotSame(original.workspaceToken, replacement.workspaceToken)
+        assertNotSame(originalView, panel.getChildAt(0))
+        assertEquals(1, replacement.tabs.size)
+        assertEquals("", replacement.url)
+        assertTrue(replacement.nightMode)
+        assertEquals(BrowserUserAgentPreset.DESKTOP_PC, replacement.userAgentPreset)
+        val delayed = scope.async {
+            runCatching { manager.withWorkspace(original.workspaceToken) { manager.toggleNightMode() } }
+        }
+        val unbound = scope.async { runCatching { manager.toggleNightMode() } }
+        main.idle()
+        assertTrue(delayed.getCompleted().exceptionOrNull() is StaleBrowserWorkspaceException)
+        assertTrue(unbound.getCompleted().exceptionOrNull() is StaleBrowserWorkspaceException)
+        assertEquals(replacement, manager.state.value)
+    }
+
+    @Test
+    fun automationCreatedTabOutlivesItsOperationButNeitherTheOldExecutionNorARevokedGenerationCanReuseIt() {
+        val panel = FrameLayout(context)
+        manager.attachContainerView(panel)
+        val published = requireNotNull(workspace.token.value)
+        val owner = Job()
+        val bound = workspace.bind(published, WorkspaceExecutionContext(
+            ExecutionMode.LOCAL_PROOT, "automation", files, null, null, cancellationJob = owner) {})
+        val created = scope.async { manager.withAutomation(bound) { manager.newTab() } }
+        main.idle()
+        val id = created.getCompleted()
+        val view = panel.getChildAt(0) as WebView
+        val current = holders().single { holderField(it, "id") == id }
+        assertSame(published, holderField(current, "workspaceToken"))
+        val pending = scope.async { manager.withAutomation(bound) { manager.navigate("https://example.invalid/agent", id) } }
+        main.idle()
+        assertTrue(pending.isActive)
+        assertEquals("https://example.invalid/agent", shadowOf(view).lastLoadedUrl)
+        owner.cancel()
+        main.idle()
+        assertTrue(pending.isCancelled)
+        assertNull(holderField(current, "loadDeferred"))
+        assertEquals(0, field("activeAutomationCount"))
+        assertFalse(workspace.isCurrent(bound))
+        assertTrue(workspace.isCurrent(published))
+        val rejected = scope.async {
+            runCatching { manager.withAutomation(bound) { manager.closeTab(id) } }
+        }
+        val loading = scope.async { manager.withWorkspace(published) { manager.navigate("https://example.invalid/ui", id) } }
+        main.idle()
+        assertTrue(rejected.getCompleted().exceptionOrNull() is StaleBrowserWorkspaceException)
+        assertEquals("https://example.invalid/ui", shadowOf(view).lastLoadedUrl)
+        assertTrue(loading.isActive)
+        assertEquals(id, manager.state.value.activeTabId)
+        val cleanup = scope.async {
+            workspace.invalidate()
+            workspace.drainAndClear()
+            workspace.activate(null, Any())
+        }
+        main.idle()
+        cleanup.getCompleted()
+        assertTrue(loading.isCancelled)
+        assertTrue(shadowOf(view).wasDestroyCalled())
+        assertNotSame(view, panel.getChildAt(0))
+        assertEquals(1, manager.state.value.tabs.size)
+        assertFalse(manager.state.value.tabs.any { it.id == id })
+        assertEquals("", manager.state.value.url)
+    }
+
+    @Test
+    fun sameTextPromptReplacementRejectsTheOldResponseAndTimeoutWithoutConsumingTheNewPrompt() {
+        val tab = addTab("current")
+        field("activeTabId", tab.id)
+        val panel = trackHost(mockk<FrameLayout>(relaxed = true))
+        every { panel.context } returns context
+        manager.attachContainerView(panel)
+        val first = mockk<JsPromptResult>(relaxed = true)
+        val second = mockk<JsPromptResult>(relaxed = true)
+        assertTrue(tab.chrome.onJsPrompt(tab.view, "about:blank", "same", "default", first))
+        val rendered = manager.state.value
+        val old = requireNotNull(rendered.pendingDialog)
+        val timeout = tab.field("dialogTimeout") as Runnable
+        val release = CompletableDeferred<Unit>()
+        val delayed = scope.async {
+            manager.withWorkspace(rendered.workspaceToken) {
+                release.await()
+                manager.resolveDialogFromUi(true, "old reply", rendered.activeTabId, old)
+            }
+        }
+        assertTrue(tab.chrome.onJsPrompt(tab.view, "about:blank", "same", "default", second))
+        val current = requireNotNull(manager.state.value.pendingDialog)
+        assertNotSame(old, current)
+        assertSame(tab.field("pendingDialog"), current)
+        val currentTimeout = tab.field("dialogTimeout")
+        timeout.run()
+        release.complete(Unit)
+        main.idle()
+        assertEquals("""{"handled":false,"reason":"no-dialog"}""", delayed.getCompleted())
+        assertSame(currentTimeout, tab.field("dialogTimeout"))
+        assertSame(current, manager.state.value.pendingDialog)
+        verify(exactly = 0) { second.cancel(); second.confirm(any<String>()) }
+        val accepted = scope.async {
+            manager.withWorkspace(rendered.workspaceToken) {
+                manager.resolveDialogFromUi(true, "new reply", rendered.activeTabId, current)
+            }
+        }
+        main.idle()
+        assertTrue(accepted.getCompleted().contains("\"handled\":true"))
+        verify(exactly = 1) { second.confirm("new reply") }
+        assertNull(manager.state.value.pendingDialog)
+        assertNull(tab.field("dialogTimeout"))
+    }
+
+    @Test
+    fun tabSwitchNeverRedirectsUiReplyAndAutomationStillDefersToTheVisiblePanel() {
+        val original = addTab("first")
+        val other = addTab("second")
+        field("activeTabId", original.id)
+        val panel = trackHost(mockk<FrameLayout>(relaxed = true))
+        every { panel.context } returns context
+        manager.attachContainerView(panel)
+        val firstResult = mockk<JsResult>(relaxed = true)
+        val otherResult = mockk<JsResult>(relaxed = true)
+        original.chrome.onJsConfirm(original.view, "about:blank", "same", firstResult)
+        val rendered = manager.state.value
+        val dialog = requireNotNull(rendered.pendingDialog)
+        other.chrome.onJsConfirm(other.view, "about:blank", "same", otherResult)
+        val switched = scope.async { manager.selectTab(other.id) }
+        val reply = scope.async {
+            manager.withWorkspace(rendered.workspaceToken) {
+                manager.resolveDialogFromUi(true, null, rendered.activeTabId, dialog)
+            }
+        }
+        main.idle()
+        assertTrue(switched.getCompleted())
+        assertTrue(reply.getCompleted().contains("\"handled\":true"))
+        assertNull(original.field("pendingDialog"))
+        assertSame(other.field("pendingDialog"), requireNotNull(manager.state.value.pendingDialog))
+        assertEquals(other.id, manager.state.value.activeTabId)
+        val automation = scope.async { manager.resolveDialog(false, null, other.id) }
+        main.idle()
+        assertEquals("""{"handled":false,"reason":"awaiting-ui"}""", automation.getCompleted())
+        verify(exactly = 1) { firstResult.confirm() }
+        verify(exactly = 0) { otherResult.cancel(); otherResult.confirm() }
+        manager.detachContainerView(panel)
+        val hidden = scope.async { manager.resolveDialog(false, null, other.id) }
+        main.idle()
+        assertTrue(hidden.getCompleted().contains("\"handled\":true"))
+        verify(exactly = 1) { otherResult.cancel() }
     }
 
     @Test

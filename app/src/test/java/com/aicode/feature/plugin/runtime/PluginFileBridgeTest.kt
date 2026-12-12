@@ -156,6 +156,36 @@ class PluginFileBridgeTest {
         throw AssertionError("Expected cancellation")
     }
 
+    @Test fun workspaceWatchTargetKeepsPhysicalRootInternalAndExposesLogicalSentinelPath() = runBlocking<Unit> {
+        workspace.resolve("watch-sentinel").mkdir()
+        val target = bridge.watchTarget(context, "watch-sentinel")
+        assertEquals(workspace.resolve("watch-sentinel").path, target.path)
+        assertEquals("~/workspace/watch-sentinel", target.logicalPath)
+        assertFalse(target.logicalPath.contains(workspace.path))
+    }
+
+    @Test fun optionalContextKeyIsStrippedOnlyAfterMatchingAndUnknownFieldsStillFail() = runBlocking<Unit> {
+        data.resolve("keyed.txt").writeText("private")
+        val keyed = buildJsonObject {
+            put("path", "data://keyed.txt")
+            put("contextKey", context.contextKey)
+        }
+        assertEquals("private", call("fs.read", keyed, authorize = noPrompt).value("content"))
+        failWith("STALE_CONTEXT") {
+            call("fs.read", buildJsonObject {
+                put("path", "data://keyed.txt")
+                put("contextKey", "different-invocation")
+            }, authorize = noPrompt)
+        }
+        failWith("PARAM_INVALID") {
+            call("fs.read", buildJsonObject {
+                put("path", "data://keyed.txt")
+                put("unknown", true)
+            }, authorize = noPrompt)
+        }
+        assertEquals("private", data.resolve("keyed.txt").readText())
+    }
+
     @Test fun fileMethodsRoundTripRawBytesAndEmptyEntriesWithinPrivateData() = runBlocking<Unit> {
         val privateContext = invocation(null)
         val raw = byteArrayOf(0, -1, 42, -128, 0, 19)

@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -70,6 +71,7 @@ class SlashCommandRemoteCancellationTest {
             check(firstArg<ContainerProfileSnapshot>() === profileSnapshot)
         }
         every { workspace.currentPath() } returns "/project"
+        every { workspace.selection } returns MutableStateFlow(WorkspaceRepository.Selection(null))
         every { connection.config } returns RemoteConnectionConfig("host", username = "user", auth = RemoteAuth.Password("fixture"), remoteWorkspacePath = "/project")
         every { connection.captureIdentity() } returns identity
         every { connection.checkIdentity(identity) } returns Unit

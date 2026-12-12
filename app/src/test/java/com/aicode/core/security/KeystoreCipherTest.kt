@@ -5,11 +5,19 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.local.database.AgentDatabase
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.domain.PluginSnapshot
 import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.data.local.entity.AIProviderEntity
 import com.aicode.feature.settings.data.repository.AIProviderRepositoryImpl
+import com.aicode.feature.workspace.domain.AgentConfigKind
+import com.aicode.feature.workspace.domain.RemoteAgentConfigDiskStore
+import com.aicode.feature.workspace.domain.RemoteAgentConfigFingerprint
+import com.aicode.feature.workspace.domain.RemoteAgentConfigKey
+import com.aicode.feature.workspace.domain.RemoteAgentConfigProfile
+import com.aicode.feature.workspace.domain.RemoteAgentConfigProtocol
+import com.aicode.feature.workspace.domain.RemoteAgentConfigServer
 import io.mockk.Called
 import io.mockk.confirmVerified
 import io.mockk.every
@@ -57,6 +65,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -348,6 +357,34 @@ class KeystoreCipherTest {
             assertThrows(IllegalArgumentException::class.java) { KeystoreCipher.decryptBytes(bytes) }
         }
         assertEquals(0, state.openCalls)
+    }
+
+    @Test
+    fun remoteDefinitionDiskStoreUsesAuthenticatedEnvelopesAndPreservesThemDuringKeyFailure() = runBlocking {
+        val temporary = TemporaryFolder().apply { create() }
+        try {
+            val key = RemoteAgentConfigKey(RemoteAgentConfigServer("host", 22, "user", "/home/user"),
+                RemoteConnectionIdentity(mockk(), "/home/user"), "/project", RemoteAgentConfigProfile("a", 1),
+                AgentConfigKind.SKILLS, "~/.aicode/skills", "/home/user/.aicode/skills")
+            val bodies = mapOf("fixture/SKILL.md" to "合成技能正文")
+            val manifest = bodies.mapValues { (_, text) ->
+                val bytes = text.toByteArray()
+                RemoteAgentConfigFingerprint(RemoteAgentConfigProtocol.sha256(bytes), bytes.size)
+            }
+            fun store() = RemoteAgentConfigDiskStore({ temporary.root })
+            store().save(key, manifest, bodies) { it() }
+            val record = temporary.root.listFiles()!!.single()
+            val envelope = record.readBytes()
+            assertTrue(KeystoreCipher.isEncryptedBytes(envelope))
+            assertTrue(decryptWithJvm(envelope, TEST_KEY).decodeToString().endsWith(bodies.values.single()))
+            state.failureStage = FailureStage.GET_KEY
+            assertNull(store().load(key, manifest))
+            store().save(key, manifest, bodies) { throw AssertionError("Unexpected publication without key") }
+            assertArrayEquals(envelope, record.readBytes())
+            state.failureStage = null
+            assertEquals(bodies, store().load(key, manifest)?.bodies)
+            assertEquals(0, state.generateCalls)
+        } finally { temporary.delete() }
     }
 
     @Test

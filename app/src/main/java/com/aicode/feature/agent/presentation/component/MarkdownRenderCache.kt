@@ -14,64 +14,97 @@ import org.intellij.markdown.ast.ASTNode
 import java.lang.ref.WeakReference
 
 internal class MarkdownRenderCache(
-    maxEntries: Int = 80,
-    maxWeight: Long = MarkdownCacheBudget.AST,
+    private val maxEntries: Int = 80,
+    private val maxWeight: Long = MarkdownCacheBudget.AST,
     private val parse: suspend (String) -> MarkdownParseState = { text ->
         parseMarkdownFlow(content = text).first { it !is MarkdownParseState.Loading }
     },
 ) {
-    private val parsedStates = WeightedLruCache<String, MarkdownParseState.Success>(maxEntries, maxWeight) { key, state ->
-        markdownAstWeight(key, state)
+    private data class Source(val text: String) {
+        var historical = false
+        val streamOwners = mutableSetOf<String>()
     }
-    private val displayed = ArrayDeque<WeakReference<PreparedMarkdown>>()
+
+    private class Snapshot(val source: Source, val state: MarkdownParseState.Success) {
+        val weight = markdownAstWeight(source.text, state)
+    }
+
+    private class Displayed(val streamKey: String?, value: PreparedMarkdown) : WeakReference<PreparedMarkdown>(value)
+
+    private val parsedStates = WeightedLruCache<Source, Snapshot>(maxEntries, maxWeight) { _, snapshot -> snapshot.weight }
+    private val displayed = ArrayDeque<Displayed>()
     private val tasks = KeyedDeferredCache<String, MarkdownParseState>(
         CoroutineScope(SupervisorJob() + Dispatchers.Default), maxEntries, retain = { false },
     )
 
-    fun get(text: String): MarkdownParseState.Success? = parsedStates[text]
+    fun get(text: String): MarkdownParseState.Success? = parsedStates[Source(text)]?.state
 
-    fun getBestPrefix(text: String): MarkdownParseState.Success? = get(text) ?: parsedStates.best { key ->
-        if (text.startsWith(key)) key.length else -1
-    }
-
-    fun put(state: MarkdownParseState.Success) {
-        val key = state.content
-        // 流式回复的每个中间前缀都会解析一次：只保留最长的那个，否则一条长回复就能把历史消息的
-        // 解析结果全部挤出 LRU，往回翻时重新异步解析，表现为占位闪烁与高度跳变。
-        if (key.length > STREAMING_PREFIX_MIN_CHARS) {
-            parsedStates.removeKeys { it.length in STREAMING_PREFIX_MIN_CHARS until key.length && key.startsWith(it) }
+    fun getBestPrefix(text: String, streamKey: String? = null): MarkdownParseState.Success? =
+        get(text) ?: streamKey?.let { owner ->
+            parsedStates.best { source ->
+                if (owner in source.streamOwners && text.startsWith(source.text)) source.text.length else -1
+            }?.state
         }
-        parsedStates.put(key, state)
-    }
 
-    suspend fun resolve(text: String): MarkdownParseState {
-        get(text)?.let { return it }
-        return tasks.get(text) {
-            get(text) ?: parse(text).also {
-                currentCoroutineContext().ensureActive()
-                if (it is MarkdownParseState.Success) put(it)
+    private fun Source.claim(streamKey: String?) {
+        if (streamKey != null) {
+            if (streamKey in streamOwners) return
+            parsedStates.removeKeys { old ->
+                old.streamOwners.remove(streamKey) && !old.historical && old.streamOwners.isEmpty()
+            }
+            if (!historical && streamOwners.size < MAX_STREAM_OWNERS_PER_SOURCE) {
+                streamOwners += streamKey
+                return
             }
         }
+        historical = true
+        streamOwners.clear()
+    }
+
+    fun put(state: MarkdownParseState.Success, streamKey: String? = null): MarkdownParseState.Success =
+        synchronized(parsedStates) {
+            val key = Source(state.content)
+            val cached = parsedStates[key]
+            val snapshot = cached ?: Snapshot(key, state)
+            if (snapshot.weight > maxWeight) return@synchronized state
+            snapshot.source.claim(streamKey)
+            if (cached == null) parsedStates.put(key, snapshot)
+            snapshot.state
+        }
+
+    suspend fun resolve(text: String, streamKey: String? = null): MarkdownParseState {
+        currentCoroutineContext().ensureActive()
+        synchronized(parsedStates) {
+            parsedStates[Source(text)]?.let { cached ->
+                cached.source.claim(streamKey)
+                return cached.state
+            }
+        }
+        val state = tasks.get(text) { get(text) ?: parse(text) }
+        currentCoroutineContext().ensureActive()
+        return if (state is MarkdownParseState.Success) put(state, streamKey) else state
     }
 
     @Synchronized
-    fun rememberDisplayed(value: PreparedMarkdown) {
-        displayed.removeAll { it.get() == null }
-        displayed.addLast(WeakReference(value))
-        while (displayed.size > 80) displayed.removeFirst()
+    fun rememberDisplayed(value: PreparedMarkdown, streamKey: String? = null) {
+        displayed.removeAll { it.get() == null || (streamKey != null && it.streamKey == streamKey) }
+        displayed.addLast(Displayed(streamKey, value))
+        while (displayed.size > maxEntries) displayed.removeFirst()
     }
 
     @Synchronized
-    fun displayedPrefix(raw: String, textSizePx: Float, colorArgb: Int): PreparedMarkdown? = displayed
-        .mapNotNull { it.get() }
-        .filter { it.textSizePx == textSizePx && it.colorArgb == colorArgb && raw.startsWith(it.raw) }
-        .maxByOrNull { it.raw.length }
+    fun displayedPrefix(raw: String, textSizePx: Float, colorArgb: Int, streamKey: String? = null): PreparedMarkdown? =
+        displayed.mapNotNull { frame ->
+            frame.get()?.takeIf {
+                it.textSizePx == textSizePx && it.colorArgb == colorArgb &&
+                    (raw == it.raw || (streamKey != null && streamKey == frame.streamKey && raw.startsWith(it.raw)))
+            }
+        }.maxByOrNull { it.raw.length }
 
     fun stats() = parsedStates.stats()
 
     private companion object {
-        /** 短于此长度的前缀解析很便宜，也更可能是独立的短消息，不做前缀淘汰。 */
-        const val STREAMING_PREFIX_MIN_CHARS = 64
+        const val MAX_STREAM_OWNERS_PER_SOURCE = 16
     }
 }
 

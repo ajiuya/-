@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,6 +74,10 @@ internal fun SponsorSectionHost(viewModel: SponsorViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val imageLoader = remember(scope) { SponsorImageLoader(scope) }
+    DisposableEffect(imageLoader) {
+        val registration = imageLoader.registerForMemoryPressure()
+        onDispose { registration.close() }
+    }
     LaunchedEffect(viewModel) { viewModel.fetchLatest() }
     SponsorSection(state, onRetry = { viewModel.refresh() }, imageLoader = imageLoader)
 }

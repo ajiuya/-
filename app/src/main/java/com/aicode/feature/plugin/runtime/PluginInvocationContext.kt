@@ -46,6 +46,7 @@ class PluginInvocationContext internal constructor(
     private val sourceCheck: () -> Unit
 ) : AutoCloseable {
     val invocationId: String = UUID.randomUUID().toString()
+    val contextKey: String = UUID.randomUUID().toString()
     private val closed = MutableStateFlow(false)
     val changes: Flow<Unit> = merge(sourceChanges, closed.map { Unit })
     override fun close() { closed.value = true }
@@ -84,6 +85,13 @@ class PluginInvocationContext internal constructor(
     }
 
     fun checkSourceCurrent() = checkCurrent()
+
+    internal fun stripContextKey(params: JsonObject): JsonObject {
+        val supplied = params["contextKey"] ?: return params
+        val key = (supplied as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (key != contextKey) throw FileContextKeyMismatch()
+        return JsonObject(params.filterKeys { it != "contextKey" })
+    }
 
     internal fun requireBoundSource() {
         if (sourceIdentity === MISSING_SOURCE) {
@@ -172,4 +180,7 @@ class PluginInvocationContext internal constructor(
     }
 }
 
-class PluginHostException(val code: String, message: String) : Exception(message)
+open class PluginHostException(val code: String, message: String) : Exception(message)
+
+/** Only this request is stale; the bridge must still recheck page authority before replying. */
+internal class FileContextKeyMismatch : PluginHostException("STALE_CONTEXT", "The file request belongs to another execution context")

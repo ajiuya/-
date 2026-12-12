@@ -17,6 +17,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 open class PluginProcessException(val code: String, override val message: String) : Exception(message)
 
+internal class IsolatedPluginTimeout :
+    PluginProcessException("PLUGIN_TIMEOUT", "Plugin invocation timed out")
+
 class PluginRequestNotSentException internal constructor() :
     PluginProcessException("PLUGIN_IPC_UNAVAILABLE", "Binary IPC was not negotiated; request was not sent")
 

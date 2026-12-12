@@ -6,12 +6,17 @@ import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.chroot.ChrootFileIdentity
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import kotlinx.coroutines.flow.MutableStateFlow
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.root.RootAccessState
@@ -25,6 +30,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -78,6 +84,24 @@ class ToolPermissionPolicyEngineTest {
         put("command", JsonPrimitive(command))
         if (toolName == "terminal") put("action", JsonPrimitive("start"))
         if (elevate) put("elevate", JsonPrimitive(true))
+    }
+
+    private fun shellCalls(command: String): List<Pair<String, Map<String, JsonElement>>> = listOf(
+        "Bash" to commandArgs(command),
+        "terminal" to commandArgs(command, "terminal"),
+        "terminal" to mapOf("action" to JsonPrimitive("send"), "input" to JsonPrimitive(command))
+    )
+
+    private suspend fun forEachLegacyShellCall(
+        commands: List<String>,
+        check: suspend (mode: ExecutionMode, command: String, toolName: String, args: Map<String, JsonElement>) -> Unit
+    ) {
+        for (mode in listOf(ExecutionMode.LOCAL_PROOT, ExecutionMode.REMOTE_SSH)) {
+            modes.setMode(mode)
+            for (command in commands) {
+                for ((toolName, args) in shellCalls(command)) check(mode, command, toolName, args)
+            }
+        }
     }
 
     private fun assertDefaultAllowHostIdentity(
@@ -510,6 +534,152 @@ class ToolPermissionPolicyEngineTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun standardStreamRedirects_allowExactLiteralOutputsAndRecognizedNesting() = runTest {
+        val evaluator = engine()
+        val commands = listOf(
+            "printf ready > /dev/stdout", "printf ready >/dev/stderr", "id 2>/dev/stderr",
+            "id >\t/dev/stdout\tid", "id 2>/dev/stderr\nid",
+            "id >>'/dev/stdout'", "id 2>>\"/dev/stderr\"", "id >/dev/'stdout'",
+            "id >|/dev/stdout", "id &>/dev/stderr", "id &>>/dev/stdout",
+            "id >&/dev/stdout", "id >&/dev/stderr", "id >/dev/stdout 2>/dev/stderr",
+            "(id) >/dev/stdout 2>&1", "(id 2>/dev/stderr)", "{ id >/dev/stdout; }",
+            "echo \"\$(id 2>/dev/stderr)\"", "echo `id >/dev/stdout`",
+            "sh -c 'id >/dev/stdout'", "sh -c '(id 2>>/dev/stderr)'"
+        )
+        forEachLegacyShellCall(commands) { mode, _, toolName, args ->
+            val label = "$mode $toolName: $args"
+            val result = evaluator.evaluate(toolName, args, "s1")
+            assertEquals(label, Verdict.ALLOW, result.verdict)
+            assertEquals(label, mode, result.permissionSource?.mode)
+            assertNull(label, result.denyReason)
+            assertNull(label, result.askTitle)
+            assertNull(label, result.sessionGrant)
+        }
+        coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
+    }
+
+    @Test
+    fun standardStreamRedirects_keepUnsafeOutputsAndOtherRestrictedTargetsBehindElevation() = runTest {
+        val evaluator = engine()
+        val commands = listOf(
+            "id >/tmp/probe", "id 2>>'/dev/stderr.log'", "id >/dev/stdout/child",
+            "id >/dev/stdout\r\nid", "id >/dev/stderr\u3000more", "id >\u3000/dev/stderr",
+            "id >/dev/./stdout", "id >//dev/stderr", "id >/dev/stdin", "id >/dev/fd/1", "id >/proc/self/fd/2",
+            "id <>/dev/stdout", "id 2<>/dev/stderr", "id 2>&/dev/stdout", "id {fd}>/dev/stderr",
+            "id >/dev/std*", "id >\"/dev/stdout\$SUFFIX\"", "id >\$(printf /dev/stderr)",
+            "id >'/dev/stdout", "id >/dev/stderr\\", "id >>>/dev/stdout", "id >/dev/stderr >",
+            "id >/tmp/probe 2>/dev/stderr", "id >/dev/stdout 2>/tmp/probe", "id >/dev/stderr; id >/tmp/probe",
+            "(id >probe.txt) 2>/dev/stderr", "echo \"\$(id >/tmp/probe)\" >/dev/stdout",
+            "sh -c 'id >/dev/stdout 2>/tmp/probe'", "rm -rf /tmp 2>/dev/stderr", "(find . -delete) >/dev/stdout"
+        )
+        forEachLegacyShellCall(commands) { mode, command, toolName, args ->
+            val label = "$mode $toolName: $args"
+            val denied = evaluator.evaluate(toolName, args, "s1")
+            assertEquals(label, Verdict.DENY, denied.verdict)
+            assertEquals(label, "resource:${R.string.tool_safety_denied_with_elevation}", denied.denyReason)
+            assertNull(label, denied.sessionGrant)
+
+            val elevated = evaluator.evaluate(toolName, args + ("elevate" to JsonPrimitive(true)), "s1")
+            assertEquals(label, Verdict.ASK, elevated.verdict)
+            assertEquals(label, "resource:${R.string.tool_elevation_confirmation_title}", elevated.askTitle)
+            assertEquals(label, "resource:${R.string.tool_elevation_confirmation_reason}", elevated.approvalNote)
+            assertNull(label, elevated.denyReason)
+            if (mode == ExecutionMode.LOCAL_PROOT) assertCommandGrant(elevated, command)
+            else assertNull(label, elevated.sessionGrant)
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_preserveExplicitDenyPriority() = runTest {
+        coEvery { grants.isAllowed(any(), any()) } returns true
+        val commands = listOf("id >/dev/stdout", "2>/dev/stderr id", "sh -c 'id 2>>/dev/stderr'")
+        for ((pattern, reason) in listOf(
+            "*" to R.string.tool_permission_rule_denied,
+            "id" to R.string.tool_command_rule_denied_detail
+        )) {
+            val evaluator = engine(
+                PermissionRule("Bash", pattern, PermissionDecision.DENY),
+                PermissionRule("terminal", pattern, PermissionDecision.DENY)
+            )
+            forEachLegacyShellCall(commands) { mode, _, toolName, args ->
+                val label = "$mode $toolName $pattern: $args"
+                val result = evaluator.evaluate(toolName, args + ("elevate" to JsonPrimitive(true)), "s1")
+                assertEquals(label, Verdict.DENY, result.verdict)
+                assertEquals(label, "resource:$reason", result.denyReason)
+                assertNull(label, result.sessionGrant)
+            }
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_preserveRootApprovalForPrivilegedCommands() = runTest {
+        val evaluator = engine()
+        val commands = listOf("sudo id >/dev/stdout", "su -c 'id 2>/dev/stderr'")
+        forEachLegacyShellCall(commands) { mode, command, toolName, args ->
+            val label = "$mode $toolName: $args"
+            val result = evaluator.evaluate(toolName, args, "s1")
+            assertEquals(label, Verdict.ASK, result.verdict)
+            assertEquals(label, "resource:${R.string.tool_root_confirmation_title}", result.askTitle)
+            assertEquals(label, "resource:${R.string.tool_root_confirmation_reason}", result.approvalNote)
+            assertNull(label, result.denyReason)
+            if (mode == ExecutionMode.LOCAL_PROOT) assertCommandGrant(result, command)
+            else assertNull(label, result.sessionGrant)
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_requireNativeChatAndNativeWorkspaceAtExecution() = runTest {
+        val evaluator = engine()
+        val profile = profiles.captureProfileSnapshot()
+        val args = commandArgs("id 2>/dev/stderr")
+        for (mode in listOf(ExecutionMode.LOCAL_PROOT, ExecutionMode.REMOTE_SSH)) {
+            modes.setMode(mode)
+            selection.value = WorkspaceRepository.Selection(Workspace("work", "/work",
+                if (mode == ExecutionMode.REMOTE_SSH) WorkspaceType.REMOTE else WorkspaceType.INTERNAL))
+            fun frozen(kind: RuntimeOwnerKind) = WorkspaceExecutionContext(mode, "work", mockk(), null, null,
+                runtimeOwner = RuntimeOwner(kind, "s1"), profileSnapshot = profile) {}
+            val initial = evaluator.evaluate("Bash", args, "s1")
+            assertEquals(Verdict.ALLOW, initial.verdict)
+            assertEquals(initial, evaluator.evaluate("Bash", args, "s1", frozen(RuntimeOwnerKind.AGENT)))
+            assertEquals(Verdict.DENY, evaluator.evaluate("Bash", args, "s1", delegated = true).verdict)
+            assertEquals(Verdict.DENY, evaluator.evaluate("Bash", args, "s1", frozen(RuntimeOwnerKind.AGENT), delegated = true).verdict)
+            assertEquals(Verdict.DENY, evaluator.evaluate("Bash", args, null, frozen(RuntimeOwnerKind.PLUGIN)).verdict)
+            assertEquals(Verdict.DENY, evaluator.evaluate("Bash", args, "s1", frozen(RuntimeOwnerKind.PLUGIN)).verdict)
+            val ref = WorkspaceRef.plugin("sample.plugin", "sample", "id")
+            selection.value = WorkspaceRepository.Selection(Workspace("work", "/work", WorkspaceType.PLUGIN, ref = ref))
+            assertEquals(Verdict.DENY, evaluator.evaluate("Bash", args, "s1").verdict)
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_keepPluginAbsoluteOutputPolicy() = runTest {
+        val identity = Any()
+        val checkSource = {}
+        val repository = mockk<PermissionRulesRepository> {
+            coEvery { loadEffectiveForPlugin(null, null, identity, checkSource, true) } returns emptyList()
+        }
+        val evaluator = ToolPermissionPolicyEngine(repository, grants, context, rootManager, shizukuManager, modes, profiles, workspaces)
+        for (command in listOf("id >/dev/stdout", "id 2>>'/dev/stderr'", "sh -c 'id >/dev/stdout'")) {
+            for ((toolName, args) in shellCalls(command)) {
+                val label = "$toolName: $args"
+                val denied = evaluator.evaluatePlugin(toolName, JsonObject(args), "s1", null, identity, checkSource, true)
+                assertEquals(label, Verdict.DENY, denied.verdict)
+                assertEquals(label, "resource:${R.string.tool_safety_denied_with_elevation}", denied.denyReason)
+                assertEquals(label, ToolPermissionPolicyEngine.PermissionNamespace.PLUGIN, denied.permissionSource?.namespace)
+                assertNull(label, denied.sessionGrant)
+
+                val elevated = evaluator.evaluatePlugin(
+                    toolName, JsonObject(args + ("elevate" to JsonPrimitive(true))), "s1", null, identity, checkSource, true
+                )
+                assertEquals(label, Verdict.ASK, elevated.verdict)
+                assertEquals(label, "resource:${R.string.tool_elevation_confirmation_title}", elevated.askTitle)
+                assertNull(label, elevated.sessionGrant)
+            }
+        }
+        coVerify(exactly = 0) { grants.isAllowed(any(), any()) }
     }
 
     @Test

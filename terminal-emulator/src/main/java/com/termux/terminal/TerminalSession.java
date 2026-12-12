@@ -70,6 +70,9 @@ public final class TerminalSession extends TerminalOutput {
     final Handler mMainThreadHandler = new MainThreadHandler();
     /** Coalesce reader wakeups so a burst of small reads cannot enqueue one Message per chunk. */
     private final AtomicBoolean mInputMessagePending = new AtomicBoolean(false);
+    private volatile Thread mInputReaderThread;
+    private volatile Thread mOutputWriterThread;
+    private volatile Thread mWaiterThread;
 
     private final Integer mTranscriptRows;
 
@@ -188,25 +191,27 @@ public final class TerminalSession extends TerminalOutput {
             mShellPid = sub.getPid();
             mClient.logInfo(LOG_TAG, "PTY 子进程已启动: pid=" + mShellPid + " size=" + columns + "x" + rows);
             startPumpThreads("pid=" + mShellPid);
-            new Thread("TermSessionWaiter[pid=" + mShellPid + "]") {
+            mWaiterThread = new Thread("TermSessionWaiter[pid=" + mShellPid + "]") {
                 @Override
                 public void run() {
                     SessionBackend.ExitOutcome outcome = mBackend.waitForExitOutcome();
                     mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, outcome));
                 }
-            }.start();
+            };
+            mWaiterThread.start();
         } else {
             // Remote stream backend: no pid; waiter just blocks on the backend's stream end.
             mShellPid = -2;
             mClient.logInfo(LOG_TAG, "远程会话已启动: size=" + columns + "x" + rows);
             startPumpThreads("remote");
-            new Thread("TermSessionWaiter[remote]") {
+            mWaiterThread = new Thread("TermSessionWaiter[remote]") {
                 @Override
                 public void run() {
                     SessionBackend.ExitOutcome outcome = mBackend.waitForExitOutcome();
                     mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, outcome));
                 }
-            }.start();
+            };
+            mWaiterThread.start();
         }
     }
 
@@ -214,7 +219,7 @@ public final class TerminalSession extends TerminalOutput {
         final InputStream termIn = mBackend.getInputStream();
         final OutputStream termOut = mBackend.getOutputStream();
 
-        new Thread("TermSessionInputReader[" + label + "]") {
+        mInputReaderThread = new Thread("TermSessionInputReader[" + label + "]") {
             @Override
             public void run() {
                 final byte[] buffer = new byte[4096];
@@ -234,9 +239,10 @@ public final class TerminalSession extends TerminalOutput {
                     mClient.logWarn(LOG_TAG, "PTY 读取异常(pid=" + mShellPid + "): " + e);
                 }
             }
-        }.start();
+        };
+        mInputReaderThread.start();
 
-        new Thread("TermSessionOutputWriter[" + label + "]") {
+        mOutputWriterThread = new Thread("TermSessionOutputWriter[" + label + "]") {
             @Override
             public void run() {
                 final byte[] buffer = new byte[4096];
@@ -251,7 +257,8 @@ public final class TerminalSession extends TerminalOutput {
                     mClient.logWarn(LOG_TAG, "PTY 写入异常(pid=" + mShellPid + "): " + e);
                 }
             }
-        }.start();
+        };
+        mOutputWriterThread.start();
     }
 
     private void scheduleInputMessage() {
@@ -324,6 +331,27 @@ public final class TerminalSession extends TerminalOutput {
         if (isRunning()) {
             mBackend.close();
         }
+    }
+
+    /**
+     * Wait for the exact reader, writer and backend waiter threads created by this session.
+     * Returns false if the threads were never started or the timeout expired.
+     */
+    public boolean awaitIoThreads(long timeoutMillis) throws InterruptedException {
+        if (timeoutMillis < 0) throw new IllegalArgumentException("timeoutMillis must be non-negative");
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        Thread[] threads = { mInputReaderThread, mOutputWriterThread, mWaiterThread };
+        for (Thread thread : threads) {
+            if (thread == null || thread == Thread.currentThread() || thread.getState() == Thread.State.NEW) return false;
+            while (thread.isAlive()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return false;
+                long millis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining);
+                int nanos = (int) (remaining - java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis));
+                thread.join(millis, nanos);
+            }
+        }
+        return true;
     }
 
     /** Cleanup resources when the process/stream exits. */

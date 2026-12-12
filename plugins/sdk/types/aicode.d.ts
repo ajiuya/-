@@ -133,10 +133,10 @@ export interface AicodePageContext {
   contextKey: string;
   /** 页面当前是否可见。 */
   visible: boolean;
-  /** 当前执行环境的 home 目录。 */
-  home: string;
-  /** 当前工作区根目录。 */
-  workspace: string;
+  /** 当前执行环境的 home 目录；SSH 可能只返回 workspace。 */
+  home?: string;
+  /** 当前工作区根目录；宿主未提供目录时，home 和 workspace 均缺省。 */
+  workspace?: string;
   /** 插件私有数据目录的真实路径，对应虚拟根 `data://`。 */
   dataDir: string;
 }

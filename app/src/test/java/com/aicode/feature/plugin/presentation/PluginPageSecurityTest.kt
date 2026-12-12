@@ -16,22 +16,35 @@ import com.aicode.feature.plugin.domain.PluginCaptureException
 import com.aicode.feature.plugin.domain.PluginContent
 import com.aicode.feature.plugin.domain.PluginError
 import com.aicode.feature.plugin.domain.PluginErrorCode
+import com.aicode.feature.plugin.domain.PluginJson
 import com.aicode.feature.plugin.domain.PluginManifest
 import com.aicode.feature.plugin.domain.PluginPage
 import com.aicode.feature.plugin.domain.SemVer
 import com.aicode.feature.plugin.runtime.PluginHostException
+import com.aicode.feature.plugin.runtime.PluginInvocationContext
 import com.aicode.feature.plugin.runtime.PluginProcessException
+import io.mockk.every
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -143,6 +156,121 @@ class PluginPageSecurityTest {
             assertEquals(1, calls)
             assertTrue(shadowOf(view).lastEvaluatedJavascript.startsWith("window.__aicodeResolve"))
         } finally { bridge.close(); owner.cancel(); view.destroy(); other.destroy() }
+    }
+
+    @Test fun bridgeParsesJsonOffTheWebViewCallbackThread(): Unit = runTest {
+        val fixture = fixture()
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        val caller = Thread.currentThread()
+        val thread = CompletableDeferred<Thread>()
+        val request = message()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { _, _ -> JsonPrimitive("ok") }, { fixture.invalidations++ })
+        mockkObject(PluginJson)
+        try {
+            every { PluginJson.parse(request, 32) } answers {
+                thread.complete(Thread.currentThread())
+                callOriginal()
+            }
+            bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, request)
+            runCurrent()
+            assertNotEquals(caller, withContext(Dispatchers.IO) { withTimeout(5000) { thread.await() } })
+        } finally {
+            bridge.close(); owner.coroutineContext.job.cancelAndJoin(); view.destroy()
+            unmockkObject(PluginJson)
+        }
+    }
+
+    @Test fun slowFirstIntegrityCheckCannotLetALaterHostCallStartFirst(): Unit = runTest {
+        val fixture = fixture()
+        val owner = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        val first = AtomicBoolean(true)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val completion = CompletableDeferred<Unit>()
+        val starts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, {
+            if (first.getAndSet(false)) {
+                entered.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }, { name, _ ->
+            starts.add(name)
+            if (name == "second") completion.complete(Unit)
+            completion.await()
+            JsonPrimitive("ok")
+        }, { fixture.invalidations++ })
+        try {
+            val origin = Uri.parse(fixture.assets.origin)
+            bridge.onMessage(view, origin, true, message("first"))
+            withContext(Dispatchers.Default) { withTimeout(5000) { entered.await() } }
+            bridge.onMessage(view, origin, true, message("second").replace("request-one", "request-two"))
+            runCurrent()
+            withContext(Dispatchers.IO) {
+                assertNull(kotlinx.coroutines.withTimeoutOrNull(150) { completion.await() })
+                release.countDown()
+                withTimeout(5000) { completion.await() }
+            }
+            assertEquals(listOf("first", "second"), starts.toList())
+        } finally {
+            release.countDown()
+            bridge.close(); owner.coroutineContext.job.cancelAndJoin(); view.destroy()
+        }
+    }
+
+    @Test fun pendingParseChecksTheEntryAgainAndMalformedInputReleasesItsSlot(): Unit = runTest {
+        val fixture = fixture()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        val calls = mutableListOf<String>()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent,
+            { name, _ -> calls += name; JsonPrimitive("ok") }, { fixture.invalidations++ }, dispatcher)
+        val origin = Uri.parse(fixture.assets.origin)
+        try {
+            bridge.onMessage(view, origin, true, message("old-entry"))
+            view.loadUrl("about:blank")
+            runCurrent()
+            assertTrue(calls.isEmpty())
+            view.loadUrl(fixture.assets.entryUrl)
+            repeat(32) { bridge.onMessage(view, origin, true, "{") }
+            runCurrent()
+            bridge.onMessage(view, origin, true, message("current-entry"))
+            runCurrent()
+            assertEquals(listOf("current-entry"), calls)
+        } finally { bridge.close(); owner.cancel(); view.destroy() }
+    }
+
+    @Test fun admittedMessagesKeepOrderWithoutSerializingSuspendedCallsAndRejectDuplicateIds(): Unit = runTest {
+        val fixture = fixture()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        val calls = mutableListOf<String>()
+        val release = CompletableDeferred<Unit>()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, fixture.capture::checkCurrent, { name, _ ->
+            calls += name
+            release.await()
+            JsonPrimitive("ok")
+        }, { fixture.invalidations++ }, dispatcher)
+        fun send(id: Int, method: String) = bridge.onMessage(view, Uri.parse(fixture.assets.origin), true,
+            message(method).replace("request-one", "request-$id"))
+        try {
+            send(0, "first")
+            send(0, "duplicate")
+            runCurrent()
+            repeat(32) { send(it + 1, "call-$it") }
+            runCurrent()
+            assertEquals(listOf("first") + List(31) { "call-$it" }, calls)
+            release.complete(Unit)
+            runCurrent()
+            send(0, "after-release")
+            runCurrent()
+            assertEquals("after-release", calls.last())
+            assertEquals(33, calls.size)
+        } finally { bridge.close(); owner.cancel(); view.destroy() }
     }
 
     @Test fun bridgePassesCapturedMethodAndJsonArgumentsAndEncodesUntrustedReplyData(): Unit = runTest {
@@ -491,6 +619,45 @@ class PluginPageSecurityTest {
         }
         assertNotEquals(localizedContext("zh").getString(R.string.common_container_not_initialized),
             localizedContext("en").getString(R.string.common_container_not_initialized))
+    }
+
+    @Test fun staleFileRequestIsRejectedWithoutInvalidatingThePageButRevocationStillWins() = runTest {
+        val fixture = fixture()
+        val source = PluginInvocationContext(fixture.capture, null, "", null, temporary.newFolder(),
+            kotlinx.coroutines.flow.emptyFlow()) {}
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        var calls = 0
+        val bridge = PluginPageBridge(view, fixture.assets, owner, source::checkCurrent, { _, params ->
+            source.stripContextKey(params)
+            calls++
+            JsonPrimitive("read-ok")
+        }, { fixture.invalidations++ }, dispatcher)
+        fun read(key: String) {
+            val request = buildJsonObject {
+                put("id", "read")
+                put("method", "fs.read")
+                put("params", buildJsonObject { put("path", "data://x"); put("contextKey", key) })
+            }
+            bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, request.toString())
+            runCurrent()
+        }
+        try {
+            read("another-page")
+            assertTrue(shadowOf(view).lastEvaluatedJavascript.contains("STALE_CONTEXT"))
+            assertEquals(0, calls)
+            read(source.contextKey)
+            val reply = shadowOf(view).lastEvaluatedJavascript
+            assertTrue(reply.contains("read-ok"))
+            assertEquals(1, calls)
+            assertEquals(0, fixture.invalidations)
+            source.close()
+            read(source.contextKey)
+            assertEquals(1, fixture.invalidations)
+            assertEquals(1, calls)
+            assertEquals(reply, shadowOf(view).lastEvaluatedJavascript)
+        } finally { bridge.close(); owner.cancel(); source.close(); view.destroy() }
     }
 
     @Test fun staleHostFailuresInvalidateWithoutRepliesOrEnablingPlugin(): Unit = runTest {

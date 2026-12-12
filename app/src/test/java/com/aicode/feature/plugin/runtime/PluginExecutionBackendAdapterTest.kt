@@ -295,6 +295,11 @@ class PluginExecutionBackendAdapterTest {
         assertTrue(provider.closePluginTab(id, owner))
         assertNull(provider.pluginTabStatus(id, owner))
         assertFalse(provider.closePluginTab(id, owner))
+        val agentOwner = RuntimeOwner(RuntimeOwnerKind.AGENT, "agent-owner")
+        val owned = provider.startOwnedBackgroundCommand("command", null, false, agentOwner)
+        assertEquals(com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup.VERIFIED,
+            provider.closeOwnedTab(owned, agentOwner)?.cleanup)
+        assertNull(provider.closeOwnedTab(owned, agentOwner))
     }
 
     @Test fun agentOwnedUnknownCompletionRetainsItsOriginAndWaitsForExactAcknowledgement() = runBlocking<Unit> {

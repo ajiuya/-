@@ -55,9 +55,23 @@ export type BackRegistration = Assert<Equal<
   Promise<() => void>
 >>;
 
+type PageLocation = Pick<AicodePageContext, 'contextKey' | 'home' | 'workspace'>;
+export type PageHome = Assert<Equal<PageLocation['home'], string | undefined>>;
+export type PageWorkspace = Assert<Equal<PageLocation['workspace'], string | undefined>>;
+export type NoOverlayLocation = Assert<Equal<keyof AicodeOverlayContext & keyof PageLocation, never>>;
+
+export const pageWithoutPaths: PageLocation = { contextKey: 'plugin' };
+export const sshPage: PageLocation = { contextKey: 'ssh', workspace: '/srv/project' };
+export const localPage: PageLocation = { contextKey: 'local', home: '/root', workspace: '/root/workspace' };
+// @ts-expect-error 即使两个目录都可用，页面也必须提供 contextKey。
+export const pageWithoutKey: PageLocation = { home: '/root', workspace: '/root/workspace' };
+
 export function readContext(context: AicodeContext): string {
   if ('overlayId' in context) return context.overlayId + ':' + context.density;
-  return context.workspace + ':' + context.contextKey;
+  const { contextKey, home, workspace } = context;
+  if (!workspace) return contextKey;
+  const paths: string[] = home ? [home, workspace] : [workspace];
+  return [...paths, contextKey].join(':');
 }
 
 export function readFileChanges(event: FsChangeEvent): string[] {

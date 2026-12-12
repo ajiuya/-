@@ -20,6 +20,7 @@ import com.aicode.feature.agent.domain.container.ContainerImageEntry
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerOsDetector
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
@@ -51,6 +52,7 @@ import com.aicode.feature.agent.domain.subagent.InjectPart
 import com.aicode.feature.agent.domain.subagent.SubagentModelTier
 import com.aicode.feature.agent.domain.subagent.SubagentTierSelection
 import com.aicode.feature.agent.domain.tool.ToolRegistry
+import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator
 import com.aicode.feature.settings.data.remote.ModelApiService
 import com.aicode.feature.settings.data.remote.ContainerImageDownloader
 import com.aicode.feature.settings.data.remote.ContainerImageVersionProbe
@@ -123,6 +125,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -133,6 +136,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -391,7 +395,8 @@ class SettingsViewModel @Inject constructor(
     private val terminalSettingsRepository: TerminalSettingsRepository,
     private val proxySettingsRepository: ProxySettingsRepository,
     private val definitionExecutionContextFactory: com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory,
-    private val executionBackendRegistry: com.aicode.feature.agent.domain.container.ExecutionBackendRegistry = com.aicode.feature.agent.domain.container.ExecutionBackendRegistry()
+    private val executionBackendRegistry: ExecutionBackendRegistry = ExecutionBackendRegistry(),
+    private val executionBackendSwitchCoordinator: ExecutionBackendSwitchCoordinator? = null
 ) : ViewModel() {
     private companion object {
         /** 正式包的 applicationId：只有它能应用内覆盖安装 GitHub Releases 里的包。 */
@@ -808,48 +813,26 @@ class SettingsViewModel @Inject constructor(
 
     /** 当前执行模式（本地 PRoot / 远程 SSH），供 UI 判断是否显示远程连接指示器。 */
     val executionMode: StateFlow<ExecutionMode> = executionModeHolder.mode
-    val executionBackends = executionBackendRegistry.backends
-    val activeExecutionBackend = executionBackendRegistry.activeBackend
-    val executionBackendRevisions = executionBackendRegistry.selectionRevisions
+    internal val executionBackendChoices = (executionBackendSwitchCoordinator?.choices ?: flowOf(ExecutionBackendSwitchCoordinator.Choices()))
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ExecutionBackendSwitchCoordinator.Choices())
     private val mutableBackendError = MutableStateFlow<Int?>(null)
     val executionBackendError: StateFlow<Int?> = mutableBackendError.asStateFlow()
-    val usingNativeSsh: StateFlow<Boolean> = combine(executionMode, activeExecutionBackend) { mode, backend ->
-        mode == ExecutionMode.REMOTE_SSH && backend?.id == com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+    val usingNativeSsh: StateFlow<Boolean> = combine(executionMode, executionBackendRegistry.activeBackend) { mode, backend ->
+        mode == ExecutionMode.REMOTE_SSH && backend?.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     fun clearExecutionBackendError() { mutableBackendError.value = null }
 
-    fun selectExecutionBackend(
-        target: com.aicode.feature.agent.domain.container.ExecutionBackend,
-        expectedRevision: Long,
-        onSwitchConfirmed: () -> Unit
-    ) {
+    internal fun selectExecutionBackend(request: ExecutionBackendSwitchCoordinator.Request) {
         viewModelScope.launch {
             try {
-                if (executionBackendRegistry.selectionRevision != expectedRevision || executionBackendRegistry.find(target.id) !== target) {
-                    mutableBackendError.value = R.string.execution_backend_changed
-                    return@launch
-                }
-                val nativeMode = when (target.id) {
-                    com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID -> ExecutionMode.LOCAL_PROOT
-                    com.aicode.feature.agent.domain.container.ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID -> ExecutionMode.REMOTE_SSH
-                    else -> null
-                }
-                val nativeProfile = if (nativeMode != null && nativeMode != executionMode.value) {
-                    _customProfiles.value.firstOrNull { it.mode == nativeMode }
-                        ?: run { mutableBackendError.value = R.string.execution_backend_unavailable; return@launch }
-                } else null
-                onSwitchConfirmed()
-                if (executionBackendRegistry.selectionRevision != expectedRevision || executionBackendRegistry.find(target.id) !== target) {
-                    mutableBackendError.value = R.string.execution_backend_changed
-                    return@launch
-                }
-                if (nativeProfile != null) applyProfile(nativeProfile.id)
-                else if (!executionBackendRegistry.setActiveBackend(target.id)) {
-                    mutableBackendError.value = R.string.execution_backend_changed
-                    return@launch
-                }
+                checkNotNull(executionBackendSwitchCoordinator).select(request)
+                currentCoroutineContext().ensureActive()
                 mutableBackendError.value = null
+            } catch (error: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                mutableBackendError.value = if (error is TimeoutCancellationException) R.string.execution_backend_unavailable
+                    else R.string.execution_backend_changed
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 mutableBackendError.value = R.string.execution_backend_unavailable

@@ -47,6 +47,8 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
+import io.mockk.slot
+import io.mockk.spyk
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import java.io.File
@@ -513,10 +515,13 @@ class PluginOverlayManagerTest {
     }
 
     @Test fun overlayPageKeepsLocalSubscriptionsAndOwnRuntimeInvocationOutsideProcessApis() = runTest {
-        val f = fixture(withRuntime = true)
+        val f = fixture(withRuntime = true, watches = spyk(PluginFileWatchApi(mockk(), mockk(), mockk())))
         f.routeGatewayManagement()
-        coEvery { f.watches.watch(any(), any(), any()) } returns buildJsonObject { put("subscriptionId", "watch-one") }
-        coEvery { f.watches.unwatch(any(), any(), any()) } returns buildJsonObject { put("ok", true) }
+        val pageOpen = slot<() -> Boolean>()
+        coEvery { f.watches.watch(any(), any(), any(), capture(pageOpen)) } coAnswers {
+            assertTrue(pageOpen.captured())
+            buildJsonObject { put("subscriptionId", "watch-one") }
+        }
         val processForbidden = listOf("host.plugin.invoke", "host.ui.close", "host.ui.overlay", "host.fs.watch", "host.fs.unwatch")
         val processCalls = mutableListOf<String>()
         coEvery { f.runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
@@ -543,7 +548,9 @@ class PluginOverlayManagerTest {
         assertEquals("METHOD_NOT_SUPPORTED", (runCatching { call("ui.overlay", empty) }.exceptionOrNull() as PluginHostException).code)
         assertEquals(JsonNull, call("ui.close", empty))
         assertFalse(f.manager.hasOverlays())
-        coVerify(exactly = 1) { f.watches.watch(any(), any(), any()) }
+        assertFalse(pageOpen.captured())
+        coVerify(exactly = 1) { f.watches.watch(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { f.watches.unwatchRequest(any(), any(), match { it["subscriptionId"] == JsonPrimitive("watch-one") }) }
         coVerify(exactly = 1) { f.watches.unwatch(any(), any(), "watch-one") }
         coVerify(exactly = 1) { f.runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { f.gateway.call(any(), "fs.watch", any()) }
@@ -588,6 +595,42 @@ class PluginOverlayManagerTest {
         }
     }
 
+    @Test fun stoppedServiceRejectsQueuedPageMessageBeforeTheWindowCanBeDetached() = runTest {
+        val f = fixture(withRuntime = true)
+        f.manager.create(f.invocation(), empty)
+        runCurrent()
+        val window = f.added.single()
+        val call = f.pageCall(window)
+        val pendingIo = ArrayDeque<Runnable>()
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) { pendingIo.addLast(block) }
+        }
+        mockkStatic(Dispatchers::class)
+        try {
+            every { Dispatchers.IO } returns io
+            val message = async(Dispatchers.Main.immediate) { call("overlay.postMessage", empty) }
+            runCurrent()
+            pendingIo.removeFirst().run()
+            runCurrent()
+            assertEquals(JsonNull, message.await())
+            assertEquals(1, pendingIo.size)
+        } finally { unmockkStatic(Dispatchers::class) }
+        val gate = PluginOverlayManager::class.java.getDeclaredField("gate").apply { isAccessible = true }.get(f.manager) as Mutex
+        gate.lock()
+        try {
+            f.manager.onServiceStopped()
+            runCurrent()
+            assertFalse(window.isDisposed)
+            pendingIo.removeFirst().run()
+            runCurrent()
+            verify(exactly = 0) { f.runtimeProvider.get() }
+            coVerify(exactly = 0) { f.runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
+        } finally { gate.unlock() }
+        runCurrent()
+        assertTrue(window.isDisposed)
+        f.assertBackgroundsClosed()
+    }
+
     @Test fun queuedOldRuntimeMessageCannotRunAfterSameGrantWindowReplacement() = runTest {
         val f = fixture(withRuntime = true)
         val control = f.invocation()
@@ -624,9 +667,10 @@ class PluginOverlayManagerTest {
         coVerify(exactly = 0) { f.runtime.invoke(any(), any(), any(), any(), any(), any(), any(), any()) }
     }
 
-    private fun fixture(withRuntime: Boolean = false): Fixture = Fixture(withRuntime).also { fixtures += it }
+    private fun fixture(withRuntime: Boolean = false, watches: PluginFileWatchApi = mockk(relaxed = true)): Fixture =
+        Fixture(withRuntime, watches).also { fixtures += it }
 
-    private inner class Fixture(withRuntime: Boolean) {
+    private inner class Fixture(withRuntime: Boolean, val watches: PluginFileWatchApi) {
         val root = temporary.newFolder()
         private val data = temporary.newFolder()
         val plugins = mockk<PluginManager>()
@@ -638,7 +682,6 @@ class PluginOverlayManagerTest {
         val actions = PluginActions(gateway, runtime)
         private val sourceIdentity = Any()
         private val runtimeOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "overlay-fixture:$PLUGIN")
-        val watches = mockk<PluginFileWatchApi>(relaxed = true)
         val windowManager = mockk<WindowManager>(relaxed = true)
         val added = mutableListOf<PluginOverlayWindow>()
         val removed = mutableListOf<PluginOverlayWindow>()

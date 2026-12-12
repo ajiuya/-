@@ -11,7 +11,7 @@ package com.aicode.feature.agent.domain.permission
  * - 不可静态判定（[Analysis.analyzable] = false）的触发条件：
  *     · 命令替换 `$(...)`、反引号 `` `...` ``（双引号内仍生效，单引号内不生效）；
  *     · 子shell/分组括号 `(` `)`、进程替换 `<(` `>(`（均以裸 `(` 命中）；
- *     · 输出重定向到**绝对路径**（精确字面量 `/dev/null` 除外）、动态目标或无法识别的重定向；
+ *     · 输出重定向到**绝对路径**（默认仅豁免字面量 `/dev/null`，可选豁免纯输出到 `/dev/stdout`、`/dev/stderr`）、动态目标或无法识别的重定向；
  *     · 未闭合的引号。
  *   相对重定向（落在 cwd=工作区内）视为安全。输入重定向 `<` 不触发（读取风险较低）。
  * - 匹配按**字面首 token**：`/usr/bin/node` 不会被 `node` 规则命中（宁可多问，不误放）。
@@ -53,7 +53,7 @@ object ShellCommandParser {
      * @param analyzable 是否可静态判定；false 时需结合命令的破坏性判断是否触发安全防护。
      * @param blockers 触发「不可静态判定」的具体构造（如 `命令替换 $(...)`、`子 shell 括号`）。
      *   供授权弹窗与拦截原因回显：不告诉 AI 是哪一段出的问题，它只能反复整条重试。
-     * @param hasFileOutputRedirect 存在文件写入或未能确认安全的输出重定向；丢弃输出与 fd 复制不计入。
+     * @param hasFileOutputRedirect 存在文件写入或未能确认安全的输出重定向；豁免的字面量目标与 fd 复制不计入。
      */
     data class Analysis(
         val segments: List<List<String>>,
@@ -70,9 +70,11 @@ object ShellCommandParser {
     /** 段首环境赋值形如 `NAME=value`。 */
     private val ENV_ASSIGN = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
-    fun analyze(command: String): Analysis = analyzeShell(command)
+    private val OUTPUT_ONLY_OPERATORS = setOf(">", ">>", ">|", "&>", "&>>", ">&")
 
-    private fun analyzeShell(commandText: String): Analysis {
+    fun analyze(command: String): Analysis = analyze(command, allowStandardStreamRedirects = false)
+
+    internal fun analyze(commandText: String, allowStandardStreamRedirects: Boolean): Analysis {
         val hereData = hereDocumentView(commandText)
         val command = hereData.shell
         val segments = mutableListOf<List<String>>()
@@ -95,6 +97,7 @@ object ShellCommandParser {
         var redirectOperator: String? = null
         var redirectDescriptor: String? = null
         var redirectOffset = -1
+        var nonShellWhitespace = false
         var i = 0
         val n = command.length
 
@@ -115,8 +118,10 @@ object ShellCommandParser {
                         val duplicatesDescriptor = operator == ">&" && !tokenDynamic && quote == NONE &&
                             (t == "-" || (descriptorTarget.isNotEmpty() && descriptorTarget.all { it in '0'..'9' }))
                         val fileTarget = operator != ">&" || redirectDescriptor == null
-                        val discardsOutput = fileTarget && !tokenDynamic && quote == NONE && t == "/dev/null"
-                        if (!duplicatesDescriptor && !discardsOutput) {
+                        val standardStream = allowStandardStreamRedirects && !nonShellWhitespace && operator in OUTPUT_ONLY_OPERATORS &&
+                            (t == "/dev/stdout" || t == "/dev/stderr")
+                        val exemptTarget = fileTarget && !tokenDynamic && quote == NONE && (t == "/dev/null" || standardStream)
+                        if (!duplicatesDescriptor && !exemptTarget) {
                             hasFileOutputRedirect = true
                             when {
                                 tokenDynamic -> block(BlockerKind.DYNAMIC_OUTPUT_REDIRECT, t)
@@ -164,6 +169,7 @@ object ShellCommandParser {
             redirectOperator = operator
             redirectDescriptor = descriptor
             redirectOffset = i
+            nonShellWhitespace = false
         }
         fun flushSegment() {
             flushToken()
@@ -261,7 +267,12 @@ object ShellCommandParser {
                             startRedirect(operator)
                             i += operator.length
                         }
-                        c.isWhitespace() -> { flushToken(); i++ }
+                        c.isWhitespace() -> {
+                            // CR 和全角空格等并不是 Shell 词分隔符，不能截出一个看似精确的标准流路径。
+                            if (redirectOperator != null && c != ' ' && c != '\t') nonShellWhitespace = true
+                            flushToken()
+                            i++
+                        }
                         else -> {
                             if (c == '$' || c == '`' || c == '*' || c == '?' || c == '[' || c == '{' || (c == '~' && !tokenStarted)) {
                                 tokenDynamic = true
@@ -283,7 +294,7 @@ object ShellCommandParser {
             }
         }
         for (nested in nestedCommands) {
-            val analysis = analyze(nested)
+            val analysis = analyze(nested, allowStandardStreamRedirects)
             analysis.blockers.forEach { block(it.kind, it.detail) }
             hasFileOutputRedirect = hasFileOutputRedirect || analysis.hasFileOutputRedirect
         }

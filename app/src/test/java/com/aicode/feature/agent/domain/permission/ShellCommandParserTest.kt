@@ -280,6 +280,78 @@ class ShellCommandParserTest {
     }
 
     @Test
+    fun standardStreamRedirects_requireOptInAndPreserveEvidence() {
+        val cases = listOf(
+            ">\t/dev/stdout\n" to ShellCommandParser.Redirection(">", "/dev/stdout", true),
+            "1>/dev/'stdout'" to ShellCommandParser.Redirection(">", "/dev/stdout", true, sourceDescriptor = "1"),
+            "2>>\"/dev/stderr\"" to ShellCommandParser.Redirection(">>", "/dev/stderr", true, sourceDescriptor = "2"),
+            ">|/dev/std\\out" to ShellCommandParser.Redirection(">|", "/dev/stdout", true),
+            "&>/dev/stderr" to ShellCommandParser.Redirection("&>", "/dev/stderr", true),
+            "&>>'/dev/stdout'" to ShellCommandParser.Redirection("&>>", "/dev/stdout", true),
+            ">&/dev/stderr" to ShellCommandParser.Redirection(">&", "/dev/stderr", true)
+        )
+        for ((redirect, expected) in cases) {
+            val command = "id $redirect"
+            val conservative = ShellCommandParser.analyze(command)
+            assertTrue(command, conservative.hasFileOutputRedirect)
+            assertEquals(command, listOf(Blocker(BlockerKind.ABSOLUTE_OUTPUT_REDIRECT, expected.target)), conservative.blockers)
+
+            val analysis = ShellCommandParser.analyze(command, allowStandardStreamRedirects = true)
+            assertTrue(command, analysis.analyzable)
+            assertFalse(command, analysis.hasFileOutputRedirect)
+            assertEquals(command, listOf(listOf("id")), analysis.segments)
+            assertEquals(command, listOf(expected), analysis.commandSegments.single().redirections)
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_rejectNonOutputMalformedAndNonLiteralTargets() {
+        for ((command, kind) in listOf(
+            "id <>/dev/stdout" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id 2<>/dev/stderr" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id 2>&/dev/stdout" to BlockerKind.UNKNOWN_OUTPUT_REDIRECT,
+            "id {fd}>/dev/stderr" to BlockerKind.UNKNOWN_FILE_DESCRIPTOR,
+            "id >'/dev/stdout" to BlockerKind.UNTERMINATED_QUOTE,
+            "id >/dev/stderr\\" to BlockerKind.UNTERMINATED_ESCAPE,
+            "id >>>/dev/stdout" to BlockerKind.MISSING_REDIRECT_TARGET,
+            "id >\"/dev/stderr\$SUFFIX\"" to BlockerKind.DYNAMIC_OUTPUT_REDIRECT,
+            "id >\$(printf /dev/stdout)" to BlockerKind.DYNAMIC_OUTPUT_REDIRECT,
+            "id >/dev/std*" to BlockerKind.DYNAMIC_OUTPUT_REDIRECT,
+            "id >/dev/stdout.log" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id >/dev/stdout\r\n" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id >/dev/stderr\u3000more" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id >\u3000/dev/stderr" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id >/dev/./stderr" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT,
+            "id >/dev/fd/1" to BlockerKind.ABSOLUTE_OUTPUT_REDIRECT
+        )) {
+            val analysis = ShellCommandParser.analyze(command, allowStandardStreamRedirects = true)
+            assertFalse(command, analysis.analyzable)
+            assertTrue(command, analysis.hasFileOutputRedirect)
+            assertTrue(command, analysis.blockers.any { it.kind == kind })
+        }
+    }
+
+    @Test
+    fun standardStreamRedirects_propagateOptInWithoutMaskingOtherBlockers() {
+        for ((command, kind) in listOf(
+            "(id >/dev/stdout)" to BlockerKind.SUBSHELL_OR_GROUP,
+            "echo \"\$(id 2>/dev/stderr)\"" to BlockerKind.COMMAND_SUBSTITUTION,
+            "sh -c 'echo `id >/dev/stdout`'" to BlockerKind.BACKTICK_SUBSTITUTION
+        )) {
+            assertTrue(command, ShellCommandParser.analyze(command).hasFileOutputRedirect)
+            val analysis = ShellCommandParser.analyze(command, allowStandardStreamRedirects = true)
+            assertFalse(command, analysis.hasFileOutputRedirect)
+            assertEquals(command, listOf(Blocker(kind)), analysis.blockers)
+        }
+        val mixed = ShellCommandParser.analyze(
+            "id >/dev/stdout; sh -c 'id >/tmp/probe' 2>/dev/stderr",
+            allowStandardStreamRedirects = true
+        )
+        assertTrue(mixed.hasFileOutputRedirect)
+        assertEquals(listOf(Blocker(BlockerKind.ABSOLUTE_OUTPUT_REDIRECT, "/tmp/probe")), mixed.blockers)
+    }
+
+    @Test
     fun descriptorRedirects_doNotBecomeArgumentsOrCommandSeparators() {
         for (command in listOf(
             "id 2>&1", "2>&1 id", "id 1>&2 2>&-", "id 2>&'1'",

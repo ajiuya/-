@@ -31,6 +31,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -69,6 +70,7 @@ class ContainerProfileSelectionRevisionTest {
         every { connection.captureIdentity() } returns identity
         every { connection.checkIdentity(identity) } returns Unit
         every { workspace.currentPath() } returns "/project"
+        every { workspace.selection } returns MutableStateFlow(WorkspaceRepository.Selection(null))
         val mode = ExecutionModeHolder().apply { setMode(ExecutionMode.REMOTE_SSH) }
         val access = RemoteSftpFileAccess(connection, workspace, RemoteAgentConfigCache(connection, settings, mode, workspace))
         val source = access.captureExecutionSource()

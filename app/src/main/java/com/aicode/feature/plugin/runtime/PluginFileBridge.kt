@@ -75,6 +75,7 @@ class PluginFileBridge @Inject constructor(private val routing: FileBackendRouti
         params: JsonObject,
         authorize: suspend (tool: String, arguments: JsonObject, operation: PluginApprovalOperation, details: String) -> Unit
     ): JsonElement {
+        val requestParams = context.stripContextKey(params)
         val caller = currentCoroutineContext()
         val installed = caller[WorkspaceExecutionContext]
         if (installed != null && installed !== context.execution) changed()
@@ -85,7 +86,7 @@ class PluginFileBridge @Inject constructor(private val routing: FileBackendRouti
             fun integrity() { check(); context.checkIntegrity(); check() }
             try {
                 integrity()
-                val request = Request.parse(context, method, params)
+                val request = Request.parse(context, method, requestParams)
                 val scope = FileScope(context, request.source.root, routing, ::check)
                 val targetScope = request.dest?.let { if (it.root == request.source.root) scope else FileScope(context, it.root, routing, ::check) }
                 val source = request.source.relative
@@ -462,14 +463,15 @@ private class FileScope(
         if (initial.leaf != null && initial.leaf.kind != TransferKind.DIRECTORY) throw notDirectory()
         val hostDirectory = if (host || root == DATA) hostFile(relative, false) else null
         val expected = display(relative)
-        return PluginFileWatchTarget(expected, hostDirectory, execution) {
+        val logical = logical(relative)
+        return PluginFileWatchTarget(expected, hostDirectory, execution, {
             context.checkCurrent()
             val now = inspect(relative)
             if (initial.parents.keys != now.parents.keys || initial.parents.any { (path, stat) ->
                     val current = now.parents.getValue(path)
                     stat.kind != current.kind || stat.entryIdentity != current.entryIdentity
                 } || initial.leaf?.entryIdentity != now.leaf?.entryIdentity && initial.leaf != null) changed()
-        }
+        }, logical)
     }
 
     private fun names(relative: String): List<String> = tree.list(relative)

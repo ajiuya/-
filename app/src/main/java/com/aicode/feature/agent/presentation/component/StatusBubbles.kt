@@ -343,9 +343,9 @@ private const val STREAMING_RENDER_DEBOUNCE_MS = 120L
  * 返回的文本只用于渲染，折叠判定等实时逻辑仍直接用原始 [text]。
  */
 @Composable
-private fun rememberThrottledStreamingText(text: String): String {
-    var renderText by remember { mutableStateOf(text) }
-    UiWorkEffect(text) {
+private fun rememberThrottledStreamingText(text: String, streamKey: String?): String {
+    var renderText by remember(streamKey) { mutableStateOf(text) }
+    UiWorkEffect(text, streamKey) {
         if (renderText == text) return@UiWorkEffect
         delay(STREAMING_RENDER_DEBOUNCE_MS)
         if (renderText != text) renderText = text
@@ -610,10 +610,11 @@ private data class TypewriterInput(
 @Composable
 internal fun StreamingBubble(
     text: String,
-    cache: MarkdownRenderCache? = null
+    cache: MarkdownRenderCache? = null,
+    streamKey: String? = null,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        AssistantMessageBubble(text = text, cache = cache)
+        AssistantMessageBubble(text = text, cache = cache, streamKey = streamKey)
         Spacer(Modifier.height(Spacing.xs))
         TypingDots(color = MaterialTheme.colorScheme.primary, dotSize = 5.dp)
     }
@@ -683,7 +684,8 @@ internal fun ReasoningBubble(
     defaultExpanded: Boolean = false,
     /** 手动展开/收起时回传新状态，由上层持久化。 */
     onExpandedChange: ((Boolean) -> Unit)? = null,
-    scrollState: LazyListState = remember { newReasoningScrollState() }
+    scrollState: LazyListState = remember { newReasoningScrollState() },
+    streamKey: String? = null,
 ) {
     val expansion = remember { ReasoningExpansionState() }
     val expanded = expansion.expanded(defaultExpanded, expandedOverride)
@@ -714,7 +716,7 @@ internal fun ReasoningBubble(
         }
     }
     // 展开渲染用节流文本（流式思考时降低 md 解析频率）；preRendered 时外部已按打字机节奏给出渲染文本。
-    val renderText = if (preRendered) text else rememberThrottledStreamingText(text)
+    val renderText = if (preRendered) text else rememberThrottledStreamingText(text, streamKey)
     val effectiveDurationMs = durationMs?.takeIf { it > 0 } ?: elapsedMillis.takeIf { it > 0 }
     val formattedDuration = remember(effectiveDurationMs, live) {
         effectiveDurationMs?.let { ms ->
@@ -770,6 +772,7 @@ internal fun ReasoningBubble(
                         text = renderText,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         cache = cache,
+                        streamKey = streamKey,
                         compact = true,
                         lazyScroll = true,
                         lazyListState = scrollState,

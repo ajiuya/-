@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -29,20 +30,26 @@ import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.agent.presentation.component.ChatHeader
 import com.aicode.feature.agent.presentation.component.SessionWorkflowMenuState
+import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator
 import com.aicode.feature.plugin.domain.session.PluginSessionSummary
+import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.settings.presentation.component.ExecutionBackendSelector
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.every
 import io.mockk.mockk
 import java.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -133,15 +140,17 @@ class PluginRuntimeSelectionUiTest {
     @Test fun backendSelectionWaitsForConfirmationAndSourceRevisionInvalidatesIt() = render {
         val native = backend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID, "Local")
         val plugin = backend("test.sample:backend", "Plugin")
-        var revision by mutableStateOf(1L)
-        val selected = mutableListOf<String>()
-        screen = { ExecutionBackendSelector(listOf(native, plugin), native, revision, ExecutionMode.LOCAL_PROOT, null, { target, _ -> selected += target.id }) }
-        pump(12)
+        val registry = ExecutionBackendRegistry()
+        registry.publish(native, Any()) {}
+        registry.publish(plugin, Any()) {}
+        registry.setActiveBackend(native.id)
+        val selected = showBackends(registry)
         clickTag("execution-backend-selector")
         clickTag("execution-backend-${plugin.id}")
         assertTrue(selected.isEmpty())
         assertTrue(hasText(text(R.string.execution_backend_switch_confirm, "Plugin")))
-        revision = 2L
+        registry.setActiveBackend(plugin.id)
+        registry.setActiveBackend(native.id)
         pump(12)
         assertTrue(hasText(text(R.string.execution_backend_changed)))
         assertTrue(button(text(R.string.common_switch)).config.contains(SemanticsProperties.Disabled))
@@ -149,16 +158,60 @@ class PluginRuntimeSelectionUiTest {
         assertTrue(selected.isEmpty())
     }
 
-    @Test fun pluginRemoteEnvironmentNeverClaimsItsScriptRunsOnSsh() = render {
+    @Test fun sameUnselectedObjectRepublishedRequiresNewSelectionAndConfirmation() = render {
+        val registry = ExecutionBackendRegistry()
+        val native = registry.publish(backend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID, "Local"), Any()) {}
         val plugin = backend("test.sample:backend", "Plugin")
-        screen = { ExecutionBackendSelector(listOf(plugin), plugin, 1, ExecutionMode.REMOTE_SSH, null, { _, _ -> }) }
+        val first = registry.publish(plugin, Any()) {}
+        registry.setActiveBackend(native.backend.id)
+        val source = registry.captureSelection()
+        val selected = showBackends(registry)
+        clickTag("execution-backend-selector")
+        clickTag("execution-backend-${plugin.id}")
+        assertTrue(hasText(text(R.string.execution_backend_switch_confirm, "Plugin")))
+        val fresh = registry.publish(plugin, first.owner) {}
         pump(12)
+        assertEquals(source, registry.captureSelection())
+        assertTrue(hasText(text(R.string.execution_backend_changed)))
+        assertTrue(button(text(R.string.common_switch)).config.contains(SemanticsProperties.Disabled))
+        clickText(text(R.string.common_cancel))
+        assertTrue(selected.isEmpty())
+        clickTag("execution-backend-selector")
+        clickTag("execution-backend-${plugin.id}")
+        clickText(text(R.string.common_switch))
+        assertSame(fresh, selected.single().target)
+        assertEquals(source, selected.single().source)
+    }
+
+    @Test fun pluginRemoteEnvironmentNeverClaimsItsScriptRunsOnSsh() = render {
+        val registry = ExecutionBackendRegistry()
+        val plugin = registry.publish(backend("test.sample:backend", "Plugin"), Any()) {}
+        registry.setActiveBackend(plugin.backend.id)
+        showBackends(registry, ExecutionMode.REMOTE_SSH)
         assertTrue(hasText(text(R.string.execution_backend_plugin_remote)))
         assertTrue(hasText(text(R.string.execution_backend_runtime_local)))
     }
 
     private class Ui(val activity: ComponentActivity, val view: ComposeView, val pump: (Int) -> Unit) {
         var screen by mutableStateOf<@Composable () -> Unit>({})
+        fun showBackends(
+            registry: ExecutionBackendRegistry,
+            nativeMode: ExecutionMode = ExecutionMode.LOCAL_PROOT
+        ): List<ExecutionBackendSwitchCoordinator.Request> {
+            val selected = mutableListOf<ExecutionBackendSwitchCoordinator.Request>()
+            val settings = mockk<ContainerSettingsRepository> {
+                every { activeProfileSelectionRevisions } returns MutableStateFlow(0L)
+                every { profileConfigurationRevisions } returns MutableStateFlow(0L)
+            }
+            val modes = ExecutionModeHolder().apply { setMode(nativeMode) }
+            val coordinator = ExecutionBackendSwitchCoordinator(registry, mockk(), mockk(), modes, settings)
+            screen = {
+                val choices by coordinator.choices.collectAsState(ExecutionBackendSwitchCoordinator.Choices())
+                ExecutionBackendSelector(choices, null) { selected += it }
+            }
+            pump(12)
+            return selected
+        }
         fun text(res: Int, vararg args: Any) = activity.getString(res, *args)
         fun nodes(): List<SemanticsNode> {
             val roots = mutableListOf<ViewRootForTest>()
@@ -248,6 +301,10 @@ class PluginRuntimeSelectionUiTest {
 
     private fun backend(id: String, name: String): ExecutionBackend = mockk {
         every { this@mockk.id } returns id
+        every { instanceId } returns when (id) {
+            ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID -> WorkspaceRef.nativeLocal("local", "/").backendInstanceId
+            else -> WorkspaceRef.pluginBackendId(id.substringBefore(':'), id.substringAfter(':'))
+        }
         every { displayName } returns name
         every { capabilities } returns BackendCapabilities(isRemoteEnvironment = true)
     }

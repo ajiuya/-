@@ -7,9 +7,13 @@ import com.aicode.testutil.TestFileAccessProvider
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.File
 import java.io.IOException
 import java.nio.charset.Charset
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Rule
@@ -64,6 +68,130 @@ class RemoteAgentConfigRepositorySourceTest {
         val config = mockk<AgentDefinitionConfigRepository>()
         every { config.disabledNames() } returns disabled
         return AgentDefinitionRepository(GlobalDirectoryAgentSource(provider), ProjectDirectoryAgentSource(provider), config, provider, pluginSource, legacyAgentDefinitions(provider))
+    }
+
+    private fun freshSource() = "parse-cache:${UUID.randomUUID()}"
+
+    private fun attemptMutation(change: () -> Unit) {
+        try {
+            change()
+        } catch (_: UnsupportedOperationException) {
+            return
+        }
+    }
+
+    @Test fun skillScanReusesParsingOnForcedReadsButNotAcrossSources() {
+        source = freshSource()
+        val root = "~/.aicode/skills"
+        val text = "---\nname: shared\n---\nskill body"
+        write("$root/probe/SKILL.md", text)
+        fun scan() = SkillDirectoryScanner.scan(provider, root, forceRefresh = true).single()
+
+        mockkObject(SkillParser)
+        try {
+            val first = scan()
+            assertEquals("skill body", first.instructions)
+            assertEquals(first, scan())
+            assertEquals(List(2) { Triple(root, AgentConfigKind.SKILLS, true) }, requests)
+            verify(exactly = 1) { SkillParser.parseText(text, "probe") }
+
+            source = freshSource()
+            assertEquals(first, scan())
+            assertEquals(List(3) { Triple(root, AgentConfigKind.SKILLS, true) }, requests)
+            verify(exactly = 2) { SkillParser.parseText(text, "probe") }
+        } finally {
+            unmockkObject(SkillParser)
+        }
+    }
+
+    @Test fun agentScanReusesParsingOnForcedReadsButNotAcrossSources() {
+        source = freshSource()
+        val root = "~/.aicode/agents"
+        val path = "$root/probe.md"
+        val text = "---\nname: shared\n---\nagent body"
+        write(path, text)
+        fun scan() = AgentDefinitionDirectoryScanner.scan(provider, root, forceRefresh = true).single()
+
+        mockkObject(AgentDefinitionParser)
+        try {
+            val first = scan()
+            assertEquals("agent body", first.prompt)
+            assertEquals(first, scan())
+            assertEquals(List(2) { Triple(root, AgentConfigKind.AGENTS, true) }, requests)
+            verify(exactly = 1) { AgentDefinitionParser.parseText(text, path) }
+
+            source = freshSource()
+            assertEquals(first, scan())
+            assertEquals(List(3) { Triple(root, AgentConfigKind.AGENTS, true) }, requests)
+            verify(exactly = 2) { AgentDefinitionParser.parseText(text, path) }
+        } finally {
+            unmockkObject(AgentDefinitionParser)
+        }
+    }
+
+    @Test fun skillScanDistinguishesRootsAndHashCollidingBodiesAtSameRevision() {
+        source = freshSource()
+        val global = "~/.aicode/skills"
+        val project = "~/workspace/.aicode/skills"
+        write("$global/one/SKILL.md", "Aa")
+        write("$project/one/SKILL.md", "Aa")
+        fun scan(root: String) = SkillDirectoryScanner.scan(provider, root, forceRefresh = true).single()
+
+        assertEquals("$global/one", scan(global).dirPath)
+        val initial = scan(project)
+        assertEquals("$project/one", initial.dirPath)
+        assertEquals("Aa", initial.instructions)
+        write("$project/one/SKILL.md", "BB")
+        assertEquals("BB", scan(project).instructions)
+    }
+
+    @Test fun agentScanDistinguishesRootsAndHashCollidingBodiesAtSameRevision() {
+        source = freshSource()
+        val global = "~/.aicode/agents"
+        val project = "~/workspace/.aicode/agents"
+        write("$global/one.md", "Aa")
+        write("$project/one.md", "Aa")
+        fun scan(root: String) = AgentDefinitionDirectoryScanner.scan(provider, root, forceRefresh = true).single()
+
+        assertEquals("$global/one.md", scan(global).filePath)
+        val initial = scan(project)
+        assertEquals("$project/one.md", initial.filePath)
+        assertEquals("Aa", initial.prompt)
+        write("$project/one.md", "BB")
+        assertEquals("BB", scan(project).prompt)
+    }
+
+    @Test fun skillScanCannotPolluteRequiredToolsOnSubsequentReads() {
+        source = freshSource()
+        val root = "~/.aicode/skills"
+        write("$root/one/SKILL.md", "---\nrequired_tools: [readFile, list]\n---\nbody")
+        fun tools() = SkillDirectoryScanner.scan(provider, root).single().requiredTools
+
+        repeat(2) {
+            val exposed = tools()
+            assertEquals(listOf("readFile", "list"), exposed)
+            attemptMutation { (exposed as? MutableList<String>)?.set(0, "forged") }
+        }
+        assertEquals(listOf("readFile", "list"), tools())
+    }
+
+    @Test fun agentScanCannotPolluteToolListsOrInjectSetOnSubsequentReads() {
+        source = freshSource()
+        val root = "~/.aicode/agents"
+        write("$root/one.md", "---\ntools: [readFile, list]\ndisallowedTools: [writeFile, editFile]\ninject: [base, skills]\n---\nbody")
+        fun scan() = AgentDefinitionDirectoryScanner.scan(provider, root).single().also {
+            assertEquals(listOf("readFile", "list"), it.allowedTools)
+            assertEquals(listOf("writeFile", "editFile"), it.disallowedTools)
+            assertEquals(setOf(InjectPart.BASE, InjectPart.SKILLS), it.inject)
+        }
+
+        repeat(2) {
+            val exposed = scan()
+            attemptMutation { (exposed.allowedTools as? MutableList<String>)?.set(0, "forged") }
+            attemptMutation { (exposed.disallowedTools as? MutableList<String>)?.set(0, "forged") }
+            attemptMutation { (exposed.inject as? MutableSet<InjectPart>)?.clear() }
+        }
+        scan()
     }
 
     @Test fun skillSourcesKeepProjectPrioritySkillMdPreferenceFrontmatterAndCompleteInstructions() {

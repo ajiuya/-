@@ -47,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,7 +88,9 @@ import com.aicode.feature.agent.domain.mcp.McpServerStatus
 import com.aicode.feature.agent.presentation.component.MarkdownContent
 import com.aicode.feature.agent.presentation.component.MarkdownRenderCache
 import com.aicode.feature.backup.presentation.BackupScreen
+import com.aicode.feature.plugin.presentation.LocalPluginPageWarmCache
 import com.aicode.feature.plugin.presentation.PluginsSection
+import com.aicode.feature.plugin.presentation.rememberPluginPageWarmCache
 import com.aicode.feature.settings.data.repository.AppThemeMode
 import com.aicode.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
@@ -316,11 +319,8 @@ fun SettingsScreen(
     val chrootUiState by chrootViewModel.uiState.collectAsStateWithLifecycle()
     val containerProfiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfileId by viewModel.activeProfileId.collectAsStateWithLifecycle()
-    val executionBackends by viewModel.executionBackends.collectAsStateWithLifecycle()
-    val activeExecutionBackend by viewModel.activeExecutionBackend.collectAsStateWithLifecycle()
-    val executionBackendRevision by viewModel.executionBackendRevisions.collectAsStateWithLifecycle()
+    val executionBackendChoices by viewModel.executionBackendChoices.collectAsStateWithLifecycle()
     val executionBackendError by viewModel.executionBackendError.collectAsStateWithLifecycle()
-    val nativeExecutionMode by viewModel.executionMode.collectAsStateWithLifecycle()
     val defaultContainerId by viewModel.defaultContainerId.collectAsStateWithLifecycle()
     val containerOsMap by viewModel.containerOsMap.collectAsStateWithLifecycle()
     val remoteConnections by viewModel.remoteConnections.collectAsStateWithLifecycle()
@@ -484,6 +484,8 @@ fun SettingsScreen(
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showResetTokenStats by remember { mutableStateOf(false) }
 
+    val pluginPageCache = if (openMcpOnEntry) null else rememberPluginPageWarmCache()
+    CompositionLocalProvider(LocalPluginPageWarmCache provides pluginPageCache) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val expanded = maxWidth >= SettingsTwoPaneMinWidth
 
@@ -1260,12 +1262,9 @@ fun SettingsScreen(
                     ContainerSection(
                         profiles = containerProfiles,
                         activeProfileId = activeProfileId,
-                        backends = executionBackends,
-                        activeBackend = activeExecutionBackend,
-                        backendRevision = executionBackendRevision,
-                        nativeMode = nativeExecutionMode,
+                        backendChoices = executionBackendChoices,
                         backendError = executionBackendError,
-                        onSelectBackend = { target, revision -> viewModel.selectExecutionBackend(target, revision, onStopAllAndCloseTerminal) },
+                        onSelectBackend = viewModel::selectExecutionBackend,
                         defaultContainerId = defaultContainerId,
                         osMap = containerOsMap,
                         showAddSheetExternal = showContainerAddSheet,
@@ -1839,6 +1838,7 @@ fun SettingsScreen(
         }
     }
     } // BoxWithConstraints 结束
+    }
 }
 
 /** 大屏右栏未选中分区时的占位提示。 */

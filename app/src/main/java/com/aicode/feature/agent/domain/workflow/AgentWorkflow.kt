@@ -41,10 +41,10 @@ sealed class AgentEvent {
     data class GenerationSpeed(val tokensPerSecond: Double, val estimated: Boolean) : AgentEvent()
 
     /** 流式过程中模型逐字吐出的文字（[accumulated] 为本轮已累积的完整文本，用于 UI 实时渲染，不落库）。 */
-    data class AssistantDelta(val accumulated: String) : AgentEvent()
+    data class AssistantDelta(val accumulated: String, val messageId: String? = null) : AgentEvent()
 
     /** 流式过程中模型逐字吐出的思考过程（[accumulated] 为本轮已累积的完整思考，用于 UI 实时渲染，不落库）。 */
-    data class ReasoningDelta(val accumulated: String) : AgentEvent()
+    data class ReasoningDelta(val accumulated: String, val messageId: String? = null) : AgentEvent()
 
     /** 模型决定调用某工具（执行前）。 */
     data class ToolCallStarted(

@@ -10,6 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 
 @Singleton
 class ExecutionBackendRegistry @Inject constructor(
@@ -37,6 +38,7 @@ class ExecutionBackendRegistry @Inject constructor(
     }
 
     internal data class Selection(val revision: Long, val id: String?, val publication: Publication?)
+    internal data class Snapshot(val selection: Selection, val publications: List<Publication>)
 
     private val lock = browserWorkspaceState.lock
     @Volatile private var registered: Map<String, Publication> = emptyMap()
@@ -52,6 +54,9 @@ class ExecutionBackendRegistry @Inject constructor(
     val selectionRevision: Long get() = mutableSelectionRevision.value
     private val mutablePublicationRevision = MutableStateFlow(0L)
     val publicationRevisions: StateFlow<Long> = mutablePublicationRevision.asStateFlow()
+    internal val snapshots = combine(selectionRevisions, publicationRevisions) { _, _ ->
+        synchronized(lock) { Snapshot(captureSelection(), registered.values.toList()) }
+    }
 
     fun publish(backend: ExecutionBackend, owner: Any, checkCurrent: () -> Unit): Publication {
         val ref = WorkspaceRef(backend.instanceId, "/registry")
@@ -93,6 +98,34 @@ class ExecutionBackendRegistry @Inject constructor(
         browserWorkspaceState.cancelRetired(jobs)
         return true
     }
+
+    internal inner class Switch internal constructor(val source: Selection, val target: Publication) {
+        private fun checkIdentityLocked() {
+            if (captureSelection() != source || registered[target.backend.id] !== target) {
+                throw CancellationException("Backend selection or publication changed")
+            }
+        }
+
+        fun checkCurrent() = synchronized(lock) {
+            checkIdentityLocked()
+            source.publication?.checkCurrent()
+            target.checkCurrent()
+            checkIdentityLocked()
+        }
+
+        fun commit(checkEnvironment: () -> Unit = {}) {
+            val jobs = synchronized(lock) {
+                checkCurrent()
+                checkEnvironment()
+                checkIdentityLocked()
+                selectLocked(target.backend.id, target)
+            }
+            browserWorkspaceState.cancelRetired(jobs)
+        }
+    }
+
+    internal fun captureSwitch(target: Publication, source: Selection): Switch =
+        Switch(source, target).also { it.checkCurrent() }
 
     fun restoreSelection(id: String?) {
         val jobs = synchronized(lock) {

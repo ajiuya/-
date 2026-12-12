@@ -2,6 +2,7 @@ package com.aicode.feature.settings.presentation.component
 
 import android.app.Application
 import android.graphics.Bitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.aicode.core.ui.MARKDOWN_MAX_EDGE
 import com.aicode.core.ui.THUMBNAIL_MAX_EDGE
@@ -152,6 +153,80 @@ class SponsorImageLoaderTest {
             assertEquals(4, factory.count.get())
             assertTrue(delivered.all { !it.asAndroidBitmap().isRecycled })
         } finally { scope.cancel() }
+    }
+
+    @Test(timeout = 10_000)
+    fun eitherTrimPreservesSharedFlightAcrossCancellationAndReentryButBlocksRefill() = runBlocking {
+        for (clearAll in listOf(false, true)) {
+            val factory = SponsorCallFactory()
+            val loader = SponsorImageLoader(this, factory)
+            loader.registerForMemoryPressure().use {
+                fun request() = async(start = CoroutineStart.UNDISPATCHED) { loader.load(URL, THUMBNAIL_MAX_EDGE) }
+                val leaving = request()
+                val waiting = request()
+                val call = factory.nextCall()
+                SponsorImageLoader.trimActive(clearAll)
+                leaving.cancelAndJoin()
+                assertFalse(call.isCanceled())
+                val returning = request()
+                assertEquals(2, loader.stats().consumers)
+                call.respond(png(32, 32).toResponseBody("image/png".toMediaType()))
+                val delivered = requireNotNull(withTimeout(2_000) { waiting.await() })
+                assertSame(delivered, withTimeout(2_000) { returning.await() })
+                assertEquals(0, loader.stats().entries)
+                assertEquals(0, loader.stats().inFlight)
+
+                val last = request()
+                val abandoned = factory.nextCall()
+                SponsorImageLoader.trimActive(clearAll)
+                last.cancelAndJoin()
+                assertTrue(abandoned.isCanceled())
+                val fresh = fetchImage(loader, factory)
+                abandoned.respond(png(16, 16).toResponseBody("image/png".toMediaType()))
+                assertNotSame(delivered, fresh)
+                assertSame(fresh, loader.load(URL, THUMBNAIL_MAX_EDGE))
+                assertEquals(3, factory.count.get())
+                assertFalse(delivered.asAndroidBitmap().isRecycled)
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun releasingOnePageClearsItsCacheAndStopsOnlyItsPressureCallbacks() = runBlocking {
+        val factory = SponsorCallFactory()
+        val first = SponsorImageLoader(this, factory)
+        val second = SponsorImageLoader(this, factory)
+        val registration = first.registerForMemoryPressure()
+        try {
+            second.registerForMemoryPressure().use {
+                val original = fetchImage(first, factory)
+                val other = fetchImage(second, factory)
+                assertNotSame(original, other)
+                registration.close()
+                assertEquals(0L, first.stats().completedWeight)
+                assertSame(other, second.load(URL, THUMBNAIL_MAX_EDGE))
+                assertFalse(original.asAndroidBitmap().isRecycled)
+
+                val detached = fetchImage(first, factory)
+                SponsorImageLoader.trimActive(clearAll = true)
+                assertSame(detached, first.load(URL, THUMBNAIL_MAX_EDGE))
+                assertEquals(0, second.stats().entries)
+                first.registerForMemoryPressure().use {
+                    registration.close()
+                    assertSame(detached, first.load(URL, THUMBNAIL_MAX_EDGE))
+                    fetchImage(second, factory)
+                    SponsorImageLoader.trimActive(clearAll = true)
+                    assertEquals(0, first.stats().entries)
+                    assertEquals(0, second.stats().entries)
+                }
+            }
+        } finally { registration.close() }
+    }
+
+    private suspend fun CoroutineScope.fetchImage(loader: SponsorImageLoader, factory: SponsorCallFactory): ImageBitmap {
+        val pending = async { loader.load(URL, THUMBNAIL_MAX_EDGE) }
+        factory.nextCall().respond(png(32, 32).toResponseBody("image/png".toMediaType()))
+        return requireNotNull(withTimeout(2_000) { pending.await() })
     }
 
     private fun png(width: Int, height: Int): ByteArray {

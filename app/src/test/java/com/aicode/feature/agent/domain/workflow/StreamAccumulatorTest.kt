@@ -7,6 +7,7 @@ import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.RetryErrorInfo
 import com.aicode.feature.agent.domain.provider.RetryErrorKind
 import java.time.Duration
+import java.util.UUID
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,6 +43,7 @@ class StreamAccumulatorTest {
 
     @Test
     fun highFrequencyDeltasMaterializeOnlyAtTheSixtyMillisecondBoundary() = runTest {
+        val id = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta("a"))
         stream.onChunk(AIStreamChunk.ReasoningDelta("r"))
         repeat(59) {
@@ -52,7 +54,7 @@ class StreamAccumulatorTest {
             }
         }
         assertEquals(listOf("a", "r"), materializations)
-        assertEquals(listOf(AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r")), events)
+        assertEquals(listOf(AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id)), events)
         assertEquals("a" + "b".repeat(590), stream.text.toString())
         assertEquals("r" + "s".repeat(590), stream.reasoning.toString())
 
@@ -64,8 +66,8 @@ class StreamAccumulatorTest {
         assertEquals(listOf("a", "r", text, reasoning), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r"),
-                AgentEvent.AssistantDelta(text), AgentEvent.ReasoningDelta(reasoning)
+                AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id),
+                AgentEvent.AssistantDelta(text, id), AgentEvent.ReasoningDelta(reasoning, id)
             ),
             events
         )
@@ -77,6 +79,7 @@ class StreamAccumulatorTest {
 
     @Test
     fun textAndReasoningUseIndependentThrottleWindows() = runTest {
+        val id = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta("a"))
         ShadowSystemClock.advanceBy(Duration.ofMillis(30))
         stream.onChunk(AIStreamChunk.ReasoningDelta("r"))
@@ -97,8 +100,8 @@ class StreamAccumulatorTest {
         assertEquals(listOf("a", "r", "abc", "rstuv"), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r"),
-                AgentEvent.AssistantDelta("abc"), AgentEvent.ReasoningDelta("rstuv")
+                AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id),
+                AgentEvent.AssistantDelta("abc", id), AgentEvent.ReasoningDelta("rstuv", id)
             ),
             events
         )
@@ -106,6 +109,7 @@ class StreamAccumulatorTest {
 
     @Test
     fun finalFlushPublishesTheDirtyTailInTextThenReasoningOrderOnlyOnce() = runTest {
+        val id = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta("a"))
         stream.onChunk(AIStreamChunk.ReasoningDelta("r"))
         ShadowSystemClock.advanceBy(Duration.ofMillis(1))
@@ -122,8 +126,8 @@ class StreamAccumulatorTest {
         assertEquals(listOf("a", "r", "ab", "rs"), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r"),
-                AgentEvent.AssistantDelta("ab"), AgentEvent.ReasoningDelta("rs")
+                AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id),
+                AgentEvent.AssistantDelta("ab", id), AgentEvent.ReasoningDelta("rs", id)
             ),
             events
         )
@@ -132,6 +136,7 @@ class StreamAccumulatorTest {
 
     @Test
     fun flushOnlyMaterializesDirtyBuffersAndEmptyFlushIsANoOp() = runTest {
+        val id = stream.messageId
         stream.flush()
         stream.flush()
         assertTrue(materializations.isEmpty())
@@ -150,8 +155,8 @@ class StreamAccumulatorTest {
         assertEquals(listOf("a", "r", "ab", "rs"), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r"),
-                AgentEvent.AssistantDelta("ab"), AgentEvent.ReasoningDelta("rs")
+                AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id),
+                AgentEvent.AssistantDelta("ab", id), AgentEvent.ReasoningDelta("rs", id)
             ),
             events
         )
@@ -160,6 +165,7 @@ class StreamAccumulatorTest {
     @Test
     fun defaultMaterializerProducesImmutableFullSnapshots() = runTest {
         val accumulator = StatefulAgentWorkflow.StreamAccumulator(SystemClock.elapsedRealtime()) { events += it }
+        val id = accumulator.messageId
         accumulator.onChunk(AIStreamChunk.TextDelta("a"))
         accumulator.onChunk(AIStreamChunk.ReasoningDelta("r"))
         ShadowSystemClock.advanceBy(Duration.ofMillis(1))
@@ -168,8 +174,8 @@ class StreamAccumulatorTest {
         accumulator.flush()
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("a"), AgentEvent.ReasoningDelta("r"),
-                AgentEvent.AssistantDelta("ab"), AgentEvent.ReasoningDelta("rs")
+                AgentEvent.AssistantDelta("a", id), AgentEvent.ReasoningDelta("r", id),
+                AgentEvent.AssistantDelta("ab", id), AgentEvent.ReasoningDelta("rs", id)
             ),
             events
         )
@@ -180,6 +186,7 @@ class StreamAccumulatorTest {
     @Test
     fun retryAndKeySwitchDiscardDirtyTailsBeforeReplay() = runTest {
         val error = RetryErrorInfo(RetryErrorKind.TIMEOUT)
+        val oldId = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta("old"))
         stream.onChunk(AIStreamChunk.ReasoningDelta("old reasoning"))
         ShadowSystemClock.advanceBy(Duration.ofMillis(1))
@@ -192,6 +199,7 @@ class StreamAccumulatorTest {
         assertTrue(stream.reasoning.isEmpty())
         assertEquals(2, stream.retryAttempts)
 
+        val retryId = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta("retry"))
         stream.onChunk(AIStreamChunk.ReasoningDelta("retry reasoning"))
         ShadowSystemClock.advanceBy(Duration.ofMillis(1))
@@ -204,6 +212,8 @@ class StreamAccumulatorTest {
         assertTrue(stream.reasoning.isEmpty())
         assertEquals(2, stream.retryAttempts)
 
+        val finalId = stream.messageId
+        assertEquals(3, listOf(oldId, retryId, finalId).map { UUID.fromString(it) }.toSet().size)
         stream.onChunk(AIStreamChunk.TextDelta("final"))
         stream.onChunk(AIStreamChunk.ReasoningDelta("final reasoning"))
         stream.flush()
@@ -211,11 +221,11 @@ class StreamAccumulatorTest {
         assertEquals(listOf("old", "old reasoning", "retry", "retry reasoning", "final", "final reasoning"), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta("old"), AgentEvent.ReasoningDelta("old reasoning"),
+                AgentEvent.AssistantDelta("old", oldId), AgentEvent.ReasoningDelta("old reasoning", oldId),
                 AgentEvent.Retrying(2, 3, error),
-                AgentEvent.AssistantDelta("retry"), AgentEvent.ReasoningDelta("retry reasoning"),
+                AgentEvent.AssistantDelta("retry", retryId), AgentEvent.ReasoningDelta("retry reasoning", retryId),
                 AgentEvent.KeySwitched(2, 3),
-                AgentEvent.AssistantDelta("final"), AgentEvent.ReasoningDelta("final reasoning")
+                AgentEvent.AssistantDelta("final", finalId), AgentEvent.ReasoningDelta("final reasoning", finalId)
             ),
             events
         )
@@ -283,7 +293,7 @@ class StreamAccumulatorTest {
         stream.finishSpeed(response.outputTokens)
         assertSame(response, stream.finalResponse)
         assertEquals(
-            listOf(AgentEvent.AssistantDelta("body"), AgentEvent.GenerationSpeed(29.0, estimated = false)),
+            listOf(AgentEvent.AssistantDelta("body", stream.messageId), AgentEvent.GenerationSpeed(29.0, estimated = false)),
             events
         )
         assertEquals(listOf("body"), materializations)
@@ -331,7 +341,7 @@ class StreamAccumulatorTest {
             accumulator.onChunk(AIStreamChunk.TextDelta("body"))
             accumulator.onChunk(AIStreamChunk.Final(AIResponse("body", outputTokens = 40_000), duration))
             accumulator.finishSpeed(40_000)
-            assertEquals(listOf(AgentEvent.AssistantDelta("body")), emitted)
+            assertEquals(listOf(AgentEvent.AssistantDelta("body", accumulator.messageId)), emitted)
         }
         stream.onChunk(AIStreamChunk.Final(AIResponse("done", outputTokens = 40), requestDurationMillis = 250))
         stream.finishSpeed(40)
@@ -397,6 +407,7 @@ class StreamAccumulatorTest {
 
     @Test
     fun firstReasoningRecordsTtfbAndLaterTextDoesNotOverwriteIt() = runTest {
+        val id = stream.messageId
         assertNull(stream.ttfbElapsed)
         ShadowSystemClock.advanceBy(Duration.ofMillis(400))
         stream.onChunk(AIStreamChunk.ReasoningDelta("thinking"))
@@ -404,11 +415,12 @@ class StreamAccumulatorTest {
         ShadowSystemClock.advanceBy(Duration.ofMillis(100))
         stream.onChunk(AIStreamChunk.TextDelta("body"))
         assertEquals(400L, stream.ttfbElapsed)
-        assertEquals(listOf(AgentEvent.ReasoningDelta("thinking"), AgentEvent.AssistantDelta("body")), events)
+        assertEquals(listOf(AgentEvent.ReasoningDelta("thinking", id), AgentEvent.AssistantDelta("body", id)), events)
     }
 
     @Test
     fun emptyDeltasKeepTheirPublicationAndFlushSemantics() = runTest {
+        val id = stream.messageId
         stream.onChunk(AIStreamChunk.TextDelta(""))
         stream.onChunk(AIStreamChunk.ReasoningDelta(""))
         ShadowSystemClock.advanceBy(Duration.ofMillis(1))
@@ -420,8 +432,8 @@ class StreamAccumulatorTest {
         assertEquals(listOf("", "", "", ""), materializations)
         assertEquals(
             listOf(
-                AgentEvent.AssistantDelta(""), AgentEvent.ReasoningDelta(""),
-                AgentEvent.AssistantDelta(""), AgentEvent.ReasoningDelta("")
+                AgentEvent.AssistantDelta("", id), AgentEvent.ReasoningDelta("", id),
+                AgentEvent.AssistantDelta("", id), AgentEvent.ReasoningDelta("", id)
             ),
             events
         )

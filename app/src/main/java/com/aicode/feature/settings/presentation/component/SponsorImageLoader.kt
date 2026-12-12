@@ -18,6 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import java.util.WeakHashMap
 
 internal class SponsorImageLoader(
     scope: CoroutineScope,
@@ -34,6 +35,18 @@ internal class SponsorImageLoader(
             128L + key.url.length * 2L + (image?.asAndroidBitmap()?.allocationByteCount?.toLong() ?: 0L)
         }
     )
+
+    internal fun registerForMemoryPressure(): AutoCloseable {
+        val registration = Any()
+        synchronized(activeLoaders) { activeLoaders[this] = registration }
+        return AutoCloseable {
+            if (synchronized(activeLoaders) { activeLoaders.remove(this, registration) }) {
+                cache.trim(clearAll = true)
+            }
+        }
+    }
+
+    internal fun stats() = cache.stats()
 
     suspend fun load(url: String?, maxEdge: Int): ImageBitmap? {
         val cleanUrl = sponsorHttpUrl(url) ?: return null
@@ -55,6 +68,13 @@ internal class SponsorImageLoader(
     }
 
     companion object {
+        private val activeLoaders = WeakHashMap<SponsorImageLoader, Any>()
+
+        internal fun trimActive(clearAll: Boolean) {
+            val caches = synchronized(activeLoaders) { activeLoaders.keys.map { it.cache } }
+            caches.forEach { it.trim(clearAll) }
+        }
+
         internal const val MAX_IMAGE_BYTES = 5 * 1024 * 1024
         internal fun pixelCap(maxEdge: Int): Long = maxEdge.toLong() * maxEdge * 4
     }

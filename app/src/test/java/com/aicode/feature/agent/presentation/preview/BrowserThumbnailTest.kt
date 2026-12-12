@@ -11,8 +11,8 @@ import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
 import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceState
-import com.aicode.feature.workspace.domain.FileAccessProvider
-import com.aicode.feature.workspace.domain.PathHomeResolver
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
+import javax.inject.Provider
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -46,14 +46,13 @@ class BrowserThumbnailTest {
     private val dispatcher = StandardTestDispatcher()
     private lateinit var manager: BrowserManager
     private val workspace = BrowserWorkspaceState().apply { activate(null, Any()) }
-    private lateinit var files: FileAccessProvider
+    private val executions = mockk<Provider<WorkspaceExecutionContextFactory>>()
 
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
-        files = mockk(relaxed = true)
-        manager = BrowserManager(context, files, mockk<PathHomeResolver>(relaxed = true), workspace)
+        manager = BrowserManager(context, executions, workspace)
     }
 
     @After
@@ -68,7 +67,7 @@ class BrowserThumbnailTest {
         assertNull(manager.captureThumbnail("missing"))
         assertEquals(before, manager.state.value)
         assertTrue(manager.state.value.tabs.isEmpty())
-        verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { executions.get() }
     }
 
     @Test
@@ -101,7 +100,7 @@ class BrowserThumbnailTest {
         verify { view.setLayerType(View.LAYER_TYPE_SOFTWARE, null) }
         verify { view.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
         verify(exactly = 0) { view.loadUrl(any<String>()) }
-        verify(exactly = 0) { files.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { executions.get() }
         bitmap.recycle()
     }
 

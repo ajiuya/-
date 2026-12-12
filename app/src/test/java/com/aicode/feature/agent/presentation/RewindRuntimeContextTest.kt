@@ -13,16 +13,23 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizati
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.session.SessionUseCase
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
 import com.aicode.feature.agent.domain.subagent.SubAgentEventType
 import com.aicode.feature.agent.domain.subagent.SubAgentInteractionJournal
 import com.aicode.feature.agent.domain.workflow.AgentEvent
+import com.aicode.feature.agent.domain.workflow.ContextUsageEstimate
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
 import com.aicode.feature.agent.presentation.component.RewindOption
+import com.aicode.feature.agent.presentation.runtime.RewindContextUsage
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
@@ -33,6 +40,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.IOException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -45,6 +53,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -54,6 +63,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -483,6 +493,191 @@ class RewindRuntimeContextTest {
         coVerify(exactly = 1) { fixture.persistence.rewindConversation(PARENT, TIMESTAMP) }
     }
 
+    @Test
+    fun rewindCalculatesFromRestoredHistoryWithoutTheDraftThenPublishesReadyForTheNewGeneration() = runTest(dispatcher, timeout = 15.seconds) {
+        val messages = database.agentMessageDao()
+        val persistence = MessagePersistenceUseCase(messages, database, recovery)
+        val draft = AgentAttachment("draft.txt", "/work/draft.txt", "", "text/plain", 10L, false)
+        messages.insertAll(listOf(
+            AgentMessageEntity("question", PARENT, "USER", "retained question", 1),
+            AgentMessageEntity("answer", PARENT, "ASSISTANT", "retained answer", 2),
+            AgentMessageEntity("excluded", PARENT, "USER", "excluded text", 3, isContextExcluded = true),
+            AgentMessageEntity(MESSAGE, PARENT, "USER", PROMPT, TIMESTAMP, attachmentsJson = Json.encodeToString(listOf(draft))),
+            AgentMessageEntity("future", PARENT, "ASSISTANT", "removed answer", TIMESTAMP + 1)
+        ))
+        messages.commitCompaction(PARENT, listOf("question", "answer"), listOf(
+            AgentMessageEntity("marker", PARENT, "USER", CONTEXT_COMPACTION_MARKER, TIMESTAMP + 2, isCompactionMarker = true),
+            AgentMessageEntity("summary", PARENT, "ASSISTANT", "removed summary", TIMESTAMP + 3, isContextSummary = true)
+        ), "summary")
+        database.chatSessionDao().updateLastInputTokens(PARENT, 9_000)
+        val warm = persistence.buildHistory(PARENT, SessionUseCase.PENDING_TOOL_MARKER)
+        assertTrue(warm.any { it is AgentMessage.UserMessage && it.id == MESSAGE })
+        assertTrue(warm.any { it is AgentMessage.AssistantMessage && it.isContextSummary })
+        coEvery { fixture.dependencies.checkpointDao.getCheckpointBySessionAndMessage(PARENT, MESSAGE) } returns null
+        coEvery { fixture.messages.getMessageById(MESSAGE) } coAnswers { messages.getMessageById(MESSAGE) }
+        coEvery { fixture.messages.getMessagesBySessionOnce(PARENT) } coAnswers { messages.getMessagesBySessionOnce(PARENT) }
+        coEvery { fixture.persistence.rewindConversation(any(), any()) } coAnswers {
+            persistence.rewindConversation(firstArg(), secondArg())
+        }
+        coEvery { fixture.persistence.buildHistory(any(), any()) } coAnswers { persistence.buildHistory(firstArg(), secondArg()) }
+        val estimating = CompletableDeferred<AgentContext>()
+        val release = releaseGate()
+        coEvery { fixture.workflow.estimateContextUsage(any(), any()) } coAnswers {
+            estimating.complete(firstArg())
+            release.await()
+            ESTIMATE
+        }
+
+        val rewind = async { fixture.manager.rewind(PARENT, MESSAGE, RewindOption.RESTORE_CONVERSATION) }
+        val snapshot = estimating.await()
+        assertFalse(rewind.isCompleted)
+        assertTrue(fixture.manager.rewindContextUsages.value[PARENT] is RewindContextUsage.Calculating)
+        assertEquals(PARENT, snapshot.sessionId)
+        assertEquals("/work", snapshot.projectRoot)
+        assertEquals(listOf(
+            AgentMessage.UserMessage("question", "retained question"),
+            AgentMessage.AssistantMessage("answer", "retained answer")
+        ), snapshot.history)
+        assertNull(snapshot.originalUserRequest)
+        assertTrue(snapshot.inputImages.isEmpty())
+        assertEquals(0, snapshot.lastInputTokens)
+        assertNull(messages.getMessageById(MESSAGE))
+        release.complete(Unit)
+        val result = requireNotNull(rewind.await())
+        assertEquals(PROMPT, result.fillPrompt)
+        assertEquals(listOf(draft), result.attachments)
+        assertEquals(RewindContextUsage.Ready(ESTIMATE, null, "/work", 1L), fixture.manager.rewindContextUsages.value[PARENT])
+        assertNull(fixture.manager.contextUsages.value[PARENT])
+        assertEquals(0, database.chatSessionDao().getById(PARENT)?.lastInputTokens)
+        coVerify(exactly = 1) { fixture.workflow.estimateContextUsage(any(), any()) }
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun modelChangeDuringEstimateDropsTheResultWithoutLosingTheDraft() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate {
+            database.chatSessionDao().updateProviderModel(PARENT, "provider", "replacement")
+        }
+    }
+
+    @Test
+    fun generationChangeDuringEstimateCancelsRewindWithoutPublishingReady() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(cancelled = true) {
+            assertEquals(1, recoveryDao.updateSessionGate(PARENT, "external", 1))
+        }
+    }
+
+    @Test
+    fun sourceRoundTripDuringEstimateCancelsRewindWithoutPublishingReady() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(cancelled = true) { switchSourceAwayAndBack() }
+    }
+
+    @Test
+    fun sourceRoundTripDuringFinalHistoryReadNeverPublishesTheOldEstimate() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(cancelled = true, duringFinalRead = true) { switchSourceAwayAndBack() }
+    }
+
+    @Test
+    fun modelChangeDuringFinalHistoryReadPreservesDraftButRejectsEstimate() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(duringFinalRead = true) {
+            database.chatSessionDao().updateProviderModel(PARENT, "provider", "changed-during-read")
+        }
+    }
+
+    @Test
+    fun generationChangeDuringFinalHistoryReadNeverPublishesReady() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(cancelled = true, duringFinalRead = true) {
+            assertEquals(1, recoveryDao.updateSessionGate(PARENT, "external", 1))
+        }
+    }
+
+    @Test
+    fun clearedEstimateIsNotRestoredByThePendingHistoryRead() = runTest(dispatcher, timeout = 15.seconds) {
+        assertStaleEstimate(duringFinalRead = true) { fixture.manager.clearContextUsage(PARENT) }
+    }
+
+    @Test
+    fun rewindCancellingManualCompactionNeverClaimsTheAlreadyQueuedRequest() = runTest(dispatcher, timeout = 15.seconds) {
+        prepareTarget(PARENT, hasCheckpoint = false)
+        val started = CompletableDeferred<Unit>()
+        val cleaning = CompletableDeferred<Unit>()
+        val release = releaseGate()
+        coEvery { fixture.workflow.compactSession(PARENT, any(), any(), any()) } coAnswers {
+            started.complete(Unit)
+            try { awaitCancellation() } finally {
+                withContext(NonCancellable) { cleaning.complete(Unit); release.await() }
+            }
+        }
+        coEvery { fixture.workflow.estimateContextUsage(any(), any()) } returns ESTIMATE
+        val owner = requireNotNull(fixture.manager.compactSession(PARENT, "/work"))
+        started.await()
+        val accepted = CompletableDeferred<String?>()
+        fixture.manager.enqueueAgentRequest("queued before rewind", projectRoot = "/work", targetSessionId = PARENT,
+            onAcceptance = { accepted.complete(it) })
+        assertEquals(PARENT, accepted.await())
+        val queued = recoveryDao.requestsForSession(PARENT).single()
+        assertEquals("QUEUED", queued.status)
+        assertEquals(queued.id, fixture.manager.queuedRequests.value[PARENT].orEmpty().single().recoveryRequestId)
+        beforeInvalidation = {
+            assertTrue(owner.isCompleted)
+            assertEquals(queued, recoveryDao.requestRow(queued.id))
+            assertTrue(recoveryDao.runsForRequest(queued.id).isEmpty())
+        }
+
+        val rewind = async { fixture.manager.rewind(PARENT, MESSAGE, RewindOption.RESTORE_CONVERSATION) }
+        cleaning.await()
+        assertTrue(owner.isCancelled)
+        assertFalse(owner.isCompleted)
+        assertFalse(rewind.isCompleted)
+        assertTrue(fixture.manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        assertEquals(queued, recoveryDao.requestRow(queued.id))
+        release.complete(Unit)
+        assertEquals(PROMPT, requireNotNull(rewind.await()).fillPrompt)
+        runCurrent()
+        assertEquals("ABANDONED", recoveryDao.requestRow(queued.id)?.status)
+        assertTrue(recoveryDao.runsForRequest(queued.id).isEmpty())
+        assertTrue(fixture.manager.queuedRequests.value[PARENT].isNullOrEmpty())
+        assertNull(fixture.jobs[PARENT])
+        verify(exactly = 1) { fixture.workflow.discardCompactionCheckpoint(PARENT) }
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    private suspend fun TestScope.assertStaleEstimate(
+        cancelled: Boolean = false,
+        duringFinalRead: Boolean = false,
+        change: suspend () -> Unit
+    ) {
+        prepareTarget(PARENT, hasCheckpoint = false)
+        val states = mutableListOf<RewindContextUsage?>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            fixture.manager.rewindContextUsages.collect { states += it[PARENT] }
+        }
+        val entered = CompletableDeferred<Unit>()
+        val release = releaseGate()
+        var estimated = false
+        coEvery { fixture.workflow.estimateContextUsage(any(), any()) } coAnswers {
+            if (!duringFinalRead) { entered.complete(Unit); release.await() }
+            estimated = true
+            ESTIMATE
+        }
+        coEvery { fixture.messages.getMessagesBySessionOnce(PARENT) } coAnswers {
+            if (duringFinalRead && estimated) { entered.complete(Unit); release.await() }
+            database.agentMessageDao().getMessagesBySessionOnce(PARENT)
+        }
+        val rewind = async { runCatching { fixture.manager.rewind(PARENT, MESSAGE, RewindOption.RESTORE_CONVERSATION) } }
+        entered.await()
+        assertTrue(fixture.manager.rewindContextUsages.value[PARENT] is RewindContextUsage.Calculating)
+        change()
+        release.complete(Unit)
+        val outcome = rewind.await()
+        if (cancelled) assertTrue(outcome.exceptionOrNull() is CancellationException)
+        else assertEquals(PROMPT, requireNotNull(outcome.getOrThrow()).fillPrompt)
+        assertTrue(states.any { it is RewindContextUsage.Calculating })
+        assertTrue("Stale estimate published: $states", states.none { it is RewindContextUsage.Ready })
+        assertNull(fixture.manager.rewindContextUsages.value[PARENT])
+        assertFalse(PARENT in fixture.stopping)
+    }
+
     private suspend fun TestScope.assertRestoreAdmission(failure: Exception?) {
         prepareTarget(PARENT)
         installExecution(PARENT)
@@ -653,5 +848,6 @@ class RewindRuntimeContextTest {
         const val CHECKPOINT = "rewind-checkpoint"
         const val PROMPT = "original prompt"
         const val TIMESTAMP = 42L
+        val ESTIMATE = ContextUsageEstimate("provider", "model", AgentEvent.ContextUsage(320, 8_000, estimated = true))
     }
 }

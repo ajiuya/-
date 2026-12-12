@@ -283,6 +283,7 @@ class PluginRuntimeManager internal constructor(
                         hostBudget = hostRequests,
                         dispatcher = dispatcher,
                         ipcConfig = ipc,
+                        resident = created.resident,
                         onCleanup = { release(created, it) }
                     )
                     attach(created, transport)
@@ -324,8 +325,11 @@ class PluginRuntimeManager internal constructor(
             } catch (proof: PluginRequestNotSentException) {
                 notSent = true
                 throw proof
+            } catch (isolated: IsolatedPluginTimeout) {
+                if (!owned.resident || transport.isClosed) retire(owned)
+                throw isolated
             } catch (cancelled: CancellationException) {
-                if (transport.isClosed || runCatching { lease.verify() }.isFailure) retire(owned)
+                if (owned.resident || transport.isClosed || runCatching { lease.verify() }.isFailure) retire(owned)
                 throw cancelled
             } catch (error: Exception) {
                 retire(owned)

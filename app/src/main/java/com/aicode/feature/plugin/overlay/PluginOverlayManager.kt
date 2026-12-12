@@ -355,9 +355,12 @@ class PluginOverlayManager @Inject constructor(
                     "ui.overlay" -> throw PluginHostException("METHOD_NOT_SUPPORTED", "Overlay surfaces do not host page modals")
                     else -> {
                         val payload = params["payload"] ?: JsonNull
+                        val entry = windows.getValue(id)
                         scope.launch(Dispatchers.IO) {
                             try {
                                 invocation.checkCurrent()
+                                checkAuthority(entry.capture, entry.grantToken)
+                                checkGeneration(entry.generation)
                                 val process = invocation.capture.content.runtime ?: return@launch
                                 runtime.get().invoke(invocation.capture, process, "overlay.message", buildJsonObject { put("overlayId", id); put("payload", payload) }, invocation.runtimeContext(), { name, arguments -> gateway.get().call(invocation, name, arguments) }, method = "ui.invoke")
                             } catch (cancelled: CancellationException) { throw cancelled }

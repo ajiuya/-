@@ -114,6 +114,7 @@ import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.domain.workflow.WorkflowDescriptor
 import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.AgentUIMessage
+import com.aicode.feature.agent.presentation.runtime.AssistantStream
 import com.aicode.feature.agent.presentation.AgentUIState
 import com.aicode.feature.agent.presentation.AIAgentViewModel
 import com.aicode.feature.agent.presentation.ChatNavigationMarker
@@ -145,7 +146,9 @@ import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowDown
 import java.io.File
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 
@@ -781,7 +784,8 @@ internal data class ChatTypewriterEntry(
     val reasoning: String = "",
     val initialText: String = "",
     val initialReasoning: String = "",
-    val afterTimestamp: Long = Long.MIN_VALUE,
+    val streamId: String? = null,
+    val timing: Pair<Long, Long?>? = null,
 )
 
 internal fun chatPlaybackHandedOff(entry: ChatTypewriterEntry, displayedMessageIds: Set<String>): Boolean =
@@ -796,100 +800,77 @@ internal data class ChatTypewriterState(
     val messageSnapshot: List<AgentUIMessage>? = null,
 )
 
+/** 只展示订阅到的值。Room 先到时刷新订阅，防止在一个节流窗口内读到并永久记住已取消的瞬时值。 */
+@Composable
+internal fun rememberAssistantFrames(
+    snapshots: StateFlow<Map<String, List<AssistantStream>>>,
+    sessionId: String?,
+    ready: Boolean,
+    lastMessageId: String?,
+): List<AssistantStream> = key(snapshots, sessionId, ready, lastMessageId) {
+    val frames by remember(snapshots, sessionId) {
+        snapshots.map { it[sessionId].orEmpty() }.distinctUntilChanged().throttleLatest(STREAMING_UI_INTERVAL_MS)
+    }.collectAsStateWithLifecycle(initialValue = snapshots.value[sessionId].orEmpty())
+    frames
+}
+
 internal fun reconcileChatTypewriters(
     previous: ChatTypewriterState,
     messages: List<AgentUIMessage>,
-    streamingText: String?,
-    streamingReasoning: String?,
+    frames: List<AssistantStream>,
+    sessionId: String?,
     discardPending: Boolean = false,
+    pageStartTimestamp: Long? = null,
 ): ChatTypewriterState {
-    val entries = previous.entries.toMutableList()
-    var streamKey = previous.streamKey
+    // A single UI tick can include the previous commit and a new identical response.
+    // Never infer ownership from text, timestamps or observing a null between calls.
+    val streams = frames.filter { it.sessionId == sessionId && !it.beforePage(pageStartTimestamp) && (!discardPending || !it.live) }
+    val changed = messages !== previous.messageSnapshot
+    val seen = if (changed) messages.mapTo(HashSet()) { it.id } else previous.seenMessageIds
+    val entries = previous.entries.filterTo(ArrayList()) { entry ->
+        entry.messageId in seen || entry.streamId in seen || streams.any { it.streamId == entry.streamId }
+    }
+    var streamKey: String? = null
     var nextKey = previous.nextKey
-    if (discardPending) {
-        entries.removeAll { it.messageId == null }
-        streamKey = null
-    }
-    val newMessages = if (messages === previous.messageSnapshot) emptyList() else
-        messages.filter { it.id !in previous.seenMessageIds }
-    val candidates = newMessages.filter {
-        it.role == MessageRole.ASSISTANT && !it.isSystemCardInTurn()
-    }
-    fun bindPending() {
-        for (message in candidates) {
-            if (entries.any { it.messageId == message.id }) continue
-            val index = entries.indexOfFirst { entry ->
-                entry.messageId == null && message.timestamp >= entry.afterTimestamp &&
-                    (entry.text.hasVisibleContent() || entry.reasoning.hasVisibleContent()) &&
-                    (entry.text.isEmpty() || message.content.startsWith(entry.text.trimEnd())) &&
-                    (entry.reasoning.isEmpty() || message.reasoning.orEmpty().startsWith(entry.reasoning.trimEnd()))
-            }
-            if (index >= 0) {
-                entries[index] = entries[index].copy(
-                    messageId = message.id, text = message.content, reasoning = message.reasoning.orEmpty()
-                )
-            }
+    for (frame in streams) {
+        val id = frame.messageId ?: frame.streamId
+        val index = entries.indexOfFirst { it.streamId == frame.streamId || it.messageId == id }
+        val old = entries.getOrNull(index)
+        // History is authoritative once the row exists. A delayed frame cannot restart playback.
+        if (id in previous.seenMessageIds && id in seen) {
+            if (frame.live) streamKey = old?.key
+            continue
         }
-    }
-    // 先把旧调用交给其落库消息，再接收下一次调用，不能拿新回复的前缀覆盖旧消息的进度。
-    bindPending()
-    val hasStream = !streamingText.isNullOrEmpty() || !streamingReasoning.isNullOrEmpty()
-    if (!hasStream || discardPending) {
-        streamKey = null
-    } else {
-        val index = entries.indexOfFirst { it.key == streamKey }
-        val current = entries.getOrNull(index)
-        val continues = current != null && if (current.messageId != null) {
-            (streamingText == null || current.text == streamingText) &&
-                (streamingReasoning == null || current.reasoning == streamingReasoning)
-        } else {
-            (streamingText == null || streamingText.startsWith(current.text)) &&
-                (streamingReasoning == null || streamingReasoning.startsWith(current.reasoning))
+        val text = frame.content.orEmpty()
+        val reasoning = frame.reasoning.orEmpty()
+        if (text.isEmpty() && reasoning.isEmpty()) {
+            if (index >= 0) entries.removeAt(index)
+            continue
         }
-        if (continues) {
-            if (current.messageId == null) {
-                entries[index] = current.copy(
-                    text = streamingText ?: current.text,
-                    reasoning = streamingReasoning ?: current.reasoning,
-                )
-            }
-        } else {
-            val text = streamingText.orEmpty()
-            val reasoning = streamingReasoning.orEmpty()
-            streamKey = "stream:${nextKey++}"
-            entries += ChatTypewriterEntry(
-                key = streamKey,
-                text = text,
-                reasoning = reasoning,
-                initialText = if (previous.initialized) "" else text,
-                initialReasoning = if (previous.initialized) "" else reasoning,
-                afterTimestamp = messages.lastOrNull()?.timestamp ?: Long.MIN_VALUE,
-            )
-        }
-    }
-    bindPending()
-    val previousTailTimestamp = if (candidates.isEmpty()) Long.MIN_VALUE else
-        messages.lastOrNull { it.id in previous.seenMessageIds }?.timestamp ?: Long.MIN_VALUE
-    for (message in candidates) {
-        if (entries.any { it.messageId == message.id }) continue
-        val appended = message.timestamp >= previousTailTimestamp
-        if (!previous.initialized || !appended) continue
-        entries += ChatTypewriterEntry(
-            key = "message:${message.id}",
-            messageId = message.id,
-            text = message.content,
-            reasoning = message.reasoning.orEmpty(),
+        val entry = ChatTypewriterEntry(
+            key = old?.key ?: "stream:${frame.streamId}", streamId = frame.streamId,
+            messageId = frame.messageId, text = text, reasoning = reasoning, timing = frame.timing,
+            initialText = old?.initialText ?: if (previous.initialized) "" else text,
+            initialReasoning = old?.initialReasoning ?: if (previous.initialized) "" else reasoning,
         )
+        if (index < 0) { entries += entry; nextKey++ } else entries[index] = entry
+        if (frame.live) streamKey = entry.key
     }
-    return ChatTypewriterState(
-        initialized = true,
-        seenMessageIds = if (newMessages.isEmpty()) previous.seenMessageIds else
-            previous.seenMessageIds + newMessages.map { it.id },
-        entries = entries,
-        streamKey = streamKey,
-        nextKey = nextKey,
-        messageSnapshot = messages,
-    )
+    if (changed) {
+        // Timestamp is only a pagination boundary, never a stream-to-message match.
+        val tail = messages.lastOrNull { it.id in previous.seenMessageIds }?.timestamp ?: Long.MIN_VALUE
+        for (message in messages) {
+            if (message.id in previous.seenMessageIds || message.role != MessageRole.ASSISTANT || message.isSystemCardInTurn()) continue
+            val index = entries.indexOfFirst { it.messageId == message.id || it.messageId == null && it.streamId == message.id }
+            if (index >= 0) {
+                entries[index] = entries[index].copy(messageId = message.id, text = message.content, reasoning = message.reasoning.orEmpty())
+            } else if (previous.initialized && message.timestamp >= tail) {
+                entries += ChatTypewriterEntry(key = "message:${message.id}", messageId = message.id,
+                    text = message.content, reasoning = message.reasoning.orEmpty())
+            }
+        }
+    }
+    return ChatTypewriterState(true, seen, entries, streamKey, nextKey, messages)
 }
 
 private data class ChatTypewriterPlayback(
@@ -1083,13 +1064,9 @@ fun AIChatPanel(
     val requestQueueState by viewModel.requestQueueState.collectAsStateWithLifecycle()
     // 流式增量可能每秒上百次；在面板顶层读取会让整页逐增量重组。UI 只需最新文本（打字机自行平滑），
     // 所以在这里按帧节流；ViewModel 的状态仍是实时值。
-    val streamingText by remember(viewModel) {
-        viewModel.streamingText.throttleLatest(STREAMING_UI_INTERVAL_MS)
-    }.collectAsStateWithLifecycle(initialValue = viewModel.streamingText.value)
-    val streamingReasoning by remember(viewModel) {
-        viewModel.streamingReasoning.throttleLatest(STREAMING_UI_INTERVAL_MS)
-    }.collectAsStateWithLifecycle(initialValue = viewModel.streamingReasoning.value)
-    val reasoningTiming by viewModel.reasoningTiming.collectAsStateWithLifecycle()
+    val sessionIdForStream = currentSessionId
+    val frames = rememberAssistantFrames(viewModel.assistantSnapshots, sessionIdForStream, messagesReady, messages.lastOrNull()?.id)
+    val liveFrame = frames.lastOrNull()?.takeIf { it.live && it.sessionId == currentSessionId }
     val preparingTool by viewModel.preparingTool.collectAsStateWithLifecycle()
     // 等待模型或工具执行时的状态文案：
     // 1. 若当前有正在执行的工具（runningTool）或模型正在准备的工具（preparingTool，工具名先到参数还在流式），
@@ -1523,13 +1500,14 @@ fun AIChatPanel(
     var revealedTypewriterKeys by remember(currentSessionId) { mutableStateOf(emptySet<String>()) }
     val cancelPlayback = agentState is AgentUIState.Error ||
         (agentState as? AgentUIState.Result)?.status == WorkflowStatus.CANCELLED
-    val playbackState = remember(typewriterState, messages, messagesReady, streamingText, streamingReasoning, retryState, keySwitchState, isCompacting) {
+    val playbackState = remember(typewriterState, messagesState, messagesReady, frames, retryState, keySwitchState, isCompacting) {
         if (messagesReady) reconcileChatTypewriters(
             previous = typewriterState,
             messages = messages,
-            streamingText = streamingText,
-            streamingReasoning = streamingReasoning,
+            frames = frames,
+            sessionId = currentSessionId,
             discardPending = retryState != null || keySwitchState != null || isCompacting,
+            pageStartTimestamp = messagesState.pageStartTimestamp,
         ) else typewriterState
     }
     val playbacks = playbackState.entries.map { entry ->
@@ -1539,7 +1517,7 @@ fun AIChatPanel(
                 entry = entry,
                 body = rememberTypewriterStreamingText(
                     text = entry.text,
-                    active = active && streamingText != null,
+                    active = active && liveFrame?.content != null,
                     sessionKey = currentSessionId,
                     charsPerSecond = typewriterCharsPerSecond,
                     initialText = entry.initialText,
@@ -1548,7 +1526,7 @@ fun AIChatPanel(
                 ),
                 reasoning = rememberTypewriterStreamingText(
                     text = entry.reasoning,
-                    active = active && streamingReasoning != null && streamingText == null,
+                    active = active && liveFrame?.reasoning != null && liveFrame.content == null,
                     sessionKey = currentSessionId,
                     charsPerSecond = typewriterCharsPerSecond,
                     initialText = entry.initialReasoning,
@@ -1556,7 +1534,7 @@ fun AIChatPanel(
                     workActive = uiWorkActive,
                 ),
                 reasoningScrollState = rememberPlaybackReasoningScrollState(
-                    viewModel.reasoningScrollStates, currentSessionId, entry.key, entry.messageId
+                    viewModel.reasoningScrollStates, currentSessionId, entry.key, entry.messageId ?: entry.streamId
                 ),
             )
         }
@@ -1609,6 +1587,17 @@ fun AIChatPanel(
     val turnUsages = displayedMetadata?.turnUsages.orEmpty()
     val actionableMessageIds = displayedMetadata?.actionableMessageIds.orEmpty()
     val displayedMessageIds = displayedMetadata?.messageIds.orEmpty()
+    SideEffect {
+        if (messagesReady && metadataCurrent) {
+            for (frame in frames) {
+                if (frame.persisted && frame.sessionId == sessionIdForStream &&
+                    (frame.messageId in displayedMessageIds || frame.beforePage(messagesState.pageStartTimestamp) ||
+                        frame.content.isNullOrEmpty() && frame.reasoning.isNullOrEmpty())) {
+                    viewModel.acknowledgeRendered(frame)
+                }
+            }
+        }
+    }
     val completedPlaybacks by remember(playbacks, displayedMessageIds, playbackState.streamKey) {
         derivedStateOf(structuralEqualityPolicy()) {
             playbacks.filter {
@@ -2021,6 +2010,7 @@ fun AIChatPanel(
                 ReasoningBubble(
                     text = playbackByMessageId[item.message.id]?.reasoning?.value?.text ?: item.message.reasoning.orEmpty(),
                     cache = markdownCache,
+                    streamKey = playbackByMessageId[item.message.id]?.takeUnless { it.settled.value }?.let { "${it.entry.key}:reasoning" },
                     scrollState = playbackByMessageId[item.message.id]?.reasoningScrollState
                         ?: rememberReasoningScrollState(viewModel.reasoningScrollStates, currentSessionId, item.message.id),
                     preRendered = item.message.id in playbackByMessageId,
@@ -2051,6 +2041,7 @@ fun AIChatPanel(
                     ReasoningBubble(
                         text = playback.reasoning.value.text,
                         cache = markdownCache,
+                        streamKey = "${playback.entry.key}:reasoning",
                         scrollState = playback.reasoningScrollState,
                         preRendered = true,
                         durationMs = reasoningDurations[message.id],
@@ -2066,6 +2057,9 @@ fun AIChatPanel(
                     message = message,
                     showActions = message.id in actionableMessageIds && playback == null,
                     playbackSettled = playback == null,
+                    streamKey = playback?.let {
+                        if (item.isChunkHeader) "${it.entry.key}:content" else "${it.entry.key}:${item.key}:content"
+                    },
                     liveOutput = live,
                     markdownCache = markdownCache,
                     contentSlice = item.slice,
@@ -2312,15 +2306,15 @@ fun AIChatPanel(
                                 tailPlaybacks.forEach { playback ->
                                     key(playback.entry.key) {
                                         if (playback.entry.reasoning.hasVisibleContent()) {
+                                            val reasoningTiming = playback.entry.timing
                                             val reasoningLive = playback.entry.key == playbackState.streamKey &&
-                                                reasoningTiming != null && reasoningTiming?.second == null &&
-                                                !showStreaming && preparingTool == null
-                                            val expansionKey = playback.entry.messageId ?: currentSessionId?.let {
-                                                viewModel.streamingReasoningKey(it)
-                                            }
+                                                reasoningTiming != null && reasoningTiming.second == null &&
+                                                !playback.entry.text.hasVisibleContent() && preparingTool == null
+                                            val expansionKey = playback.entry.messageId ?: playback.entry.streamId
                                             ReasoningBubble(
                                                 text = playback.reasoning.value.text,
                                                 cache = markdownCache,
+                                                streamKey = "${playback.entry.key}:reasoning",
                                                 scrollState = playback.reasoningScrollState,
                                                 showTimer = reasoningLive,
                                                 durationMs = playback.entry.messageId?.let { reasoningDurations[it] }
@@ -2338,7 +2332,8 @@ fun AIChatPanel(
                                             )
                                         }
                                         if (playback.entry.text.hasVisibleContent()) {
-                                            StreamingBubble(text = playback.body.value.text, cache = markdownCache)
+                                            StreamingBubble(text = playback.body.value.text, cache = markdownCache,
+                                                streamKey = "${playback.entry.key}:content")
                                         }
                                     }
                                 }

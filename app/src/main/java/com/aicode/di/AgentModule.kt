@@ -16,6 +16,7 @@ import com.aicode.feature.backup.data.local.dao.BackupTargetDao
 import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.agent.data.local.database.AgentDatabase
+import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.data.remote.ProviderHttpCallFactory
 import com.aicode.feature.plugin.runtime.PluginHookDispatcher
@@ -23,6 +24,7 @@ import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.gemini.GeminiApi
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.container.CommandEngine
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.DelegatingCommandEngine
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
@@ -377,8 +379,12 @@ object AgentModule {
     fun provideDelegatingTerminalSessionProvider(
         modeHolder: ExecutionModeHolder,
         local: TerminalSessionManager,
-        remote: RemoteTerminalSessionManager
-    ): DelegatingTerminalSessionProvider = DelegatingTerminalSessionProvider(modeHolder, local, remote)
+        remote: RemoteTerminalSessionManager,
+        backendRegistry: ExecutionBackendRegistry,
+        workspaceRepository: Lazy<WorkspaceRepository>
+    ): DelegatingTerminalSessionProvider = DelegatingTerminalSessionProvider(
+        modeHolder, local, remote, backendRegistry, workspaceRepository
+    )
 
     @Provides
     @Singleton

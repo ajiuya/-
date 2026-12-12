@@ -2,17 +2,32 @@ package com.aicode
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.aicode.core.ui.THUMBNAIL_MAX_EDGE
 import com.aicode.core.ui.ThumbnailCache
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.presentation.component.LatexCache
+import com.aicode.feature.settings.data.remote.SponsorCallFactory
+import com.aicode.feature.settings.presentation.component.SponsorImageLoader
 import io.mockk.clearMocks
 import io.mockk.confirmVerified
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -43,6 +58,56 @@ class ApplicationMemoryPressureTest {
     @After
     fun releaseCallbackMocks() {
         unmockkObject(AIEditorApp.Companion, ThumbnailCache, LatexCache, FileLogger)
+    }
+
+    @Test(timeout = 10_000)
+    fun memoryCallbacksTrimRegisteredSponsorImagesByWeightOutsideCrashProcess() = runBlocking {
+        val factory = SponsorCallFactory()
+        val loader = SponsorImageLoader(this, factory) { bytes, _, _ ->
+            Bitmap.createBitmap(bytes.single().toInt(), 32, Bitmap.Config.ARGB_8888).asImageBitmap()
+        }
+        suspend fun load(index: Int, width: Int = 16): ImageBitmap {
+            val pending = async { loader.load("http://127.0.0.1/avatar/$index", THUMBNAIL_MAX_EDGE) }
+            factory.nextCall().respond(byteArrayOf(width.toByte()).toResponseBody("image/png".toMediaType()))
+            return requireNotNull(withTimeout(2_000) { pending.await() })
+        }
+
+        loader.registerForMemoryPressure().use {
+            val large = load(1, width = 96)
+            val small = load(2)
+            load(3)
+            load(4)
+            val before = loader.stats()
+            assertEquals(4, before.entries)
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
+            application.onTrimMemory(21)
+            every { AIEditorApp.isCrashProcess(any()) } returns true
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            application.onLowMemory()
+            assertEquals(before, loader.stats())
+
+            every { AIEditorApp.isCrashProcess(any()) } returns false
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            assertEquals(3, loader.stats().entries)
+            assertTrue(loader.stats().completedWeight <= before.completedWeight / 2)
+            assertFalse(large.asAndroidBitmap().isRecycled)
+            for (level in listOf(
+                ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+                ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+                ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            )) {
+                application.onTrimMemory(level)
+                assertEquals(0L, loader.stats().completedWeight)
+                load(2)
+                load(3)
+                assertEquals(2, loader.stats().entries)
+            }
+            application.onLowMemory()
+            assertEquals(0, loader.stats().entries)
+            assertEquals(0L, loader.stats().completedWeight)
+            assertFalse(small.asAndroidBitmap().isRecycled)
+        }
     }
 
     @Test

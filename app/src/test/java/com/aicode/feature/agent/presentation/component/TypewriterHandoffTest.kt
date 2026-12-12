@@ -2,6 +2,8 @@ package com.aicode.feature.agent.presentation.component
 
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.MessageRole
+import com.aicode.feature.agent.presentation.runtime.AssistantStream
+import com.aicode.feature.agent.presentation.runtime.AssistantStreamStore
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.parser.MarkdownParser
@@ -14,19 +16,24 @@ import org.junit.Test
 class TypewriterHandoffTest {
     private val user = AgentUIMessage("u", MessageRole.USER, "request", timestamp = 1)
 
+    private fun stream(id: String, text: String, reasoning: String? = null) = AssistantStream("s", id, text, reasoning)
+
+    private fun committed(id: String, text: String, reasoning: String? = null) =
+        stream(id, text, reasoning).copy(messageId = id, persisted = true)
+
     private fun assistant(id: String, text: String, time: Long, reasoning: String? = null) =
         AgentUIMessage(id, MessageRole.ASSISTANT, text, timestamp = time, reasoning = reasoning)
 
     @Test
     fun landingAssistantAndToolTogetherTransfersSamePlaybackKey() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
-        state = reconcileChatTypewriters(state, listOf(user), "回答前缀", "思考")
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
+        state = reconcileChatTypewriters(state, listOf(user), listOf(stream("a", "回答前缀", "思考")), "s")
         val key = state.entries.single().key
-        state = reconcileChatTypewriters(state, listOf(user), null, null)
+        state = reconcileChatTypewriters(state, listOf(user), listOf(committed("a", "回答前缀", "思考")), "s")
         assertEquals("回答前缀", state.entries.single().text)
         val saved = assistant("a", "回答前缀以及最后文字🚀", 2, "思考结尾")
         val tool = AgentUIMessage("t", MessageRole.TOOL, "done", timestamp = 3)
-        state = reconcileChatTypewriters(state, listOf(user, saved, tool), null, null)
+        state = reconcileChatTypewriters(state, listOf(user, saved, tool), emptyList(), "s")
         val entry = state.entries.single()
         assertEquals(key, entry.key)
         assertEquals("a", entry.messageId)
@@ -37,18 +44,18 @@ class TypewriterHandoffTest {
 
     @Test
     fun newCallCannotOverwritePreviousLandedAssistant() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
-        state = reconcileChatTypewriters(state, listOf(user), "共同前缀：第一条", null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
+        state = reconcileChatTypewriters(state, listOf(user), listOf(stream("a1", "共同前缀：第一条")), "s")
         val firstKey = state.streamKey
         val first = assistant("a1", "共同前缀：第一条完整尾巴", 2)
         val tool = AgentUIMessage("t", MessageRole.TOOL, "done", timestamp = 3)
-        state = reconcileChatTypewriters(state, listOf(user, first, tool), "共同前缀：第二条", null)
+        state = reconcileChatTypewriters(state, listOf(user, first, tool), listOf(stream("a2", "共同前缀：第二条")), "s")
         assertEquals(first.content, state.entries.single { it.messageId == "a1" }.text)
         assertEquals(firstKey, state.entries.single { it.messageId == "a1" }.key)
         assertFalse(firstKey == state.streamKey)
         val secondKey = state.streamKey
         val second = assistant("a2", "共同前缀：第二条完整尾巴", 4)
-        state = reconcileChatTypewriters(state, listOf(user, first, tool, second), null, null)
+        state = reconcileChatTypewriters(state, listOf(user, first, tool, second), emptyList(), "s")
         assertEquals(2, state.entries.size)
         assertEquals(secondKey, state.entries.single { it.messageId == "a2" }.key)
         assertEquals(first.content, state.entries.single { it.messageId == "a1" }.text)
@@ -56,39 +63,160 @@ class TypewriterHandoffTest {
 
     @Test
     fun newStreamAfterBatchedToolsDoesNotBindToEarlierMatchingPrefix() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
         val first = assistant("a1", "共同开头但属于上一调用", 2)
         val tool = AgentUIMessage("t", MessageRole.TOOL, "done", timestamp = 3)
-        state = reconcileChatTypewriters(state, listOf(user, first, tool), "共同开头", null)
+        state = reconcileChatTypewriters(state, listOf(user, first, tool), listOf(stream("a2", "共同开头")), "s")
         val current = state.entries.single { it.key == state.streamKey }
         assertEquals(null, current.messageId)
         assertEquals("共同开头", current.text)
         assertEquals(first.content, state.entries.single { it.messageId == "a1" }.text)
         val second = assistant("a2", "共同开头但属于下一调用", 4)
-        state = reconcileChatTypewriters(state, listOf(user, first, tool, second), null, null)
+        state = reconcileChatTypewriters(state, listOf(user, first, tool, second), emptyList(), "s")
         assertEquals(current.key, state.entries.single { it.messageId == "a2" }.key)
     }
 
     @Test
+    fun conflatedGapWithDelayedHistoryCannotMixTheNextBodyWithPreviousReasoning() {
+        val history = listOf(user)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), history, emptyList(), "s")
+        state = reconcileChatTypewriters(state, history, listOf(stream("a1", "x", "reasoning A")), "s")
+        val firstKey = state.streamKey
+        // A settles and B starts inside one UI throttle interval. Room is still projecting the old page.
+        state = reconcileChatTypewriters(state, history, listOf(committed("a1", "x", "reasoning A"), stream("a2", "xy")), "s")
+        val secondKey = state.streamKey
+        val first = assistant("a1", "x", 2, "reasoning A")
+        val second = assistant("a2", "xy", 3)
+        state = reconcileChatTypewriters(state, history + first + second, emptyList(), "s")
+        assertEquals("An orphan tail would duplicate the landed replies", 2, state.entries.size)
+        assertEquals(firstKey, state.entries.single { it.messageId == first.id }.key)
+        assertEquals(secondKey, state.entries.single { it.messageId == second.id }.key)
+        assertEquals("", state.entries.single { it.messageId == second.id }.reasoning)
+        assertTrue(state.entries.all { chatPlaybackHandedOff(it, setOf(first.id, second.id)) })
+    }
+
+    @Test
+    fun identicalNewStreamIsNotMistakenForTheAlreadyLandedReply() {
+        val first = assistant("a1", "same", 2, "reason")
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
+        state = reconcileChatTypewriters(state, listOf(user), listOf(stream("a1", first.content, first.reasoning)), "s")
+        val firstKey = state.streamKey
+        state = reconcileChatTypewriters(state, listOf(user, first), listOf(stream("a2", "same", "reason")), "s")
+        val pending = state.entries.filterNot { chatPlaybackHandedOff(it, setOf(first.id)) }
+        assertEquals("A same-text second reply is still streaming", 1, pending.size)
+        assertFalse(firstKey == pending.single().key)
+        assertEquals(pending.single().key, state.streamKey)
+    }
+
+    @Test
+    fun pluginFinalIdCanArriveAfterDeltasAndDoesNotRebindASimilarHistoryRow() {
+        val store = AssistantStreamStore()
+        val history = listOf(user)
+        store.update("s", null) { it.copy(reasoning = "why") }
+        store.update("s", null) { it.copy(content = "common") }
+        val live = requireNotNull(store.active("s"))
+        val first = reconcileChatTypewriters(ChatTypewriterState(), history, listOf(live), "s")
+        val final = store.settle("s", "plugin-id", "edited", "why")
+        assertEquals(live.streamId, final.streamId)
+        store.acknowledge(final)
+        assertSame(final, store.snapshots.value.getValue("s").single())
+        store.persisted(final)
+        val saved = store.snapshots.value.getValue("s").single()
+        val old = assistant("other", "common", 2, "why")
+        val row = assistant("plugin-id", "edited", 3, "why")
+        val projected = reconcileChatTypewriters(first, history + old + row, listOf(saved), "s")
+        val playback = projected.entries.single { it.messageId == "plugin-id" }
+        assertEquals(first.streamKey, playback.key)
+        assertFalse(chatPlaybackHandedOff(playback, setOf("other")))
+        assertTrue(chatPlaybackHandedOff(playback, setOf("plugin-id")))
+        store.update("s", null) { it.copy(content = "edited") }
+        val next = requireNotNull(store.active("s"))
+        assertFalse(next.streamId == live.streamId)
+        store.acknowledge(saved.copy())
+        assertEquals(2, store.snapshots.value.getValue("s").size)
+        store.acknowledge(saved)
+        store.acknowledge(saved)
+        assertSame(next, store.snapshots.value.getValue("s").single())
+        assertEquals(null, next.reasoning)
+        assertTrue(reconcileChatTypewriters(ChatTypewriterState(), history, listOf(next), "another").entries.isEmpty())
+    }
+
+    @Test
+    fun pendingHandoffIsBoundedAndDoesNotEvictLiveWorkOrResurrectDeletedSessions() {
+        val store = AssistantStreamStore(maxPending = 2, maxChars = 6)
+        store.update("active", "live") { it.copy(content = "content outside the pending budget") }
+        for (id in listOf("a", "b", "c")) store.persisted(store.settle(id, id, "xx", "y"))
+        assertEquals(setOf("active", "b", "c"), store.snapshots.value.keys)
+        val failed = store.settle("s", "d", "do not resurrect", null)
+        store.clearSession("s")
+        store.persisted(failed)
+        assertFalse("s" in store.snapshots.value)
+        store.persisted(store.settle("s", "next", "123456", null))
+        assertEquals(setOf("active", "s"), store.snapshots.value.keys)
+        store.clearCurrent("s")
+        assertTrue(store.snapshots.value.getValue("s").single().persisted)
+        store.clearAll()
+        assertTrue(store.snapshots.value.isEmpty())
+    }
+
+    @Test
+    fun returningToALongToolTurnDoesNotAppendOffPageCommittedRepliesAsLiveTails() {
+        val store = AssistantStreamStore()
+        store.persisted(store.settle("s", "older", "old reply", null), committedBy = 2)
+        val page = List(30) { AgentUIMessage("tool-$it", MessageRole.TOOL, "done", timestamp = it + 3L) }
+        val oldFrame = store.snapshots.value.getValue("s").single()
+        val pending = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), listOf(oldFrame), "s")
+        assertEquals("old reply", pending.entries.single().text)
+        store.update("s", "current") { it.copy(content = "live reply") }
+        val now = store.snapshots.value.getValue("s")
+        for (state in listOf(ChatTypewriterState(), pending)) {
+            val visible = reconcileChatTypewriters(state, page, now, "s", pageStartTimestamp = page.first().timestamp)
+            assertEquals("live reply", visible.entries.single().text)
+            assertEquals(visible.streamKey, visible.entries.single().key)
+        }
+        assertFalse(oldFrame.beforePage(2)) // 同一时间戳不能证明页外归属。
+        assertFalse(oldFrame.beforePage(null))
+        assertFalse(now.last().beforePage(Long.MAX_VALUE))
+        assertTrue(oldFrame.beforePage(3))
+        store.acknowledge(oldFrame)
+        assertSame(now.last(), store.active("s"))
+    }
+
+    @Test
+    fun retryWithNoObservedEmptyFrameDiscardsOldUncommittedTextAndTiming() {
+        val store = AssistantStreamStore()
+        store.update("s", "old") { it.copy(content = "same", reasoning = "stale", timing = 1L to 2L) }
+        val first = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), store.snapshots.value.getValue("s"), "s")
+        store.clearCurrent("s")
+        store.update("s", "retry") { it.copy(content = "same") }
+        val retry = reconcileChatTypewriters(first, listOf(user), store.snapshots.value.getValue("s"), "s")
+        assertFalse(first.streamKey == retry.streamKey)
+        assertEquals("", retry.entries.single().reasoning)
+        assertEquals(null, retry.entries.single().timing)
+        store.clearCurrent("s")
+        assertTrue(reconcileChatTypewriters(retry, listOf(user), emptyList(), "s").entries.isEmpty())
+    }
+
+    @Test
     fun identicalCallsAfterNullGapKeepIndependentMessageIds() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
         val first = assistant("a1", "一样的回复", 2)
-        state = reconcileChatTypewriters(state, listOf(user), first.content, null)
-        state = reconcileChatTypewriters(state, listOf(user, first), null, null)
-        state = reconcileChatTypewriters(state, listOf(user, first), first.content, null)
+        state = reconcileChatTypewriters(state, listOf(user), listOf(stream("a1", first.content)), "s")
+        state = reconcileChatTypewriters(state, listOf(user, first), emptyList(), "s")
+        state = reconcileChatTypewriters(state, listOf(user, first), listOf(stream("a2", first.content)), "s")
         val second = assistant("a2", first.content, 3)
-        state = reconcileChatTypewriters(state, listOf(user, first, second), null, null)
+        state = reconcileChatTypewriters(state, listOf(user, first, second), emptyList(), "s")
         assertEquals(setOf("a1", "a2"), state.entries.map { it.messageId }.toSet())
         assertEquals(2, state.entries.map { it.key }.toSet().size)
     }
 
     @Test
     fun landingBeforeNullDoesNotDuplicateTail() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
         val saved = assistant("a", "正文", 2)
-        state = reconcileChatTypewriters(state, listOf(user), saved.content, null)
-        state = reconcileChatTypewriters(state, listOf(user, saved), saved.content, null)
-        state = reconcileChatTypewriters(state, listOf(user, saved), saved.content, null)
+        state = reconcileChatTypewriters(state, listOf(user), listOf(stream("a", saved.content)), "s")
+        state = reconcileChatTypewriters(state, listOf(user, saved), listOf(stream("a", saved.content)), "s")
+        state = reconcileChatTypewriters(state, listOf(user, saved), listOf(stream("a", saved.content)), "s")
         assertEquals(1, state.entries.size)
         assertEquals("a", state.entries.single().messageId)
         assertEquals(state.entries.single().key, state.streamKey)
@@ -97,32 +225,32 @@ class TypewriterHandoffTest {
     @Test
     fun historyAndSessionSwitchDoNotReplayExistingMessages() {
         val saved = assistant("a", "历史文字", 2)
-        val history = reconcileChatTypewriters(ChatTypewriterState(), listOf(user, saved), null, null)
+        val history = reconcileChatTypewriters(ChatTypewriterState(), listOf(user, saved), emptyList(), "s")
         assertTrue(history.entries.isEmpty())
-        val activeSession = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), "已在后台收到🚀", "历史思考")
+        val activeSession = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), listOf(stream("live", "已在后台收到🚀", "历史思考")), "s")
         assertEquals("已在后台收到🚀", activeSession.entries.single().initialText)
         assertEquals("历史思考", activeSession.entries.single().initialReasoning)
         val older = assistant("older", "更早历史", 0)
-        val paged = reconcileChatTypewriters(history, listOf(older, user, saved), null, null)
+        val paged = reconcileChatTypewriters(history, listOf(older, user, saved), emptyList(), "s")
         assertTrue(paged.entries.isEmpty())
     }
 
     @Test
     fun completeResponseWithoutObservedDeltasStillTypes() {
-        val initial = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
+        val initial = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
         val saved = assistant("a", "完整响应也需逐字显示", 2)
-        val state = reconcileChatTypewriters(initial, listOf(user, saved), null, null)
+        val state = reconcileChatTypewriters(initial, listOf(user, saved), emptyList(), "s")
         assertEquals(saved.content, state.entries.single().text)
         assertEquals("", state.entries.single().initialText)
     }
 
     @Test
     fun retryDiscardsOnlyUnpersistedPlayback() {
-        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), null, null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), listOf(user), emptyList(), "s")
         val saved = assistant("a", "落库内容", 2)
-        state = reconcileChatTypewriters(state, listOf(user, saved), null, null)
-        state = reconcileChatTypewriters(state, listOf(user, saved), "重试前输出", null)
-        state = reconcileChatTypewriters(state, listOf(user, saved), null, null, discardPending = true)
+        state = reconcileChatTypewriters(state, listOf(user, saved), emptyList(), "s")
+        state = reconcileChatTypewriters(state, listOf(user, saved), listOf(stream("before-retry", "重试前输出")), "s")
+        state = reconcileChatTypewriters(state, listOf(user, saved), emptyList(), "s", discardPending = true)
         assertEquals(listOf("a"), state.entries.map { it.messageId })
         assertEquals(null, state.streamKey)
     }
@@ -229,15 +357,15 @@ class TypewriterHandoffTest {
                 return history[index]
             }
         }
-        var state = reconcileChatTypewriters(ChatTypewriterState(), snapshot, null, null)
-        state = reconcileChatTypewriters(state, snapshot, "body", null)
+        var state = reconcileChatTypewriters(ChatTypewriterState(), snapshot, emptyList(), "s")
+        state = reconcileChatTypewriters(state, snapshot, listOf(stream("live", "body")), "s")
         val seen = state.seenMessageIds
         val streamKey = state.streamKey
         reads = 0
         var text = "body"
         repeat(100) {
             text += "追加🚀"
-            state = reconcileChatTypewriters(state, snapshot, text, null)
+            state = reconcileChatTypewriters(state, snapshot, listOf(stream("live", text)), "s")
         }
         assertEquals(0, reads)
         assertSame(seen, state.seenMessageIds)

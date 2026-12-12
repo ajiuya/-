@@ -17,6 +17,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -377,6 +378,72 @@ class ProviderQueueViewModelTest {
         assertTrue(manager.queuedRequests.value[PARENT].isNullOrEmpty())
         assertEquals(listOf<String?>(null), rejections)
         finish(replacement)
+    }
+
+    @Test
+    fun repeatedStopAgentDuringCleanupPreservesTheOtherSessionAndStartsNewInputExactlyOnce() = runTest(dispatcher) {
+        val old = startTurn("old")
+        val child = startTurn("child", CHILD)
+        old.turn.events.send(AgentEvent.RequestQueued(2))
+        child.turn.events.send(AgentEvent.RequestQueued(4))
+        manager.requestQueueStates.first { it.size == 2 }
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>().also { cleanupReleases += it }
+        val oldRunId = requireNotNull(old.turn.context.recoveryRunId)
+        coEvery { fixture.recoveryRepository.finish(oldRunId, RecoveryStatus.INTERRUPTED, any()) } coAnswers {
+            cleanupEntered.complete(Unit)
+            releaseCleanup.await()
+            true
+        }
+
+        vm.stopAgent()
+        assertEquals(mapOf(CHILD to RequestQueueState(4)), manager.requestQueueStates.value)
+        cleanupEntered.await()
+        val accepted = CompletableDeferred<String?>()
+        vm.enqueueAgentRequest("next input", onAcceptance = { accepted.complete(it) })
+        vm.stopAgent()
+        assertEquals(PARENT, accepted.await())
+        runCurrent()
+        val queued = vm.queuedRequests.value.single()
+        assertEquals("next input", queued.request)
+        val requestId = requireNotNull(queued.recoveryRequestId)
+
+        vm.stopAgent()
+        runCurrent()
+        assertTrue(old.job.isCancelled)
+        assertFalse(old.job.isCompleted)
+        assertSame(old.job, fixture.jobs[PARENT])
+        assertEquals(setOf(PARENT), manager.stoppingSessions.value)
+        assertTrue(vm.isStopping.value)
+        assertNull(vm.requestQueueState.value)
+        assertEquals(listOf(queued), vm.queuedRequests.value)
+        assertEquals(listOf(queued), manager.queuedRequests.value[PARENT])
+        assertTrue(starts.tryReceive().isFailure)
+        coVerify(exactly = 0) { fixture.recoveryRepository.claim(requestId, any(), any()) }
+        assertTrue(child.job.isActive)
+        assertEquals(mapOf(CHILD to RequestQueueState(4)), manager.requestQueueStates.value)
+        child.turn.events.send(AgentEvent.RequestQueued(1))
+        manager.requestQueueStates.first { it[CHILD]?.requestsAhead == 1 }
+
+        releaseCleanup.complete(Unit)
+        old.job.join()
+        val next = RunningTurn(starts.receive(), fixture.jobs.getValue(PARENT)).also { jobs += it.job }
+        runCurrent()
+        assertEquals("next input", next.turn.request)
+        assertEquals(PARENT, next.turn.context.sessionId)
+        assertTrue(next.job.isActive)
+        assertFalse(vm.isStopping.value)
+        assertTrue(vm.queuedRequests.value.isEmpty())
+        assertSame(child.job, fixture.jobs[CHILD])
+        assertTrue(child.job.isActive)
+        assertEquals(mapOf(CHILD to RequestQueueState(1)), manager.requestQueueStates.value)
+        finish(next)
+        assertFalse(next.job.isCancelled)
+        assertTrue(starts.tryReceive().isFailure)
+        coVerify(exactly = 0) { fixture.recoveryRepository.abandon(requestId) }
+        coVerify(exactly = 1) { fixture.recoveryRepository.claim(requestId, any(), any()) }
+        verify(exactly = 1) { fixture.workflow.executeEvents("next input", any(), any()) }
+        finish(child)
     }
 
     @Test

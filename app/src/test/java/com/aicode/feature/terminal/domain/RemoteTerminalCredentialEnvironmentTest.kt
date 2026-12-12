@@ -25,7 +25,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -89,8 +91,11 @@ class RemoteTerminalCredentialEnvironmentTest {
 
     @After fun release() {
         val scope = manager.javaClass.getDeclaredField("monitorScope").apply { isAccessible = true }
-        (scope.get(manager) as CoroutineScope).cancel()
+        val monitor = (scope.get(manager) as CoroutineScope).coroutineContext.job
+        monitor.cancel()
         dispatcher.scheduler.runCurrent()
+        // A channel close can still be finishing on IO after its tab disappeared.
+        runBlocking { withTimeout(10_000) { monitor.join() } }
         Dispatchers.resetMain()
         unmockkConstructor(TerminalSession::class)
         unmockkObject(FileLogger, TaskKeepaliveController, KeepaliveNotificationState)

@@ -43,22 +43,48 @@ internal object PluginPageSdk {
           function unsupported() {
             var e = new Error('Host method is not supported'); e.code = 'METHOD_NOT_SUPPORTED'; return Promise.reject(e);
           }
-          function fileParams(path) { return { path: String(path) }; }
+          function fileParams(path, options) {
+            var params = { path: String(path) };
+            if (options && options.contextKey != null) params.contextKey = String(options.contextKey);
+            return params;
+          }
           var fs = {};
           ['read', 'readBinary', 'list', 'delete', 'stat', 'mkdir'].forEach(function (name) {
-            fs[name] = function (path) { return call('fs.' + name, fileParams(path)); };
+            fs[name] = function (path, options) { return call('fs.' + name, fileParams(path, options)); };
           });
-          fs.write = function (path, content) { return call('fs.write', { path: String(path), content: String(content) }); };
-          fs.append = function (path, content) { return call('fs.append', { path: String(path), content: String(content) }); };
-          fs.writeBinary = function (path, base64) { return call('fs.writeBinary', { path: String(path), base64: String(base64) }); };
-          fs.rename = function (from, to) { return call('fs.rename', { from: String(from), to: String(to) }); };
-          fs.copy = function (from, to, options) { return call('fs.copy', { from: String(from), to: String(to), overwrite: !!(options && options.overwrite) }); };
+          fs.write = function (path, content, options) {
+            var params = fileParams(path, options); params.content = String(content); return call('fs.write', params);
+          };
+          fs.append = function (path, content, options) {
+            var params = fileParams(path, options); params.content = String(content); return call('fs.append', params);
+          };
+          fs.writeBinary = function (path, base64, options) {
+            var params = fileParams(path, options); params.base64 = String(base64); return call('fs.writeBinary', params);
+          };
+          fs.rename = function (from, to, options) {
+            var params = { from: String(from), to: String(to) };
+            if (options && options.contextKey != null) params.contextKey = String(options.contextKey);
+            return call('fs.rename', params);
+          };
+          fs.copy = function (from, to, options) {
+            var params = { from: String(from), to: String(to), overwrite: !!(options && options.overwrite) };
+            if (options && options.contextKey != null) params.contextKey = String(options.contextKey);
+            return call('fs.copy', params);
+          };
           fs.watch = function (path, options, handler) {
             if (typeof options === 'function') { handler = options; options = {}; }
             if (typeof handler !== 'function') return Promise.reject(new TypeError('watch handler required'));
-            var id = 'watch_' + String(nextId++), params = Object.assign({}, options || {}, { path: String(path), subscriptionId: id });
+            var id = 'watch_' + String(nextId++), params = fileParams(path, options);
+            var contextKey = params.contextKey;
+            if (options && options.recursive != null) params.recursive = !!options.recursive;
+            params.subscriptionId = id;
             var off = window.aicode.events.on(function (event) { if (event && event.name === 'fs.changed' && event.payload && event.payload.subscriptionId === id) handler(event.payload); });
-            return call('fs.watch', params).then(function () { return function () { off(); return call('fs.unwatch', { subscriptionId: id }); }; }, function (error) { off(); throw error; });
+            return call('fs.watch', params).then(function () { return function () {
+              off();
+              var unwatchParams = { subscriptionId: id };
+              if (contextKey !== undefined) unwatchParams.contextKey = contextKey;
+              return call('fs.unwatch', unwatchParams);
+            }; }, function (error) { off(); throw error; });
           };
           window.aicode = {
             context: function () { return call('context'); },

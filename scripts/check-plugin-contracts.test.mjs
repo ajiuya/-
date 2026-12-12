@@ -104,7 +104,7 @@ test('backend SDK operations match the actual file and terminal adapter wire cal
     return [...new Set([...match[1].matchAll(/'([A-Za-z]+)'/g)].map(item => item[1]))].sort();
   };
   const actual = section => [...new Set([
-    ...[...section.matchAll(/\b(?:call|values)\("([A-Za-z]+)"/g)].map(match => match[1]),
+    ...[...section.matchAll(/\b(?:call|terminalCall|values)\("([A-Za-z]+)"/g)].map(match => match[1]),
     ...[...section.matchAll(/put\("op", "([A-Za-z]+)"\)/g)].map(match => match[1])
   ])].sort();
   assert.ok(files.length > 1000);
@@ -113,6 +113,7 @@ test('backend SDK operations match the actual file and terminal adapter wire cal
   assert.deepEqual(declared('ExecutionBackendTerminalOp'), actual(terminals));
   assert.ok(actual(files).includes('readStream'));
   assert.ok(actual(files).includes('writeStream'));
+  assert.ok(actual(terminals).includes('close'));
 });
 
 test('workflow SDK event names follow the bound production event bus', () => {

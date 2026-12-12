@@ -1,6 +1,7 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
@@ -10,6 +11,8 @@ import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.workflow.ContextTokenEstimator
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.domain.PluginCapability
+import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
@@ -25,14 +28,18 @@ import javax.inject.Inject
 import javax.inject.Provider
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -42,6 +49,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -62,7 +70,8 @@ class PluginModelService internal constructor(
     private val capabilities: PluginCapabilityRepository,
     private val gateway: Provider<PluginHostGateway>,
     private val scope: CoroutineScope,
-    private val clock: () -> Long
+    private val clock: () -> Long,
+    pluginManager: PluginManager? = null
 ) : AutoCloseable {
     @Inject constructor(
         providerRepository: AIProviderRepository,
@@ -71,9 +80,10 @@ class PluginModelService internal constructor(
         defaults: DefaultModelSettingsRepository,
         tools: ToolRegistry,
         capabilities: PluginCapabilityRepository,
-        gateway: Provider<PluginHostGateway>
+        gateway: Provider<PluginHostGateway>,
+        pluginManager: PluginManager
     ) : this(providerRepository, providerFactory, metadataService, defaults, tools, capabilities, gateway,
-        CoroutineScope(SupervisorJob() + Dispatchers.IO), { System.currentTimeMillis() })
+        CoroutineScope(SupervisorJob() + Dispatchers.IO), { System.currentTimeMillis() }, pluginManager)
 
     private data class ModelParams(val reasoning: String? = null, val output: Int? = null, val temperature: Float? = null)
     private class Handle(val id: String, val owner: PluginRuntimeOwner, val providerId: String, val model: String,
@@ -95,10 +105,12 @@ class PluginModelService internal constructor(
         var job: Job? = null
     }
     private val lock = Any()
+    private val pendingCreates = mutableSetOf<PluginRuntimeOwner>()
     private val handles = linkedMapOf<String, Handle>()
     private val streams = linkedMapOf<String, Stream>()
     private val hasResources = MutableStateFlow(false)
     private var closed = false
+    private val revocationRegistration = pluginManager?.registerRevocationListener(::closeRevokedCaptures)
 
     init {
         scope.launch {
@@ -114,7 +126,11 @@ class PluginModelService internal constructor(
         gateway.get().requireCapability(context, PluginCapability.MODEL_ACCESS)
         context.checkCurrent()
         if (context.capture.content.modelAccess == null) throw PluginHostException("MODEL_ACCESS_NOT_DECLARED", "Model access is not declared")
-        synchronized(lock) { if (closed) throw PluginHostException("MODEL_CLOSED", "Model service is closed") }
+        synchronized(lock) { checkOpen() }
+    }
+
+    private fun checkOpen() {
+        if (closed) throw PluginHostException("MODEL_CLOSED", "Model service is closed")
     }
 
     suspend fun listProviders(context: PluginInvocationContext): JsonElement {
@@ -147,6 +163,18 @@ class PluginModelService internal constructor(
     }
 
     suspend fun create(context: PluginInvocationContext, params: JsonObject): JsonElement {
+        val owner = synchronized(lock) {
+            checkOpen()
+            PluginRuntimeOwner(context).also { pendingCreates.add(it) }
+        }
+        return try {
+            createHandle(context, params, owner)
+        } finally {
+            synchronized(lock) { pendingCreates.remove(owner) }
+        }
+    }
+
+    private suspend fun createHandle(context: PluginInvocationContext, params: JsonObject, owner: PluginRuntimeOwner): JsonElement {
         access(context)
         cleanup()
         PluginConversationJson.keys(params, setOf("providerId", "model", "name", "systemPrompt", "params"))
@@ -157,12 +185,16 @@ class PluginModelService internal constructor(
         val model = resolveModel(config, PluginConversationJson.optionalString(params, "model"))
         val options = parseParams(params["params"])
         validate(options, metadataService.resolve(config.id, config.type, model))
-        val handle = Handle(UUID.randomUUID().toString(), PluginRuntimeOwner(context), config.id, model,
+        val handle = Handle(UUID.randomUUID().toString(), owner, config.id, model,
             PluginConversationJson.optionalString(params, "name", 64),
             PluginConversationJson.optionalString(params, "systemPrompt", 64 * 1024), options, clock())
         context.checkIntegrity()
+        val caller = currentCoroutineContext()
         synchronized(lock) {
-            checkGrant(handle.owner)
+            checkOpen()
+            checkGrant(owner)
+            if (owner !in pendingCreates) throw PluginHostException("PLUGIN_INACTIVE", "Plugin model resources were closed")
+            caller.ensureActive()
             if (handles.size >= 128 || handles.values.count { it.owner.capture.id == context.capture.id } >= 16) {
                 throw PluginHostException("HANDLE_LIMIT", "Too many model handles")
             }
@@ -216,10 +248,55 @@ class PluginModelService internal constructor(
         handle.owner.requireCaller(context)
         val current = requireProvider(handle.providerId)
         if (current != config) throw PluginHostException("CONTEXT_CHANGED", "Provider configuration changed during approval")
-        val provider = providerFactory.create(config.copy(selectedModel = model), "plugin:${context.capture.id}:${handle.id}")
-        options.output?.let { provider.maxOutputTokens = it.coerceAtMost(metadata.outputTokens ?: 65_536) }
-        options.temperature?.let { provider.temperature = it }
         val stream = Stream(UUID.randomUUID().toString(), handle.id, handle.owner, clock())
+        val provider = providerFactory.create(config.copy(selectedModel = model), "plugin:${context.capture.id}:${handle.id}")
+        try {
+            options.output?.let { provider.maxOutputTokens = it.coerceAtMost(metadata.outputTokens ?: 65_536) }
+            options.temperature?.let { provider.temperature = it }
+            publishStream(context, handle, stream, provider) {
+                var final: AIResponse? = null
+                val started = clock()
+                provider.completeStream(system, messages, definitions, options.reasoning).takeWhile { chunk ->
+                    stream.owner.checkCurrent(); checkGrant(stream.owner)
+                    when (chunk) {
+                        is AIStreamChunk.RequestQueued, AIStreamChunk.RequestStarted -> Unit
+                        is AIStreamChunk.TextDelta -> emitText(stream, "text", chunk.text)
+                        is AIStreamChunk.ReasoningDelta -> emitText(stream, "reasoning", chunk.text)
+                        is AIStreamChunk.ToolCallDeclared -> emit(stream, buildJsonObject { put("type", "toolCall"); put("name", chunk.name.take(128)) })
+                        is AIStreamChunk.ToolCallArgumentsDelta -> Unit
+                        is AIStreamChunk.Retrying -> emit(stream, buildJsonObject {
+                            put("type", "retry"); put("attempt", chunk.attempt); put("maxRetries", chunk.maxRetries)
+                            put("error", buildJsonObject { put("code", chunk.error.kind.name.lowercase(Locale.ROOT)); chunk.error.statusCode?.let { put("statusCode", it) } })
+                        })
+                        is AIStreamChunk.KeySwitched -> emit(stream, buildJsonObject { put("type", "keySwitch"); put("index", chunk.newIndex); put("total", chunk.total) })
+                        is AIStreamChunk.Final -> final = chunk.response
+                    }
+                    chunk !is AIStreamChunk.Final
+                }.collect { }
+                val response = final ?: throw PluginHostException("MODEL_INCOMPLETE", "Model stream ended without a final response")
+                stream.owner.checkCurrent(); checkGrant(stream.owner)
+                if (response.isAborted) throw PluginHostException("MODEL_TERMINAL_ERROR", "Model terminated with ${response.stopReason}")
+                val result = responseJson(response, clock() - started)
+                if (result.toString().toByteArray(Charsets.UTF_8).size > 512 * 1024) {
+                    throw PluginHostException("MODEL_OUTPUT_TOO_LARGE", "Model response exceeds its transport budget")
+                }
+                finish(stream, "success", result, null)
+            }
+        } catch (failure: Throwable) {
+            closeProvider(provider)
+            throw failure
+        }
+        return buildJsonObject { put("streamId", stream.id) }
+    }
+
+    private suspend fun closeProvider(provider: AIProvider) {
+        withContext(NonCancellable) { runCatching { provider.close() } }
+    }
+
+    private suspend fun publishStream(context: PluginInvocationContext, handle: Handle, stream: Stream,
+        provider: AIProvider, collect: suspend () -> Unit) {
+        val caller = currentCoroutineContext()
+        val published = CompletableDeferred<Unit>()
         synchronized(lock) {
             handle.owner.requireCaller(context); checkGrant(handle.owner)
             if (closed || handles[handle.id] !== handle) throw PluginHostException("HANDLE_NOT_FOUND", "Model handle was closed")
@@ -227,48 +304,26 @@ class PluginModelService internal constructor(
                 streams.values.count { !it.done && it.owner.capture.id == context.capture.id } >= 8) {
                 throw PluginHostException("STREAM_LIMIT", "Too many model streams")
             }
+            caller.ensureActive()
+            scope.ensureActive()
             handle.lastUsedAt = clock()
-            val job = scope.launch(start = CoroutineStart.LAZY) {
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
+                    published.await()
                     context.whileCurrent {
-                        var final: AIResponse? = null
-                        val started = clock()
-                        provider.completeStream(system, messages, definitions, options.reasoning).takeWhile { chunk ->
-                            stream.owner.checkCurrent(); checkGrant(stream.owner)
-                            when (chunk) {
-                                is AIStreamChunk.RequestQueued, AIStreamChunk.RequestStarted -> Unit
-                                is AIStreamChunk.TextDelta -> emitText(stream, "text", chunk.text)
-                                is AIStreamChunk.ReasoningDelta -> emitText(stream, "reasoning", chunk.text)
-                                is AIStreamChunk.ToolCallDeclared -> emit(stream, buildJsonObject { put("type", "toolCall"); put("name", chunk.name.take(128)) })
-                                is AIStreamChunk.ToolCallArgumentsDelta -> Unit
-                                is AIStreamChunk.Retrying -> emit(stream, buildJsonObject {
-                                    put("type", "retry"); put("attempt", chunk.attempt); put("maxRetries", chunk.maxRetries)
-                                    put("error", buildJsonObject { put("code", chunk.error.kind.name.lowercase(Locale.ROOT)); chunk.error.statusCode?.let { put("statusCode", it) } })
-                                })
-                                is AIStreamChunk.KeySwitched -> emit(stream, buildJsonObject { put("type", "keySwitch"); put("index", chunk.newIndex); put("total", chunk.total) })
-                                is AIStreamChunk.Final -> final = chunk.response
-                            }
-                            chunk !is AIStreamChunk.Final
-                        }.collect { }
-                        val response = final ?: throw PluginHostException("MODEL_INCOMPLETE", "Model stream ended without a final response")
-                        stream.owner.checkCurrent(); checkGrant(stream.owner)
-                        if (response.isAborted) throw PluginHostException("MODEL_TERMINAL_ERROR", "Model terminated with ${response.stopReason}")
-                        val result = responseJson(response, clock() - started)
-                        if (result.toString().toByteArray(Charsets.UTF_8).size > 512 * 1024) {
-                            throw PluginHostException("MODEL_OUTPUT_TOO_LARGE", "Model response exceeds its transport budget")
-                        }
-                        finish(stream, "success", result, null)
+                        checkGrant(stream.owner)
+                        collect()
                     }
                 } catch (cancelled: CancellationException) {
                     finish(stream, "cancelled", null, null)
                     throw cancelled
                 } catch (error: Exception) {
                     val code = (error as? PluginHostException)?.code ?: "MODEL_ERROR"
-                    finish(stream, "error", null, buildJsonObject { put("code", code); put("message", "Model request failed") })
                     synchronized(lock) { handles.remove(handle.id, handle) }
+                    finish(stream, "error", null, buildJsonObject { put("code", code); put("message", "Model request failed") })
                 } finally {
                     try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { runCatching { provider.close() } }
+                        closeProvider(provider)
                     } finally {
                         synchronized(lock) { stream.job = null }
                     }
@@ -277,9 +332,8 @@ class PluginModelService internal constructor(
             stream.job = job
             streams[stream.id] = stream
             hasResources.value = true
-            job.start()
         }
-        return buildJsonObject { put("streamId", stream.id) }
+        published.complete(Unit)
     }
 
     suspend fun read(context: PluginInvocationContext, params: JsonObject): JsonElement {
@@ -301,13 +355,15 @@ class PluginModelService internal constructor(
                         if (streams[stream.id] !== stream) throw PluginHostException("STREAM_NOT_FOUND", "Model stream was closed")
                         if (cursor != stream.cursor) throw PluginHostException("CURSOR_INVALID", "Cursor does not match the next unread event")
                         if (stream.events.isEmpty() && !stream.done && clock() < deadline) null else {
-                            var chars = 0
+                            var batchBytes = 2
                             val events = mutableListOf<JsonObject>()
                             while (events.size < count && stream.events.isNotEmpty()) {
                                 val next = stream.events.first()
-                                val size = next.toString().length
-                                if (events.isNotEmpty() && chars + size > 256 * 1024) break
-                                stream.events.removeFirst(); stream.chars -= size; stream.cursor++; chars += size; events += next
+                                val encoded = next.toString()
+                                val bytes = encoded.toByteArray(Charsets.UTF_8).size + if (events.isEmpty()) 0 else 1
+                                if (events.isNotEmpty() && batchBytes + bytes > 256 * 1024) break
+                                stream.events.removeFirst(); stream.chars -= encoded.length; stream.cursor++
+                                batchBytes += bytes; events += next
                             }
                             stream.lastReadAt = clock()
                             val drained = stream.done && stream.events.isEmpty()
@@ -344,10 +400,27 @@ class PluginModelService internal constructor(
         return buildJsonObject { put("ok", true) }
     }
 
-    fun closePlugin(pluginId: String) {
-        val owned = synchronized(lock) { handles.values.filter { it.owner.capture.id == pluginId } }
-        owned.forEach(::closeHandle)
-        synchronized(lock) { streams.values.filter { it.owner.capture.id == pluginId }.toList() }.forEach(::cancelStream)
+    fun closePlugin(pluginId: String) = closeResources { it.id == pluginId }
+
+    private fun closeRevokedCaptures(pluginId: String) {
+        val candidates = synchronized(lock) {
+            buildSet<PluginCapture> {
+                pendingCreates.mapTo(this) { it.capture }
+                handles.values.mapTo(this) { it.owner.capture }
+                streams.values.mapTo(this) { it.owner.capture }
+            }
+        }
+        val revoked = candidates.filterTo(hashSetOf()) { it.id == pluginId && runCatching { it.checkActive() }.isFailure }
+        if (revoked.isNotEmpty()) closeResources(revoked::contains)
+    }
+
+    private fun closeResources(matches: (PluginCapture) -> Boolean) {
+        synchronized(lock) {
+            pendingCreates.removeAll { matches(it.capture) }
+            handles.values.removeAll { matches(it.owner.capture) }
+            streams.values.filter { matches(it.owner.capture) }.forEach(::closeStreamLocked)
+            hasResources.value = handles.isNotEmpty() || streams.isNotEmpty()
+        }
     }
 
     private fun requireHandle(context: PluginInvocationContext, id: String): Handle {
@@ -397,25 +470,31 @@ class PluginModelService internal constructor(
         synchronized(lock) { finish(stream, "cancelled", null, null); stream.job?.cancel() }
     }
 
+    private fun closeStreamLocked(stream: Stream) {
+        streams.remove(stream.id, stream)
+        cancelStream(stream)
+        stream.signal.close()
+    }
+
     private fun closeHandle(handle: Handle) {
         synchronized(lock) {
             handles.remove(handle.id, handle)
-            streams.values.filter { it.handleId == handle.id }.toList().forEach { stream ->
-                cancelStream(stream); streams.remove(stream.id, stream); stream.signal.close()
-            }
+            streams.values.filter { it.handleId == handle.id }.forEach(::closeStreamLocked)
         }
     }
 
     private fun cleanup() {
         synchronized(lock) {
             val now = clock()
-            handles.values.filter { now - it.lastUsedAt > 10 * 60_000 || runCatching { checkGrant(it.owner) }.isFailure }
-                .toList().forEach(::closeHandle)
+            handles.values.toList().forEach { handle ->
+                if (now - handle.lastUsedAt > 10 * 60_000 || runCatching { checkGrant(handle.owner) }.isFailure) {
+                    closeHandle(handle)
+                }
+            }
             streams.values.toList().forEach { stream ->
-                if (runCatching { checkGrant(stream.owner) }.isFailure) {
-                    cancelStream(stream); streams.remove(stream.id, stream); stream.signal.close()
-                } else if (stream.done && now - stream.doneAt > 60_000 || !stream.done && now - stream.lastReadAt > 5 * 60_000) {
-                    cancelStream(stream); streams.remove(stream.id, stream); stream.signal.close()
+                if (runCatching { checkGrant(stream.owner) }.isFailure ||
+                    stream.done && now - stream.doneAt > 60_000 || !stream.done && now - stream.lastReadAt > 5 * 60_000) {
+                    closeStreamLocked(stream)
                 }
             }
             hasResources.value = handles.isNotEmpty() || streams.isNotEmpty()
@@ -424,12 +503,14 @@ class PluginModelService internal constructor(
 
     override fun close() {
         synchronized(lock) {
+            if (closed) return
             closed = true
-            handles.values.toList().forEach(::closeHandle)
-            streams.values.toList().forEach(::cancelStream)
-            streams.clear()
+            pendingCreates.clear()
+            handles.clear()
+            streams.values.toList().forEach(::closeStreamLocked)
             hasResources.value = false
         }
+        revocationRegistration?.close()
         scope.cancel()
     }
 

@@ -95,8 +95,8 @@ import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
 import com.aicode.feature.agent.domain.container.ContainerProfile
-import com.aicode.feature.agent.domain.container.ExecutionBackend
-import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator.Choices as BackendChoices
+import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator.Request as BackendSwitchRequest
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -135,17 +135,13 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ExecutionBackendSelector(
-    backends: List<ExecutionBackend>,
-    active: ExecutionBackend?,
-    revision: Long,
-    nativeMode: ExecutionMode,
+    choices: BackendChoices,
     error: Int?,
-    onSelect: (ExecutionBackend, Long) -> Unit
+    onSelect: (BackendSwitchRequest) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<Pair<ExecutionBackend, Long>?>(null) }
-    val nativeId = if (nativeMode == ExecutionMode.REMOTE_SSH) ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID else ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
-    val choices = backends.filter { !it.id.startsWith("builtin:") || it.id == nativeId }
+    var pending by remember { mutableStateOf<BackendSwitchRequest?>(null) }
+    val active = choices.active?.backend
     Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm)) {
         ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
             AppTextField(
@@ -157,11 +153,12 @@ internal fun ExecutionBackendSelector(
                 modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).testTag("execution-backend-selector")
             )
             ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                choices.forEach { backend ->
+                choices.targets.forEach { request ->
+                    val backend = request.target.backend
                     DropdownMenuItem(
                         text = { Text(backend.displayName) },
                         modifier = Modifier.testTag("execution-backend-${backend.id}"),
-                        onClick = { expanded = false; if (active !== backend) pending = backend to revision }
+                        onClick = { expanded = false; if (choices.active !== request.target) pending = request }
                     )
                 }
             }
@@ -176,13 +173,13 @@ internal fun ExecutionBackendSelector(
         }
         error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
-    pending?.let { (target, expectedRevision) ->
-        val current = expectedRevision == revision && backends.any { it === target }
+    pending?.let { request ->
+        val current = request in choices.targets
         AlertDialog(
             onDismissRequest = { pending = null },
             title = { Text(stringResource(R.string.execution_backend_label)) },
-            text = { Text(stringResource(if (current) R.string.execution_backend_switch_confirm else R.string.execution_backend_changed, target.displayName)) },
-            confirmButton = { TextButton(enabled = current, onClick = { pending = null; onSelect(target, expectedRevision) }) { Text(stringResource(R.string.common_switch)) } },
+            text = { Text(stringResource(if (current) R.string.execution_backend_switch_confirm else R.string.execution_backend_changed, request.target.backend.displayName)) },
+            confirmButton = { TextButton(enabled = current, onClick = { pending = null; onSelect(request) }) { Text(stringResource(R.string.common_switch)) } },
             dismissButton = { TextButton(onClick = { pending = null }) { Text(stringResource(R.string.common_cancel)) } }
         )
     }
@@ -224,14 +221,12 @@ internal fun ContainerSection(
     onClearAdditionResult: () -> Unit = {},
     /** 长按拖拽排序落库（顺序即列表存储顺序）。 */
     onReorder: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
-    backends: List<ExecutionBackend> = emptyList(),
-    activeBackend: ExecutionBackend? = null,
-    backendRevision: Long = 0L,
-    nativeMode: ExecutionMode = ExecutionMode.LOCAL_PROOT,
+    backendChoices: BackendChoices = BackendChoices(),
     backendError: Int? = null,
-    onSelectBackend: (ExecutionBackend, Long) -> Unit = { _, _ -> }
+    onSelectBackend: (BackendSwitchRequest) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val activeBackend = backendChoices.active?.backend
     // 长按拖拽排序的触感反馈（与「供应商」页一致：进入拖拽与松手各一次）
     val hapticFeedback = LocalHapticFeedback.current
     var showAddSheetInternal by remember { mutableStateOf(false) }
@@ -242,7 +237,7 @@ internal fun ContainerSection(
     var pendingReset by remember { mutableStateOf<ContainerProfile?>(null) }
 
     Column(Modifier.fillMaxSize()) {
-        ExecutionBackendSelector(backends, activeBackend, backendRevision, nativeMode, backendError, onSelectBackend)
+        ExecutionBackendSelector(backendChoices, backendError, onSelectBackend)
         ContainerAdditionFeedback(chrootUiState.addition, onCancelAddition, onClearAdditionResult)
         if (profiles.isEmpty()) {
             Column(

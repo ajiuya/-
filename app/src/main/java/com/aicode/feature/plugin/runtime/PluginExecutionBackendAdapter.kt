@@ -10,6 +10,7 @@ import com.aicode.feature.agent.domain.container.ProjectConfigLocation
 import com.aicode.feature.agent.domain.container.WorkspaceDiscoveryMode
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.terminal.domain.TerminalCloseResult
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginExecutionBackendDefinition
@@ -60,6 +61,10 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -496,13 +501,16 @@ class PluginExecutionBackendAdapter(
                 checkCurrent()
                 return synchronized(tabs) { tabs[id]?.takeIf { it.owner == owner } }
             }
-            private fun call(op: String, tab: BackendTerminalTab? = null, extra: JsonObject = EMPTY): JsonObject = runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) {
+            private fun call(op: String, tab: BackendTerminalTab? = null, extra: JsonObject = EMPTY): JsonObject =
+                runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) { terminalCall(op, tab, extra) }
+
+            private suspend fun terminalCall(op: String, tab: BackendTerminalTab?, extra: JsonObject): JsonObject {
                 val values = buildJsonObject { put("op", op); tab?.let { put("tabId", it.remoteId) }; extra.forEach { (key, value) -> put(key, value) } }
                 val handler = handler()
                 if (op in setOf("send", "write", "writeBytes", "close")) {
                     authorize("terminal", values, PluginApprovalOperation.EXECUTE_COMMAND, handler, sessionTarget = tab?.let { JsonPrimitive(it.id) })
                 }
-                meta(invoke(handler, values))
+                return meta(invoke(handler, values))
             }
             private suspend fun start(command: String, title: String?, notify: Boolean, sessionId: String?, owner: TerminalResourceOwner?, runtimeOwner: RuntimeOwner? = null, onOutput: ((ByteArray) -> Unit)? = null): String {
                 val values = buildJsonObject {
@@ -573,7 +581,7 @@ class PluginExecutionBackendAdapter(
             override fun listAllOwnedTabs(owner: RuntimeOwner): List<TabInfo> = listOwnedTabs(owner)
             override suspend fun closeOwnedTab(id: String, owner: RuntimeOwner): TerminalCloseResult? {
                 val tab = lookup(id)?.takeIf { it.runtimeOwner == owner } ?: return null
-                return if (close(id, tab)) TerminalCloseResult() else null
+                return if (close(id, tab)) TerminalCloseResult(LocalRuntimeCleanup.VERIFIED) else null
             }
             override fun writePluginInput(id: String, owner: TerminalResourceOwner, text: String, appendNewline: Boolean): Boolean =
                 lookup(id, owner)?.let { acknowledged(call("send", it, buildJsonObject { put("input", text); put("appendNewline", appendNewline) })) } ?: false
@@ -596,20 +604,29 @@ class PluginExecutionBackendAdapter(
                 TabInfo(id, tab.title, true, status.running, tab.command, runtimeOwner = tab.runtimeOwner,
                     taskStatus = status.taskStatus, cleanupStatus = status.cleanupStatus, exitCode = status.exitCode, exitKnown = status.exitKnown)
             }
-            private fun close(id: String, tab: BackendTerminalTab): Boolean {
-                val result = call("close", tab)
-                if (result["ok"] != JsonPrimitive(true) || result["cleanupStatus"] != JsonPrimitive("VERIFIED")) return false
+            private suspend fun close(id: String, tab: BackendTerminalTab): Boolean = tab.closeGate.withLock {
+                if (!tab.closeAcknowledged) {
+                    val result = terminalCall("close", tab, EMPTY)
+                    if (result["ok"] != JsonPrimitive(true) || result["cleanupStatus"] != JsonPrimitive("VERIFIED")) return@withLock false
+                    tab.closeAcknowledged = true
+                }
+                val stream = tab.streamJob ?: return@withLock false
+                if (withTimeoutOrNull(5_000) { stream.cancelAndJoin() } == null) return@withLock false
+                checkCurrent()
                 synchronized(tabs) { tabs.remove(id, tab) }
-                tab.streamJob?.cancel()
-                return true
+                true
             }
-            override fun closeTab(id: String): Boolean = lookup(id)?.let { close(id, it) } ?: false
+            override fun closeTab(id: String): Boolean = lookup(id)?.let {
+                runBlocking(Dispatchers.IO + WorkspaceExecutionContext.blockingContext()) { close(id, it) }
+            } ?: false
         }
     }
 
     private class BackendTerminalTab(val id: String, val remoteId: String, val owner: TerminalResourceOwner?,
         val runtimeOwner: RuntimeOwner?, val title: String, val command: String) {
-        var streamJob: Job? = null
+        val closeGate = Mutex()
+        var closeAcknowledged = false
+        @Volatile var streamJob: Job? = null
         @Volatile var lastStatus: TerminalTabStatus? = null
     }
 
