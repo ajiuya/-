@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.checkpoint
 
 import android.content.Context
+import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.local.dao.CheckpointDao
 import com.aicode.feature.agent.data.local.entity.CheckpointEntity
@@ -8,10 +9,13 @@ import com.aicode.feature.agent.data.local.entity.CheckpointFileSnapshotEntity
 import com.aicode.feature.agent.domain.tool.FileVersionRegistry
 import com.aicode.feature.agent.domain.tool.WorkspaceFileLock
 import com.aicode.feature.workspace.domain.FileAccessProvider
+import com.aicode.feature.workspace.domain.FileReadTooLargeException
+import com.aicode.feature.workspace.domain.sha256Fingerprint
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -91,33 +95,27 @@ class CheckpointManager @Inject constructor(
             return@withContext
         }
 
+        val exists = fileAccess.exists(filePath)
+        val changeType = if (exists) "MODIFY" else "CREATE"
+        val original = if (exists) {
+            try {
+                fileAccess.readBytes(filePath, MAX_SNAPSHOT_BYTES)
+            } catch (e: FileReadTooLargeException) {
+                throw IOException(
+                    context.getString(R.string.checkpoint_snapshot_too_large, MAX_SNAPSHOT_BYTES / 1024 / 1024, filePath),
+                    e
+                )
+            }
+        } else null
+        val fingerprint = original?.let(::sha256Fingerprint)
+
         val snapshotDir = File(baseCheckpointDir, "$sessionId/$checkpointId")
         if (!snapshotDir.exists()) {
             snapshotDir.mkdirs()
         }
-
-        val exists = fileAccess.exists(filePath)
-        val changeType = if (exists) "MODIFY" else "CREATE"
         val snapshotFileName = "${UUID.randomUUID()}_${File(filePath).name}"
         val snapshotFile = File(snapshotDir, snapshotFileName)
-
-        // 记下拍摄时的内容指纹，供回滚前判断「这文件在快照之后是否被别人改过」。
-        // 算不出来（文件过大、IO 异常）就留 null，回滚时按「未知版本」放行——
-        // 版本信息是锦上添花，不能因为它拿不到就让快照本身失败。
-        val fingerprint = if (exists) {
-            runCatching { fileAccess.fingerprint(filePath) }
-                .onFailure { FileLogger.w(TAG, "快照指纹计算失败，按未知版本记录: $filePath", it) }
-                .getOrNull()
-        } else {
-            null
-        }
-
-        if (changeType == "MODIFY") {
-            val originalContent = fileAccess.readFile(filePath)
-            snapshotFile.writeText(originalContent)
-        } else {
-            snapshotFile.writeText("") // 标示创建空记录
-        }
+        snapshotFile.writeText(original?.decodeToString().orEmpty(), Charsets.UTF_8)
 
         val snapshotEntity = CheckpointFileSnapshotEntity(
             id = UUID.randomUUID().toString(),
@@ -251,5 +249,6 @@ class CheckpointManager @Inject constructor(
 
     private companion object {
         const val TAG = "CheckpointManager"
+        const val MAX_SNAPSHOT_BYTES = 8L * 1024 * 1024
     }
 }

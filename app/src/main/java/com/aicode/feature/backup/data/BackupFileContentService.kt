@@ -16,6 +16,7 @@ import com.aicode.feature.backup.domain.BackupContentSectionMeta
 import com.aicode.feature.backup.domain.BackupOptions
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.HostTransferBackend
 import com.aicode.feature.workspace.domain.RemoteAgentConfigCache
@@ -422,6 +423,8 @@ class BackupFileContentService @Inject constructor(
                 val name = meta.workspaceName?.takeIf(BackupContentArchive::validPart) ?: throw TargetUnavailableException()
                 val locals = workspaces.captureBackupLocalWorkspaces()
                 val existing = locals.singleOrNull { it.workspace.name == name }
+                if (existing?.workspace?.type != WorkspaceType.EXTERNAL_LOCAL &&
+                    PluginLaunchDirectory.isReserved(File(context.filesDir, "projects"), name)) throw TargetUnavailableException()
                 if (existing != null) {
                     if (!existing.workspace.available || existing.workspace.type == WorkspaceType.REMOTE) throw TargetUnavailableException()
                     val root = File(appFile(File(existing.workspace.path)), ".aicode")

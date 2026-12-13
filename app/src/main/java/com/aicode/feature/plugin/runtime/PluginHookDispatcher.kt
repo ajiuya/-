@@ -70,7 +70,7 @@ class PluginHookDispatcher @Inject constructor(
         plugins.registerLifecycleSink { lifecycle(it) }
         scope.launch { for (event in events) try { event() } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            FileLogger.w("PluginHooks", "Plugin observer failed: ${failure.javaClass.simpleName}")
+            logFailure("observer", failure)
         } }
         scope.launch {
             plugins.ensureLoaded(); capabilities.ensureLoaded()
@@ -254,7 +254,16 @@ class PluginHookDispatcher @Inject constructor(
                 PluginHookTransform.logs(returned).forEach { line -> FileLogger.i("plugin:${hook.capture.id}/${hook.value.localId}", PluginHttpHeaders.redactText(line, secretHeaders)) }
             }
         } catch (failure: CancellationException) { currentCoroutineContext().ensureActive(); null }
-        catch (failure: Exception) { FileLogger.w("PluginHooks", "Plugin hook failed: ${failure.javaClass.simpleName}"); null }
+        catch (failure: Exception) { logFailure("hook", failure); null }
+    }
+
+    private fun logFailure(stage: String, failure: Exception) {
+        val code = when (failure) {
+            is PluginHostException -> failure.code
+            is PluginProcessException -> failure.code
+            else -> null
+        }?.takeIf { it in pluginDiagnosticCodes } ?: "OTHER"
+        scope.launch { FileLogger.w("PluginHooks", "stage=$stage code=$code") }
     }
 
     private suspend fun foreground(hook: PluginContribution<PluginHook>, context: AgentContext): PluginInvocationContext? = try {

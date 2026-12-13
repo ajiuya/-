@@ -56,7 +56,8 @@ class StdioTransport(
     private val runtimeCommands: LocalRuntimeCommands? = null,
     private val runtimeCapture: LocalRuntimeCapture? = null,
     private val checkSource: () -> Unit = {},
-    private val sourceChanges: Flow<Unit> = emptyFlow()
+    private val sourceChanges: Flow<Unit> = emptyFlow(),
+    private val onClosed: (StdioTransport) -> Unit = {}
 ) : McpTransport {
 
     private companion object {
@@ -87,7 +88,8 @@ class StdioTransport(
 
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
-    @Volatile private var closed = false
+    @Volatile internal var isClosed = false
+        private set
     private val lifecycleLock = Any()
 
     init {
@@ -98,10 +100,15 @@ class StdioTransport(
         }
     }
 
-    private fun checkCurrent() {
-        if (closed) throw McpException(message = "[$serverName] transport is closed")
-        checkSource()
-        runtimeCapture?.checkCurrent()
+    internal fun checkCurrent() {
+        if (isClosed) throw McpException(message = "[$serverName] transport is closed")
+        try {
+            checkSource()
+            runtimeCapture?.checkCurrent()
+        } catch (failure: Exception) {
+            close()
+            throw failure
+        }
     }
 
     override suspend fun request(method: String, params: JsonObject?): JsonRpcResponse {
@@ -146,16 +153,16 @@ class StdioTransport(
 
     override fun close() {
         val owned = synchronized(lifecycleLock) {
-            if (closed) return
-            closed = true
+            if (isClosed) return
+            isClosed = true
             val captured = process
             process = null
             writer = null
             captured
         }
         failAllPending("transport is closed")
-        if (owned == null) { scope.cancel(); return }
-        stopOwned(owned)
+        if (owned == null) scope.cancel() else stopOwned(owned)
+        onClosed(this)
     }
 
     private fun stopOwned(owned: Process) {
@@ -272,8 +279,9 @@ class StdioTransport(
             FileLogger.w(TAG, "[$serverName] stdout 读循环异常结束: ${e.message}")
         } finally {
             FileLogger.i(TAG, "[$serverName] stdout 已结束（进程可能已退出）")
-            logExitCode(p)
             failAllPending("server stdout 已关闭")
+            close()
+            logExitCode(p)
         }
     }
 

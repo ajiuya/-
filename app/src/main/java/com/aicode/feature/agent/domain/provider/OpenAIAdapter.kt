@@ -488,7 +488,13 @@ class OpenAIAdapter @Inject constructor(
                         request = buildRequest(endpoint)
                         requestBaseUrl = endpoint
                     }
-                    withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
+                    val call = api.streamChatCompletion(
+                        url = resolveApiUrl(endpoint),
+                        authorization = "Bearer $key",
+                        extraHeaders = extraHeaders(key),
+                        request = request
+                    )
+                    withFirstContentTimeout(firstByteTimeoutMs, prepareCall = call) { firstContent ->
             val textBuilder = StringBuilder()
             val budget = StreamBudget()
             // tool_call index -> 累积中的工具调用（保序）。
@@ -502,12 +508,7 @@ class OpenAIAdapter @Inject constructor(
             var streamCachedInputTokens = 0
             var streamCacheCreationTokens = 0
 
-            val body = firstContent.awaitBody(api.streamChatCompletion(
-                url = resolveApiUrl(endpoint),
-                authorization = "Bearer $key",
-                extraHeaders = extraHeaders(key),
-                request = request
-            ))
+            val body = firstContent.awaitBody(call)
 
             body.use { rb ->
                 firstContent.attach { rb.close() }

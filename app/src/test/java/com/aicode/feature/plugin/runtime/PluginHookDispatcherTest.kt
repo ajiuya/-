@@ -162,6 +162,21 @@ class PluginHookDispatcherTest {
             assertEquals(empty, before.await().arguments)
         } finally { f.close() }
     }
+    @Test fun autostartCaptureFailuresOnlyLogTheStageAndKnownCode() = runBlocking<Unit> {
+        val f = Fixture()
+        val logged = CompletableDeferred<String>()
+        try {
+            f.install(listOf(PluginHookEvents.APP_STARTED to PluginHookModes.OBSERVE))
+            coEvery { f.gateway.captureBackgroundContext(any(), PluginCapability.AUTOSTART) } throws
+                PluginHostException("PLUGIN_RUNTIME_UNAVAILABLE", "fixture-private-detail")
+            every { FileLogger.w("PluginHooks", any<String>()) } answers { logged.complete(secondArg()); Unit }
+            f.dispatcher.start()
+            assertEquals("stage=observer code=PLUGIN_RUNTIME_UNAVAILABLE", withTimeout(5_000) { logged.await() })
+            io.mockk.coVerify(exactly = 1) { f.gateway.captureBackgroundContext(any(), PluginCapability.AUTOSTART) }
+            assertTrue(f.factory.launches.isEmpty())
+        } finally { f.close() }
+    }
+
     @Test fun autostartRunsWithDefaultCapabilityAndUsesExplicitBackgroundCapability() = runBlocking<Unit> {
         val f = Fixture()
         try {

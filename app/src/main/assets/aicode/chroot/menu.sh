@@ -1,0 +1,264 @@
+#!/bin/sh
+
+CHROOT_HOME=/root
+CHROOT_READY=$CHROOT_HOME/.ajiu-environment-ready
+CHROOT_TOOL_PATH=$PATH
+
+chroot_confirm() {
+    printf '%s [y/N]: ' "$1"
+    IFS= read -r answer && { [ "$answer" = y ] || [ "$answer" = Y ]; }
+}
+
+chroot_has() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+chroot_tool_ready() {
+    case "$1" in
+        java|javac) [ -z "${JAVA_HOME:-}" ] || { [ -f "$JAVA_HOME/bin/$1" ] && [ -x "$JAVA_HOME/bin/$1" ]; return; } ;;
+        unzip) unzip -v </dev/null >/dev/null 2>&1; return ;;
+        curl) [ "${2:-}" != android ] || { chroot_has curl; return; } ;;
+    esac
+    PATH=$CHROOT_TOOL_PATH command -v "$1" >/dev/null 2>&1
+}
+
+chroot_verify() (
+    case "$1:${2:-}" in unzip:*|curl:android) ;; *) PATH=$CHROOT_TOOL_PATH ;; esac
+    case "$1" in
+        go) go version ;;
+        java|javac)
+            jdk_tool=${JAVA_HOME:+$JAVA_HOME/bin/}$1
+            version=$("$jdk_tool" -version 2>&1) || return 1
+            major=$(printf '%s\n' "$version" | command -p awk '/^(javac |openjdk version |java version )/ {gsub(/"/, ""); split($NF, v, /[.]/); if ($1!="javac") split($3, v, /[.]/); print v[1]; exit}')
+            [ "$major" -ge "${JDK_MIN:-1}" ] && { [ -z "$JDK_EXACT" ] || [ "$major" = "$JDK_EXACT" ]; } ;;
+        unzip) unzip -v ;;
+        composer) COMPOSER_ALLOW_SUPERUSER=1 composer --no-plugins --no-scripts --version ;;
+        *) "$1" --version ;;
+    esac </dev/null >/dev/null 2>&1
+)
+
+chroot_jdk_package() {
+    for major in ${JDK_EXACT:-21 17}; do
+        case "$PMGR" in
+            apk)
+                candidate=openjdk$major-jdk
+                apk search -e "$candidate" | grep -q "^$candidate-[0-9]" || continue ;;
+            apt)
+                candidate=openjdk-$major-jdk-headless
+                LC_ALL=C apt-cache policy "$candidate" | grep -q '^  Candidate: [0-9]' || continue ;;
+        esac
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+chroot_install_packages() (
+    cd "$CHROOT_HOME" || return 1
+    unset ENV BASH_ENV CDPATH JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS JDK_JAVAC_OPTIONS NODE_OPTIONS PYTHONPATH PYTHONHOME
+    tools='bash curl rg git'
+    JDK_MIN=1
+    JDK_EXACT=
+    for runtime in $1; do
+        case "$runtime" in
+            node) tools="$tools node npm" ;;
+            python) tools="$tools python3 pip3" ;;
+            java|java17|java21) tools="$tools java javac"; JDK_EXACT=${runtime#java} ;;
+            android) tools="$tools java javac unzip"; JDK_MIN=17 ;;
+            go) tools="$tools go" ;;
+            rust) tools="$tools rustc cargo" ;;
+            php) tools="$tools php composer" ;;
+            *) return 1 ;;
+        esac
+    done
+    case " $tools " in
+        *' java '*)
+            if [ -n "${JAVA_HOME:-}" ] && ! { chroot_tool_ready java && chroot_tool_ready javac; }; then
+                printf 'JAVA_HOME 未指向完整 JDK，请先修正或取消该设置。\n'
+                return 1
+            fi ;;
+    esac
+    present= missing= packages=
+    for tool in $tools; do
+        if chroot_tool_ready "$tool" "$1"; then
+            present="$present $tool"
+            continue
+        fi
+        missing="$missing $tool"
+        case "$PMGR:$tool" in
+            *:rg) pkg=ripgrep ;;
+            *:node) pkg=nodejs ;;
+            apk:pip3) pkg=py3-pip ;;
+            apt:pip3) pkg=python3-pip ;;
+            apt:go) pkg=golang-go ;;
+            apk:rustc) pkg=rust ;;
+            apt:php) pkg=php-cli ;;
+            *:java|*:javac) pkg=JDK ;;
+            *) pkg=$tool ;;
+        esac
+        case " $packages " in *" $pkg "*) ;; *) packages="${packages:+$packages }$pkg" ;; esac
+    done
+    printf '\n已有工具（保留）：%s\n' "${present:- 无}"
+    if [ -n "$missing" ]; then
+        [ -n "$PMGR" ] || { printf '当前镜像不支持自动安装，请手动准备：%s\n' "$missing"; return 1; }
+        printf '待补工具：%s\n包管理器：%s，软件包：%s\n' "$missing" "$PMGR" "$packages"
+        case " $packages " in *' JDK '*) printf 'JDK 主版本：%s\n' "${JDK_EXACT:-优先 21，其次 17}" ;; esac
+        chroot_confirm '使用当前软件源联网更新索引、安装上述包及其依赖并验证？' || return 2
+    else
+        chroot_confirm '所选命令均已存在，仅运行版本检查并确认完成？' || return 2
+    fi
+    for tool in $present; do
+        if ! chroot_verify "$tool" "$1"; then
+            printf '已有 %s 版本或运行状态不符合要求，请手动检查；未替换。\n' "$tool"
+            return 1
+        fi
+    done
+    if [ -n "$missing" ]; then
+        case "$PMGR" in
+            apk) apk update || return 1 ;;
+            apt) apt-get -o APT::Update::Error-Mode=any update || return 1 ;;
+        esac
+        scenario=$1
+        set --
+        for pkg in $packages; do
+            if [ "$pkg" = JDK ]; then
+                pkg=$(chroot_jdk_package) || { printf '软件源中未找到所需的完整 JDK。\n'; return 1; }
+            fi
+            set -- "$@" "$pkg"
+        done
+        case "$PMGR" in
+            apk) apk add "$@" || return 1 ;;
+            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-remove "$@" || return 1 ;;
+        esac
+        hash -r 2>/dev/null || :
+        for tool in $tools; do
+            chroot_verify "$tool" "$scenario" || { printf '安装后 %s 仍不可用，请检查版本和路径。\n' "$tool"; return 1; }
+        done
+    fi
+    return 0
+)
+
+install_light_runtimes() { chroot_install_packages "$1"; }
+
+chroot_custom() {
+    printf '附加工具（基础工具必选）：1 Node.js  2 Python  3 Java  4 Go  5 Rust  6 PHP\n'
+    printf '输入编号，空格分隔；3:17 或 3:21 选择 JDK 主版本，回车取消：'
+    IFS= read -r choices || return 2
+    case "$choices" in ''|*[!0-9:\ ]*) return 2 ;; esac
+    selected=
+    for item in $choices; do
+        case "$item" in
+            1) name=node ;; 2) name=python ;; 3) name=java ;;
+            3:17) name=java17 ;; 3:21) name=java21 ;;
+            4) name=go ;; 5) name=rust ;; 6) name=php ;;
+            *) return 2 ;;
+        esac
+        case "$name:$selected" in java*:*' java'*) printf '请只选一个 JDK 主版本。\n'; return 2 ;; esac
+        case " $selected " in *" $name "*) ;; *) selected="$selected $name" ;; esac
+    done
+    [ -n "$selected" ] || return 2
+    chroot_install_packages "$selected"
+}
+
+chroot_scenarios() {
+    while :; do
+        printf '\nCHROOT 环境安装 · %s\n' "${PMGR:-手动管理}"
+        i=1
+        for scenario in common base node python java go rust php; do
+            printf '  %s. ' "$i"
+            "scenario_name_$scenario"
+            i=$((i + 1))
+        done
+        printf '  9. Android / Kotlin（JDK 17+、SDK 36、Build Tools 35.0.0）\n'
+        printf '  c. 自选工具和 JDK 版本\n  m. 网络检测与软件源\n  s. 查看已有工具\n  0. 返回终端\n请选择：'
+        IFS= read -r choice || return 2
+        case "$choice" in
+            1) install_scenario_common; return ;;
+            2) install_scenario_base; return ;;
+            3) install_scenario_node; return ;;
+            4) install_scenario_python; return ;;
+            5) install_scenario_java; return ;;
+            6) install_scenario_go; return ;;
+            7) install_scenario_rust; return ;;
+            8) install_scenario_php; return ;;
+            9) chroot_android_install; return ;;
+            c|C) chroot_custom; return ;;
+            m|M) chroot_mirror_menu ;;
+            s|S)
+                for tool in bash curl rg git node npm python3 pip3 java javac go rustc cargo php composer; do
+                    if chroot_tool_ready "$tool"; then printf '  已找到 %s\n' "$tool"; else printf '  未找到 %s\n' "$tool"; fi
+                done
+                chroot_android_status ;;
+            0|'') return 2 ;;
+            *) printf '请选择菜单中的编号。\n' ;;
+        esac
+    done
+}
+
+chroot_first_run() {
+    printf '\nCHROOT 首次环境准备 · 只影响当前实例\n'
+    printf '  1. 自动安装依赖（bash、curl、ripgrep、git、Node.js/npm、Python 3/pip）\n'
+    printf '  2. 环境安装（按场景、自选工具、网络检测与软件源）\n'
+    printf '  3. 手动安装，不再提示\n  4. 退出，下次再提示\n请选择 [1-4]：'
+    IFS= read -r choice || return 2
+    case "$choice" in
+        1) install_scenario_common ;;
+        2) chroot_scenarios ;;
+        3) chroot_confirm '缺少 rg、Git 或语言运行时会影响相应功能。确认自行安装且不再提示？' || return 2 ;;
+        *) return 2 ;;
+    esac
+}
+
+chroot_menu() {
+    if ! chroot_has flock; then
+        printf '缺少 flock，无法互斥准备环境，请先手动安装该工具。\n' >&2
+        return 1
+    fi
+    if ! flock -n 9; then
+        printf '无法取得环境安装锁。若已有终端在准备环境，请在该终端继续。\n' >&2
+        return 2
+    fi
+    PMGR=
+    if chroot_has apk; then PMGR=apk; elif chroot_has apt-get; then PMGR=apt; fi
+    if [ "$1" = --first-run ]; then
+        [ ! -d "$CHROOT_READY" ] || return 0
+        chroot_first_run
+    else
+        chroot_scenarios
+    fi
+    case $? in
+        0)
+            if [ ! -d "$CHROOT_READY" ] && ! mkdir "$CHROOT_READY"; then
+                printf '无法记录本实例的完成状态，下次将再次提示。\n' >&2
+                return 1
+            fi
+            printf '已完成环境选择。需要补装时可运行 aicode。\n' ;;
+        2) return 0 ;;
+        *) printf '环境准备失败。请检查软件源、磁盘及上方提示，运行 aicode 重试。\n' >&2; return 1 ;;
+    esac
+}
+
+chroot_entry() {
+    if [ ! -t 0 ]; then
+        [ "$1" = --first-run ] && return 0
+        printf '请在交互式终端内运行 aicode。\n' >&2
+        return 1
+    fi
+    [ "$1" != --first-run ] || [ ! -d "$CHROOT_READY" ] || return 0
+    PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin chroot_menu "$1" 9< "$CHROOT_HOME"
+}
+
+case "${1:-}" in
+    --first-run)
+        [ "$#" = 2 ] || exit 2
+        first_shell=$2
+        initial_path=$PATH
+        trap 'trap - INT; exec 9<&-; PATH=$initial_path; printf "\\n"; exec "$first_shell" -i' INT
+        chroot_entry --first-run
+        trap - INT
+        PATH=$initial_path
+        chroot_android_env
+        exec "$first_shell" -i ;;
+    ''|--env) chroot_entry --env ;;
+    *) printf '用法：aicode\n' >&2; exit 2 ;;
+esac

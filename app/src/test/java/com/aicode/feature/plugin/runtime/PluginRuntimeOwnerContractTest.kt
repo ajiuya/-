@@ -118,6 +118,30 @@ class PluginRuntimeOwnerContractTest {
         assertNotSame(source, guarded.authorityIdentity)
     }
 
+    @Test(timeout = 15_000) fun launcherConfirmsCommandBeforeRpcWithoutUsingItsExitCode() {
+        val factory = LocalPluginProcessFactory(mockk(), mockk(), mockk(), mockk(), LocalServiceBackendFixture().registry)
+        fun checkLaunch(command: List<String>, exit: Int, code: String?, tool: String? = null, directory: String = temporary.root.path) {
+            val launch = PluginLocalLaunch(ContainerProfile.BUILTIN_ALPINE, directory, command, emptyMap(), dependencyTool = tool)
+            val process = ProcessBuilder(listOf("/bin/sh") + launch.launcherArguments()).apply {
+                environment()["PATH"] = temporary.root.path
+            }.start()
+            try {
+                assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(exit, process.exitValue())
+                val stdout = process.inputStream
+                if (code == null) factory.verifyLauncher(stdout) else {
+                    assertEquals(code, assertThrows(PluginProcessException::class.java) { factory.verifyLauncher(stdout) }.code)
+                }
+                assertEquals(if (code == null) "M" else "", stdout.bufferedReader().readText())
+            } finally { process.destroy() }
+        }
+        checkLaunch(listOf("missing-fixture-command"), 127, "PLUGIN_RUNTIME_MISSING")
+        checkLaunch(listOf("/bin/sh", "-c", "printf M; exit 127"), 127, null)
+        checkLaunch(listOf("/bin/sh"), 127, "PLUGIN_RUNTIME_MISSING", tool = "npm")
+        checkLaunch(listOf("/bin/sh"), 1, "PLUGIN_DEPENDENCY_TOOL", tool = "pip")
+        checkLaunch(listOf("/bin/sh"), 1, "PLUGIN_START_FAILED", directory = temporary.root.resolve("absent").path)
+    }
+
     @Test fun localChrootFactoryConsumesOnlyTheExplicitPluginCapture() = runTest {
         val commands = mockk<LocalRuntimeCommands>()
         val engine = mockk<LinuxContainerEngine>()

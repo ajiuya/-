@@ -37,6 +37,9 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
     private val appContext = context.applicationContext
     private val filesDir = context.filesDir.canonicalFile
     private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val environmentTool = ChrootEnvironmentTool { path ->
+        appContext.assets.open(path).bufferedReader().use { it.readText() }
+    }
 
     fun capture(profile: ContainerProfile, workspacePath: String): ChrootAppSources {
         if (!profile.isChroot || profile.extraBindings.isNotEmpty() || profile.extraArgs.isNotEmpty()) {
@@ -68,6 +71,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             mount(dnsFile, "/etc/resolv.conf", true, false, identity.uid)
         )
         prepareChrootToolOutputDirectory(filesDir, identity.uid)
+        environmentTool.prepare(filesDir, identity.uid)
         ContainerInstaller.prepareGitAuthentication(appContext)
         CONFIG_DIRECTORIES.forEach { name ->
             val source = File(filesDir, "aicode/$name")
@@ -264,25 +268,28 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
     }
 }
 
-internal fun prepareChrootToolOutputDirectory(root: File, uid: Int): File {
+internal fun prepareChrootToolOutputDirectory(root: File, uid: Int): File =
+    prepareChrootAppDirectory(root, uid, "aicode", "tool-output")
+
+internal fun prepareChrootAppDirectory(root: File, uid: Int, vararg components: String): File {
     fun identity(directory: File): ChrootFileIdentity {
         var ancestor: File? = directory
         while (ancestor != null) {
             if (!Files.isDirectory(ancestor.toPath(), NOFOLLOW_LINKS)) {
-                throw IOException("CHROOT output directory has an unsupported ancestor")
+                throw IOException("CHROOT application directory has an unsupported ancestor")
             }
             ancestor = ancestor.parentFile
         }
         val attributes = Files.readAttributes(directory.toPath(), "unix:uid,dev,ino,isDirectory", NOFOLLOW_LINKS)
         if (attributes["isDirectory"] != true || (attributes["uid"] as Number).toInt() != uid) {
-            throw IOException("CHROOT output directory is not owned by the application")
+            throw IOException("CHROOT application directory is not owned by the application")
         }
         return ChrootFileIdentity((attributes["dev"] as Number).toLong(), (attributes["ino"] as Number).toLong())
     }
 
     var parent = root
     val rootIdentity = identity(root)
-    for (name in listOf("aicode", "tool-output")) {
+    for (name in components) {
         val parentIdentity = identity(parent)
         val directory = File(parent, name)
         try {
@@ -291,7 +298,7 @@ internal fun prepareChrootToolOutputDirectory(root: File, uid: Int): File {
         }
         identity(directory)
         if (identity(parent) != parentIdentity || identity(root) != rootIdentity) {
-            throw IOException("CHROOT output directory source changed")
+            throw IOException("CHROOT application directory source changed")
         }
         parent = directory
     }

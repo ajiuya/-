@@ -144,6 +144,8 @@ class WorkspaceRepository @Inject constructor(
 
     fun pluginLaunchRoot(): String = projectsRoot.canonicalPath
 
+    internal val pluginLaunchProjects: File get() = File(context.filesDir, "projects")
+
     fun currentWorkspaceRef(): WorkspaceRef? = _current.value?.let(::referenceOf)
 
     internal fun referenceOf(workspace: Workspace): WorkspaceRef? {
@@ -785,7 +787,7 @@ class WorkspaceRepository @Inject constructor(
     }
 
     private suspend fun refreshLocalWorkspaces(): List<Workspace> {
-        val internal = projectsRoot.listFiles { f -> f.isDirectory }
+        val internal = projectsRoot.listFiles { f -> f.isDirectory && !PluginLaunchDirectory.isReserved(projectsRoot, f.name) }
             ?.sortedBy { it.name.lowercase() }
             ?.map { Workspace(name = it.name, path = it.absolutePath) }
             ?: emptyList()
@@ -904,7 +906,8 @@ class WorkspaceRepository @Inject constructor(
         val checkTarget = {
             checkCurrent()
             checkInitializationSelection(source, selection)
-            check(_initialized.value && readySource === source && _workspaces.value.any { it == target && it.available }) {
+            check(_initialized.value && readySource === source && _workspaces.value.any { it == target && it.available } &&
+                (target.type != WorkspaceType.INTERNAL || !PluginLaunchDirectory.isReserved(projectsRoot, target.name))) {
                 "Workspace management target changed"
             }
         }
@@ -1264,6 +1267,7 @@ class WorkspaceRepository @Inject constructor(
             }
             FileLogger.i(TAG, "移除外部工作区关联: $name")
         } else if (isLocal()) {
+            if (PluginLaunchDirectory.isReserved(projectsRoot, name)) return@withContext
             File(projectsRoot, name).deleteRecursively()
             target?.let { sessionUseCase.deleteSessionsByWorkspace(it.path) }
         } else {
@@ -1320,6 +1324,7 @@ class WorkspaceRepository @Inject constructor(
                     if (attrs.isSymbolicLink) throw IOException("Linked backup workspace is not supported")
                     if (!attrs.isDirectory) continue
                     val directory = entry.toFile()
+                    if (PluginLaunchDirectory.isReserved(root, directory.name)) continue
                     val identity = directoryIdentity(directory) ?: throw IOException("Backup workspace disappeared")
                     val workspace = Workspace(directory.name, directory.absolutePath)
                     result += BackupLocalWorkspace(workspace) {

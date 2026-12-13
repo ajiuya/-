@@ -26,6 +26,9 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
+import com.aicode.feature.agent.domain.container.BackendCapabilities
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.NativeExecutionBackend
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
@@ -37,7 +40,11 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.root.RootAccessState
+import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import io.mockk.mockk
 import com.aicode.feature.settings.presentation.component.ChrootAuthorizationSummary
 import com.aicode.feature.settings.presentation.component.ChrootProfileSettings
 import com.aicode.feature.settings.presentation.component.ChrootSettingsDialogs
@@ -225,6 +232,67 @@ class ChrootSettingsUiTest {
             pump()
             assertTrue(!textEnabled(R.string.common_delete))
             assertEquals(0, ordinaryDeletes)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun selectingTheSameChrootUnderAPluginConfirmsTheExactBackendRequestInsteadOfRewritingItsId() {
+        val registry = ExecutionBackendRegistry()
+        val installed = profile.copy(chrootInstance = instance)
+        val source = registry.publish(NativeExecutionBackend("test.sample:cloud",
+            WorkspaceRef.pluginBackendId("test.sample", "cloud"), "Plugin", BackendCapabilities(), mockk(), mockk(), null), Any()) {}
+        registry.setActiveBackend(source.backend.id)
+        val snapshot = ContainerProfileSnapshot(installed.id, installed.id, listOf(installed), 2, 5, Any())
+        val local = registry.publish(NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
+            WorkspaceRef.nativeLocal(installed.id, "/").backendInstanceId, installed.name,
+            BackendCapabilities(isRemoteEnvironment = false), mockk(), mockk(), null), snapshot) {}
+        val request = ExecutionBackendSwitchCoordinator.Request(registry.captureSelection(), local, ExecutionMode.LOCAL_PROOT, 1, 2, 5)
+        var choices by mutableStateOf(ExecutionBackendSwitchCoordinator.Choices(source, listOf(request)))
+        val switches = mutableListOf<ExecutionBackendSwitchCoordinator.Request>()
+        var ordinaryChanges = 0
+        render(content = {
+            ContainerSection(profiles = listOf(installed), activeProfileId = installed.id,
+                onSelect = { ordinaryChanges++ }, onSwitchConfirmed = { ordinaryChanges++ },
+                onSaveCustom = { _, _, _ -> }, onEditCustom = { _, _ -> }, onDeleteProfile = {},
+                backendChoices = choices, onSelectBackend = { switches += it })
+        }) {
+            clickText(installed.name)
+            pump()
+            assertTrue(textEnabled(R.string.common_switch))
+            assertTrue(switches.isEmpty())
+            choices = choices.copy(targets = listOf(request.copy(modeRevision = 3)))
+            pump()
+            assertTrue(!textEnabled(R.string.common_switch))
+            clickText(text(R.string.common_cancel))
+            pump()
+            choices = choices.copy(targets = listOf(request))
+            pump()
+            clickText(installed.name)
+            pump()
+            clickText(text(R.string.common_switch))
+            assertEquals(listOf(request), switches)
+            assertEquals(0, ordinaryChanges)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun chrootRemovalWarnsAboutTheSpecificRemoteOnlyFallbackBeforeConfirmation() {
+        val ssh = profile.copy(id = "ssh", name = "Remote server", mode = ExecutionMode.REMOTE_SSH,
+            rootfsSource = RootfsSource.RemoteSsh("reviewed-channel", "/remote"))
+        val before = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile, ssh), 2, 5, Any())
+        val confirmation = ChrootConfirmation.Instance(ChrootInstanceAction.REMOVE, profile, root, before)
+        val state = LocalRuntimeState(null, true, true, false, 0, 0, false)
+        var review by mutableStateOf(confirmation)
+        render(content = {
+            ChrootSettingsDialogs(ChrootSettingsUiState(states = mapOf(profile.id to state), rootState = root,
+                confirmation = review), {}, {}, {})
+        }) {
+            val warning = view.context.getString(R.string.container_chroot_remove_ssh_fallback, ssh.name, "reviewed-channel")
+            assertTrue(allText().contains(warning))
+            review = confirmation.copy(snapshot = ContainerProfileSnapshot(profile.id, profile.id,
+                listOf(profile, ssh, ContainerProfile.BUILTIN_ALPINE), 2, 6, Any()))
+            pump()
+            assertTrue(!allText().contains(warning))
         }
     }
 
@@ -443,6 +511,27 @@ class ChrootSettingsUiTest {
             clickText(text(R.string.container_chroot_recover_remove))
             pump()
             assertEquals(listOf(ChrootInstanceAction.RECOVER_REMOVE), actions)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun unpublishedInstallationDoesNotDirectTheUserToRuntimeRepair() {
+        val blocked = LocalRuntimeState(null, true, true, true, 0, 0, false, unpublishedInstall = true)
+        val ui = ChrootSettingsUiState(states = mapOf(profile.id to blocked), rootState = root,
+            error = R.string.container_chroot_status_unpublished)
+        render(content = {
+            Column {
+                ChrootProfileSettings(profile, ui, { _, _ -> error("unexpected action") }, {})
+                ChrootSettingsDialogs(ui, {}, {}, {})
+            }
+        }) {
+            val reason = text(R.string.container_chroot_status_unpublished)
+            assertTrue(allText().contains(reason))
+            assertTrue(!allText().contains(text(R.string.container_chroot_status_unknown)))
+            assertTrue(!allText().contains(view.context.getString(R.string.container_chroot_error_message, reason)))
+            assertTrue(!textEnabled(R.string.container_chroot_remove_configuration))
+            assertTrue(!textEnabled(R.string.container_chroot_repair_journal))
+            assertTrue(!textEnabled(R.string.container_chroot_create))
         }
     }
 

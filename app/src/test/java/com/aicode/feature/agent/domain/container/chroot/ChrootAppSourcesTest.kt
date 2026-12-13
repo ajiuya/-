@@ -35,8 +35,8 @@ class ChrootAppSourcesTest {
         val prop = File(gradle, "gradle.properties")
         val original = byteArrayOf(0xe9.toByte(), 0xff.toByte()) + "=before\r\norg.gradle.jvmargs=-Xmx6g".toByteArray()
         prop.writeBytes(original)
-        val manager = ChrootMobileBuildHomes(files, uid(files), ::openHostGradleEntry)
-        val identity = openHostGradleEntry(home, true).use { it.identity }
+        val manager = ChrootMobileBuildHomes(files, uid(files), ::openHostChrootEntry)
+        val identity = openHostChrootEntry(home, true).use { it.identity }
         val replacement = instance.copy(id = "b".repeat(24), inode = 82, installGeneration = 12346)
         val nextHome = mobileHome(files, replacement)
 
@@ -59,7 +59,7 @@ class ChrootAppSourcesTest {
     fun gradleRejectsMissingStaleAndSymlinkedIdentityAndDirectories() {
         val files = temporary.newFolder()
         val home = mobileHome(files, instance)
-        val manager = ChrootMobileBuildHomes(files, uid(files), ::openHostGradleEntry)
+        val manager = ChrootMobileBuildHomes(files, uid(files), ::openHostChrootEntry)
         val marker = File(home, ".instance")
         val expected = marker.readText()
         val dnsMarker = File(files, "chroot-dns/${instance.id}/.instance")
@@ -88,10 +88,10 @@ class ChrootAppSourcesTest {
         var guestOwned = true
         var gradleReads = 0
         val manager = ChrootMobileBuildHomes(files, appUid) { file, directory ->
-            val fd = openHostGradleEntry(file, directory)
+            val fd = openHostChrootEntry(file, directory)
             val isGradle = Files.isSameFile(fd.path.toPath(), gradle.toPath())
             if (isGradle) gradleReads++
-            PinnedGradleEntry(fd.path, fd.identity, if (guestOwned && isGradle) 0 else appUid, fd.links, fd.size, fd)
+            PinnedChrootEntry(fd.path, fd.identity, if (guestOwned && isGradle) 0 else appUid, fd.links, fd.size, fd)
         }
         assertTrue(manager.changes(instance, null, MobileBuildSettings()).isEmpty())
         assertEquals(0, gradleReads)
@@ -122,7 +122,7 @@ class ChrootAppSourcesTest {
         val sentinel = File(outside, "gradle.properties").also { it.writeText("user=preserved") }
         var swap = false
         val manager = ChrootMobileBuildHomes(files, uid(files)) { file, directory ->
-            val fd = openHostGradleEntry(file, directory)
+            val fd = openHostChrootEntry(file, directory)
             if (swap && Files.isSameFile(fd.path.toPath(), properties.toPath())) {
                 swap = false
                 Files.move(gradle.toPath(), File(home, ".old-gradle").toPath())
@@ -164,6 +164,51 @@ class ChrootAppSourcesTest {
     }
 
     @Test
+    fun chrootMenuIsOneExecutableFromBundledAssetsAndNeverReplacesTheProotEntry() {
+        val files = temporary.newFolder()
+        val assets = listOf(File("src/main/assets"), File("app/src/main/assets")).first { it.isDirectory }
+        val proot = File(files, "aicode/bin/aicode").apply { parentFile.mkdirs(); writeText("proot") }
+        val bundle = ChrootEnvironmentTool { File(assets, it).readText() }
+        val entry = File(files, "aicode/bin/chroot/aicode")
+        bundle.prepare(files, uid(files))
+        val script = entry.readText()
+        assertTrue(script.startsWith("#!/bin/sh\n"))
+        assertTrue(script.contains("install_scenario_node()"))
+        assertTrue(script.contains("chroot_android_install()"))
+        assertTrue(script.contains("chroot_mirror_menu()"))
+        assertTrue(script.contains("--first-run"))
+        assertFalse(script.contains("provision.sh"))
+        assertTrue(entry.canExecute())
+        val inode = Files.getAttribute(entry.toPath(), "unix:ino")
+        bundle.prepare(files, uid(files))
+        assertEquals(inode, Files.getAttribute(entry.toPath(), "unix:ino"))
+        entry.appendText("stale")
+        bundle.prepare(files, uid(files))
+        assertEquals(script, entry.readText())
+        assertEquals("proot", proot.readText())
+        assertEquals(listOf("aicode"), entry.parentFile.list()!!.toList())
+        assertEquals(0, ProcessBuilder("/bin/sh", "-n", entry.path).inheritIO().start().waitFor())
+    }
+
+    @Test
+    fun partialAssetReadOrSymlinkNeverDestroysThePreviousEntryOrWritesOutsideBin() {
+        for (part in listOf("bin", "bin/chroot", "bin/chroot/aicode")) {
+            val files = temporary.newFolder()
+            val target = temporary.newFolder()
+            val entry = File(files, "aicode/$part").apply { parentFile.mkdirs() }
+            Files.createSymbolicLink(entry.toPath(), target.toPath())
+            assertThrows(IOException::class.java) { ChrootEnvironmentTool { "true" }.prepare(files, uid(files)) }
+            assertTrue(target.list()!!.isEmpty())
+        }
+        val files = temporary.newFolder()
+        val entry = File(files, "aicode/bin/chroot/aicode").apply { parentFile.mkdirs(); writeText("previous") }
+        assertThrows(IOException::class.java) {
+            ChrootEnvironmentTool { if (it.endsWith("android.sh")) throw IOException("missing asset") else "true" }.prepare(files, uid(files))
+        }
+        assertEquals("previous", entry.readText())
+    }
+
+    @Test
     fun hostConfigAndOutputRejectSymlinksAndFilesWithoutChangingTheirTargets() {
         for (name in listOf("aicode", "aicode/tool-output")) {
             for (symbolic in listOf(false, true)) {
@@ -193,7 +238,7 @@ class ChrootAppSourcesTest {
     }
 }
 
-internal fun openHostGradleEntry(file: File, directory: Boolean): PinnedGradleEntry {
+internal fun openHostChrootEntry(file: File, directory: Boolean): PinnedChrootEntry {
     val proc = File("/proc/self/fd")
     fun matchingDescriptors() = proc.listFiles().orEmpty().filterTo(mutableSetOf()) {
         runCatching { Files.isSameFile(it.toPath(), file.toPath()) }.getOrDefault(false)
@@ -205,7 +250,7 @@ internal fun openHostGradleEntry(file: File, directory: Boolean): PinnedGradleEn
         val attributes = Files.readAttributes(descriptor.toPath(), "unix:isDirectory,isRegularFile,dev,ino,uid,nlink,size")
         if (attributes[if (directory) "isDirectory" else "isRegularFile"] != true) throw IOException("Unexpected fixture entry type")
         fun number(key: String) = (attributes.getValue(key) as Number).toLong()
-        return PinnedGradleEntry(descriptor, ChrootFileIdentity(number("dev"), number("ino")), number("uid").toInt(),
+        return PinnedChrootEntry(descriptor, ChrootFileIdentity(number("dev"), number("ino")), number("uid").toInt(),
             number("nlink"), number("size"), channel)
     } catch (failure: Throwable) {
         channel.close()

@@ -19,6 +19,9 @@ import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.DownloadedImageRecord
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.settings.data.repository.ExecutionModeRepository
 import com.aicode.feature.settings.data.repository.RootAccessSettingsRepository
 import io.mockk.Runs
 import io.mockk.coEvery
@@ -53,6 +56,8 @@ class ChrootSettingsViewModelTest {
     private val runtime = mockk<LocalRuntimeUserActions>()
     private val containers = mockk<ContainerSettingsRepository>()
     private val roots = mockk<RootAccessSettingsRepository>()
+    private val modes = mockk<ExecutionModeRepository>(relaxUnitFun = true)
+    private val holder = ExecutionModeHolder()
     private val changes = MutableStateFlow(0L)
     private val pending = MutableStateFlow<List<LocalRuntimeAuthorization>>(emptyList())
     private val root = MutableStateFlow(RootAccessState(true, 7, "test-authority"))
@@ -76,10 +81,12 @@ class ChrootSettingsViewModelTest {
         every { runtime.state(any()) } answers { runtimeState }
         every { containers.customProfilesFlow } returns profiles
         coEvery { containers.captureProfileSnapshot() } answers { snapshot }
+        coEvery { containers.reviewChrootImportCopy(any(), any()) } returns null
+        coEvery { containers.finishChrootRemoval(any(), any(), any(), any()) } just Runs
         every { containers.checkProfileSnapshot(any()) } just Runs
         every { roots.state } returns root
         coEvery { roots.snapshot() } answers { root.value }
-        viewModel = ChrootSettingsViewModel(runtime, containers, roots)
+        viewModel = ChrootSettingsViewModel(runtime, containers, roots, modes, holder)
         store.put("chroot", viewModel)
         settle()
     }
@@ -296,6 +303,79 @@ class ChrootSettingsViewModelTest {
     }
 
     @Test
+    fun onlyACompletedConfirmedRemovalAppliesTheReviewedSshFallback() {
+        val ssh = profile.copy(id = "ssh", mode = ExecutionMode.REMOTE_SSH, chrootInstance = null,
+            rootfsSource = RootfsSource.RemoteSsh("reviewed-channel", "/remote"))
+        snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile, ssh), 7, 9, repositoryIdentity)
+        runtimeState = runtimeState.copy(recoveryRequired = true)
+        coEvery { runtime.recoverAndRemoveInstanceFromUser(profile, root.value) } returnsMany
+            listOf(LocalRuntimeRemoval.RETRY_REQUIRED, LocalRuntimeRemoval.REMOVED)
+        coEvery { containers.finishChrootRemoval(snapshot, profile, null, any()) } coAnswers {
+            arg<suspend (ExecutionMode) -> Unit>(3)(ExecutionMode.REMOTE_SSH)
+        }
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+        settle()
+        coVerify(exactly = 0) { containers.finishChrootRemoval(any(), any(), any(), any()) }
+        viewModel.confirm()
+        settle()
+        coVerify(exactly = 0) { containers.finishChrootRemoval(any(), any(), any(), any()) }
+        assertEquals(ExecutionMode.LOCAL_PROOT, holder.currentMode())
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+        settle()
+        viewModel.confirm()
+        settle()
+        coVerify(exactly = 1) { containers.finishChrootRemoval(snapshot, profile, null, any()) }
+        coVerify(exactly = 1) { modes.setExecutionMode(ExecutionMode.REMOTE_SSH) }
+        assertEquals(ExecutionMode.REMOTE_SSH, holder.currentMode())
+        coVerify(exactly = 0) { containers.setActiveProfile(any()) }
+    }
+
+    @Test
+    fun sshOrderChangesWithoutARevisionCannotRedirectAnAlreadyReviewedDeletion() {
+        val first = profile.copy(id = "first", mode = ExecutionMode.REMOTE_SSH, chrootInstance = null,
+            rootfsSource = RootfsSource.RemoteSsh("first", "/remote"))
+        val second = first.copy(id = "second", rootfsSource = RootfsSource.RemoteSsh("second", "/remote"))
+        snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile, first, second), 7, 9, repositoryIdentity)
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+        settle()
+        assertNotNull(viewModel.uiState.value.confirmation)
+        snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile, second, first), 7, 9, repositoryIdentity)
+        viewModel.confirm()
+        settle()
+        assertEquals(R.string.container_chroot_summary_stale, viewModel.uiState.value.error)
+        coVerify(exactly = 0) { modes.setExecutionMode(any()) }
+        noLifecycleCalls()
+    }
+
+    @Test
+    fun unpublishedInstallBlocksCreationWithoutSuggestingRuntimeJournalRepair() {
+        acceptAdditions()
+        runtimeState = runtimeState.copy(recoveryRequired = true, unpublishedInstall = true)
+        val added = freshAddition()
+        viewModel.addProfileFromUser(ContainerProfileAddition(added), root.value)
+        settle()
+        assertEquals(R.string.container_chroot_status_unpublished, viewModel.uiState.value.addition?.error)
+        assertTrue(viewModel.uiState.value.addition!!.saved)
+        noLifecycleCalls()
+    }
+
+    @Test
+    fun installationBecomingUnpublishedAfterReviewBlocksDeletionWithTheSpecificReason() {
+        val fresh = profile.copy(chrootInstance = null)
+        snapshot = snapshot(fresh)
+        runtimeState = runtimeState.copy(instance = null)
+        viewModel.requestInstanceAction(fresh.id, ChrootInstanceAction.REMOVE)
+        settle()
+        assertNotNull(viewModel.uiState.value.confirmation)
+        runtimeState = runtimeState.copy(recoveryRequired = true, unpublishedInstall = true)
+        viewModel.confirm()
+        settle()
+        assertEquals(R.string.container_chroot_status_unpublished, viewModel.uiState.value.error)
+        coVerify(exactly = 0) { containers.finishChrootRemoval(any(), any(), any(), any()) }
+        noLifecycleCalls()
+    }
+
+    @Test
     fun activeRemovalOccupancyIsActionableFailureAndDoesNotClaimDeletion() {
         runtimeState = runtimeState.copy(recoveryRequired = true)
         coEvery { runtime.recoverAndRemoveInstanceFromUser(profile, root.value) } throws ChrootRemovalBusyException()
@@ -327,6 +407,7 @@ class ChrootSettingsViewModelTest {
         viewModel.confirm()
         settle()
         coVerify(exactly = 1) { runtime.removeInstanceFromUser(uninstalled, root.value) }
+        coVerify(exactly = 1) { containers.finishChrootRemoval(snapshot, uninstalled, null, any()) }
         coVerify(exactly = 0) { runtime.recoverAndRemoveInstanceFromUser(any(), any()) }
         assertNull(viewModel.uiState.value.error)
         assertNull(viewModel.uiState.value.info)
@@ -477,6 +558,7 @@ class ChrootSettingsViewModelTest {
         viewModel.confirm()
         settle()
         coVerify(exactly = 1) { runtime.removeInstanceFromUser(profile, root.value) }
+        coVerify(exactly = 0) { containers.finishChrootRemoval(any(), any(), any(), any()) }
         coVerify(exactly = 0) { containers.deleteCustomProfile(any()) }
         assertEquals(R.string.container_chroot_operation_failed, viewModel.uiState.value.error)
         assertFalse(viewModel.uiState.value.error.toString().contains("not-for-ui"))

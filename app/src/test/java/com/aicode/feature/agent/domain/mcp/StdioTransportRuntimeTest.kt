@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
@@ -137,6 +138,34 @@ class StdioTransportRuntimeTest {
         process.cleanup.complete(LocalRuntimeCleanup.VERIFIED)
         withTimeout(5_000) { process.streamsClosed.await() }
         verify(exactly = 0) { commands.revokeOwner(any()) }
+    }
+
+    @Test fun sourceRevocationClosesOnlyTheOriginalTransportAndDoesNotReplayAPendingToolCall() = runBlocking<Unit> {
+        val commands = mockk<LocalRuntimeCommands>()
+        val process = OwnedProcess()
+        coEvery { commands.startStdio(any(), any(), any(), any(), any(), any()) } returns process
+        val valid = MutableStateFlow(true)
+        val closes = AtomicInteger()
+        val closed = CompletableDeferred<StdioTransport>()
+        val transport = StdioTransport("server", mockk(), "node", emptyList(), "/work", runtimeProfile = profile,
+            runtimeCommands = commands, runtimeCapture = capture(), sourceChanges = valid.map { Unit },
+            checkSource = { if (!valid.value) throw CancellationException("Config revoked") },
+            onClosed = { closes.incrementAndGet(); closed.complete(it) })
+        try {
+            val pending = async { runCatching { transport.request("tools/call") } }
+            process.delegate.message()
+            valid.value = false
+            assertSame(transport, withTimeout(5_000) { closed.await() })
+            assertTrue(withTimeout(5_000) { pending.await() }.isFailure)
+            valid.value = true
+            transport.close()
+            assertEquals(1, closes.get())
+            assertTrue(process.delegate.messages.tryReceive().isFailure)
+            coVerify(exactly = 1) { commands.startStdio(any(), any(), any(), any(), any(), any()) }
+        } finally {
+            transport.close()
+            process.cleanup.complete(LocalRuntimeCleanup.VERIFIED)
+        }
     }
 
     @Test fun prootLazyStartStillUsesTheExplicitProfileAndWorkspace() = runBlocking<Unit> {

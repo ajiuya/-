@@ -306,15 +306,16 @@ internal class ChrootRuntimeFacade internal constructor(
         val instance = profile.chrootInstance
         val active = instance?.let { manager.instanceState(it.id) }
         val healthy = recovery.isHealthy.value && installer.isHealthy.value
-        val blocked = active?.blocked == true || instance?.id?.let { it in installer.failedInstances.value } == true ||
-            (instance == null && installer.unpublishedInstalls.value.isNotEmpty())
+        val unpublished = instance == null && installer.unpublishedInstalls.value.isNotEmpty()
+        val blocked = active?.blocked == true || instance?.id?.let { it in installer.failedInstances.value } == true || unpublished
         val owners = if (instance == null) 0 else bindings.values.filter {
             it.request.sources.profile.chrootInstance == instance && bindingCurrent(it)
         }.map { it.request.owner }.distinct().size
         return LocalRuntimeState(instance, authority.accessState.value.enabled, healthy, blocked,
             active?.activeLaunches ?: 0, owners, journalRepairBusy.get() || profile.id in busyProfiles || (instance != null && instance.id in busyInstances),
             journalRepairAvailable = recovery.canRepairInterruptedWrite.value && installer.isHealthy.value,
-            removalPending = instance?.id?.let { it in installer.removalPending.value } == true)
+            removalPending = instance?.id?.let { it in installer.removalPending.value } == true,
+            unpublishedInstall = unpublished)
     }
 
     override suspend fun createInstanceFromUser(profile: ContainerProfile, expectedRoot: RootAccessState): ChrootInstance {
@@ -559,7 +560,8 @@ internal class ChrootRuntimeFacade internal constructor(
                 val instance = capture.instance
                 val launch = ChrootLaunch.freeze(
                     instance.id, nonce(), request.owner.identity, ByteArray(32).also(random::nextBytes),
-                    ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode, 15_000,
+                    ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode,
+                    if (mode == ChrootIoMode.PTY) ChrootRuntimeTimeouts.PTY_LEASE_MS else ChrootRuntimeTimeouts.STDIO_LEASE_MS,
                     if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
                     cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts,
                     reviewedFile = reviewedFile, reviewedHostDirectory = reviewedHostDirectory
@@ -568,7 +570,10 @@ internal class ChrootRuntimeFacade internal constructor(
                     capture.checkCurrent()
                     val permit = manager.authorize(binding.leaseId, launch, request.revision)
                         ?: throw IOException("CHROOT runtime launch authorization is unavailable")
-                    return manager.launch(binding.leaseId, permit, launch, fresh.sources.checkPhoneDirectories) { capture.checkCurrent() }
+                    val checkMountAccess = fresh.sources.checkPhoneDirectories.takeIf {
+                        fresh.sources.profile.chrootHostDirectories.isNotEmpty()
+                    }
+                    return manager.launch(binding.leaseId, permit, launch, checkMountAccess) { capture.checkCurrent() }
                         ?: throw IOException("CHROOT runtime launch was denied")
                 }
                 val handle = if (prepareGradle && mobileBuild != null) mobileBuild.withChrootLaunch {

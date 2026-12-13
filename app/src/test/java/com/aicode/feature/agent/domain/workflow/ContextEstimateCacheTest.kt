@@ -84,6 +84,25 @@ class ContextEstimateCacheTest {
     }
 
     @Test
+    fun manyToolCallsAndLargeResultsKeepAllCharactersAndSeparators() {
+        val payload = JsonPrimitive("文字<&>\n\uD83D\uDE00".repeat(512))
+        val messages = listOf(
+            AgentMessage.AssistantMessage(
+                content = "a", reasoning = "b",
+                toolCalls = List(64) { ToolCall("call-$it", "writeFile", mapOf("content" to payload)) }
+            ),
+            AgentMessage.ToolResultMessage(toolName = "readFile", result = "data中文".repeat(180_000))
+        )
+        val tools = listOf(MutableSchemaTool())
+        val density = ModelContextPolicy.COMPACTION_CHARS_PER_TOKEN
+        val expected = uncachedBreakdown("system", messages, tools, density)
+        assertTrue(expected.toolResultTokens > 500_000)
+        repeat(2) {
+            assertEquals(expected, ContextTokenEstimator.breakdown("system", messages, tools, density))
+        }
+    }
+
+    @Test
     fun repeatedPublicEstimatesReuseMessageAndSchemaMaterializations() {
         val message = AgentMessage.AssistantMessage(
             content = "答案", reasoning = "理由",

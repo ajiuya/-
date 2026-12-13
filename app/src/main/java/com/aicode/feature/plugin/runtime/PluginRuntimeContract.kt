@@ -11,11 +11,21 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.serialization.json.Json
+import com.aicode.feature.settings.data.repository.ContainerRuntimeProfileSnapshot
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 open class PluginProcessException(val code: String, override val message: String) : Exception(message)
+
+private val launcherCodes = setOf(
+    "PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_START_FAILED", "PLUGIN_DEPENDENCY_TOOL",
+    "PLUGIN_EXITED", "PLUGIN_CLEANUP_UNKNOWN"
+)
+internal val pluginDiagnosticCodes = launcherCodes + setOf("PLUGIN_BUSY", "PLUGIN_TIMEOUT")
+
+internal fun pluginPeerErrorCode(code: String?): String =
+    code?.takeIf { it.length in 1..64 && it !in launcherCodes } ?: "PLUGIN_ERROR"
 
 internal class IsolatedPluginTimeout :
     PluginProcessException("PLUGIN_TIMEOUT", "Plugin invocation timed out")
@@ -34,40 +44,44 @@ class PluginRuntimeContext private constructor(
     internal val localRuntimeCapture: LocalRuntimeCapture?,
     internal val runtimeProfile: ContainerProfile?,
     internal val nativeLaunchRoot: String?,
+    internal val checkProcess: () -> Unit,
     val checkCurrent: () -> Unit
 ) {
     constructor(workspacePath: String, sessionId: String?, invocationId: String, checkCurrent: () -> Unit) :
-        this(workspacePath, sessionId, invocationId, Any(), false, null, null, null, null, null, checkCurrent)
+        this(workspacePath, sessionId, invocationId, Any(), false, null, null, null, null, null, checkCurrent, checkCurrent)
 
-    internal fun withExecutionSource(source: Any, owner: RuntimeOwner, capture: LocalRuntimeCapture?, profile: ContainerProfile?): PluginRuntimeContext {
+    internal fun withExecutionSource(source: Any, owner: RuntimeOwner, capture: LocalRuntimeCapture?, profile: ContainerProfile?,
+        checkProcess: () -> Unit = this.checkProcess): PluginRuntimeContext {
         require(capture == null || capture.owner == owner)
         return PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
-            source, owner, capture, profile, nativeLaunchRoot, checkCurrent)
+            source, owner, capture, profile, nativeLaunchRoot, checkProcess, checkCurrent)
     }
 
     internal fun withBackgroundAuthority(identity: Any): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, identity, allowIdleCallbacks,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkProcess, checkCurrent)
 
     internal fun withIdleCallbacks(): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, true,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkProcess, checkCurrent)
 
     internal fun withNativeLaunchRoot(root: String): PluginRuntimeContext {
         require(root.isNotBlank())
         return PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, root, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, root, checkProcess, checkCurrent)
     }
 
-    internal fun sharesInvocation(other: PluginRuntimeContext): Boolean = authorityIdentity === other.authorityIdentity &&
+    internal fun sharesProcess(other: PluginRuntimeContext): Boolean = authorityIdentity === other.authorityIdentity &&
         sourceIdentity === other.sourceIdentity && runtimeOwner == other.runtimeOwner &&
         localRuntimeCapture === other.localRuntimeCapture && runtimeProfile == other.runtimeProfile &&
         nativeLaunchRoot == other.nativeLaunchRoot && workspacePath == other.workspacePath &&
-        sessionId == other.sessionId && invocationId == other.invocationId && allowIdleCallbacks == other.allowIdleCallbacks
+        sessionId == other.sessionId && allowIdleCallbacks == other.allowIdleCallbacks
+
+    internal fun sharesInvocation(other: PluginRuntimeContext): Boolean = sharesProcess(other) && invocationId == other.invocationId
 
     internal fun guarded(checkCurrent: () -> Unit): PluginRuntimeContext =
         PluginRuntimeContext(workspacePath, sessionId, invocationId, authorityIdentity, allowIdleCallbacks,
-            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkCurrent)
+            sourceIdentity, runtimeOwner, localRuntimeCapture, runtimeProfile, nativeLaunchRoot, checkProcess, checkCurrent)
 }
 
 internal const val PLUGIN_MAX_PROCESSES = 4
@@ -116,6 +130,7 @@ internal data class PluginLocalLaunch(
     val environment: Map<String, String>,
     val runtimeOwner: RuntimeOwner? = null,
     val localRuntimeCapture: LocalRuntimeCapture? = null,
+    val dependencyTool: String? = null,
     val checkSource: () -> Unit = {}
 ) {
     init {
@@ -123,12 +138,18 @@ internal data class PluginLocalLaunch(
         require(command.isNotEmpty() && command.first().isNotBlank())
     }
 
-    fun launcherArguments(): List<String> = listOf(
-        "-c",
-        "cd -- \"\$1\" && shift && { command -v \"\$1\" >/dev/null 2>&1 || exit 127; } && exec \"\$@\"",
-        "plugin-launcher",
-        workingDirectory
-    ) + command
+    fun launcherArguments(): List<String> {
+        val checkTool = when (dependencyTool) {
+            "npm" -> "command -v node >/dev/null 2>&1 || { printf M; exit 127; }; "
+            "pip" -> "python3 -m pip --version >/dev/null 2>&1 || { printf T; exit 1; }; "
+            null -> ""
+            else -> throw PluginProcessException("PLUGIN_DEPENDENCY_TOOL", "Unsupported dependency tool")
+        }
+        // Consume exactly one shell status byte before any plugin output, including a program's own exit 127.
+        val script = "cd -- \"\$1\" || exit 1; shift; command -v \"\$1\" >/dev/null 2>&1 || { printf M; exit 127; }; " +
+            checkTool + "printf R && exec \"\$@\""
+        return listOf("-c", script, "plugin-launcher", workingDirectory) + command
+    }
 }
 
 internal interface PluginOwnedProcess {
@@ -136,11 +157,24 @@ internal interface PluginOwnedProcess {
     suspend fun awaitClosed(): LocalRuntimeCleanup
 }
 
+internal class PluginDependencySource(
+    val snapshot: ContainerRuntimeProfileSnapshot,
+    val launch: PluginLaunchCapture?
+) {
+    init {
+        require(if (snapshot.profile.isChroot) launch?.profile == snapshot.profile else launch == null)
+    }
+}
+
 internal class PluginDependencyTarget(
     val profile: ContainerProfile,
     val rootIdentity: String,
+    val source: PluginDependencySource?,
     val checkCurrent: () -> Unit
 ) {
+    constructor(profile: ContainerProfile, rootIdentity: String, checkCurrent: () -> Unit) :
+        this(profile, rootIdentity, null, checkCurrent)
+
     val fingerprint: String = PluginFiles.sha256((Json.encodeToString(ContainerProfile.serializer(),
         profile.copy(env = profile.env.toSortedMap())) + "\n" + rootIdentity).toByteArray(Charsets.UTF_8))
 
@@ -183,5 +217,6 @@ internal interface PluginRuntimeProcessFactory {
     }
     fun containerPath(file: File): String
     fun createIpcConfig(): PluginIpcConfig? = null
+    fun verifyLauncher(stdout: java.io.InputStream) = Unit
     suspend fun start(launch: PluginLocalLaunch): Process
 }

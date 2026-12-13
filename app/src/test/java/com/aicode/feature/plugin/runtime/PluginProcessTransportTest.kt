@@ -95,6 +95,46 @@ class PluginProcessTransportTest {
         }
     }
 
+    @Test(timeout = 15_000) fun launcherStatusIsConsumedBeforeSendingAndIsCancellable() = runBlocking<Unit> {
+        for (cancel in listOf(true, false)) {
+            val process = PluginFakeProcess()
+            val reading = CompletableDeferred<Unit>()
+            val transport = PluginProcessTransport({ process }, verifyLauncher = { stdout ->
+                reading.complete(Unit)
+                if (stdout.read() != 'R'.code) throw PluginProcessException("PLUGIN_RUNTIME_MISSING", "not found")
+            })
+            try {
+                val call = async { failure { request(transport) } }
+                reading.await()
+                assertTrue(process.messages.tryReceive().isFailure)
+                if (cancel) call.cancelAndJoin() else {
+                    process.raw(byteArrayOf('M'.code.toByte()))
+                    assertEquals("PLUGIN_RUNTIME_MISSING", call.await().code)
+                }
+                withTimeout(5_000) { transport.awaitClosed() }
+                assertFalse(process.isAlive)
+                assertTrue(process.messages.tryReceive().isFailure)
+            } finally { transport.close(); withTimeout(5_000) { transport.awaitClosed() } }
+        }
+    }
+
+    @Test(timeout = 15_000) fun programExit127AndPeerErrorsAreNotLauncherEvidence() = runBlocking<Unit> {
+        for (remote in listOf(false, true)) {
+            val process = PluginFakeProcess()
+            val transport = PluginProcessTransport({ process })
+            try {
+                val call = async { failure { request(transport) } }
+                val message = process.message()
+                if (remote) process.send(buildJsonObject {
+                    put("jsonrpc", "2.0"); put("id", message.getValue("id"))
+                    put("error", buildJsonObject { put("code", "PLUGIN_RUNTIME_MISSING") })
+                }) else process.exit(127)
+                assertEquals(if (remote) "PLUGIN_ERROR" else "PLUGIN_EXITED", call.await().code)
+                assertTrue(process.messages.tryReceive().isFailure)
+            } finally { transport.close(); withTimeout(5_000) { transport.awaitClosed() } }
+        }
+    }
+
     @Test(timeout = 15_000) fun missingContainerSurvivesReverseHostJsonAndPluginErrorRoundTrip() = runBlocking<Unit> {
         val process = PluginFakeProcess()
         val transport = PluginProcessTransport({ process })
@@ -188,6 +228,40 @@ class PluginProcessTransportTest {
             assertFalse(process.isAlive)
         } finally { transport.close() }
     }
+    @Test(timeout = 15_000) fun idlePartialCallbackCannotBorrowTheNextInvocation() = runBlocking<Unit> {
+        val waitingForNewline = CompletableDeferred<Unit>()
+        val partial = peer("split").toString().toByteArray()
+        val firstReply = response(JsonPrimitive(1))
+        val beforeNewline = firstReply.toString().toByteArray().size + 1 + partial.size
+        val process = PluginFakeProcess { input -> object : java.io.FilterInputStream(input) {
+            var seen = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (seen == beforeNewline) waitingForNewline.complete(Unit)
+                return super.read(b, off, len).also { seen += it }
+            }
+        } }
+        val transport = PluginProcessTransport({ process }, resident = true)
+        val called = AtomicInteger()
+        try {
+            val source = context()
+            val initial = async { request(transport, source) }
+            assertEquals(firstReply["id"], process.message()["id"])
+            process.send(firstReply)
+            initial.await()
+            process.raw(partial)
+            withTimeout(5_000) { waitingForNewline.await() }
+            val next = async { request(transport, source) { _, _ -> called.incrementAndGet(); empty } }
+            val rpc = process.message()
+            process.raw(byteArrayOf(10))
+            val denied = process.message()
+            assertEquals(JsonPrimitive("split"), denied["id"])
+            assertEquals(JsonPrimitive("PLUGIN_CONTEXT_REQUIRED"), (denied["error"] as JsonObject)["code"])
+            process.send(response(rpc.getValue("id")))
+            assertEquals(JsonPrimitive("done"), next.await())
+            assertEquals(0, called.get())
+        } finally { transport.close(); withTimeout(5_000) { transport.awaitClosed() } }
+    }
+
     @Test(timeout = 15_000) fun sameHostAuthorityCanIssueSequentialCallsAndIdleReverseIsDenied() = runBlocking<Unit> {
         val process = PluginFakeProcess()
         val transport = PluginProcessTransport({ process })

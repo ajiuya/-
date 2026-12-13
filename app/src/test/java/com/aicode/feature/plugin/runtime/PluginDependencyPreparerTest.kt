@@ -135,9 +135,24 @@ class PluginDependencyPreparerTest {
 
     @Test fun missingNodeOrPipIsReportedAndDoesNotMarkThePluginReady() = runBlocking<Unit> {
         val capture = fixture.install()
-        fixture.onStart = { DependencyFakeProcess(exitCode = 127) }
+        fixture.onStart = { throw PluginProcessException("PLUGIN_RUNTIME_MISSING", "command not found") }
         assertTrue(fixture.prepare(capture) is PluginDependencyResult.MissingRuntime)
         assertEquals(1, fixture.launches.size)
+        assertFalse(fixture.manager.areDependenciesPrepared(capture))
+    }
+
+    @Test fun unavailableContainerAndInstallerExit127AreNotMissingCommands() = runBlocking<Unit> {
+        val capture = fixture.install()
+        fixture.onStart = { throw PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", "container not ready") }
+        failed(fixture.prepare(capture), "PLUGIN_RUNTIME_UNAVAILABLE")
+        fixture.onStart = { launch ->
+            assertEquals("npm", launch.dependencyTool)
+            assertEquals("npm", launch.command.first())
+            DependencyFakeProcess(exitCode = 127)
+        }
+        val result = failed(fixture.prepare(capture), "PLUGIN_DEPENDENCY_FAILED")
+        assertTrue(result.message.contains("127"))
+        assertEquals(2, fixture.launches.size)
         assertFalse(fixture.manager.areDependenciesPrepared(capture))
     }
 

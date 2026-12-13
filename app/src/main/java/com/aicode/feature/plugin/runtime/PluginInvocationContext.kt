@@ -43,6 +43,7 @@ class PluginInvocationContext internal constructor(
     val workspaceRef: WorkspaceRef? = null,
     val launchCapture: PluginLaunchCapture? = null,
     internal val hostExecutionAllowed: Boolean = true,
+    private val childInvocation: Boolean = false,
     private val sourceCheck: () -> Unit
 ) : AutoCloseable {
     val invocationId: String = UUID.randomUUID().toString()
@@ -55,12 +56,12 @@ class PluginInvocationContext internal constructor(
         checkCurrent()
         return PluginInvocationContext(capture, execution, workspacePath, sessionId, dataDirectory,
             sourceChanges, allowsTool, sourceIdentity, background, persistentIdentity, allowIdleCallbacks, backgroundAuthority, runtimeOwner,
-            invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, sourceCheck)
+            invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, sourceCheck = sourceCheck)
     }
 
     internal fun child(): PluginInvocationContext = PluginInvocationContext(capture, execution, workspacePath, sessionId,
         dataDirectory, changes, allowsTool, sourceIdentity, background, persistentIdentity, allowIdleCallbacks, backgroundAuthority,
-        runtimeOwner, invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, ::checkCurrent)
+        runtimeOwner, invocationAuthority, workspaceRef, launchCapture, hostExecutionAllowed, childInvocation = true, sourceCheck = ::checkCurrent)
 
     private val dataIdentity = directoryIdentity()
 
@@ -156,7 +157,8 @@ class PluginInvocationContext internal constructor(
             it.mode == com.aicode.feature.settings.data.repository.ExecutionMode.LOCAL_PROOT
         } ?: execution?.localMapping?.profile
         val authority = PluginRuntimeContext(workspacePath, sessionId, invocationId, ::checkCurrent)
-            .withExecutionSource(sourceIdentity, owner, if (launch != null) launch.localRuntimeCapture else execution?.localRuntimeCapture, profile)
+            .withExecutionSource(sourceIdentity, owner, if (launch != null) launch.localRuntimeCapture else execution?.localRuntimeCapture, profile,
+                checkProcess = if (childInvocation) sourceCheck else ::checkCurrent)
         val native = if (launch != null) authority.withNativeLaunchRoot(launch.nativeLaunchRoot) else authority
         val bound = native.withBackgroundAuthority(backgroundAuthority ?: invocationAuthority)
         if (allowIdleCallbacks) bound.withIdleCallbacks() else bound

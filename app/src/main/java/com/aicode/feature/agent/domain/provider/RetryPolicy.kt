@@ -109,8 +109,15 @@ class FirstContentGuard(private val nanoTime: () -> Long = System::nanoTime) {
 @OptIn(InternalCoroutinesApi::class)
 suspend fun withFirstContentTimeout(
     timeoutMs: Long,
+    prepareCall: retrofit2.Call<okhttp3.ResponseBody>? = null,
     block: suspend (FirstContentGuard) -> Unit
 ) {
+    if (prepareCall != null) {
+        // Retrofit 缓存 request() 构造的调用但不发包，避免本地编码超限被计时器改判成可重试的超时。
+        coroutineContext.ensureActive()
+        prepareCall.request()
+        coroutineContext.ensureActive()
+    }
     val guard = FirstContentGuard()
     val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
     try {
@@ -294,6 +301,7 @@ private val NON_RETRYABLE_STREAM_CODES = setOf(
     "rate_limit_exceeded",
     "rate_limit_error",
     "invalid_image_request",
+    "request_too_large",
     "response_too_large"
 )
 

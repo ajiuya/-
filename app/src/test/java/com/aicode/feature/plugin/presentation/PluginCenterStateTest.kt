@@ -490,15 +490,25 @@ class PluginCenterStateTest {
         val request = dependencyRequest(fixture.capture)
         coEvery { fixture.dependencies.describe(fixture.capture) } returns request
         every { fixture.dependencies.confirm(request) } returns "dependency-token"
-        for (code in listOf("PLUGIN_DEPENDENCY_CHANGED", "PLUGIN_DEPENDENCY_TARGET_CHANGED", "STALE_CAPTURE", "PLUGIN_CLEANUP_UNKNOWN")) {
+        val expected = listOf(
+            "PLUGIN_DEPENDENCY_CHANGED" to R.string.plugin_error_dependency_confirmation,
+            "PLUGIN_DEPENDENCY_TARGET_CHANGED" to R.string.plugin_error_dependency_confirmation,
+            "STALE_CAPTURE" to R.string.plugin_error_context,
+            "PLUGIN_CLEANUP_UNKNOWN" to R.string.plugin_error_cleanup_unknown,
+            "PLUGIN_RUNTIME_UNAVAILABLE" to R.string.plugin_error_runtime_unavailable,
+            "PLUGIN_DEPENDENCY_TOOL" to R.string.plugin_error_dependency_tool,
+            "PLUGIN_BUSY" to R.string.plugin_error_busy
+        )
+        for ((code, messageRes) in expected) {
             coEvery { fixture.dependencies.prepareDependencies(fixture.capture, "dependency-token", request.inputDigest) } returns
                 PluginDependencyResult.Failed("Preparation rejected: $code", code)
             fixture.viewModel.describeDependencies(ID)
             val failed = fixture.viewModel.state.awaitValue { !it.busy }
-            assertEquals(listOf(runtimeProblem(code, "Preparation rejected: $code")), failed.problems)
+            assertEquals(listOf(PluginProblem(code, messageRes, "Preparation rejected: $code")), failed.problems)
             assertNull(failed.dependency)
             assertNull(failed.notice)
         }
+        coVerify(exactly = expected.size) { fixture.dependencies.prepareDependencies(any(), any(), any()) }
     }
 
     @Test fun missingDependencyRuntimeIsReportedWithoutRetryingOrInstallingARuntime(): Unit = runTest {

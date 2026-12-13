@@ -2,7 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import com.aicode.feature.agent.domain.container.chroot.ChrootGradleAccessRequired
 import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildHomes
-import com.aicode.feature.agent.domain.container.chroot.openHostGradleEntry
+import com.aicode.feature.agent.domain.container.chroot.openHostChrootEntry
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.MobileBuildSettingsRepository
@@ -435,7 +435,7 @@ class MobileBuildConfiguratorTest {
         val instance = ChrootInstance("d".repeat(24), 5, 17, 1)
         val installed = chroot.copy(chrootInstance = instance)
         val profiles = mutableListOf(chroot, proot)
-        val fixture = Fixture(profiles, mapOf(proot.id to rootfs), chrootHomes = ChrootMobileBuildHomes(files, uid, ::openHostGradleEntry))
+        val fixture = Fixture(profiles, mapOf(proot.id to rootfs), chrootHomes = ChrootMobileBuildHomes(files, uid, ::openHostChrootEntry))
         fixture.configurator.update { enabled }
         assertFalse(File(files, "chroot-home").exists())
         for (base in listOf("chroot-home", "chroot-dns")) {
@@ -445,7 +445,7 @@ class MobileBuildConfiguratorTest {
         val properties = File(home, ".gradle/gradle.properties")
         writeFile(properties, "keep=chroot")
         profiles[0] = installed
-        val mounted = openHostGradleEntry(home, true).use { it.identity }
+        val mounted = openHostChrootEntry(home, true).use { it.identity }
         fixture.configurator.prepareMountedHome(installed, mounted)
         assertTrue(properties.readText().contains("aicodeMobileBuild=true"))
         val selected = enabled.copy(gradleHeapMb = 2560, maxWorkers = 3, testHeapMb = 2560)

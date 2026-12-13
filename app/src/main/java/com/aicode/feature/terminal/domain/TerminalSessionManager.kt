@@ -8,6 +8,7 @@ import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.NativeExecutionBackend
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.chroot.ChrootEnvironmentTool
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
@@ -381,10 +382,14 @@ class TerminalSessionManager @Inject constructor(
         require(execution.runtimeOwner == owner) { "Terminal execution owner mismatch" }
         val capture = requireNotNull(execution.localRuntimeCapture) { "CHROOT execution capture required" }
         require(capture.owner == owner) { "Terminal runtime owner mismatch" }
-        val shell = execution.profileSnapshot?.activeProfile?.shellPath ?: execution.localMapping?.profile?.shellPath ?: "/bin/sh"
-        val argv = if (command == null) listOf(shell, "-i") else {
-            val script = if (notify || pluginOwner != null) command else "$command; exec ${shellQuote(shell)} -i"
-            listOf(shell, "-c", script)
+        val profile = capture.profile ?: execution.profileSnapshot?.activeProfile ?: execution.localMapping?.profile
+        val shell = profile?.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"
+        val argv = when {
+            command == null && owner.kind == RuntimeOwnerKind.TERMINAL ->
+                listOf("/bin/sh", "${ChrootEnvironmentTool.BIN}/aicode", "--first-run", shell)
+            command == null -> listOf(shell, "-i")
+            notify || pluginOwner != null -> listOf(shell, "-c", command)
+            else -> listOf(shell, "-c", "$command\nexec ${shellQuote(shell)} -i")
         }
         val source = checkLocalBackendAdmission(execution)
         val task = runtimeCommands.startPty(capture, argv, columns = DEFAULT_COLUMNS, rows = DEFAULT_ROWS)

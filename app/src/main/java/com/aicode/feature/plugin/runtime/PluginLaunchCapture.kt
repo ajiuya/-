@@ -10,8 +10,11 @@ import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.domain.PluginCapture
+import com.aicode.feature.plugin.domain.PluginCaptureException
+import com.aicode.feature.settings.data.repository.ContainerRuntimeProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import java.io.File
 import javax.inject.Inject
@@ -38,7 +41,7 @@ class PluginLaunchCapture internal constructor(
 
     fun checkCurrent() {
         sourceCheck()
-        localRuntimeCapture?.checkCurrent()
+        if (localRuntimeCapture != null) requireRuntime { localRuntimeCapture.checkCurrent() }
         sourceCheck()
     }
 }
@@ -58,18 +61,44 @@ class PluginLaunchCaptureFactory @Inject constructor(
     ): PluginLaunchCapture {
         capture.checkCurrent()
         checkSource()
-        val runtimeSnapshot = settings.captureRuntimeProfileSnapshot(executionBackends)
+        return captureFrozen(capture, sourceFingerprint, checkSource, settings.captureRuntimeProfileSnapshot(executionBackends))
+    }
+
+    internal suspend fun captureDependencySource(
+        capture: PluginCapture,
+        request: PluginDependencyRequest,
+        checkSource: () -> Unit
+    ): PluginDependencySource {
+        capture.checkActive()
+        val snapshot = settings.captureRuntimeProfileSnapshot(executionBackends)
+        val launch = if (snapshot.profile.isChroot) {
+            captureFrozen(capture, "dependencies:${request.requestId}:${request.inputDigest}", checkSource, snapshot)
+        } else null
+        snapshot.checkCurrent()
+        return PluginDependencySource(snapshot, launch)
+    }
+
+    private suspend fun captureFrozen(
+        capture: PluginCapture,
+        sourceFingerprint: String,
+        checkSource: () -> Unit,
+        runtimeSnapshot: ContainerRuntimeProfileSnapshot
+    ): PluginLaunchCapture {
         val snapshot = runtimeSnapshot.containerSnapshot
         checkSource()
         val profile = runtimeSnapshot.profile
-        val rawRoot = workspaces.pluginLaunchRoot()
-        val root = File(rawRoot).canonicalFile
-        if (rawRoot != root.path || !root.isDirectory) {
+        fun projects() = if (profile.isChroot) workspaces.pluginLaunchProjects else File(workspaces.pluginLaunchRoot())
+        val rawRoot = requireRuntime { projects() }
+        val dedicated = if (profile.isChroot) requireRuntime {
+            PluginLaunchDirectory.prepare(rawRoot, capture.id, capture.installRevision)
+        } else null
+        val root = dedicated?.directory ?: rawRoot.canonicalFile
+        if (dedicated == null && (rawRoot != root || !root.isDirectory)) {
             throw PluginHostException("PLUGIN_RUNTIME_UNAVAILABLE", "A private native plugin launch root is required")
         }
-        val rootIdentity = PluginDependencyTarget.directoryIdentity(root)
-        val pluginRoot = installer.aicodeDir.canonicalFile
-        val pluginRootIdentity = PluginDependencyTarget.directoryIdentity(pluginRoot)
+        val rootIdentity = dedicated?.identity ?: PluginDependencyTarget.directoryIdentity(root)
+        val pluginRoot = requireRuntime { if (profile.isChroot) installer.aicodeDir.absoluteFile else installer.aicodeDir.canonicalFile }
+        val pluginRootIdentity = requireRuntime { PluginDependencyTarget.directoryIdentity(pluginRoot) }
         val installedIdentity = if (profile.isChroot) null else {
             if (!installer.isInstalledFor(profile)) throw ContainerNotInitializedException()
             val rawRootfs = installer.rootfsDirFor(profile)
@@ -89,9 +118,17 @@ class PluginLaunchCaptureFactory @Inject constructor(
             capture.checkActive()
             checkSource()
             runtimeSnapshot.checkCurrent()
-            if (workspaces.pluginLaunchRoot() != rawRoot || PluginDependencyTarget.directoryIdentity(root) != rootIdentity ||
-                installer.aicodeDir.canonicalFile != pluginRoot || PluginDependencyTarget.directoryIdentity(pluginRoot) != pluginRootIdentity) {
-                throw CancellationException("Plugin native launch source changed")
+            try {
+                dedicated?.checkCurrent?.invoke()
+                if (projects() != rawRoot ||
+                    (dedicated == null && PluginDependencyTarget.directoryIdentity(root) != rootIdentity) ||
+                    installer.aicodeDir.canonicalFile != pluginRoot || PluginDependencyTarget.directoryIdentity(pluginRoot) != pluginRootIdentity) {
+                    throw CancellationException("Plugin native launch source changed")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw CancellationException("Plugin native launch source changed", failure)
             }
             if (installedIdentity != null) {
                 if (!installer.isInstalledFor(profile)) throw ContainerNotInitializedException()
@@ -105,10 +142,19 @@ class PluginLaunchCaptureFactory @Inject constructor(
             capture.checkActive()
         }
         verifySource()
-        val runtime = if (profile.isChroot) runtimeCommands.capture(
-            profile, snapshot.configurationRevision, root.path, owner, fingerprint, ::verifySource
-        ) else null
+        val runtime = if (profile.isChroot) requireRuntime {
+            runtimeCommands.capture(profile, snapshot.configurationRevision, root.path, owner, fingerprint, ::verifySource)
+        } else null
         verifySource()
         return PluginLaunchCapture(profile, root.path, owner, runtime, fingerprint, ::verifySource).also { it.checkCurrent() }
     }
+}
+
+private inline fun <T> requireRuntime(block: () -> T): T = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    if (failure is PluginCaptureException || failure is PluginHostException) throw failure
+    throw PluginHostException("PLUGIN_RUNTIME_UNAVAILABLE", "The local plugin runtime is unavailable").apply { initCause(failure) }
 }

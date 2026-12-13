@@ -1,7 +1,9 @@
 package com.aicode.feature.agent.domain.mcp
 
 import android.app.Application
+import com.aicode.core.watch.FileChangeHub
 import com.aicode.feature.agent.domain.container.ChrootInstance
+import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
@@ -17,6 +19,7 @@ import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.LocalServiceBackendFixture
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.ProjectAicodeRoot
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
@@ -39,6 +42,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -75,6 +79,7 @@ class McpManagerRuntimeSourceTest {
     private val engine = mockk<LinuxContainerEngine>()
     private val commands = mockk<LocalRuntimeCommands>()
     private val backends = LocalServiceBackendFixture()
+    private val tools = ToolRegistry()
     private lateinit var snapshot: ContainerProfileSnapshot
     private val capturePaths = CopyOnWriteArrayList<String>()
     private val localDirectories = CopyOnWriteArrayList<Pair<String, String>>()
@@ -126,7 +131,7 @@ class McpManagerRuntimeSourceTest {
             LocalRuntimeCapture(owner, firstArg<ContainerProfile>().id, arg<Long>(1), instance, arg<String>(2), "/root", "digest", Any(), check)
         }
         val plugins = PluginManager(File(temporary.root, "plugins"), File(temporary.root, "registry/state.json"))
-        manager = McpManager(config, ToolRegistry(), mockk(), engine, workspaces, settings, mockk(), plugins, commands, backends.registry)
+        manager = McpManager(config, tools, mockk(), engine, workspaces, settings, mockk(), plugins, commands, backends.registry)
     }
 
     private val managerJob: Job
@@ -144,6 +149,171 @@ class McpManagerRuntimeSourceTest {
         } finally {
             unmockkConstructor(McpClient::class)
         }
+    }
+
+    private fun tool(server: String) = tools.getTool(McpTool.buildNamespacedName(server, "inspect"))
+
+    @Test fun projectAdditionRetiresTheOldGlobalToolsUntilTargetedReloadRecapturesOnlyPreviouslyConnectedStdio() = runBlocking<Unit> {
+        val installer = mockk<ContainerInstaller>()
+        val roots = mockk<ProjectAicodeRoot>()
+        val hub = mockk<FileChangeHub>()
+        every { installer.aicodeDir } returns temporary.newFolder("global")
+        every { roots.forPath(any()) } returns temporary.newFolder("project")
+        every { workspaces.currentPath() } returns "/work"
+        every { hub.watchAicode() } returns emptyFlow()
+        every { hub.watchWorkspace(any()) } returns emptyFlow()
+        val repository = McpConfigRepository(installer, workspaces, roots, hub)
+        coEvery { config.getEffectiveEntries() } coAnswers { repository.getEffectiveEntries() }
+        every { config.effectiveEntriesFlow } returns repository.effectiveEntriesFlow
+        every { config.checkEntryCurrent(any()) } answers { repository.checkEntryCurrent(firstArg()) }
+        every { anyConstructed<McpClient>().tools } returns listOf(McpToolDescriptor("inspect"))
+        repository.setGlobalServers(listOf(McpServerConfig("A", command = "a")))
+        val original = repository.getEffectiveEntries().single()
+        try {
+            manager.start()
+            withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.CONNECTED } }
+            val oldTool = checkNotNull(tool("A"))
+            val oldOwner = owners.single()
+            repository.setProjectServers(listOf(McpServerConfig("B", command = "b"), McpServerConfig("deferred", command = "later")))
+            val updated = repository.getEffectiveEntries().first { it.server.name == "A" }
+            assertEquals(original.server, updated.server)
+            assertEquals(original.configurationRevision, updated.configurationRevision)
+            assertNotEquals(original.overlayRevision, updated.overlayRevision)
+            withTimeout(5_000) { manager.statuses.first { it.none { status -> status.name == "A" } } }
+            assertTrue(manager.getServerTools("A").isEmpty())
+            assertTrue(tools.getToolNames().isEmpty())
+            assertEquals(1, connects)
+            manager.reloadServer("B")
+            val restored = checkNotNull(tool("A"))
+            assertNotSame(oldTool, restored)
+            assertNotNull(tool("B"))
+            assertNull(tool("deferred"))
+            assertEquals(3, connects)
+            assertFalse(oldOwner in owners.drop(1))
+            assertThrows(CancellationException::class.java) { sourceChecks[0]() }
+            sourceChecks.drop(1).forEach { it() }
+            try { oldTool.execute(emptyMap()); fail("The old tool must reject its revoked configuration") }
+            catch (_: CancellationException) { }
+            coVerify(exactly = 0) { anyConstructed<McpClient>().callTool(any(), any()) }
+            manager.reloadServer("B")
+            assertSame(restored, tool("A"))
+            assertEquals(4, connects)
+            manager.reconnectUnconnected()
+            assertSame(restored, tool("A"))
+            assertNotNull(tool("deferred"))
+            assertEquals(5, connects)
+        } finally {
+            manager.removeServers(listOf("A", "B", "deferred"))
+        }
+    }
+
+    @Test fun newSessionRechecksStdioBeforeSkippingItAndPreservesCurrentProjectAndHttpClients() = runBlocking<Unit> {
+        every { config.effectiveEntriesFlow } returns emptyFlow()
+        every { anyConstructed<McpClient>().tools } returns listOf(McpToolDescriptor("inspect"))
+        val a = entries.value.single().copy(overlaySourceIdentity = "project", overlayRevision = 2L)
+        val b = a.copy(server = McpServerConfig("B", command = "b"), scope = McpScope.PROJECT,
+            configurationRevision = 3L, sourceIdentity = "project", overlaySourceIdentity = null, overlayRevision = null)
+        val http = a.copy(server = McpServerConfig("http", url = "https://example.invalid/mcp"))
+        entries.value = listOf(a, http)
+        manager.reloadServer("server")
+        manager.reloadServer("http")
+        val original = checkNotNull(tool("server"))
+        val httpTool = checkNotNull(tool("http"))
+        entries.value = listOf(a.copy(overlayRevision = 3L), http.copy(overlayRevision = 3L), b)
+        manager.reconnectUnconnected()
+        assertNotSame(original, checkNotNull(tool("server")))
+        assertNotEquals(owners[0], owners[1])
+        assertSame(httpTool, tool("http"))
+        val project = checkNotNull(tool("B"))
+        assertEquals(4, connects)
+        entries.value = entries.value.map { if (it.scope == McpScope.GLOBAL) it.copy(configurationRevision = 4L) else it }
+        manager.reconnectUnconnected()
+        assertEquals(5, connects)
+        assertSame(project, tool("B"))
+        assertSame(httpTool, tool("http"))
+        manager.reconnectUnconnected()
+        assertEquals(5, connects)
+        entries.value = listOf(a.copy(server = a.server.copy(enabled = false), overlayRevision = 5L), http)
+        manager.reconnectUnconnected()
+        assertEquals(5, connects)
+        assertNull(tool("server"))
+        assertNull(tool("B"))
+        assertSame(httpTool, tool("http"))
+        assertTrue(manager.getServerTools("B").isEmpty())
+        manager.removeServers(listOf("server", "B", "http"))
+        assertTrue(tools.getToolNames().isEmpty())
+    }
+
+    @Test fun revokedChrootCaptureCannotKeepAnOtherwiseCurrentClientConnected() = runBlocking<Unit> {
+        every { anyConstructed<McpClient>().tools } returns listOf(McpToolDescriptor("inspect"))
+        val revoked = CopyOnWriteArrayList<RuntimeOwner>()
+        coEvery { commands.capture(any(), any(), any(), any(), any(), any()) } answers {
+            val owner = arg<RuntimeOwner>(3)
+            val check = arg<() -> Unit>(5)
+            owners += owner
+            LocalRuntimeCapture(owner, profile.id, arg(1), instance, arg(2), "/root", "digest", Any()) {
+                check()
+                if (owner in revoked) throw CancellationException("Capture revoked")
+            }
+        }
+        manager.reloadServer("server")
+        val old = checkNotNull(tool("server"))
+        revoked += owners.single()
+        manager.reconnectUnconnected()
+        assertEquals(2, connects)
+        assertNotEquals(owners.first(), owners.last())
+        assertNotSame(old, checkNotNull(tool("server")))
+        manager.removeServer("server")
+        assertNull(tool("server"))
+        coVerify(exactly = 0) { commands.startStdio(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test fun lateCloseFromThePreviousGenerationCannotDetachTheReplacementOrSomeoneElsesTool() = runBlocking<Unit> {
+        every { anyConstructed<McpClient>().tools } returns listOf(McpToolDescriptor("inspect"))
+        val closes = Channel<() -> Unit>(Channel.UNLIMITED)
+        every { anyConstructed<McpClient>().close() } answers {
+            closes.trySend { callOriginal() }
+            Unit
+        }
+        manager.reloadServer("server")
+        val old = checkNotNull(tool("server"))
+        manager.reloadServer("server")
+        val replacement = checkNotNull(tool("server"))
+        assertNotSame(old, replacement)
+        withTimeout(5_000) { closes.receive() }.invoke()
+        manager.reconnectUnconnected()
+        assertSame(replacement, tool("server"))
+        assertEquals(2, connects)
+        assertEquals(1, manager.getServerTools("server").size)
+        val foreign = mockk<com.aicode.feature.agent.domain.tool.AgentTool>()
+        tools.register(replacement.name, foreign)
+        manager.removeServer("server")
+        withTimeout(5_000) { closes.receive() }.invoke()
+        assertSame(foreign, tool("server"))
+        assertTrue(manager.getServerTools("server").isEmpty())
+        closes.close()
+    }
+
+    @Test fun staleFailureIsClearedButARefreshOfAnotherServerDoesNotRetryIt() = runBlocking<Unit> {
+        every { anyConstructed<McpClient>().tools } returns listOf(McpToolDescriptor("inspect"))
+        authorized = false
+        manager.start()
+        withTimeout(5_000) { manager.statuses.first { it.singleOrNull()?.state == McpServerStatus.State.FAILED } }
+        val a = entries.value.single().copy(overlaySourceIdentity = "project", overlayRevision = 2L)
+        val b = a.copy(server = McpServerConfig("B", command = "b"), scope = McpScope.PROJECT,
+            sourceIdentity = "project", configurationRevision = 2L, overlaySourceIdentity = null, overlayRevision = null)
+        entries.value = listOf(a, b)
+        withTimeout(5_000) { manager.statuses.first { it.none { status -> status.name == "server" } } }
+        authorized = true
+        manager.reloadServer("B")
+        assertEquals(1, connects)
+        assertNull(tool("server"))
+        assertNotNull(tool("B"))
+        manager.reconnectUnconnected()
+        assertNotNull(tool("server"))
+        assertEquals(2, connects)
+        assertNotEquals(owners.first(), owners.last())
+        manager.removeServers(listOf("server", "B"))
     }
 
     @Test fun authorizationWaitRetryKeepsServerOwnerButScopeChangesReplaceIt() = runBlocking<Unit> {

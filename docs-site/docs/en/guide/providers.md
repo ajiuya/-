@@ -91,6 +91,8 @@ The "Options" in the edit page lets you switch to a vendor's newer protocol:
 
 Keep them off by default. Enable only when you've confirmed the official direct service or relay you're using supports the corresponding new protocol.
 
+For OpenAI-compatible Chat Completions, the app measures the complete UTF-8 encoded request body, including history, tool definitions and attachments. Requests over **16 MiB** are not sent, retried or routed to another key. Reduce attachments or compact the conversation before trying again. This limit is separate from the model's token window and does not apply to the Responses API.
+
 ### Responses API WebSocket
 
 With **OpenAI** selected and **Responses API** enabled, the provider options show a **Responses API WebSocket** switch. It is off by default. Enable it only when the server and proxy support WebSocket connections. Turning it off restores the existing HTTP streaming path. This switch is not shown for Gemini or Anthropic.

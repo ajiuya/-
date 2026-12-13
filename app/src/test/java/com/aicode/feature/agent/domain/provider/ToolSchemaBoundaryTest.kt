@@ -60,6 +60,7 @@ class ToolSchemaBoundaryTest {
     private fun call(vararg data: String): Call<ResponseBody> {
         val body = data.joinToString("\n") { "data: $it" }.plus("\n").toResponseBody(null)
         val call = mockk<Call<ResponseBody>>()
+        every { call.request() } returns okhttp3.Request.Builder().url("https://fixture.invalid/").build()
         every { call.enqueue(any()) } answers {
             firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body))
         }

@@ -72,6 +72,30 @@ class PluginBinaryStreamingTest {
         } finally { consume.complete(Unit); channel.close(); withTimeout(5_000) { channel.awaitClosed() }; pipe.close() }
     }
 
+    @Test(timeout = 20_000) fun uploadRechecksItsInvocationAfterWaitingForCreditWithinOneEmission() = runBlocking<Unit> {
+        val pipe = PluginBinaryPipe()
+        val channel = PluginBinaryChannel(BinaryConnector { pipe.client }, "fixture-token")
+        val valid = java.util.concurrent.atomic.AtomicBoolean(true)
+        val chunk = PluginBinaryCodec.DEFAULT_CHUNK_BYTES
+        try {
+            connect(pipe, channel)
+            val call = async { failure {
+                channel.upload("backend.invoke", empty, flow { emit(ByteArray(4 * chunk)) }) {
+                    if (!valid.get()) throw PluginProcessException("STALE", "invocation closed")
+                }
+            } }
+            val id = pipe.receive().streamId
+            repeat(3) { assertEquals(BinaryFrameType.STREAM_DATA, pipe.receive().type) }
+            assertFalse(call.isCompleted)
+            valid.set(false)
+            pipe.send(BinaryFrameType.WINDOW_UPDATE, id, buildJsonObject {
+                put("bytes", PluginBinaryCodec.streamFrameCost(0, chunk))
+            })
+            assertEquals("STALE", withTimeout(5_000) { call.await() })
+            assertFalse(channel.isConnected)
+        } finally { channel.close(); withTimeout(5_000) { channel.awaitClosed() }; pipe.close() }
+    }
+
     @Test(timeout = 20_000) fun uploadFlowCrossesWindowsAndDoesNotPullPastUnacknowledgedCredit() = runBlocking<Unit> {
         val pipe = PluginBinaryPipe()
         val channel = PluginBinaryChannel(BinaryConnector { pipe.client }, "fixture-token")

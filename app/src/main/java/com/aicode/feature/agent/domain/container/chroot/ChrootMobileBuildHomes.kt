@@ -31,9 +31,9 @@ internal class ChrootGradleAccessRequired(val instance: ChrootInstance, cause: I
 internal class ChrootMobileBuildHomes internal constructor(
     private val files: File,
     private val uid: Int,
-    private val open: (File, Boolean) -> PinnedGradleEntry
+    private val open: (File, Boolean) -> PinnedChrootEntry
 ) {
-    @Inject constructor(@ApplicationContext context: Context) : this(context.filesDir.canonicalFile, Process.myUid(), ::openGradleEntry)
+    @Inject constructor(@ApplicationContext context: Context) : this(context.filesDir.canonicalFile, Process.myUid(), ::openChrootEntry)
 
     fun changes(instance: ChrootInstance, mounted: ChrootFileIdentity?, settings: MobileBuildSettings,
                 deferPrivateHome: Boolean = false): List<MobileBuildFileChange> {
@@ -122,7 +122,7 @@ internal class ChrootMobileBuildHomes internal constructor(
         }
     }
 
-    private fun <T> directory(path: File, action: (PinnedGradleEntry) -> T): T {
+    private fun <T> directory(path: File, action: (PinnedChrootEntry) -> T): T {
         // Both ancestors of the instance are private to the App and never mounted into the guest.
         return open(files, true).use { root ->
             if (root.owner != uid) throw IOException("CHROOT files directory is not owned by the App")
@@ -136,7 +136,7 @@ internal class ChrootMobileBuildHomes internal constructor(
         }
     }
 
-    private fun checkMarker(directory: PinnedGradleEntry, expected: String) {
+    private fun checkMarker(directory: PinnedChrootEntry, expected: String) {
         if (readFile(File(directory.path, ".instance"), expected.length) != expected) {
             throw IOException("CHROOT home identity does not match the installed instance")
         }
@@ -158,8 +158,8 @@ internal class ChrootMobileBuildHomes internal constructor(
         }
     }
 
-    private fun child(parent: PinnedGradleEntry, name: String, create: Boolean, known: MutableMap<String, ChrootFileIdentity>,
-                      action: (PinnedGradleEntry) -> Boolean): Boolean {
+    private fun child(parent: PinnedChrootEntry, name: String, create: Boolean, known: MutableMap<String, ChrootFileIdentity>,
+                      action: (PinnedChrootEntry) -> Boolean): Boolean {
         val path = File(parent.path, name)
         val entry = try { open(path, true) } catch (missing: NoSuchFileException) {
             if (known.containsKey(name)) throw IOException("CHROOT Gradle directory disappeared", missing)
@@ -182,27 +182,27 @@ internal class ChrootMobileBuildHomes internal constructor(
     }
 }
 
-internal class PinnedGradleEntry(val path: File, val identity: ChrootFileIdentity, val owner: Int, val links: Long,
+internal class PinnedChrootEntry(val path: File, val identity: ChrootFileIdentity, val owner: Int, val links: Long,
                                  val size: Long, private val descriptor: Closeable) : Closeable by descriptor
 
-private fun openGradleEntry(path: File, directory: Boolean): PinnedGradleEntry {
+internal fun openChrootEntry(path: File, directory: Boolean): PinnedChrootEntry {
     val flags = OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
     try {
         val fd = Os.open(path.path, flags, 0)
         try {
             val stat = Os.fstat(fd)
             if (if (directory) !OsConstants.S_ISDIR(stat.st_mode) else !OsConstants.S_ISREG(stat.st_mode)) {
-                throw IOException("CHROOT Gradle source has an unsupported file type")
+                throw IOException("CHROOT source has an unsupported file type")
             }
             val id = ChrootFileIdentity(stat.st_dev, stat.st_ino)
             val pinned = ParcelFileDescriptor.dup(fd)
-            return PinnedGradleEntry(File("/proc/self/fd/${pinned.fd}"), id, stat.st_uid, stat.st_nlink, stat.st_size, pinned)
+            return PinnedChrootEntry(File("/proc/self/fd/${pinned.fd}"), id, stat.st_uid, stat.st_nlink, stat.st_size, pinned)
         } finally { Os.close(fd) }
     } catch (failure: ErrnoException) {
         throw when (failure.errno) {
             OsConstants.ENOENT -> NoSuchFileException(path.path)
             OsConstants.EACCES -> AccessDeniedException(path.path)
-            else -> IOException("Could not open the ordinary CHROOT Gradle source", failure)
+            else -> IOException("Could not open the ordinary CHROOT source", failure)
         }
     }
 }

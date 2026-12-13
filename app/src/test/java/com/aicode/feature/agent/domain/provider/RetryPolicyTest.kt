@@ -35,6 +35,23 @@ import javax.net.ssl.SSLException
 class RetryPolicyTest {
 
     @Test
+    fun oversizedRequestDoesNotRetryOrQualifyForKeyRotation() = runTest {
+        val failure = StreamApiException("request_too_large", "Request exceeds 16 MiB")
+        var attempts = 0
+        val regular = runCatching {
+            retryStaircase<Unit>(maxRetries = 1) { attempts++; throw failure }
+        }
+        val streaming = runCatching {
+            streamWithStaircaseRetry(maxRetries = 1, attemptOnce = { attempts++; throw failure })
+        }
+        assertEquals(failure, regular.exceptionOrNull())
+        assertEquals(failure, streaming.exceptionOrNull())
+        assertEquals(2, attempts)
+        assertEquals(false, failure.isKeySwitchFailure())
+        assertEquals(false, isRateLimitError(failure))
+    }
+
+    @Test
     fun requestDurationIncludesHeadersAndContentButExcludesPreparation() = runTest {
         var nowNanos = 1_000L
         val guard = FirstContentGuard { nowNanos }

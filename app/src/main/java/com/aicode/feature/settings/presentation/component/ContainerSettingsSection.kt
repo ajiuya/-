@@ -95,6 +95,9 @@ import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator.Choices as BackendChoices
 import com.aicode.feature.agent.presentation.runtime.ExecutionBackendSwitchCoordinator.Request as BackendSwitchRequest
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -185,6 +188,24 @@ internal fun ExecutionBackendSelector(
     }
 }
 
+private data class PendingContainerSwitch(
+    val profile: ContainerProfile,
+    val activeProfileId: String,
+    val backend: BackendSwitchRequest?
+) {
+    val returningToChroot = profile.isChroot && profile.id == activeProfileId
+}
+
+private fun BackendChoices.localRequestFor(profile: ContainerProfile): BackendSwitchRequest? = targets.singleOrNull { request ->
+    val publication = request.target
+    val snapshot = publication.owner as? ContainerProfileSnapshot ?: return@singleOrNull false
+    request.source.publication === active && request.allowed &&
+        publication.backend.id == ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID &&
+        WorkspaceRef(publication.backend.instanceId, "/").profileId == profile.id &&
+        snapshot.selectedProfileId == profile.id && snapshot.activeProfile == profile &&
+        snapshot.selectionRevision == request.profileRevision && snapshot.configurationRevision == request.configurationRevision
+}
+
 /**
  * 容器镜像二级页：所有容器（含内置 Alpine）统一管理——列表单选切换、编辑、重置、左滑删除；
  * 删光后空态可一键恢复内置 Alpine。内置 Alpine 首次启动自动写入列表，不享受特殊待遇。
@@ -233,7 +254,7 @@ internal fun ContainerSection(
     val showAddSheet = showAddSheetInternal || showAddSheetExternal
     var editingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
-    var pendingSwitch by remember { mutableStateOf<ContainerProfile?>(null) }
+    var pendingSwitch by remember { mutableStateOf<PendingContainerSwitch?>(null) }
     var pendingReset by remember { mutableStateOf<ContainerProfile?>(null) }
 
     Column(Modifier.fillMaxSize()) {
@@ -320,7 +341,14 @@ internal fun ContainerSection(
                                 )) else profileSubtitle(context, profile, remoteConnections),
                                 deleteEnabled = chrootUiState.workingProfileId == null && (!profile.isChroot ||
                                     removalAction.isAvailable(profile, chrootState, chrootUiState.rootState)),
-                                onSelect = { if (chrootUiState.workingProfileId == null && (profile.id != activeProfileId || activeBackend?.id?.startsWith("builtin:") == false)) pendingSwitch = profile },
+                                onSelect = {
+                                    if (chrootUiState.workingProfileId == null &&
+                                        (profile.id != activeProfileId || activeBackend?.id?.startsWith("builtin:") == false)) {
+                                        val backend = if (profile.isChroot && profile.id == activeProfileId)
+                                            backendChoices.localRequestFor(profile) else null
+                                        pendingSwitch = PendingContainerSwitch(profile, activeProfileId, backend)
+                                    }
+                                },
                                 onEdit = { if (chrootUiState.workingProfileId == null) editingProfile = profile },
                                 onDelete = {
                                     if (profile.isChroot) onChrootInstanceAction(profile.id, removalAction)
@@ -403,9 +431,11 @@ internal fun ContainerSection(
         )
     }
 
-    pendingSwitch?.let { target ->
+    pendingSwitch?.let { pending ->
+        val target = pending.profile
         val current = profiles.any { it == target } && chrootUiState.workingProfileId == null &&
-            chrootUiState.addition?.inProgress != true
+            chrootUiState.addition?.inProgress != true && pending.activeProfileId == activeProfileId &&
+            (!pending.returningToChroot || (pending.backend != null && pending.backend == backendChoices.localRequestFor(target)))
         AlertDialog(
             onDismissRequest = { pendingSwitch = null },
             title = { Text(stringResource(R.string.container_switch_image)) },
@@ -416,13 +446,18 @@ internal fun ContainerSection(
                         Text(stringResource(R.string.container_chroot_selection_notice))
                         ChrootHostDirectorySummary(target.chrootHostDirectories, target.shareHostRoot)
                     }
-                    if (!current) Text(stringResource(R.string.container_chroot_summary_stale), color = MaterialTheme.colorScheme.error)
+                    if (!current) Text(stringResource(if (pending.returningToChroot) R.string.execution_backend_changed
+                        else R.string.container_chroot_summary_stale), color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
                 TextButton(enabled = current, onClick = {
-                    onSwitchConfirmed()
-                    onSelect(target.id)
+                    if (pending.returningToChroot) {
+                        pending.backend?.let(onSelectBackend)
+                    } else {
+                        onSwitchConfirmed()
+                        onSelect(target.id)
+                    }
                     pendingSwitch = null
                 }) { Text(stringResource(R.string.common_switch)) }
             },
@@ -514,7 +549,8 @@ internal fun ContainerAdditionFeedback(
             }
             Text(stringResource(message), style = MaterialTheme.typography.bodySmall,
                 color = if (state.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (state.saved && state.createsInstance && !state.completed && !state.inProgress) {
+            if (state.saved && state.createsInstance && !state.completed && !state.inProgress &&
+                state.error != R.string.container_chroot_status_unpublished) {
                 Text(stringResource(R.string.container_chroot_add_create_failed), style = MaterialTheme.typography.bodySmall)
             }
             if (state.inProgress) {
