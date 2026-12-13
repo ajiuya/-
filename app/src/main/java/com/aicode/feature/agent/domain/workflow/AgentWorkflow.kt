@@ -31,7 +31,8 @@ sealed class AgentEvent {
         val contextBreakdown: com.aicode.feature.agent.domain.model.ContextUsageBreakdown? = null,
         val recoveryStep: com.aicode.feature.agent.domain.recovery.RecoveryStep? = null,
         val ttfbMillis: Int? = null,
-        val generationWindowMillis: Int? = null
+        val generationWindowMillis: Int? = null,
+        val finalAnswer: Boolean = false
     ) : AgentEvent()
 
     data class RequestQueued(val requestsAhead: Int) : AgentEvent()

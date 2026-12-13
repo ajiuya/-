@@ -13,13 +13,23 @@ import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.SubAgentInteractionDao
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentityResolver
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.PendingNotification
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.plugin.runtime.PluginApprovalCoordinator
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -44,6 +54,7 @@ class SessionUseCase @Inject constructor(
 
     companion object {
         private const val TAG = "SessionUseCase"
+        private val recoverableStates = setOf("AWAITING_CONFIRMATION", "INTERRUPTED", "FAILED")
         const val TITLE_MAX = 20
         /** 工具占位行前缀：标记「执行中、结果未回」的孤儿，UI 与回放据此识别。 */
         const val PENDING_TOOL_MARKER = "[running]"
@@ -240,15 +251,135 @@ class SessionUseCase @Inject constructor(
                 it.workspacePath != originalPath || it.backendInstanceId != null || it.workspaceId != null ||
                     it.executionGeneration != expectedGenerations[it.id] || it.executionGeneration == Long.MAX_VALUE
             }) throw SessionManagementException(SessionManagementFailure.CHANGED, snapshot.ids)
-            assertManagementSnapshot(snapshot)
-            for (session in snapshot.sessions) {
-                if (chatSessionDao.associateLegacySession(
-                    session.id, originalPath, session.executionGeneration, targetRef.backendInstanceId, targetRef.workspaceId
-                ) != 1) throw SessionManagementException(SessionManagementFailure.CHANGED, snapshot.ids)
-            }
-            currentCoroutineContext().ensureActive()
-            snapshot.sessions.map { it.id }
+            bindLegacySessions(snapshot, targetRef)
         }
+    }
+
+    internal suspend fun associateLegacySessionsForManagement(
+        snapshot: SessionManagementSnapshot,
+        targetRef: WorkspaceRef,
+        capture: ProjectMemoryCapture?,
+        validate: () -> Unit
+    ): List<String> {
+        val database = managementDatabase ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE, snapshot.ids)
+        return database.withTransaction {
+            validate()
+            capture?.assertCurrent()
+            if (snapshot.rootIds.size != 1 || managementSnapshot(snapshot.rootIds) != snapshot || snapshot.sessions.any {
+                it.backendInstanceId != null || it.workspaceId != null || it.executionGeneration !in 0L until Long.MAX_VALUE
+            }) throw SessionManagementException(SessionManagementFailure.CHANGED, snapshot.ids)
+            val environment = capture?.verifiedEnvironment(snapshot.sessions.first().workspacePath, targetRef)
+            for (session in snapshot.sessions) {
+                if (session.autoDispatchBlockedReason != null ||
+                    chatSessionDao.hasLegacyAssociationConflict(session.id, session.executionGeneration)
+                ) throw SessionManagementException(SessionManagementFailure.BUSY, snapshot.ids)
+                for (request in chatSessionDao.legacyPendingRequests(session.id, session.executionGeneration)) {
+                    if (request.status !in recoverableStates || request.environment != environment ||
+                        request.id.isBlank() || request.inputMessageId.isBlank()
+                    ) throw SessionManagementException(SessionManagementFailure.BUSY, snapshot.ids)
+                    advanceLegacyRequest(database, snapshot, session, request)
+                }
+            }
+            val associated = bindLegacySessions(snapshot, targetRef)
+            capture?.assertCurrent()
+            validate()
+            currentCoroutineContext().ensureActive()
+            associated
+        }
+    }
+
+    private fun ProjectMemoryCapture.verifiedEnvironment(path: String, target: WorkspaceRef): String? {
+        val normalized = try {
+            ProjectMemoryIdentityResolver.normalize(identity)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (normalized != identity || identity.projectRoot != path) return null
+        val ref = when (identity.mode) {
+            "local_proot" -> WorkspaceRef.nativeLocal(identity.profileId, path)
+            "remote_ssh" -> {
+                if (channelGeneration.isNullOrBlank()) return null
+                WorkspaceRef.nativeSsh(identity.host, identity.port, identity.username, path)
+            }
+            "plugin" -> WorkspaceRef(identity.backendInstanceId ?: return null, identity.workspaceId ?: return null)
+            else -> return null
+        }
+        return if (ref == target) Json.encodeToString(identity) else null
+    }
+
+    private suspend fun advanceLegacyRequest(
+        database: AgentDatabase,
+        snapshot: SessionManagementSnapshot,
+        session: ChatSessionEntity,
+        request: RecoveryRequestEntity
+    ) {
+        fun reject(): Nothing = throw SessionManagementException(SessionManagementFailure.BUSY, snapshot.ids)
+        val recovery = database.agentRecoveryDao()
+        val payload = try {
+            Json.decodeFromString<RecoveryRequestPayload>(request.payloadJson)
+        } catch (_: IllegalArgumentException) {
+            reject()
+        }
+        if (payload.projectRoot != session.workspacePath ||
+            (payload.origin == RecoveryOrigin.NOTIFICATION) != payload.notificationSeqs.isNotEmpty() ||
+            (payload.origin == RecoveryOrigin.CARD) != (payload.subAgentInstructionId != null)
+        ) reject()
+        payload.subAgentInstructionId?.let { id ->
+            val parent = snapshot.sessions.singleOrNull { it.id == session.parentId } ?: reject()
+            val instruction = subAgentInteractionDao.getById(id) ?: reject()
+            if (instruction.parentSessionId != parent.id || instruction.subSessionId != session.id ||
+                instruction.parentGeneration != parent.executionGeneration || instruction.generation != session.executionGeneration ||
+                instruction.origin != "USER" || instruction.kind != "MESSAGE_FROM_PARENT" || instruction.content != payload.request
+            ) reject()
+            if (chatSessionDao.advanceLegacyInstruction(id, session.id, parent.id,
+                    session.executionGeneration, parent.executionGeneration) != 1) reject()
+        }
+        val input = recovery.messageRow(request.inputMessageId)
+        if (input != null && (input.sessionId != session.id || input.role != MessageRole.USER.name || request.activeRunId == null)) reject()
+        val runs = recovery.runsForRequest(request.id)
+        if (request.activeRunId == null) {
+            if (runs.isNotEmpty()) reject()
+        } else if (runs.none { it.id == request.activeRunId && it.status == request.status }) reject()
+        val next = request.generation + 1
+        for (seq in payload.notificationSeqs) {
+            val row = chatSessionDao.legacyRecoveryNotification(session.id, request.generation, seq) ?: reject()
+            val item = try {
+                Json.decodeFromString<PendingNotification>(row.payloadJson)
+            } catch (_: IllegalArgumentException) {
+                reject()
+            }
+            val prefix = "${session.id.length}:${session.id}:"
+            if (seq <= 0 || item.seq != 0L || item.eventId.isBlank() || item.sourceId.isBlank() ||
+                row.eventKey != "$prefix${request.generation}:${item.eventId}" ||
+                (row.deliveredAt != null) != (input != null)
+            ) reject()
+            val knownSource = when (item.kind) {
+                AgentNotificationKind.SUBAGENT -> snapshot.sessions.any { it.id == item.sourceId && it.parentId == session.id }
+                AgentNotificationKind.AGENT_MESSAGE -> !item.message.isNullOrBlank() &&
+                    if (item.fromParent) item.sourceId == session.parentId
+                    else snapshot.sessions.any { it.id == item.sourceId && it.parentId == session.id }
+                AgentNotificationKind.USER_MESSAGE -> item.sourceId == item.eventId && !item.message.isNullOrBlank()
+                AgentNotificationKind.BACKGROUND_TASK -> true
+            }
+            if (!knownSource) reject()
+            if (chatSessionDao.advanceLegacyRecoveryNotification(
+                    session.id, request.generation, seq, row.eventKey, "$prefix$next:${item.eventId}"
+                ) != 1) reject()
+        }
+        if (chatSessionDao.advanceLegacyRecoveryRuns(session.id, request.generation, request.id) != runs.size ||
+            chatSessionDao.advanceLegacyRecoveryRequest(session.id, request.generation, request.id, request.environment) != 1
+        ) reject()
+    }
+
+    private suspend fun bindLegacySessions(snapshot: SessionManagementSnapshot, targetRef: WorkspaceRef): List<String> {
+        assertManagementSnapshot(snapshot)
+        for (session in snapshot.sessions) {
+            if (chatSessionDao.associateLegacySession(
+                session.id, session.workspacePath, session.executionGeneration, targetRef.backendInstanceId, targetRef.workspaceId
+            ) != 1) throw SessionManagementException(SessionManagementFailure.CHANGED, snapshot.ids)
+        }
+        currentCoroutineContext().ensureActive()
+        return snapshot.sessions.map { it.id }
     }
 
     fun getAllSessionsFlow(): Flow<List<ChatSessionEntity>> = chatSessionDao.getAllSessionsFlow()
@@ -543,6 +674,7 @@ class SessionUseCase @Inject constructor(
     suspend fun isSessionEmpty(sessionId: String): Boolean {
         return !agentMessageDao.hasMessages(sessionId) &&
             !chatSessionDao.hasPendingRecovery(sessionId) &&
-            chatSessionDao.getRecoveryGate(sessionId)?.autoDispatchBlockedReason == null
+            chatSessionDao.getRecoveryGate(sessionId)?.autoDispatchBlockedReason == null &&
+            !chatSessionDao.hasPendingRecoveryDescendant(sessionId)
     }
 }

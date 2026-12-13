@@ -205,6 +205,18 @@ interface AgentMessageDao {
     @Query("DELETE FROM agent_messages WHERE sessionId = :sessionId")
     suspend fun deleteBySession(sessionId: String)
 
+    @Query("""
+        SELECT DISTINCT m.id FROM agent_recovery_requests q
+        JOIN chat_sessions s ON s.id = q.sessionId AND s.executionGeneration = q.generation
+        JOIN agent_recovery_runs r ON r.requestId = q.id AND r.sessionId = q.sessionId AND r.generation = q.generation
+        JOIN agent_recovery_tools t ON t.runId = r.id
+        JOIN agent_messages m ON m.id = t.assistantMessageId AND m.sessionId = q.sessionId
+        WHERE q.sessionId = :sessionId AND q.status NOT IN ('COMPLETED', 'ABANDONED')
+          AND t.status != 'FINISHED' AND m.role = 'ASSISTANT'
+          AND m.isCompacted = 0 AND m.isContextExcluded = 0
+    """)
+    suspend fun pendingRecoveryAssistantIdsForCompaction(sessionId: String): List<String>
+
     @Query("SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND id IN (:headIds) AND isCompacted = 0 AND isContextExcluded = 0")
     suspend fun countActiveCompactionMessages(sessionId: String, headIds: List<String>): Int
 
@@ -240,9 +252,12 @@ interface AgentMessageDao {
                 .sortedWith(compareBy<AgentMessageEntity> { it.timestamp }.thenBy { it.id })
             if (currentHistory != expectedHistory) throw CancellationException("Compaction participating history changed")
         }
-        val distinctHeadIds = headIds.distinct()
-        if (expectedSource != null && expectedSource.keys != distinctHeadIds.toSet()) {
+        val distinctHeadIds = headIds.toSet()
+        if (expectedSource != null && expectedSource.keys != distinctHeadIds) {
             throw CancellationException("Compaction source IDs changed")
+        }
+        if (pendingRecoveryAssistantIdsForCompaction(sessionId).any { it in distinctHeadIds }) {
+            throw CancellationException("Compaction covers a pending recovery tool declaration")
         }
         val headChunks = distinctHeadIds.chunked(900)
         for (ids in headChunks) {

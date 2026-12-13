@@ -91,6 +91,10 @@ internal class FakeSubAgentInteractionDao(
 
     override suspend fun getById(id: String): SubAgentInteractionEntity? = rows.value.find { it.id == id }
 
+    override suspend fun hasInstructionResolution(parentId: String, childId: String, instructionId: String): Boolean =
+        rows.value.any { it.parentSessionId == parentId && it.subSessionId == childId &&
+            it.instructionId == instructionId && it.kind in setOf("STARTED", "INSTRUCTION_CANCELLED") }
+
     private fun metadata(entries: List<SubAgentInteractionEntity>, parentId: String) =
         ordered(entries.filter { it.parentSessionId == parentId }).map {
             SubAgentInteractionMetadata(

@@ -2,7 +2,9 @@ package com.aicode.feature.agent.domain.subagent
 
 import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -64,8 +66,20 @@ data class SubAgentEvent(
     val runMessageIds: Set<String> = emptySet(),
     val generation: Long? = null,
     val parentGeneration: Long? = null,
-    val runId: String? = null
-)
+    val runId: String? = null,
+    val stopTarget: SubAgentStopTarget? = null
+) {
+    internal val stoppedByParent: Boolean get() = type == SubAgentEventType.STOPPED && origin == "PARENT"
+}
+
+// Identity is per admission, including retries of the same request. Never restore it from history.
+class SubAgentStopTarget internal constructor(
+    internal val requestId: String?,
+    @Volatile internal var runId: String? = null,
+    internal val spawnId: String? = null
+) {
+    @Volatile internal var stopped = false
+}
 
 /**
  * 子代理事件总线：TaskTool 发出 SPAWNED（子代理已创建），ViewModel 收集后自动
@@ -88,6 +102,24 @@ class SubAgentEventBus private constructor(
     val events: SharedFlow<SubAgentEvent> = _events.asSharedFlow()
 
     private val slotLock = Any()
+    private class Binding(val target: SubAgentStopTarget, val reserved: Boolean = false)
+    private val targets = ConcurrentHashMap<String, Binding>()
+
+    internal fun bindRequest(id: String, job: Job, target: SubAgentStopTarget) {
+        val binding = Binding(target)
+        targets[id] = binding
+        job.invokeOnCompletion { targets.remove(id, binding) }
+    }
+
+    internal fun stopTarget(id: String): SubAgentStopTarget = targets[id]?.target ?: SubAgentStopTarget(null)
+
+    internal fun spawnTarget(event: SubAgentEvent): SubAgentStopTarget? =
+        targets[event.subSessionId]?.takeIf { it.reserved }?.target?.takeIf { it.spawnId == event.eventId && !it.stopped }
+
+    internal fun ownsStop(event: SubAgentEvent): Boolean {
+        val target = event.stopTarget ?: return false
+        return targets[event.subSessionId]?.target === target
+    }
 
     /** 当前活跃（运行中）的子代理会话 id 集合。 */
     private val _activeSubSessionIds = MutableStateFlow<Set<String>>(emptySet())
@@ -134,6 +166,7 @@ class SubAgentEventBus private constructor(
      * 避免向父代理重复投递通知。
      */
     fun release(subSessionId: String): Boolean = synchronized(slotLock) {
+        targets[subSessionId]?.takeIf { it.reserved }?.let { targets.remove(subSessionId, it) }
         var wasActive = false
         _activeSubSessionIds.update { current ->
             wasActive = subSessionId in current
@@ -160,8 +193,20 @@ class SubAgentEventBus private constructor(
     ): SubAgentInteractionEntity? = persist(event, finish)
 
     suspend fun emit(event: SubAgentEvent, finish: (suspend () -> Boolean)? = null) {
-        val entry = persist(event, finish)
-        if (entry != null && journal?.isCurrent(entry) == false) {
+        val target = if (event.stoppedByParent) event.stopTarget ?: stopTarget(event.subSessionId) else null
+        val event = if (target != null) event.copy(stopTarget = target, runId = event.runId ?: target.runId) else event
+        if (target != null) {
+            val current = targets[event.subSessionId]?.target
+            if (current == null) {
+                if (target.requestId != null || event.subSessionId !in activeSubSessionIds.value) return
+            } else if (current !== target) return
+            if (target.stopped || event.runId != null && event.runId != target.runId) return
+        }
+        val entry = if (target != null && journal != null) journal.recordParentStopOnce(event) ?: return
+            else persist(event, finish)
+        if (target != null && ownsStop(event)) {
+            if (entry?.kind != SubAgentEventType.COMPLETED.name) target.stopped = true
+        } else if (entry != null && journal?.isCurrent(entry) == false) {
             if (event.type == SubAgentEventType.SPAWNED) synchronized(slotLock) {
                 reservedSlots = (reservedSlots - 1).coerceAtLeast(0)
             }
@@ -173,19 +218,26 @@ class SubAgentEventBus private constructor(
             when (event.type) {
                 SubAgentEventType.SPAWNED -> {
                     if (event.subSessionId !in _activeSubSessionIds.value) {
+                        targets.putIfAbsent(event.subSessionId, Binding(
+                            SubAgentStopTarget(UUID.randomUUID().toString(), spawnId = event.eventId), reserved = true))
                         _activeSubSessionIds.update { it + event.subSessionId }
                         reservedSlots = (reservedSlots - 1).coerceAtLeast(0)
                     }
                 }
                 SubAgentEventType.COMPLETED, SubAgentEventType.FAILED,
                 SubAgentEventType.STOPPED, SubAgentEventType.DELETED, SubAgentEventType.INTERRUPTED -> {
+                    if (target != null && !ownsStop(event) && (target.requestId != null || targets.containsKey(event.subSessionId))) return
+                    if (event.type == SubAgentEventType.DELETED) targets.remove(event.subSessionId)
                     _activeSubSessionIds.update { it - event.subSessionId }
                 }
                 SubAgentEventType.MESSAGE_FROM_PARENT, SubAgentEventType.MESSAGE_FROM_SUB,
                 SubAgentEventType.STARTED, SubAgentEventType.INSTRUCTION_CANCELLED -> Unit
             }
         }
-        _events.emit(if (entry == null) event else event.copy(
+        val settled = if (entry?.kind == SubAgentEventType.COMPLETED.name && event.type != SubAgentEventType.COMPLETED) {
+            event.copy(type = SubAgentEventType.COMPLETED, detail = "", origin = entry.origin, sourceMessageId = entry.sourceMessageId)
+        } else event
+        _events.emit(if (entry == null) settled else settled.copy(
             generation = entry.generation, parentGeneration = entry.parentGeneration, runId = entry.runId
         ))
     }

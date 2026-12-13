@@ -5,10 +5,16 @@ import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.domain.recovery.RecoveryItem
+import com.aicode.feature.agent.domain.recovery.RecoveryRequest
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.recovery.RecoveryScope
+import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
 import com.aicode.feature.settings.data.repository.StartupSessionMode
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -22,12 +28,18 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,6 +123,142 @@ class StartupSessionRestoreTest {
     }
 
     @Test
+    fun coldProcessShowsSavedPendingSessionOnceWithoutClaimingOrSending() = runTest(dispatcher) {
+        val handle = saveRealSelection().also { it["chat_ui_process"] = "previous-process" }
+        fixture.closeUi()
+        clearMocks(fixture.selectionStore, answers = false)
+        fixture.sessionRows[OTHER] = row(OTHER).copy(executionGeneration = 7)
+        val scope = RecoveryScope(OTHER, WORKSPACE, 7)
+        every { fixture.recoveryRepository.observePending(scope) } returns flowOf(listOf(pending(OTHER, 7)))
+        fixture.reopenUi(handle).setWorkspace(WORKSPACE, "new-process-selection")
+        runCurrent()
+        assertEquals(OTHER, vm.currentSessionId.value)
+        vm.retrySessionLoading()
+        runCurrent()
+        verify(exactly = 1) { fixture.recoveryRepository.observePending(scope) }
+        coVerify(exactly = 1) { fixture.selectionStore.save(OTHER, WORKSPACE) }
+        coVerify(exactly = 0) { fixture.selectionStore.save(PARENT, WORKSPACE) }
+        coVerify(exactly = 0) { fixture.sessions.upsertSession(any()) }
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun coldStartWithoutUiEnvelopeShowsBoundSavedParentForItsPendingDirectChild() = runTest(dispatcher) {
+        val ref = WorkspaceRef.nativeLocal("profile", WORKSPACE)
+        val key = "workspace-ref:${ref.stableKey}"
+        val recent = row(PARENT).copy(backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        val saved = recent.copy(id = OTHER, executionGeneration = 3)
+        val child = saved.copy(id = CHILD, parentId = OTHER, executionGeneration = 6)
+        listOf(recent, saved, child).forEach { fixture.sessionRows[it.id] = it }
+        fixture.savedSelections[key] = OTHER
+        every { fixture.sessions.getSessionsOfWorkspace(ref) } returns flowOf(listOf(recent, saved))
+        every { fixture.chatSessions.getAllSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId) } returns
+            flowOf(listOf(recent, saved, child))
+        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(ref) } returns recent
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 3)) } returns
+            flowOf(listOf(pending(CHILD, 6)))
+        vm.setWorkspace("", "initializing")
+        runCurrent()
+        vm.setWorkspace(WORKSPACE, SOURCE, ref)
+        runCurrent()
+        assertEquals(OTHER, vm.currentSessionId.value)
+        assertEquals(OTHER, fixture.savedSelections[key])
+        coVerify(exactly = 0) { fixture.sessions.recycleEmptySessions(ref, any()) }
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun staleGenerationForeignChildAndNonChildCannotOverrideNewSessionPreference() = runTest(dispatcher) {
+        fixture.savedSelections[WORKSPACE] = OTHER
+        val ref = WorkspaceRef.nativeLocal("foreign", WORKSPACE)
+        fixture.sessionRows[CHILD] = row(CHILD).copy(parentId = OTHER,
+            backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId)
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 0)) } returns
+            flowOf(listOf(pending(OTHER, 1), pending(CHILD), pending(PARENT)))
+        vm.setWorkspace(WORKSPACE, SOURCE)
+        runCurrent()
+        assertEquals(PARENT, vm.currentSessionId.value)
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun generationChangeDuringPendingReadInvalidatesColdSelection() = runTest(dispatcher) {
+        fixture.savedSelections[WORKSPACE] = OTHER
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 0)) } returns flow {
+            fixture.sessionRows[OTHER] = row(OTHER).copy(executionGeneration = 1)
+            emit(listOf(pending(OTHER)))
+        }
+        vm.setWorkspace(WORKSPACE, SOURCE)
+        runCurrent()
+        assertEquals(1L, fixture.sessionRows.getValue(OTHER).executionGeneration)
+        assertEquals(PARENT, vm.currentSessionId.value)
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun explicitSelectionDuringColdPendingReadWinsWithoutReselection() = runTest(dispatcher) {
+        val release = delayPendingRead()
+        vm.selectSession(CHILD)
+        release.complete(Unit)
+        runCurrent()
+        assertEquals(CHILD, vm.currentSessionId.value)
+        coVerify(exactly = 1) { fixture.selectionStore.save(CHILD, WORKSPACE) }
+        coVerify(exactly = 0) { fixture.selectionStore.save(OTHER, WORKSPACE) }
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun switchingSourceAtSamePathDoesNotRestartColdPendingRead() = runTest(dispatcher) {
+        val release = delayPendingRead()
+        vm.setWorkspace(WORKSPACE, "new-source")
+        runCurrent()
+        release.complete(Unit)
+        runCurrent()
+        assertEquals(PARENT, vm.currentSessionId.value)
+        verify(exactly = 1) { fixture.recoveryRepository.observePending(any<RecoveryScope>()) }
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun bubbleExcludesActualRequestUntilCleanupEndsEvenWithoutStreamingState() = runTest(dispatcher) {
+        val scope = RecoveryScope(PARENT, WORKSPACE, 0)
+        every { fixture.recoveryRepository.observePending(scope) } returns flowOf(listOf(pending(PARENT), pending(CHILD)))
+        vm.setWorkspace(WORKSPACE, SOURCE)
+        runCurrent()
+        val initial = vm.recoveryBubble.first { it.scope == scope && it.items.size == 2 }
+        val entered = CompletableDeferred<Unit>()
+        val cleanup = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { fixture.sessions.getSessionById(CHILD) } coAnswers {
+            entered.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    cleanup.complete(Unit)
+                    release.await()
+                }
+            }
+        }
+        val owner = vm.executeAgentRequestStream("child", targetSessionId = CHILD)
+        try {
+            entered.await()
+            val hidden = vm.recoveryBubble.first { it.scope == scope && CHILD in it.runningSessions }
+            assertEquals(listOf(PARENT), hidden.items.map { it.target.sessionId })
+            owner.cancel()
+            cleanup.await()
+            runCurrent()
+            assertFalse(owner.isCompleted)
+            assertEquals(hidden, vm.recoveryBubble.value)
+        } finally {
+            release.complete(Unit)
+            owner.cancelAndJoin()
+        }
+        vm.recoveryBubble.first { it == initial }
+        assertNoNewExecution()
+    }
+
+    @Test
     fun coldProcessUsesRecentPreferenceAndPathKeyedSelectionStore() = runTest(dispatcher) {
         val handle = saveRealSelection().also { it["chat_ui_process"] = "previous-process" }
         coEvery { fixture.generalSettings.startupSessionMode() } returns StartupSessionMode.RECENT_SESSION
@@ -147,9 +295,11 @@ class StartupSessionRestoreTest {
     fun samePathWithNewSelectionAuthorityRejectsUiEnvelope() = runTest(dispatcher) {
         val handle = saveRealSelection()
         fixture.closeUi()
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 0)) } returns flowOf(listOf(pending(OTHER)))
         fixture.reopenUi(handle).setWorkspace(WORKSPACE, "new-source")
         runCurrent()
         assertEquals(PARENT, vm.currentSessionId.value)
+        verify(exactly = 0) { fixture.recoveryRepository.observePending(any<RecoveryScope>()) }
         assertNoNewExecution()
     }
 
@@ -187,6 +337,7 @@ class StartupSessionRestoreTest {
         runCurrent()
         assertEquals(CHILD, vm.currentSessionId.value)
         assertEquals(CHILD, fixture.savedSelections[WORKSPACE])
+        coVerify(exactly = 1) { fixture.selectionStore.save(CHILD, WORKSPACE) }
         assertNoNewExecution()
     }
 
@@ -339,6 +490,26 @@ class StartupSessionRestoreTest {
         assertNoNewExecution()
     }
 
+    private fun pending(id: String, generation: Long = 0) = RecoveryItem(
+        RecoveryRequest("request-$id", id, generation, "environment", "input-$id", 0,
+            RecoveryStatus.AWAITING_CONFIRMATION, null, 0, 0, 0, 1, 1),
+        RecoveryRequestPayload("pending", WORKSPACE), null, null, emptyList(), emptyList(), null
+    )
+
+    private fun delayPendingRead(): CompletableDeferred<Unit> {
+        fixture.savedSelections[WORKSPACE] = OTHER
+        val release = CompletableDeferred<Unit>()
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 0)) } returns flow {
+            release.await()
+            emit(listOf(pending(OTHER)))
+        }
+        vm.setWorkspace(WORKSPACE, SOURCE)
+        dispatcher.scheduler.runCurrent()
+        assertTrue(vm.sessionsLoading.value)
+        assertNull(vm.currentSessionId.value)
+        return release
+    }
+
     private fun saveRealSelection(): SavedStateHandle {
         vm.setWorkspace(WORKSPACE, SOURCE)
         dispatcher.scheduler.runCurrent()
@@ -352,6 +523,8 @@ class StartupSessionRestoreTest {
     private fun assertNoNewExecution() {
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
         coVerify(exactly = 0) { fixture.recoveryRepository.claim(any(), any(), any()) }
+        coVerify(exactly = 0) { fixture.recoveryRepository.claimPending(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { fixture.recoveryRepository.enqueue(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { fixture.recoveryRepository.clearExplicitHold(any()) }
         assertNull(fixture.plans.pendingPlan.value)
         assertTrue(vm.queuedRequests.value.isEmpty())

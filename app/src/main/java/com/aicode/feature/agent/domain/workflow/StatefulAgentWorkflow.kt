@@ -23,6 +23,8 @@ import com.aicode.feature.agent.domain.recovery.RecoveryStep
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.notification.AgentEventInjector
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
+import com.aicode.feature.agent.domain.notification.notificationChars
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.session.SessionUseCase
@@ -33,6 +35,7 @@ import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.UnexpectedStreamEndException
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.container.ExecuteCommandTool
@@ -336,8 +339,10 @@ class StatefulAgentWorkflow @Inject constructor(
         val compactionProvider = resolveCompactionFallbackProvider(sessionId) ?: provider
         val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(context.copy(history = history)) }
         // 摘要模型独立选择；窗口、固定开销与有效工具仍按同一主会话快照校验。
-        val result = contextCompactor.compactIfNeeded(history, compactionProvider, sessionId,
+        suspend fun compact() = contextCompactor.compactIfNeeded(history, compactionProvider, sessionId,
             force = true, windowProvider = provider, systemPrompt = systemPrompt, tools = tools, onEvent = onEvent)
+        val runId = context.recoveryRunId
+        val result = if (runId == null) compact() else withContext(CommandCompaction(sessionId, runId, recoveryRepository)) { compact() }
         if (result.compacted) pluginHooks.observe(PluginHookEvents.AGENT_COMPACTION, context, buildJsonObject { put("compacted", true) })
         return result.compacted
     }
@@ -904,7 +909,12 @@ class StatefulAgentWorkflow @Inject constructor(
             val stream = request.stream
             // 节流窗口内可能还压着最新累积文本：补发，保证 UI 尾巴拿到完整文本再交接落库。
             stream.flush()
-            val aiResponse = stream.finalResponse ?: AIResponse(content = stream.text.toString())
+            val aiResponse = stream.finalResponse
+                ?: throw UnexpectedStreamEndException(appContext.getString(R.string.retry_error_stream_interrupted))
+            val terminal = aiResponse.toolCalls.isEmpty() && !aiResponse.isAborted && !aiResponse.isTruncated
+            if (terminal && aiResponse.content.isBlank() && aiResponse.images.isEmpty() && stream.text.isNotBlank()) {
+                throw UnexpectedStreamEndException(appContext.getString(R.string.retry_error_stream_interrupted))
+            }
             stream.finishSpeed(aiResponse.outputTokens)
             // Final 中的模型直出图片先在冻结的执行上下文落盘，再把 path/附件交 UI 与 reducer。
             val (persistedImages, attachments) =
@@ -927,7 +937,16 @@ class StatefulAgentWorkflow @Inject constructor(
             val responseWithReasoning = if (stream.reasoning.isNotEmpty()) {
                 aiResponse.copy(reasoning = stream.reasoning.toString())
             } else aiResponse
-            persistResponse(request, aiResponse, attachments, responseMessageId, responseContextUsage)
+            val shortened = terminal && currentContext.recoveryRunId != null &&
+                MessagePersistenceUseCase.sanitizeContent(aiResponse.content).let {
+                    it != aiResponse.content && it.endsWith(MessagePersistenceUseCase.CONTENT_TRUNCATED_MARKER)
+                }
+            persistResponse(request, aiResponse, attachments, responseMessageId, responseContextUsage,
+                finalAnswer = terminal && !shortened && (aiResponse.content.isNotBlank() || attachments.isNotEmpty()))
+            if (shortened) {
+                actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.agent_response_storage_truncated)))
+                return
+            }
             actionQueue.addLast(
                 AgentAction.LlmResponse(
                     if (persistedImages.isNotEmpty()) responseWithReasoning.copy(images = persistedImages)
@@ -944,7 +963,8 @@ class StatefulAgentWorkflow @Inject constructor(
             aiResponse: AIResponse,
             attachments: List<AgentAttachment>,
             responseMessageId: String,
-            responseContextUsage: AgentEvent.ContextUsage
+            responseContextUsage: AgentEvent.ContextUsage,
+            finalAnswer: Boolean
         ) {
             if (currentContext.recoveryRunId != null || aiResponse.content.isNotBlank() || aiResponse.toolCalls.isNotEmpty() || attachments.isNotEmpty()) {
                 val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -965,7 +985,8 @@ class StatefulAgentWorkflow @Inject constructor(
                         contextBreakdown = request.requestBreakdown,
                         recoveryStep = request.recoveryStep,
                         ttfbMillis = request.stream.firstContentLatencyMillis,
-                        generationWindowMillis = request.stream.generationWindowMillis
+                        generationWindowMillis = request.stream.generationWindowMillis,
+                        finalAnswer = finalAnswer
                     )
                 )
                 persisted.await()
@@ -1379,12 +1400,20 @@ class StatefulAgentWorkflow @Inject constructor(
                     val path = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull
                     val result = if (path.isNullOrBlank()) run()
                         else pathLocks.computeIfAbsent(path) { Mutex() }.withLock { run() }
-                    val notifications = notificationSelection.withLock {
-                        (context.sessionId?.let { agentNotificationCenter.peek(it) } ?: emptyList())
-                            .filter { reservedNotifications.add(it.seq) }
+                    val (committedResult, notificationSeqs) = notificationSelection.withLock {
+                        val sessionId = context.sessionId ?: return@withLock result to emptyList<Long>()
+                        if (toolCall.name == SubmitPlanTool.NAME && result.isError) return@withLock result to emptyList<Long>()
+                        val notifications = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
+                            .asSequence().filterNot { it.seq in reservedNotifications }
+                            .take(AgentNotificationFormatter.MAX_BATCH_ITEMS).toList()
+                        if (notifications.isEmpty() || result.raw.length + notifications.sumOf { it.notificationChars() } >
+                            MessagePersistenceUseCase.MAX_CONTENT_BYTES) return@withLock result to emptyList<Long>()
+                        val injected = eventInjector.inject(result.raw, notifications)
+                        if (MessagePersistenceUseCase.sanitizeContent(injected) != injected) return@withLock result to emptyList<Long>()
+                        val seqs = notifications.map { it.seq }
+                        reservedNotifications.addAll(seqs)
+                        result.copy(raw = injected) to seqs
                     }
-                    val committedResult = if (notifications.isEmpty()) result else
-                        result.copy(raw = eventInjector.inject(result.raw, notifications))
                     val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
                     onEvent(AgentEvent.ToolCallFinished(
                         toolCall.id, toolCall.name, committedResult.raw, result.isError,
@@ -1395,7 +1424,7 @@ class StatefulAgentWorkflow @Inject constructor(
                         actionTitle = ToolPresentation.titleOf(originalCalls.firstOrNull { it.id == toolCall.id } ?: toolCall),
                         startedAtMs = result.timing?.startedAtMs,
                         durationMs = result.timing?.durationMs,
-                        notificationSeqs = notifications.map { it.seq }
+                        notificationSeqs = notificationSeqs
                     ))
                     persisted.await()
                     pluginHooks.observe(PluginHookEvents.AGENT_TOOL_FINISHED, context, buildJsonObject {
@@ -1599,7 +1628,13 @@ class StatefulAgentWorkflow @Inject constructor(
             // 工具实现在此被调用；工作流本身在主线程收集，故统一切到 IO——避免远程模式下工具里的
             // 同步文件/网络 IO 阻塞主线程。依赖主线程的工具（浏览器）在自身实现内已切回 Main。
             withContext(Dispatchers.IO) {
-                prepareToolResult(tool.executeWithContext(toolCall.arguments, context), toolCall, context)
+                val result = tool.executeWithContext(toolCall.arguments, context)
+                if (tool is SubmitPlanTool && result is ToolResult.Error && result.code == SubmitPlanTool.REJECTED_CODE) {
+                    context.recoveryRunId?.let { runId ->
+                        withContext(NonCancellable) { recoveryRepository.recordRejection(runId, toolCall.id, plan = true) }
+                    }
+                }
+                prepareToolResult(result, toolCall, context)
             }
         } catch (e: CancellationException) {
             throw e
@@ -1925,23 +1960,29 @@ class StatefulAgentWorkflow @Inject constructor(
                 val sessionGrant = request.sessionGrant
                 val rootGeneration = eval.rootGeneration ?: eval.hostWriteRootGeneration
                 val rootAuthorityId = if (eval.rootGeneration != null) eval.rootAuthorityId else eval.hostWriteRootAuthorityId
+                suspend fun awaitChoice(): PermissionChoice {
+                    val runId = context.recoveryRunId ?: return permissionManager.awaitApproval(request)
+                    return permissionManager.awaitApproval(request) {
+                        withContext(NonCancellable) { recoveryRepository.recordRejection(runId, callId, plan = false) }
+                    }
+                }
                 val choice = if (rootGeneration == null && eval.shizukuIdentity == null) {
-                    permissionManager.awaitApproval(request)
+                    awaitChoice()
                 } else coroutineScope {
-                    val decision = async(start = CoroutineStart.UNDISPATCHED) { permissionManager.awaitApproval(request) }
+                    val decision = async(start = CoroutineStart.UNDISPATCHED) { awaitChoice() }
                     val revocation = launch(start = CoroutineStart.UNDISPATCHED) {
                         coroutineScope {
                             if (rootGeneration != null) launch(start = CoroutineStart.UNDISPATCHED) {
                                 rootCommandManager.accessState.collect { state ->
                                     if (!state.enabled || state.generation != rootGeneration || state.authorityId != rootAuthorityId) {
-                                        permissionManager.resolve(request.id, PermissionChoice.REJECT)
+                                        permissionManager.revoke(request.id)
                                     }
                                 }
                             }
                             if (eval.shizukuIdentity != null) launch(start = CoroutineStart.UNDISPATCHED) {
                                 shizukuManager.identity.collect { identity ->
                                     if (identity != eval.shizukuIdentity) {
-                                        permissionManager.resolve(request.id, PermissionChoice.REJECT)
+                                        permissionManager.revoke(request.id)
                                     }
                                 }
                             }

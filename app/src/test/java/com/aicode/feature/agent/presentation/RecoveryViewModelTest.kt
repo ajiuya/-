@@ -2,6 +2,7 @@ package com.aicode.feature.agent.presentation
 
 import android.app.Application
 import android.content.Context
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.data.local.dao.CallSummary
 import com.aicode.feature.agent.data.local.dao.RecoveryDaoFixture
@@ -18,6 +19,11 @@ import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequest
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
@@ -180,6 +186,27 @@ class RecoveryViewModelTest {
         complete(run)
         assertEquals("COMPLETED", ledger.requests.getValue(request.id).status)
         assertEquals(1, backendCalls.size)
+    }
+
+    @Test
+    fun killedAutonomousTurnWithoutAUserRowResumesItsDraftInsteadOfDispatchingAgain() = runTest(dispatcher, timeout = 15.seconds) {
+        val previous = RecoveryRepository(ledger.dao)
+        val request = previous.enqueue(PARENT, RecoveryRequestPayload("Continue the goal", WORKSPACE,
+            origin = com.aicode.feature.agent.domain.recovery.RecoveryOrigin.GOAL,
+            isAutoTrigger = true, persistUserMessage = false), Json.encodeToString(fixture.projectIdentity))
+        val old = checkNotNull(previous.claim(request.id, request.environment))
+        val step = checkNotNull(previous.beginStep(old.id))
+        assertTrue(previous.saveDraft(old.id, step, "First half of the answer", force = true))
+        val bubble = snapshot(request.id)
+        assertTrue(backendCalls.isEmpty())
+        vm.continueRecovery(bubble)
+        val resumed = backendRuns.receive()
+        assertTrue(resumed.context.requireFreshFileRead)
+        assertTrue(resumed.request.contains("First half of the answer"))
+        assertTrue(resumed.request.contains("Continue the goal"))
+        assertTrue(resumed.context.inputMessageId.startsWith("resume_"))
+        assertFalse(request.inputMessageId in ledger.messages)
+        complete(resumed)
     }
 
     @Test
@@ -576,6 +603,60 @@ class RecoveryViewModelTest {
     }
 
     @Test
+    fun recoveryBubbleRegression_stopDuringHistoryPausesActiveGoalWithoutAutomaticContinuation() = runTest(dispatcher, timeout = 15.seconds) {
+        activateGoal()
+        coEvery { fixture.generalSettings.goalMaxTurns() } returns 10
+        coEvery { fixture.generalSettings.goalMaxTokens() } returns 100_000
+        val interrupted = seedInterrupted("early-goal-stop")
+
+        stopRecoveryDuringHistory(interrupted)
+        assertEquals(GoalStatus.PAUSED.name, fixture.sessionRows.getValue(PARENT).goalStatus)
+        assertEquals(setOf(interrupted.request.id), ledger.requests.keys)
+
+        vm.enqueueAgentRequest("Explicit follow-up", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        val followUp = backendRuns.receive()
+        assertEquals("Explicit follow-up", followUp.request)
+        assertEquals(GoalStatus.PAUSED, followUp.context.goalStatus)
+        complete(followUp)
+
+        assertEquals("COMPLETED", ledger.runs.getValue(requireNotNull(followUp.context.recoveryRunId)).status)
+        assertEquals(GoalStatus.PAUSED.name, fixture.sessionRows.getValue(PARENT).goalStatus)
+        assertEquals("INTERRUPTED", ledger.requests.getValue(interrupted.request.id).status)
+        assertEquals(2, ledger.requests.size)
+        assertEquals(1, backendCalls.size)
+        assertTrue(vm.queuedRequests.value.isEmpty())
+        assertTrue(fixture.jobs.isEmpty())
+        coVerify(exactly = 0) { fixture.sessions.incrementGoalTurn(PARENT) }
+    }
+
+    @Test
+    fun recoveryBubbleRegression_stopDuringHistoryLeavesOrdinaryRequestExplicitlyRecoverable() = runTest(dispatcher, timeout = 15.seconds) {
+        val interrupted = seedInterrupted("early-ordinary-stop")
+        val request = interrupted.request
+        val stoppedId = stopRecoveryDuringHistory(interrupted)
+        assertNull(fixture.sessionRows.getValue(PARENT).goalStatus)
+        ledger.refreshPendingScopeRows()
+        val retry = vm.recoveryBubble.first { bubble ->
+            !bubble.busy && bubble.items.singleOrNull()?.target?.activeRunId == stoppedId
+        }
+        assertEquals(request.id, retry.continueTargets.single().requestId)
+
+        vm.continueRecovery(retry)
+        val resumed = backendRuns.receive()
+        val resumedId = requireNotNull(resumed.context.recoveryRunId)
+        assertNotEquals(stoppedId, resumedId)
+        assertEquals(request.id, ledger.runs.getValue(resumedId).requestId)
+        assertTrue(resumed.context.history.filterIsInstance<AgentMessage.UserMessage>().any { it.id == request.inputMessageId })
+        complete(resumed)
+
+        assertEquals("COMPLETED", ledger.requests.getValue(request.id).status)
+        assertEquals("INTERRUPTED", ledger.runs.getValue(stoppedId).status)
+        assertEquals(setOf(request.id), ledger.requests.keys)
+        assertEquals(1, backendCalls.size)
+        assertNull(fixture.sessionRows.getValue(PARENT).goalStatus)
+    }
+
+    @Test
     fun failedGoalRunDoesNotContinueEvenIfCompletedArrivesAfterFailure() = runTest(dispatcher, timeout = 15.seconds) {
         activateGoal()
         vm.executeAgentRequestStream("Fail this goal run", projectRoot = WORKSPACE, targetSessionId = PARENT)
@@ -628,6 +709,130 @@ class RecoveryViewModelTest {
         assertEquals(1, ledger.runs.size)
         assertTrue(fixture.jobs.isEmpty())
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun recoveryBubbleRegression_stopAllAfterPlanRejectionCannotClaimAnOlderPendingRequest() = runTest(dispatcher, timeout = 15.seconds) {
+        val historical = seedPending("before-rejected-plan")
+        val stale = snapshot(historical.id)
+        val target = stale.continueTargets.single()
+        vm.executeAgentRequestStream("Plan a new task", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        val rejected = backendRuns.receive()
+        rejected.send(AgentEvent.PlanRejected)
+        rejected.events.close()
+        rejected.owner.join()
+        runCurrent()
+        assertEquals("PLAN_REJECTED", ledger.sessions.getValue(PARENT).autoDispatchBlockedReason)
+        assertEquals("ABANDONED", ledger.runs.getValue(requireNotNull(rejected.context.recoveryRunId)).status)
+        val seq = fixture.notifications.enqueue(PARENT, PendingNotification(AgentNotificationKind.BACKGROUND_TASK,
+            "after-rejection", "Pending task", NotificationOutcome.COMPLETED, eventId = "after-rejection"))
+        assertEquals(seq, fixture.notifications.peek(PARENT).single().seq)
+
+        vm.stopAllAgents()
+        runCurrent()
+        assertEquals(0, fixture.notifications.pendingCount(PARENT))
+        assertEquals("PLAN_REJECTED", repository.observePending(PARENT).first().single().holdReason)
+        ledger.refreshPendingScopeRows()
+        val held = vm.recoveryBubble.first { bubble ->
+            bubble.scope == stale.scope && bubble.items.singleOrNull()?.let { it.target == target && !it.environmentMatches } == true
+        }
+        assertFalse(held.busy)
+        assertTrue(held.continueTargets.isEmpty())
+
+        vm.continueRecovery(held)
+        vm.continueRecovery(stale)
+        runCurrent()
+        vm.recovering.first { !it }
+        assertEquals("PLAN_REJECTED", ledger.sessions.getValue(PARENT).autoDispatchBlockedReason)
+        assertEquals("AWAITING_CONFIRMATION", ledger.requests.getValue(historical.id).status)
+        assertNull(ledger.requests.getValue(historical.id).activeRunId)
+        assertNull(ledger.messages[historical.inputMessageId])
+        assertEquals(1, ledger.runs.size)
+        assertEquals(1, backendCalls.size)
+        assertTrue(fixture.jobs.isEmpty())
+    }
+
+    @Test
+    fun recoveryBubbleRegression_stopAllPreservesBoundNotificationsAndOtherRefsAtTheSamePath() = runTest(dispatcher, timeout = 30.seconds) {
+        fixture.closeUi()
+        fixture.closeProcessOwner().join()
+        val database = Room.inMemoryDatabaseBuilder(context, AgentDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            openViewModel(database)
+            val otherRef = WorkspaceRef.nativeLocal("other-profile", WORKSPACE)
+            fixture.sessionRows[OTHER] = associatedSession(fixture.sessionRows.getValue(OTHER), otherRef)
+            database.chatSessionDao().upsertAll(fixture.sessionRows.values.toList())
+            coEvery { fixture.sessions.getSessionById(any()) } coAnswers { database.chatSessionDao().getById(firstArg()) }
+            val dao = database.agentRecoveryDao()
+            val notifications = fixture.dependencies.agentNotificationCenter
+            suspend fun enqueue(sessionId: String, eventId: String): Long = notifications.enqueue(sessionId,
+                PendingNotification(AgentNotificationKind.BACKGROUND_TASK, eventId, "Task $eventId",
+                    NotificationOutcome.COMPLETED, eventId = eventId))
+            val boundSeq = enqueue(PARENT, "already-bound")
+            val payload = checkNotNull(AgentNotificationFormatter.buildBoundedPayload(notifications.peek(PARENT), WORKSPACE))
+            assertEquals(listOf(boundSeq), payload.notificationSeqs)
+            val bound = repository.enqueue(PARENT, payload, Json.encodeToString(fixture.projectIdentity))
+            assertTrue(repository.awaitConfirmation(bound.id))
+            vm.executeAgentRequestStream("Stop with pending notifications", projectRoot = WORKSPACE, targetSessionId = PARENT)
+            val running = backendRuns.receive()
+            val unboundSeq = enqueue(PARENT, "unbound-current")
+            val foreignSeq = enqueue(OTHER, "unbound-foreign")
+            val foreign = database.agentNotificationDao().pending(OTHER, false)
+            assertEquals(foreignSeq, foreign.single().seq)
+            assertEquals(listOf(boundSeq, unboundSeq), notifications.peek(PARENT).map { it.seq })
+            assertEquals(WORKSPACE, database.chatSessionDao().getById(OTHER)?.workspacePath)
+            assertNotEquals(associatedWorkspaceRef, otherRef)
+
+            vm.stopAllAgents()
+            assertTrue(PARENT in fixture.manager.stoppingSessions.value)
+            fixture.manager.stoppingSessions.first { PARENT !in it }
+            assertTrue(running.owner.isCancelled)
+            assertEquals("USER_STOPPED", dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+            assertEquals(listOf(boundSeq), notifications.peek(PARENT).map { it.seq })
+            assertEquals(RecoveryStatus.AWAITING_CONFIRMATION, repository.request(bound.id)?.status)
+            assertNull(dao.messageRow(bound.inputMessageId))
+            assertNull(dao.sessionGate(OTHER)?.autoDispatchBlockedReason)
+            assertEquals(foreign, database.agentNotificationDao().pending(OTHER, false))
+            assertEquals(1, backendCalls.size)
+
+            val bubble = vm.recoveryBubble.first { it.continueTargets.singleOrNull()?.requestId == bound.id && !it.busy }
+            vm.continueRecovery(bubble)
+            val confirmed = backendRuns.receive()
+            assertEquals(bound.inputMessageId, confirmed.context.inputMessageId)
+            assertEquals(payload.modelRequest, confirmed.request)
+            complete(confirmed)
+            assertEquals(RecoveryStatus.COMPLETED, repository.request(bound.id)?.status)
+            assertEquals(payload.modelRequest, dao.messageRow(bound.inputMessageId)?.content)
+            val delivered = database.agentNotificationDao().observeTimeline(PARENT).first().single()
+            assertEquals(boundSeq, delivered.seq)
+            assertNotNull(delivered.deliveredAt)
+            assertEquals(foreign, database.agentNotificationDao().pending(OTHER, false))
+            assertEquals(2, backendCalls.size)
+        } finally {
+            withContext(NonCancellable) {
+                fixture.closeUi()
+                fixture.closeProcessOwner().join()
+            }
+            database.close()
+        }
+    }
+
+    @Test
+    fun abandoningHeldQueueEntryRemovesItsQueueProjection() = runTest(dispatcher, timeout = 15.seconds) {
+        vm.executeAgentRequestStream("Plan", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        val turn = backendRuns.receive()
+        vm.enqueueAgentRequest("Later", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        runCurrent()
+        val queued = vm.queuedRequests.value.single()
+        turn.send(AgentEvent.PlanRejected)
+        turn.events.close()
+        turn.owner.join()
+        val id = requireNotNull(queued.recoveryRequestId)
+        vm.abandonRecovery(snapshot(id))
+        runCurrent()
+        assertEquals("ABANDONED", ledger.requests.getValue(id).status)
+        assertTrue(vm.queuedRequests.value.isEmpty())
+        assertEquals(1, backendCalls.size)
     }
 
     @Test
@@ -1605,6 +1810,75 @@ class RecoveryViewModelTest {
     }
 
     @Test
+    fun recoveryBubbleRegression_queueSaveHidesOnlyItsSessionUntilTheQueuedTurnFinishes() = runTest(dispatcher, timeout = 15.seconds) {
+        val historical = seedPending("historical-parent")
+        val stale = snapshot(historical.id)
+        val child = seedPending("idle-child-during-save", CHILD)
+        val initial = snapshot(historical.id, child.id)
+        val childItem = initial.items.single { it.target.sessionId == CHILD }
+        assertEquals(historical.id, stale.continueTargets.single().requestId)
+        assertEquals(listOf(historical.id, child.id), initial.continueTargets.map { it.requestId })
+        val pendingRow = ledger.requests.getValue(historical.id)
+        val observed = mutableListOf<RecoveryBubbleUi>()
+        val collector = backgroundScope.launch { vm.recoveryBubble.collect { observed += it } }
+        val saving = CompletableDeferred<Unit>()
+        val releaseSave = CompletableDeferred<Unit>()
+        try {
+            vm.enqueueAgentRequest("Running X", projectRoot = WORKSPACE, targetSessionId = PARENT)
+            val running = backendRuns.receive()
+            assertEquals("Running X", running.request)
+            assertEquals(listOf(childItem), snapshot(child.id).items)
+            val nextOrder = ledger.dao.nextQueueOrder(PARENT, historical.generation)
+            coEvery { ledger.dao.nextQueueOrder(PARENT, historical.generation) } coAnswers {
+                saving.complete(Unit)
+                releaseSave.await()
+                nextOrder
+            }
+            vm.enqueueAgentRequest("Queued C", projectRoot = WORKSPACE, targetSessionId = PARENT)
+            saving.await()
+            runCurrent()
+            val beforeFinish = observed.size
+            complete(running)
+
+            assertEquals("COMPLETED", ledger.runs.getValue(requireNotNull(running.context.recoveryRunId)).status)
+            assertNull(fixture.jobs[PARENT])
+            assertEquals(AgentUIState.Idle, vm.agentStates.value[PARENT])
+            assertTrue(vm.queuedRequests.value.isEmpty())
+            val duringSave = vm.recoveryBubble.value
+            assertEquals(listOf(childItem), duringSave.items)
+            assertEquals(listOf(childItem.target), duringSave.continueTargets)
+            assertFalse(duringSave.busy)
+            vm.continueRecovery(stale)
+            runCurrent()
+            assertEquals(pendingRow, ledger.requests.getValue(historical.id))
+            assertEquals(1, ledger.runs.size)
+            assertEquals(1, backendCalls.size)
+
+            releaseSave.complete(Unit)
+            val queued = backendRuns.receive()
+            assertEquals("Queued C", queued.request)
+            assertEquals(PARENT, queued.context.sessionId)
+            runCurrent()
+            assertEquals(listOf(childItem.target), vm.recoveryBubble.value.continueTargets)
+            assertFalse(observed.drop(beforeFinish).any { bubble -> bubble.items.any { it.target.sessionId == PARENT } })
+            complete(queued)
+
+            val restored = vm.recoveryBubble.value
+            assertEquals(initial.items, restored.items)
+            assertEquals(initial.continueTargets, restored.continueTargets)
+            assertTrue(restored.runningSessions.isEmpty())
+            assertFalse(restored.busy)
+            assertEquals(pendingRow, ledger.requests.getValue(historical.id))
+            assertEquals("AWAITING_CONFIRMATION", ledger.requests.getValue(child.id).status)
+            assertEquals("COMPLETED", ledger.runs.getValue(requireNotNull(queued.context.recoveryRunId)).status)
+            assertEquals(listOf("Running X", "Queued C"), backendCalls.map { it.request })
+        } finally {
+            releaseSave.complete(Unit)
+            collector.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun staleAbandonCannotConsumeAPendingHeadHiddenByANewExplicitRun() = runTest(dispatcher, timeout = 15.seconds) {
         val parent = seedPending("stale-pending-parent")
         val parentLater = seedPending("stale-pending-parent-later")
@@ -1706,14 +1980,15 @@ class RecoveryViewModelTest {
         assertEquals("ABANDONED", ledger.requests.getValue(request.id).status)
     }
 
-    private fun openViewModel() {
-        repository = RecoveryRepository(ledger.dao)
+    private fun openViewModel(database: AgentDatabase? = null) {
+        repository = if (database == null) RecoveryRepository(ledger.dao) else RecoveryRepository(database)
         workspaceSelection.value = WorkspaceRepository.Selection(Workspace("Recovery", WORKSPACE, ref = associatedWorkspaceRef))
         remoteTransport.value = null
         val workspaces = mockk<WorkspaceRepository>()
         every { workspaces.selection } returns workspaceSelection
         every { workspaces.browserWorkspaceToken } returns MutableStateFlow(null)
         every { workspaces.currentWorkspaceRef() } answers { workspaceSelection.value.workspace?.ref }
+        every { workspaces.currentWorkspacePath() } answers { checkNotNull(workspaceSelection.value.workspace).path }
         val connection = mockk<RemoteSshConnection>()
         every { connection.identityState } returns remoteTransport
         every { connection.captureIdentity() } answers {
@@ -1730,6 +2005,12 @@ class RecoveryViewModelTest {
                 spyk(original).also { injected ->
                     every { injected.workspaceRepository } returns workspaces
                     every { injected.remoteSshConnection } returns connection
+                    if (database != null) {
+                        every { injected.agentNotificationCenter } returns AgentNotificationCenter(database.agentNotificationDao())
+                        every { injected.chatSessionDao } returns database.chatSessionDao()
+                        every { injected.agentMessageDao } returns database.agentMessageDao()
+                        every { injected.messagePersistenceUseCase } returns MessagePersistenceUseCase(database.agentMessageDao(), database, repository)
+                    }
                 }
             }, configureBeforeStart = {
                 sessionRows.keys.toList().forEach { id -> sessionRows[id] = associatedSession(sessionRows.getValue(id)) }
@@ -1826,7 +2107,8 @@ class RecoveryViewModelTest {
                 contextInputTokens = any(), contextInputBudget = any(), contextEstimated = any(), contextBreakdown = any(),
                 toolActionTitle = any(), toolStartedAtMs = any(), toolDurationMs = any(), turnDurationMs = any(),
                 requireSession = any(), recoveryRunId = any(), recoveryStep = any(), recoveryPlaceholder = any(), recoverySupplemental = any(),
-                continuationOfMessageId = any(), notificationSeqs = any()
+                continuationOfMessageId = any(), notificationSeqs = any(), ttfbMillis = any(), generationWindowMillis = any(),
+                finalAnswer = any()
             )
         } coAnswers {
             persistence.persist(
@@ -1837,7 +2119,8 @@ class RecoveryViewModelTest {
                 contextInputTokens = arg(18), contextInputBudget = arg(19), contextEstimated = arg(20), contextBreakdown = arg(21),
                 toolActionTitle = arg(22), toolStartedAtMs = arg(23), toolDurationMs = arg(24), turnDurationMs = arg(25),
                 requireSession = arg(26), recoveryRunId = arg(27), recoveryStep = arg(28), recoveryPlaceholder = arg(29), recoverySupplemental = arg(30),
-                continuationOfMessageId = arg(31), notificationSeqs = arg(32)
+                continuationOfMessageId = arg(31), notificationSeqs = arg(32), ttfbMillis = arg(33), generationWindowMillis = arg(34),
+                finalAnswer = arg(35)
             )
         }
         every { fixture.workflow.executeEvents(any(), any(), any()) } answers {
@@ -1968,6 +2251,47 @@ class RecoveryViewModelTest {
         return vm.recoveryBubble.first { bubble ->
             bubble.scope == scope && bubble.items.map { it.target.requestId } == requestIds.toList()
         }
+    }
+
+    private suspend fun stopRecoveryDuringHistory(interrupted: Interrupted): String {
+        val requestId = interrupted.request.id
+        val bubble = snapshot(requestId)
+        val original = ledger.messages.toMap()
+        val historyStarted = CompletableDeferred<Unit>()
+        val releaseHistory = CompletableDeferred<Unit>()
+        coEvery { fixture.messages.getMessagesBySessionOnce(PARENT) } coAnswers {
+            historyStarted.complete(Unit)
+            releaseHistory.await()
+            withContext(Dispatchers.Main) {
+                ledger.messages.values.filter { it.sessionId == PARENT }.sortedBy { it.timestamp }
+            }
+        }
+
+        vm.continueRecovery(bubble)
+        historyStarted.await()
+        val owner = fixture.jobs.getValue(PARENT)
+        val runId = requireNotNull(ledger.requests.getValue(requestId).activeRunId)
+        try {
+            assertNotEquals(interrupted.run.id, runId)
+            assertTrue(repository.isCurrent(runId))
+            vm.stopAgentSession(PARENT)
+        } finally {
+            releaseHistory.complete(Unit)
+        }
+        owner.join()
+        fixture.manager.stoppingSessions.first { PARENT !in it }
+        dispatcher.scheduler.runCurrent()
+
+        assertTrue(owner.isCancelled)
+        assertEquals("INTERRUPTED", ledger.requests.getValue(requestId).status)
+        assertEquals("INTERRUPTED", ledger.runs.getValue(runId).status)
+        assertEquals(original, ledger.messages)
+        assertTrue(fixture.jobs.isEmpty())
+        assertTrue(vm.queuedRequests.value.isEmpty())
+        assertTrue(backendCalls.isEmpty())
+        coVerify(exactly = 1) { fixture.persistence.buildHistory(PARENT, any()) }
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+        return runId
     }
 
     private suspend fun complete(run: BackendRun) {

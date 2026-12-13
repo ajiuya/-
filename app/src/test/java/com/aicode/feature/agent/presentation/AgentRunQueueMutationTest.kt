@@ -399,6 +399,44 @@ class AgentRunQueueMutationTest {
     }
 
     @Test
+    fun explicitInterjectionAfterPlanRejectionDeliversOnlyTheSelectedQueueEntry() = runTest(dispatcher, timeout = 15.seconds) {
+        val current = startCurrent()
+        enqueue("new instructions")
+        runCurrent()
+        val queued = queue().single()
+        finish(current, AgentEvent.PlanRejected)
+        runCurrent()
+        assertEquals("PLAN_REJECTED", ledger.sessions.getValue(PARENT).autoDispatchBlockedReason)
+        manager.interjectQueuedRequest(PARENT, queued.id).join()
+        runCurrent()
+        assertNull(ledger.sessions.getValue(PARENT).autoDispatchBlockedReason)
+        assertEquals("ABANDONED", ledger.requests.getValue(queued.id).status)
+        assertQueue(PARENT)
+        val next = starts.receive()
+        assertTrue(next.request.contains("new instructions"))
+        finish(next)
+        assertEquals(2, executions.size)
+    }
+
+    @Test
+    fun rewindingAnotherSessionDuringInterjectKeepsOnePendingNotificationForTheBusyOwner() = runTest(dispatcher, timeout = 15.seconds) {
+        coEvery { fixture.messages.getMessageById("other-target") } returns AgentMessageEntity(
+            "other-target", OTHER, MessageRole.USER.name, "other prompt", 1)
+        assertInterjectionSurvivesUnrelatedSessionChange {
+            val rewind = manager.rewind(OTHER, "other-target", RewindOption.RESTORE_CONVERSATION)
+            assertEquals("other prompt", rewind?.fillPrompt)
+            assertEquals(1L, ledger.sessions.getValue(OTHER).executionGeneration)
+        }
+    }
+
+    @Test
+    fun deletingAnotherSessionDuringInterjectKeepsOnePendingNotificationForTheBusyOwner() = runTest(dispatcher, timeout = 15.seconds) {
+        assertInterjectionSurvivesUnrelatedSessionChange {
+            assertEquals(setOf(OTHER), manager.deleteSession(OTHER))
+        }
+    }
+
+    @Test
     fun stopDuringCommittedInterjectRemovesOnlyTheAbandonedEntryAndCannotSendOrResumeAnything() = runTest(dispatcher, timeout = 15.seconds) {
         val current = startCurrent()
         enqueue("interject me")
@@ -901,6 +939,38 @@ class AgentRunQueueMutationTest {
     fun aChildRejectionEventAndItsOwnStopReceiptCannotAbandonANewInputAcceptedAfterItsImmediateDecision() = runTest(dispatcher, timeout = 15.seconds) {
         fixture.jobs[PARENT] = Job()
         assertInputAcceptedBetweenRejectionDecisionAndEventRemainsPending(CHILD)
+    }
+
+    private suspend fun TestScope.assertInterjectionSurvivesUnrelatedSessionChange(changeOther: suspend () -> Unit) {
+        val current = startCurrent()
+        enqueue("interject me")
+        runCurrent()
+        val queued = queue().single()
+        val gate = Gate(afterCommit = true).also { abandonGate = it }
+        val interject = manager.interjectQueuedRequest(PARENT, queued.id)
+        gate.entered.await()
+        assertEquals("ABANDONED", ledger.requests.getValue(queued.id).status)
+        assertTrue(fixture.notifications.peek(PARENT).isEmpty())
+        changeOther()
+        runCurrent()
+        assertTrue(interject.isActive)
+        assertEquals(queued, queue().single())
+
+        gate.release.complete(Unit)
+        interject.join()
+        runCurrent()
+        assertFalse(interject.isCancelled)
+        assertQueue(PARENT)
+        assertEquals("ABANDONED", ledger.requests.getValue(queued.id).status)
+        val pending = fixture.notifications.peek(PARENT).single()
+        assertEquals(AgentNotificationKind.USER_MESSAGE, pending.kind)
+        assertEquals(queued.id, pending.eventId)
+        assertEquals(queued.request, pending.message)
+        assertNull(fixture.recoveryRepository.notificationRequest(PARENT, pending.seq))
+        assertTrue(fixture.notifications.peek(OTHER).isEmpty())
+        assertTrue(current.job.isActive)
+        assertEquals(listOf(PARENT to "current"), executions)
+        assertEquals(1, ledger.runs.size)
     }
 
     private suspend fun TestScope.assertInputAcceptedBetweenRejectionDecisionAndEventRemainsPending(sessionId: String) {

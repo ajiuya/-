@@ -12,11 +12,16 @@ data class WorkspaceRef(val backendInstanceId: String, val workspaceId: String) 
     }
 
     enum class BackendKind { NATIVE_LOCAL, NATIVE_SSH, PLUGIN }
+    internal data class SshEndpoint(val host: String, val port: Int, val username: String)
 
     val backendKind: BackendKind get() = decode(backendInstanceId).first
     val pluginId: String? get() = decode(backendInstanceId).let { if (it.first == BackendKind.PLUGIN) it.second[0] else null }
     val backendLocalId: String? get() = decode(backendInstanceId).let { if (it.first == BackendKind.PLUGIN) it.second[1] else null }
     val profileId: String? get() = decode(backendInstanceId).let { if (it.first == BackendKind.NATIVE_LOCAL) it.second[0] else null }
+    internal val sshEndpoint: SshEndpoint? get() {
+        val (kind, parts) = decode(backendInstanceId)
+        return if (kind == BackendKind.NATIVE_SSH) SshEndpoint(parts[0], parts[1].toInt(), parts[2]) else null
+    }
     val stableKey: String get() = encodeParts(listOf(backendInstanceId, workspaceId))
 
     companion object {

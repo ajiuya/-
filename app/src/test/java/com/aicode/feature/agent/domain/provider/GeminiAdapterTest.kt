@@ -4,6 +4,7 @@ import com.aicode.feature.agent.data.remote.gemini.GeminiApi
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.Gson
@@ -188,23 +189,146 @@ class GeminiAdapterTest {
         assertEquals(listOf("readFile", "readFile"), result.toolCalls.map { it.name })
     }
 
-    @Test
-    fun function_call_id_falls_back_to_name() = runTest {
+    private suspend fun repeatedReads(): AgentMessage.AssistantMessage {
         val api = FakeApi(
-            """
-            {
-              "candidates": [{
-                "finishReason": "STOP",
-                "content": {"role": "model", "parts": [
-                  {"functionCall": {"name": "readFile", "args": {}}}
-                ]}
-              }]
-            }
-            """.trimIndent()
+            """{"candidates":[{"finishReason":"STOP","content":{"parts":[
+                {"functionCall":{"name":"readFile","args":{"path":"a"}},"thoughtSignature":"sig-a"},
+                {"functionCall":{"name":"readFile","args":{"path":"b"}}}
+            ]}}]}"""
         )
-        val result = adapter(api).complete("sys", listOf(user("hi")))
+        val response = adapter(api).complete("sys", listOf(user("hi")))
+        return AgentMessage.AssistantMessage(
+            content = response.content,
+            toolCalls = response.toolCalls,
+            thinkingBlocksJson = requireNotNull(response.thinkingBlocksJson)
+        )
+    }
 
-        assertEquals(listOf("readFile"), result.toolCalls.map { it.id })
+    private suspend fun replay(
+        assistant: AgentMessage.AssistantMessage,
+        vararg results: AgentMessage.ToolResultMessage
+    ): List<JsonArray> {
+        val api = FakeApi(textResponse())
+        adapter(api).complete("sys", listOf(user("hi"), assistant, *results))
+        return contents(api.lastRequest).drop(1).map { Gson().toJsonTree(it["parts"]).asJsonArray }
+    }
+
+    @Test
+    fun missing_function_call_ids_are_local_and_unique_within_and_across_requests() = runTest {
+        val first = repeatedReads()
+        val ids = (first.toolCalls + repeatedReads().toolCalls).map { it.id }
+        assertEquals(4, ids.distinct().size)
+        assertTrue(ids.all { it.isNotBlank() && it != "readFile" })
+        assertFalse(JsonParser.parseString(first.thinkingBlocksJson).asJsonArray.any {
+            it.asJsonObject.getAsJsonObject("functionCall").has("id")
+        })
+    }
+
+    @Test
+    fun native_stream_pairs_each_preview_with_its_final_call_even_without_ids() = runTest {
+        val api = mockk<GeminiApi>()
+        val first = """{"functionCall":{"name":"readFile","args":{"path":"a"}},"thoughtSignature":"sig"}"""
+        val second = """{"functionCall":{"id":" ","name":"readFile","args":{"path":"a"}}}"""
+        val third = """{"functionCall":{"id":"native-3","name":"readFile","args":{}}}"""
+        val data = """
+            data: {"candidates":[{"content":{"parts":[$first]}}]}
+            data: {"candidates":[{"finishReason":"STOP","content":{"parts":[$second,$third]}}]}
+        """.trimIndent()
+        every { api.streamGenerateContent(any(), any(), any(), any()) } answers { call(data.toResponseBody()) }
+        val provider = GeminiAdapter(api).apply {
+            firstByteTimeoutMs = 0
+            maxNetworkRetries = 0
+        }
+        val localIds = mutableSetOf<String>()
+        repeat(2) {
+            val chunks = provider.completeStream("sys", listOf(user("hi"))).toList()
+            val previews = chunks.filterIsInstance<AIStreamChunk.ToolCallArgumentsDelta>()
+            val response = chunks.filterIsInstance<AIStreamChunk.Final>().single().response
+            val ids = response.toolCalls.map { it.id }
+            assertEquals(3, ids.size)
+            assertEquals("native-3", ids.last())
+            assertEquals(ids, previews.map { it.id })
+            assertEquals(response.toolCalls.map { KxJsonObject(it.arguments).toString() }, previews.map { it.accumulated })
+            assertEquals(JsonParser.parseString("[$first,$second,$third]"), JsonParser.parseString(response.thinkingBlocksJson!!))
+            localIds.addAll(ids.take(2))
+        }
+        assertEquals(4, localIds.size)
+        assertTrue(localIds.all { it.isNotBlank() && it != "readFile" })
+    }
+
+    @Test
+    fun local_ids_never_go_on_wire_and_results_follow_declaration_order() = runTest {
+        val assistant = repeatedReads()
+        val (a, b) = assistant.toolCalls
+        for (snapshot in listOf(assistant.thinkingBlocksJson, "")) {
+            val (model, results) = replay(
+                assistant.copy(thinkingBlocksJson = snapshot),
+                AgentMessage.ToolResultMessage(b.id, b.name, "second"),
+                AgentMessage.ToolResultMessage(a.id, a.name, "first")
+            )
+            if (snapshot.isNotEmpty()) assertEquals(JsonParser.parseString(snapshot), model)
+            val calls = model.map { it.asJsonObject.getAsJsonObject("functionCall") }
+            val replies = results.map { it.asJsonObject.getAsJsonObject("functionResponse") }
+            assertTrue((calls + replies).all { !it.has("id") && it["name"].asString == "readFile" })
+            assertEquals(listOf("a", "b"), calls.map { it.getAsJsonObject("args")["path"].asString })
+            assertEquals(listOf("first", "second"), replies.map { it.getAsJsonObject("response")["result"].asString })
+        }
+    }
+
+    @Test
+    fun trimmed_or_unanswered_calls_are_not_revived_from_a_signed_snapshot() = runTest {
+        val assistant = repeatedReads()
+        val kept = assistant.toolCalls.last()
+        val result = AgentMessage.ToolResultMessage(kept.id, kept.name, "second")
+        for (calls in listOf(assistant.toolCalls, listOf(kept))) {
+            val (model, replies) = replay(assistant.copy(toolCalls = calls), result)
+            val call = model.single().asJsonObject.getAsJsonObject("functionCall")
+            assertEquals("b", call.getAsJsonObject("args")["path"].asString)
+            assertFalse(call.has("id"))
+            assertFalse(replies.single().asJsonObject.getAsJsonObject("functionResponse").has("id"))
+        }
+        assertTrue(replay(assistant.copy(toolCalls = emptyList()), result).isEmpty())
+    }
+
+    @Test
+    fun a_snapshot_in_a_different_order_cannot_swap_same_named_calls() = runTest {
+        val assistant = repeatedReads()
+        val (a, b) = assistant.toolCalls
+        val (model, replies) = replay(
+            assistant.copy(toolCalls = listOf(b, a)),
+            AgentMessage.ToolResultMessage(a.id, a.name, "first"),
+            AgentMessage.ToolResultMessage(b.id, b.name, "second")
+        )
+        assertEquals(listOf("b", "a"), model.map {
+            it.asJsonObject.getAsJsonObject("functionCall").getAsJsonObject("args")["path"].asString
+        })
+        assertEquals(listOf("second", "first"), replies.map {
+            it.asJsonObject.getAsJsonObject("functionResponse").getAsJsonObject("response")["result"].asString
+        })
+    }
+
+    @Test
+    fun explicit_native_ids_take_precedence_over_legacy_and_local_id_patterns() = runTest {
+        for (id in listOf("readFile", repeatedReads().toolCalls.first().id)) {
+            val snapshot = """[{"functionCall":{"id":"$id","name":"readFile","args":{}},"thoughtSignature":"sig"}]"""
+            val call = ToolCall(id, "readFile", emptyMap())
+            val (model, replies) = replay(
+                AgentMessage.AssistantMessage(content = "", toolCalls = listOf(call), thinkingBlocksJson = snapshot),
+                AgentMessage.ToolResultMessage(call.id, call.name, "ok")
+            )
+            assertEquals(JsonParser.parseString(snapshot), model)
+            assertEquals(call.id, replies.single().asJsonObject.getAsJsonObject("functionResponse")["id"].asString)
+        }
+    }
+
+    @Test
+    fun text_history_keeps_a_native_signature_but_not_interaction_steps() = runTest {
+        val signed = """[{"text":"ok","thoughtSignature":"sig"}]"""
+        val message = AgentMessage.AssistantMessage(content = "ok", thinkingBlocksJson = signed)
+        assertEquals(JsonParser.parseString(signed), replay(message).single())
+        val stale = """[{"type":"function_call","id":"c1","name":"readFile","arguments":{}}]"""
+        val rebuilt = replay(message.copy(thinkingBlocksJson = stale)).single()
+        assertEquals(JsonParser.parseString("""[{"text":"ok"}]"""), rebuilt)
     }
 
     @Test
@@ -556,6 +680,16 @@ class GeminiAdapterTest {
         }
     }
 
+    private fun call(body: ResponseBody): Call<ResponseBody> {
+        val call = mockk<Call<ResponseBody>>()
+        every { call.enqueue(any()) } answers {
+            firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body))
+        }
+        every { call.cancel() } returns Unit
+        every { call.isCanceled } returns false
+        return call
+    }
+
     @Test
     fun nativeStream_contentFailureUpdatesFutureEndpointWithoutReplayOrCrossEndpointLearning() = runTest {
         val api = mockk<GeminiApi>()
@@ -579,15 +713,6 @@ class GeminiAdapterTest {
         val failingBody = mockk<ResponseBody>()
         every { failingBody.charStream() } returns reader
         every { failingBody.close() } answers { reader.close() }
-        fun call(body: ResponseBody): Call<ResponseBody> {
-            val call = mockk<Call<ResponseBody>>()
-            every { call.enqueue(any()) } answers {
-                firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body))
-            }
-            every { call.cancel() } returns Unit
-            every { call.isCanceled } returns false
-            return call
-        }
         val urls = mutableListOf<String>()
         val bodies = mutableListOf<com.google.gson.JsonObject>()
         every { api.streamGenerateContent(any(), any(), any(), any()) } answers {

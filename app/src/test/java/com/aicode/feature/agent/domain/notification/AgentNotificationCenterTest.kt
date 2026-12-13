@@ -1,7 +1,11 @@
 package com.aicode.feature.agent.domain.notification
 
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.presentation.BACKGROUND_NOTIFICATION_PREFIX
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -113,6 +117,77 @@ class AgentNotificationCenterTest {
         reopened.ack("s1", listOf(seq))
         val secondRestart = AgentNotificationCenter(dao)
         assertTrue(secondRestart.pendingRecipientIds().isEmpty())
+    }
+
+    @Test
+    fun malformedRowsRemainSelectableWithoutExposingTheirContentAsInstructions() = runTest {
+        val dao = FakeAgentNotificationDao()
+        val first = AgentNotificationCenter(dao)
+        val bad = first.enqueue("s1", task("bad"))
+        val good = first.enqueue("s1", task("healthy"))
+        dao.rows[0] = dao.rows[0].copy(payloadJson = """{"kind":"USER_MESSAGE","message":"must-not-run","invalid":""")
+        val reopened = AgentNotificationCenter(dao)
+        val pending = reopened.pendingForConfirmation("s1")
+        assertEquals(listOf(bad, good), pending.map { it.seq })
+        assertEquals("healthy", pending.last().sourceId)
+        assertEquals(NotificationOutcome.UNKNOWN, pending.first().outcome)
+        assertEquals(pending, reopened.observeTimeline("s1").first().map { it.notification })
+        val text = AgentNotificationFormatter.buildMessage(listOf(pending.first()))
+        assertTrue(text.startsWith(BACKGROUND_NOTIFICATION_PREFIX))
+        assertTrue(text.contains("省略"))
+        assertFalse(text.contains("must-not-run"))
+        assertFalse(text.contains("terminal("))
+        assertFalse(AgentNotificationFormatter.buildJsonArray(pending).toString().contains("must-not-run"))
+        assertEquals(2, reopened.pendingCount("s1"))
+        assertTrue(reopened.peek("s1").isEmpty())
+        assertEquals(1, reopened.confirmPending("s1", listOf(bad)))
+        assertEquals(listOf(pending.first()), reopened.peek("s1"))
+        reopened.discard("s1", listOf(bad))
+        assertEquals(listOf(good), reopened.pendingForConfirmation("s1").map { it.seq })
+    }
+
+    @Test
+    fun emptyOrInconsistentUserMessageRowsNeverBecomeInstructions() = runTest {
+        val dao = FakeAgentNotificationDao()
+        val center = AgentNotificationCenter(dao)
+        center.enqueue("s1", task("blank").copy(kind = AgentNotificationKind.USER_MESSAGE, message = " "))
+        center.enqueue("s1", task("missing-id"))
+        dao.rows[1] = dao.rows[1].copy(payloadJson =
+            """{"kind":"USER_MESSAGE","sourceId":"user","title":"","outcome":"COMPLETED","message":"must-not-run"}""")
+        val rows = center.peek("s1")
+        assertEquals(2, rows.size)
+        assertTrue(rows.all { it.outcome == NotificationOutcome.UNKNOWN && it.kind != AgentNotificationKind.USER_MESSAGE })
+        assertFalse(AgentNotificationFormatter.buildMessage(rows).contains("must-not-run"))
+    }
+
+    @Test
+    fun newOversizeOutboxRowsAreBoundedBeforeTheyHaveToBeReadBack() = runTest {
+        val dao = FakeAgentNotificationDao()
+        val center = AgentNotificationCenter(dao)
+        val item = task("term").copy(tailOutput = "\u0001中".repeat(300_000) + "LAST-ERROR")
+        val seq = center.enqueue("s1", item)
+        assertTrue(dao.rows.single().payloadJson.toByteArray().size <= RecoveryRepository.MAX_PAYLOAD_BYTES)
+        val restored = AgentNotificationCenter(dao).pendingForConfirmation("s1").single()
+        assertEquals(seq, restored.seq)
+        assertEquals(item.eventId, restored.eventId)
+        val output = requireNotNull(restored.tailOutput)
+        assertTrue(output.contains("省略"))
+        assertTrue(output.endsWith("LAST-ERROR"))
+        assertEquals(seq, center.enqueue("s1", item))
+    }
+
+    @Test
+    fun oversizeEventIdsStayDistinctEvenWhenTheirEndsAreIdentical() = runTest {
+        val dao = FakeAgentNotificationDao()
+        val center = AgentNotificationCenter(dao)
+        val edge = "x".repeat(300_000)
+        val item = task("term").copy(eventId = edge + "a" + edge)
+        val first = center.enqueue("s1", item)
+        assertEquals(first, center.enqueue("s1", item))
+        val second = center.enqueue("s1", item.copy(eventId = edge + "b" + edge))
+        assertTrue(second > first)
+        assertEquals(2, center.peek("s1").map { it.eventId }.distinct().size)
+        assertTrue(dao.rows.all { it.eventKey.toByteArray().size < RecoveryRepository.MAX_PAYLOAD_BYTES })
     }
 
     @Test

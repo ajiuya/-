@@ -2,15 +2,18 @@ package com.aicode.feature.agent.domain.notification
 
 import com.aicode.feature.agent.data.local.dao.AgentNotificationDao
 import com.aicode.feature.agent.data.local.entity.AgentNotificationEntity
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -48,7 +51,7 @@ data class PendingNotification(
     val resultExcerpt: String? = null,
     val changedFiles: List<String> = emptyList(),
     val seq: Long = 0,
-    val eventId: String = UUID.randomUUID().toString()
+    @Required val eventId: String = UUID.randomUUID().toString()
 )
 
 @Singleton
@@ -83,11 +86,15 @@ class AgentNotificationCenter private constructor(
         initialize()
         require(sessionId.isNotBlank() && item.eventId.isNotBlank())
         val currentGeneration = generation ?: store.sessionGeneration(sessionId) ?: return 0
+        val eventId = if (item.eventId.length <= 4096) item.eventId
+            else "[超长标识已省略]-${UUID.nameUUIDFromBytes(item.eventId.toByteArray())}"
         return store.enqueue(AgentNotificationEntity(
             sessionId = sessionId,
             generation = currentGeneration,
-            eventKey = eventKey(sessionId, currentGeneration, item.eventId),
-            payloadJson = json.encodeToString(item.copy(seq = 0)),
+            eventKey = "${sessionId.length}:$sessionId:$currentGeneration:$eventId",
+            payloadJson = item.copy(seq = 0, eventId = eventId).fitNotification(RecoveryRepository.MAX_PAYLOAD_BYTES) {
+                json.encodeToString(it).takeIf { encoded -> encoded.toByteArray().size <= RecoveryRepository.MAX_PAYLOAD_BYTES }
+            } ?: json.encodeToString(omittedNotification(0)),
             createdAt = System.currentTimeMillis(),
             requiresConfirmation = requiresConfirmation
         ))
@@ -153,11 +160,19 @@ class AgentNotificationCenter private constructor(
         store.retireAll(System.currentTimeMillis())
     }
 
-    private fun decode(row: AgentNotificationEntity): PendingNotification =
-        json.decodeFromString<PendingNotification>(row.payloadJson).copy(seq = row.seq)
-
-    private fun eventKey(sessionId: String, generation: Long, eventId: String): String =
-        "${sessionId.length}:$sessionId:$generation:$eventId"
+    private fun decode(row: AgentNotificationEntity): PendingNotification {
+        val item = try {
+            json.decodeFromString<PendingNotification>(row.payloadJson)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return omittedNotification(row.seq)
+        }
+        if (item.eventId.isBlank() || item.sourceId.isBlank()) return omittedNotification(row.seq)
+        if ((item.kind == AgentNotificationKind.USER_MESSAGE || item.kind == AgentNotificationKind.AGENT_MESSAGE) &&
+            item.message.isNullOrBlank()) return omittedNotification(row.seq)
+        return item.copy(seq = row.seq)
+    }
 }
 
 private interface AgentNotificationStore {

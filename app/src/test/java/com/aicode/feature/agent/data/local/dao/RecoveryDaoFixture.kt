@@ -113,8 +113,8 @@ internal class RecoveryDaoFixture {
             super<AgentRecoveryDao>.commitRecoverySupplementalInput(runId, ownerFence, message)
         override suspend fun freezeRecoveryInputSnapshot(runId: String, ownerFence: String, snapshotJson: String, messageId: String?) =
             super<AgentRecoveryDao>.freezeRecoveryInputSnapshot(runId, ownerFence, snapshotJson, messageId)
-        override suspend fun commitRecoveryAssistant(runId: String, ownerFence: String, marker: RecoveryStep, message: AgentMessageEntity, now: Long) =
-            super<AgentRecoveryDao>.commitRecoveryAssistant(runId, ownerFence, marker, message, now)
+        override suspend fun commitRecoveryAssistant(runId: String, ownerFence: String, marker: RecoveryStep, message: AgentMessageEntity, now: Long, finalAnswer: Boolean) =
+            super<AgentRecoveryDao>.commitRecoveryAssistant(runId, ownerFence, marker, message, now, finalAnswer)
         override suspend fun commitRecoveryToolPlaceholder(runId: String, ownerFence: String, message: AgentMessageEntity) =
             super<AgentRecoveryDao>.commitRecoveryToolPlaceholder(runId, ownerFence, message)
         override suspend fun updateRecoveryToolTiming(runId: String, ownerFence: String, callId: String, startedAtMs: Long?, durationMs: Long?) =
@@ -182,11 +182,17 @@ internal class RecoveryDaoFixture {
             writes.add("clearThinkingSnapshots:$sessionId")
             rows.size
         }
-        coEvery { queries.markRecoveryNotificationsDelivered(any(), any(), any()) } answers {
+        coEvery { queries.markRecoveryNotificationsDelivered(any(), any(), any(), any()) } answers {
             val seqs = secondArg<List<Long>>()
             deliveredNotificationSeqs.addAll(seqs)
             writes.add("notifications:${seqs.joinToString()}")
             seqs.size
+        }
+        coEvery { queries.retireParentStopNotifications(any()) } returns 0
+        coEvery { queries.hasParentStop(any()) } returns false
+        coEvery { queries.hasCancelledInstruction(any(), any(), any(), any(), any(), any()) } returns false
+        coEvery { queries.pendingNotificationSeqs(any(), any(), any()) } answers {
+            thirdArg<List<Long>>().filterNot(deliveredNotificationSeqs::contains)
         }
         coEvery { queries.retireRecoveryNotifications(any(), any()) } answers {
             retiredNotificationSessions.add(firstArg())

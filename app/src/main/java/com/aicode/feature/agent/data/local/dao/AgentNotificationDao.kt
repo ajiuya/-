@@ -8,6 +8,13 @@ import androidx.room.Transaction
 import com.aicode.feature.agent.data.local.entity.AgentNotificationEntity
 import kotlinx.coroutines.flow.Flow
 
+// Bound legacy rows before Android materializes them in a CursorWindow. The outbox itself remains intact.
+private const val NOTIFICATION_COLUMNS = """
+    n.seq, n.sessionId, n.generation, n.createdAt, n.requiresConfirmation, n.deliveredAt, n.retiredAt,
+    CASE WHEN length(CAST(n.eventKey AS BLOB)) <= 16384 THEN n.eventKey ELSE '' END AS eventKey,
+    CASE WHEN length(CAST(n.payloadJson AS BLOB)) <= 786432 THEN n.payloadJson ELSE '' END AS payloadJson
+"""
+
 @Dao
 interface AgentNotificationDao {
     @Query("SELECT executionGeneration FROM chat_sessions WHERE id = :sessionId")
@@ -16,11 +23,11 @@ interface AgentNotificationDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(notification: AgentNotificationEntity): Long
 
-    @Query("SELECT * FROM agent_notification_outbox WHERE eventKey = :eventKey LIMIT 1")
+    @Query("SELECT $NOTIFICATION_COLUMNS FROM agent_notification_outbox n WHERE n.eventKey = :eventKey LIMIT 1")
     suspend fun getByEventKey(eventKey: String): AgentNotificationEntity?
 
     @Query("""
-        SELECT n.* FROM agent_notification_outbox n
+        SELECT $NOTIFICATION_COLUMNS FROM agent_notification_outbox n
         JOIN chat_sessions s ON s.id = n.sessionId AND s.executionGeneration = n.generation
         WHERE n.sessionId = :sessionId AND n.deliveredAt IS NULL AND n.retiredAt IS NULL
           AND n.requiresConfirmation = :requiresConfirmation
@@ -29,7 +36,7 @@ interface AgentNotificationDao {
     suspend fun pending(sessionId: String, requiresConfirmation: Boolean): List<AgentNotificationEntity>
 
     @Query("""
-        SELECT n.* FROM agent_notification_outbox n
+        SELECT $NOTIFICATION_COLUMNS FROM agent_notification_outbox n
         JOIN chat_sessions s ON s.id = n.sessionId AND s.executionGeneration = n.generation
         WHERE n.sessionId = :sessionId AND n.retiredAt IS NULL
         ORDER BY n.seq

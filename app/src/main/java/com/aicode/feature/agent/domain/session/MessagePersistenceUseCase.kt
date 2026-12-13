@@ -122,7 +122,8 @@ class MessagePersistenceUseCase @Inject constructor(
         continuationOfMessageId: String? = null,
         notificationSeqs: List<Long> = emptyList(),
         ttfbMillis: Int? = null,
-        generationWindowMillis: Int? = null
+        generationWindowMillis: Int? = null,
+        finalAnswer: Boolean = false
     ) {
         val message = AgentMessageEntity(
             id = id,
@@ -161,7 +162,8 @@ class MessagePersistenceUseCase @Inject constructor(
             val committed = when (role) {
                 MessageRole.USER -> if (recoverySupplemental) repository.commitSupplementalInput(recoveryRunId, message)
                     else repository.commitInput(recoveryRunId, message, notificationSeqs)
-                MessageRole.ASSISTANT -> repository.commitAssistant(recoveryRunId, requireNotNull(recoveryStep), message)
+                MessageRole.ASSISTANT -> repository.commitAssistant(recoveryRunId, requireNotNull(recoveryStep), message,
+                    finalAnswer && message.content == content && (content.isNotBlank() || attachments.isNotEmpty()))
                 MessageRole.TOOL -> if (recoveryPlaceholder) repository.commitToolPlaceholder(recoveryRunId, message)
                     else repository.commitToolResult(recoveryRunId, message, notificationSeqs)
             }
@@ -480,7 +482,9 @@ class MessagePersistenceUseCase @Inject constructor(
                     )
                 }
                 MessageRole.ASSISTANT -> {
-                    val toolCalls = callsByMessage[e.id].orEmpty().filter { it.id in pairedResults }
+                    val declared = callsByMessage[e.id].orEmpty()
+                    val toolCalls = declared.filter { it.id in pairedResults }
+                    val intact = toolCalls.size == declared.size && (e.toolCallsJson == null || declared.isNotEmpty())
                     val imageAttachments = e.attachmentsJson?.let {
                         runCatching { json.decodeFromString<List<AgentAttachment>>(it) }.getOrNull()
                     }.orEmpty()
@@ -503,8 +507,8 @@ class MessagePersistenceUseCase @Inject constructor(
                                 isContextSummary = e.isContextSummary,
                                 toolCalls = toolCalls,
                                 reasoning = e.reasoning ?: "",
-                                signature = e.signature ?: "",
-                                thinkingBlocksJson = e.thinkingBlocksJson ?: "",
+                                signature = if (intact) e.signature.orEmpty() else "",
+                                thinkingBlocksJson = if (intact) e.thinkingBlocksJson.orEmpty() else "",
                                 inputTokens = e.inputTokens,
                                 // 附件里的图片按路径重建 base64（带缓存），供下一轮上下文回放。
                                 images = if (loadImages) imageAttachments.mapNotNull { it.toAgentImage(pendingImages) } else emptyList()

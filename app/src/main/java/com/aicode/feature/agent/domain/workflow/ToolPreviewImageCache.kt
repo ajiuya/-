@@ -41,6 +41,36 @@ internal class ToolPreviewImageCache(private val directory: File) {
             .joinToString("") { "%02x".format(it) }
     }
 
+    private fun fileName(sessionId: String, callId: String, toolName: String, index: Int, payloadHash: String, extension: String): String {
+        val identity = listOf(sessionId, callId, toolName, index.toString(), payloadHash)
+            .joinToString("") { "${it.length}:$it" }
+        return "${hash(identity.toByteArray(Charsets.UTF_8))}.$extension"
+    }
+
+    fun restore(sessionId: String, callId: String, toolName: String, attachments: List<AgentAttachment>): List<AgentImage> {
+        if (attachments.size !in 1..MAX_IMAGES_PER_CALL || attachments.any { it.sizeBytes !in 1L..MAX_IMAGE_BYTES.toLong() } ||
+            attachments.sumOf { it.sizeBytes } > MAX_CALL_BYTES) return emptyList()
+        return try {
+            attachments.mapIndexed { index, item ->
+                val extension = extensions[item.mimeType] ?: return emptyList()
+                val file = File(item.localPath)
+                if (!item.isImage || !contains(directory, item.localPath) || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+                val bytes = ByteArray(item.sizeBytes.toInt())
+                FileChannel.open(file.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    if (input.size() != item.sizeBytes) return emptyList()
+                    val buffer = ByteBuffer.wrap(bytes)
+                    while (buffer.hasRemaining()) if (input.read(buffer) <= 0) return emptyList()
+                }
+                if (!matchesMime(bytes, item.mimeType) || file.name != fileName(sessionId, callId, toolName, index, hash(bytes), extension)) return emptyList()
+                AgentImage(item.mimeType, Base64.getEncoder().encodeToString(bytes))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun store(sessionId: String?, callId: String, toolName: String, images: List<AgentImage>): List<AgentAttachment> = synchronized(lock) {
         if (sessionId.isNullOrBlank() || images.isEmpty()) return@synchronized emptyList()
         val stored = mutableListOf<AgentAttachment>()
@@ -57,9 +87,7 @@ internal class ToolPreviewImageCache(private val directory: File) {
                 val bytes = try { Base64.getDecoder().decode(image.base64Data) } catch (_: IllegalArgumentException) { continue }
                 if (bytes.isEmpty() || bytes.size > MAX_IMAGE_BYTES || bytes.size > remaining || !matchesMime(bytes, mime)) continue
                 val payloadHash = hash(bytes)
-                val identity = listOf(sessionId, callId, toolName, index.toString(), payloadHash)
-                    .joinToString("") { "${it.length}:$it" }
-                val file = File(root, "${hash(identity.toByteArray(Charsets.UTF_8))}.$extension")
+                val file = File(root, fileName(sessionId, callId, toolName, index, payloadHash, extension))
                 if (!contains(root, file.absolutePath)) continue
                 if (!matchesCachedBytes(file, bytes.size, payloadHash)) {
                     val staged = Files.createTempFile(root.toPath(), ".preview-", ".tmp")

@@ -119,6 +119,7 @@ class CompactionCheckpointResumeTest {
             every { persistence.nextTimestamp() } answers { timestamp++ }
             coEvery { persistence.matchesCompactionSource(any(), any()) } returns true
             coEvery { dao.compactionGeneration(any()) } answers { generation }
+            coEvery { dao.pendingRecoveryAssistantIdsForCompaction(any()) } returns emptyList()
             coEvery { dao.getMessagesBySessionOnce(any()) } answers { rows[firstArg()].orEmpty() }
             coEvery { recordsDao.insert(any()) } answers { records += firstArg<LlmCallRecordEntity>() }
             coEvery { dao.commitCompaction(any(), any(), any(), any(), any(), any(), any()) } coAnswers {

@@ -34,14 +34,18 @@ class ToolPermissionManager @Inject constructor(
     val awaitingSessionIds: StateFlow<Set<String>> = _awaitingSessionIds.asStateFlow()
 
     /** 挂起等待用户在弹窗中的选择。不同会话可并行挂起，互不阻塞。 */
-    suspend fun awaitApproval(request: PendingToolPermission): PermissionChoice {
-        val decision = CompletableDeferred<PermissionChoice>()
+    suspend fun awaitApproval(
+        request: PendingToolPermission,
+        onUserRejection: (suspend () -> Unit)? = null
+    ): PermissionChoice {
+        val decision = CompletableDeferred<PermissionChoice?>()
         synchronized(lock) {
             pending[request.id] = Entry(request, decision)
             publish()
         }
         try {
-            val choice = decision.await()
+            val choice = decision.await() ?: return PermissionChoice.REJECT
+            if (choice == PermissionChoice.REJECT) onUserRejection?.invoke()
             val grant = request.sessionGrant
             if (choice == PermissionChoice.ALWAYS_SESSION && grant != null &&
                 request.canAllowSession && !grant.startsWith(HOST_WRITE_GRANT_PREFIX)
@@ -74,9 +78,13 @@ class ToolPermissionManager @Inject constructor(
         entry.decision.complete(choice)
     }
 
+    internal fun revoke(id: String) {
+        synchronized(lock) { pending[id] }?.decision?.complete(null)
+    }
+
     fun rejectForTool(toolName: String) {
         val entries = synchronized(lock) { pending.values.filter { it.request.toolName == toolName } }
-        entries.forEach { it.decision.complete(PermissionChoice.REJECT) }
+        entries.forEach { it.decision.complete(null) }
     }
 
     /** 取某会话当前的待决请求（stopAgent 停止单个会话时用，避免误取其它会话的弹窗）。 */
@@ -91,6 +99,6 @@ class ToolPermissionManager @Inject constructor(
 
     private class Entry(
         val request: PendingToolPermission,
-        val decision: CompletableDeferred<PermissionChoice>
+        val decision: CompletableDeferred<PermissionChoice?>
     )
 }

@@ -6,9 +6,17 @@ import androidx.room.Room
 import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
+import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aicode.feature.agent.domain.model.id
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.tool.ToolCall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -230,6 +238,84 @@ abstract class AgentMessageRewindCases {
         dao.rewindConversation("session", 10)
 
         assertEquals(originals.associateBy { it.id }, rows())
+    }
+
+    @Test
+    fun interruptedMultiCallDeclarationSurvivesCompactionAndPairsALateResultAcrossRuns() = runBlocking {
+        val recovery = database.agentRecoveryDao()
+        startPartialToolRound()
+        recovery.initializeRecovery("next-owner", 6)
+        dao.insert(row("other-task", 7))
+        val before = rows()
+        val history = before.values.toList()
+        val head = history.dropLast(1)
+        assertEquals(listOf("declaration"), dao.pendingRecoveryAssistantIdsForCompaction("session"))
+        assertTrue(dao.pendingRecoveryAssistantIdsForCompaction("other").isEmpty())
+        assertEquals("WAITING_APPROVAL", recovery.toolRow("first", "waiting")?.status)
+        val failure = runCatching {
+            dao.commitCompaction("session", head.map { it.id }, compactionRows(), "summary",
+                head.associate { it.id to CompactionSourceFingerprint.of(it) }, 3, history)
+        }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals(before, rows())
+        assertEquals(1_000, sessions.getById("session")!!.lastInputTokens)
+
+        dao.commitCompaction("session", listOf("input"), compactionRows(), "summary")
+        assertEquals(before.getValue("declaration"), dao.getMessageById("declaration"))
+        assertEquals(before.getValue("tool_done"), dao.getMessageById("tool_done"))
+        assertNull(dao.getMessageById("tool_waiting"))
+        val resumed = checkNotNull(recovery.claimRequest("request", "local", true, "resumed", "next-owner", 12))
+        assertEquals(listOf("declaration"), dao.pendingRecoveryAssistantIdsForCompaction("session"))
+        val late = row("tool_waiting", 13).copy(role = "TOOL", toolCallId = "waiting", toolName = "readFile",
+            content = "Not executed before interruption", isError = true)
+        assertTrue(recovery.commitRecoveryToolResult(resumed.id, "next-owner", late, 13))
+        assertTrue(dao.pendingRecoveryAssistantIdsForCompaction("session").isEmpty())
+        val replay = MessagePersistenceUseCase(dao, database).buildHistory("session", SessionUseCase.PENDING_TOOL_MARKER)
+        assertEquals(listOf("summary-marker", "summary", "declaration", "tool_done", "tool_waiting", "other-task"),
+            replay.map { it.id })
+        assertEquals(listOf("done", "waiting"), (replay[2] as AgentMessage.AssistantMessage).toolCalls.map { it.id })
+    }
+
+    @Test
+    fun pendingDeclarationsOnlyProtectLiveRequestsOfTheCurrentSessionGeneration() = runBlocking {
+        val recovery = database.agentRecoveryDao()
+        startPartialToolRound()
+        assertTrue(recovery.markRecoveryTool("first", "owner", "waiting", true, 6))
+        assertEquals(listOf("declaration"), dao.pendingRecoveryAssistantIdsForCompaction("session"))
+        recovery.initializeRecovery("next-owner", 7)
+        assertEquals("UNKNOWN", recovery.toolRow("first", "waiting")?.status)
+        assertEquals(listOf("declaration"), dao.pendingRecoveryAssistantIdsForCompaction("session"))
+        dao.insert(row("foreign", 1, "other"))
+        dao.commitCompaction("other", listOf("foreign"), compactionRows("foreign-summary", 10, "other"), "foreign-summary")
+        assertTrue(dao.getMessageById("foreign")!!.isCompacted)
+
+        val session = checkNotNull(sessions.getById("session"))
+        sessions.upsert(session.copy(executionGeneration = 4))
+        assertTrue(dao.pendingRecoveryAssistantIdsForCompaction("session").isEmpty())
+        sessions.upsert(session)
+        assertTrue(recovery.abandonPendingRecoveryRequest("request", "session", 12))
+        assertTrue(dao.pendingRecoveryAssistantIdsForCompaction("session").isEmpty())
+        dao.commitCompaction("session", listOf("input", "declaration", "tool_done"), compactionRows(), "summary")
+        assertTrue(dao.getMessageById("declaration")!!.isCompacted)
+    }
+
+    private suspend fun startPartialToolRound() {
+        val recovery = database.agentRecoveryDao()
+        recovery.insertRequestRow(RecoveryRequestEntity(
+            id = "request", sessionId = "session", generation = 3, environment = "local", inputMessageId = "input",
+            queueOrder = 1, payloadJson = "{}", status = "QUEUED", activeRunId = null, continuationCount = 0,
+            continuationOutputTokens = 0, continuationChars = 0, createdAt = 1, updatedAt = 1
+        ))
+        val run = checkNotNull(recovery.claimRequest("request", "local", false, "first", "owner", 1))
+        check(recovery.commitRecoveryInput(run.id, "owner", row("input", 1)))
+        val step = checkNotNull(recovery.beginRecoveryStep(run.id, "owner", 2))
+        val calls = listOf(ToolCall("done", "readFile", emptyMap()), ToolCall("waiting", "readFile", emptyMap()))
+        val declaration = row("declaration", 3).copy(role = "ASSISTANT", content = "", toolCallsJson = Json.encodeToString(calls))
+        check(recovery.commitRecoveryAssistant(run.id, "owner", step, declaration, 3))
+        check(recovery.markRecoveryTool(run.id, "owner", "done", true, 4))
+        val done = row("tool_done", 4).copy(role = "TOOL", toolCallId = "done", toolName = "readFile")
+        check(recovery.commitRecoveryToolResult(run.id, "owner", done, 4))
+        check(recovery.markRecoveryTool(run.id, "owner", "waiting", false, 5))
     }
 
     @Test

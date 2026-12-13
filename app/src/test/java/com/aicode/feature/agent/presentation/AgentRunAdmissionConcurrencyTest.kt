@@ -10,15 +10,20 @@ import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.domain.command.SlashCommandContext
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.NotificationOutcome
 import com.aicode.feature.agent.domain.notification.PendingNotification
+import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
+import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
 import com.aicode.feature.agent.domain.subagent.SubAgentEventType
+import com.aicode.feature.agent.domain.subagent.SubAgentInteractionJournal
 import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
@@ -91,6 +96,7 @@ class AgentRunAdmissionConcurrencyTest {
     private var beforeStopAllHold: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
     private val manager get() = fixture.manager
     private val dao get() = database.agentRecoveryDao()
+    private var afterPendingClaim: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
 
     @Before
     fun setUp() = runBlocking {
@@ -102,6 +108,15 @@ class AgentRunAdmissionConcurrencyTest {
         database = Room.inMemoryDatabaseBuilder(context, AgentDatabase::class.java).allowMainThreadQueries().build()
         val storage = dao
         repository = RecoveryRepository(object : AgentRecoveryDao by storage {
+            override suspend fun claimPendingRecovery(scope: RecoveryScope, target: PendingRecoveryTarget, environment: String,
+                unknownToolsVerified: Boolean, runId: String, ownerFence: String, now: Long) =
+                storage.claimPendingRecovery(scope, target, environment, unknownToolsVerified, runId, ownerFence, now).also {
+                    if (it != null) afterPendingClaim?.let { (entered, release) ->
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                }
+
             override suspend fun holdRecoverySession(sessionId: String, reason: String, now: Long): Boolean {
                 if (sessionId == PARENT && reason == "USER_STOPPED") beforeStopAllHold?.let { (entered, release) ->
                     entered.complete(Unit)
@@ -466,6 +481,72 @@ class AgentRunAdmissionConcurrencyTest {
     }
 
     @Test
+    fun manuallyEnteredDelegatingCommandClearsRejectedPlanWithoutRunningOlderInput() = runTest(dispatcher, timeout = 20.seconds) {
+        val earlier = repository.enqueue(PARENT, RecoveryRequestPayload("earlier input", "/work"), environment())
+        assertTrue(repository.holdSession(PARENT, "PLAN_REJECTED"))
+        assertEquals("PLAN_REJECTED", dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+        val handler = fixture.installCommand("/init")
+        every { handler.execute(any(), any()) } answers { firstArg<SlashCommandContext>().initProject("delegated input") }
+
+        val command = execute("/init", Receipt())
+        val delegated = starts.receive()
+        assertEquals("delegated input", delegated.request)
+        assertNull(dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+        val run = checkNotNull(dao.runRow(requireNotNull(delegated.context.recoveryRunId)))
+        assertTrue(run.requestId != earlier.id)
+        finish(delegated)
+        command.join()
+        assertEquals("COMPLETED", dao.requestRow(run.requestId)?.status)
+        assertEquals("AWAITING_CONFIRMATION", dao.requestRow(earlier.id)?.status)
+        assertTrue(dao.runsForRequest(earlier.id).isEmpty())
+        assertEquals(listOf("delegated input"), executions.toList())
+        verify(exactly = 1) { handler.execute(any(), any()) }
+    }
+
+    @Test
+    fun onlyTypedNotificationTextClearsPlanHoldNotAutomaticOrBoundDelivery() = runTest(dispatcher, timeout = 25.seconds) {
+        assertTrue(repository.holdSession(PARENT, "PLAN_REJECTED"))
+        val seq = notifications.enqueue(PARENT, notification())
+        assertTrue(seq > 0)
+        val text = AgentNotificationFormatter.buildMessage(notifications.peek(PARENT))
+        assertTrue(text.startsWith(BACKGROUND_NOTIFICATION_PREFIX))
+        val automatic = Receipt()
+        val autoJob = manager.executeAgentRequestStream("automatic", projectRoot = "/work", targetSessionId = PARENT,
+            isAutoTrigger = true, onAcceptance = automatic.callback)
+        assertNull(automatic.first.await())
+        autoJob.join()
+        assertEquals("PLAN_REJECTED", dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+        val bound = Receipt()
+        val boundJob = manager.executeAgentRequestStream(text, projectRoot = "/work", targetSessionId = PARENT,
+            notificationSeqs = listOf(seq), onAcceptance = bound.callback)
+        assertNull(bound.first.await())
+        boundJob.join()
+        assertEquals("PLAN_REJECTED", dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+        val pending = repository.observePending(PARENT).first()
+        assertEquals(listOf("automatic", text), pending.map { it.payload.request })
+        assertTrue(pending.first().payload.isAutoTrigger)
+        assertEquals(RecoveryOrigin.NOTIFICATION, pending.last().payload.origin)
+        assertEquals(listOf(seq), pending.last().payload.notificationSeqs)
+        assertTrue(pending.all { it.run == null })
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+
+        val typed = Receipt()
+        val userJob = execute(text, typed)
+        assertEquals(PARENT, typed.first.await())
+        val turn = starts.receive()
+        assertEquals(text, turn.request)
+        assertNull(dao.sessionGate(PARENT)?.autoDispatchBlockedReason)
+        val run = checkNotNull(dao.runRow(requireNotNull(turn.context.recoveryRunId)))
+        assertEquals(RecoveryOrigin.USER, repository.payload(run.requestId)?.origin)
+        finish(turn)
+        userJob.join()
+        assertEquals("COMPLETED", dao.requestRow(run.requestId)?.status)
+        assertEquals(listOf(text), executions.toList())
+        assertEquals(pending.map { it.request.id }, repository.observePending(PARENT).first().map { it.request.id })
+        assertEquals(listOf(seq), notifications.peek(PARENT).map { it.seq })
+    }
+
+    @Test
     fun recoveryCommandDelegatesOneRunAndStopWaitsForItsTerminalOwner() = runTest(dispatcher, timeout = 25.seconds) {
         val handler = fixture.installCommand("/init")
         every { handler.execute(any(), any()) } answers { firstArg<SlashCommandContext>().initProject("recovery delegate") }
@@ -581,6 +662,192 @@ class AgentRunAdmissionConcurrencyTest {
         finish(parentTurn)
         finish(childTurn)
         assertEquals(listOf(CHILD), childReceipt.values)
+    }
+
+    @Test
+    fun parentStopDuringCommittedRecoveryClaimCannotHandOffToWorkflow() = runTest(dispatcher, timeout = 20.seconds) {
+        useRoomJournal()
+        val request = repository.enqueue(CHILD, RecoveryRequestPayload("retry", "/work"), environment())
+        assertTrue(repository.awaitConfirmation(request.id))
+        val scope = RecoveryScope(PARENT, "/work", request.generation)
+        val target = repository.observePending(scope).first().single().pendingTarget()
+        val committed = gate()
+        val release = gate()
+        afterPendingClaim = committed to release
+        manager.continueRecovery(scope, listOf(target))
+        committed.await()
+        val runId = requireNotNull(dao.requestRow(request.id)?.activeRunId)
+        val stop = SubAgentEvent(CHILD, PARENT, SubAgentEventType.STOPPED, origin = "PARENT")
+        fixture.events.emit(stop)
+        assertEquals(runId, database.subAgentInteractionDao().getById(stop.eventId)?.runId)
+        release.complete(Unit)
+        manager.recoveryBusySessions.first { CHILD !in it }
+        manager.stoppingSessions.first { CHILD !in it }
+        assertEquals("ABANDONED", dao.runRow(runId)?.status)
+        assertTrue(RecoveryRepository(database).observePending(scope).first().isEmpty())
+        assertNoParentDelivery()
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun stopAllWhileReadingSpawnDoesNotStartTheReleasedAdmission() = runTest(dispatcher, timeout = 20.seconds) {
+        val reading = gate()
+        val release = gate()
+        val resumed = gate()
+        coEvery { fixture.sessions.getSessionById(CHILD) } coAnswers {
+            val row = database.chatSessionDao().getById(CHILD)
+            if (reading.complete(Unit)) {
+                release.await()
+                resumed.complete(Unit)
+            }
+            row
+        }
+        assertTrue(fixture.events.tryReserveSlots(1))
+        fixture.events.emit(SubAgentEvent(CHILD, PARENT, SubAgentEventType.SPAWNED, "interrupted before admission"))
+        reading.await()
+        assertTrue(CHILD in fixture.events.activeSubSessionIds.value)
+        manager.stopAllAgents()
+        runCurrent()
+        assertEquals(0, fixture.events.activeCount)
+        release.complete(Unit)
+        resumed.await()
+        runCurrent()
+        assertFalse(manager.isSessionRunning(CHILD))
+        assertTrue(dao.requestsForSession(CHILD).isEmpty())
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun parentStopWithoutRunIdAbandonsChildAndLateStopCannotCancelItsSuccessor() = runTest(dispatcher, timeout = 25.seconds) {
+        useRoomJournal()
+        val child = manager.executeAgentRequestStream("first child", projectRoot = "/work", targetSessionId = CHILD)
+        val first = starts.receive()
+        assertSame(child, first.owner)
+        val oldRunId = requireNotNull(first.context.recoveryRunId)
+        val stop = SubAgentEvent(CHILD, PARENT, SubAgentEventType.STOPPED, origin = "PARENT")
+        fixture.events.emit(stop)
+        assertParentStoppedChild(child, oldRunId)
+
+        val successor = manager.executeAgentRequestStream("next child", projectRoot = "/work", targetSessionId = CHILD)
+        val next = starts.receive()
+        assertSame(successor, next.owner)
+        assertEquals("next child", next.request)
+        val newRunId = requireNotNull(next.context.recoveryRunId)
+        assertTrue(oldRunId != newRunId)
+        val late = SubAgentEvent(CHILD, PARENT, SubAgentEventType.STOPPED, origin = "PARENT", runId = oldRunId)
+        for (event in listOf(stop, late)) {
+            fixture.events.emit(event)
+            runCurrent()
+            assertSame(successor, fixture.jobs[CHILD])
+            assertTrue(successor.isActive)
+            assertTrue(CHILD in fixture.events.activeSubSessionIds.value)
+            assertEquals("RUNNING", dao.runRow(newRunId)?.status)
+            assertNoParentDelivery()
+        }
+        val recorded = database.subAgentInteractionDao().getAllOnce().single { it.kind == "STOPPED" }
+        assertEquals(stop.eventId, recorded.id)
+        assertEquals(oldRunId, recorded.runId)
+        finish(next)
+        assertEquals("COMPLETED", dao.runRow(newRunId)?.status)
+        val afterCompletion = SubAgentEvent(CHILD, PARENT, SubAgentEventType.STOPPED, origin = "PARENT")
+        fixture.events.emit(afterCompletion)
+        assertNull(database.subAgentInteractionDao().getById(afterCompletion.eventId))
+        val terminal = database.subAgentInteractionDao().getAllOnce().filter { it.runId == newRunId && it.kind != "STARTED" }
+        assertEquals(listOf("COMPLETED"), terminal.map { it.kind })
+    }
+
+    @Test
+    fun delayedParentStopDoesNotInvalidateTheNextChildSubmission() = runTest(dispatcher, timeout = 25.seconds) {
+        useRoomJournal()
+        val child = manager.executeAgentRequestStream("first", projectRoot = "/work", targetSessionId = CHILD)
+        val first = starts.receive()
+        val readingStop = gate()
+        val deliverStop = gate()
+        coEvery { fixture.sessions.getSessionById(CHILD) } coAnswers {
+            if (readingStop.complete(Unit)) deliverStop.await()
+            database.chatSessionDao().getById(CHILD)
+        }
+        fixture.events.emit(SubAgentEvent(CHILD, PARENT, SubAgentEventType.STOPPED, origin = "PARENT"))
+        readingStop.await()
+        val saving = gate()
+        val save = gate()
+        coEvery { fixture.projectIdentityResolver.capture(any(), any(), any()) } coAnswers {
+            if (saving.complete(Unit)) save.await()
+            fixture.projectCapture
+        }
+        val next = Receipt()
+        manager.enqueueAgentRequest("after stop", projectRoot = "/work", targetSessionId = CHILD, onAcceptance = next.callback)
+        saving.await()
+        deliverStop.complete(Unit)
+        child.join()
+        manager.stoppingSessions.first { CHILD !in it }
+        assertEquals("ABANDONED", dao.runRow(requireNotNull(first.context.recoveryRunId))?.status)
+        save.complete(Unit)
+        assertEquals(CHILD, next.first.await())
+        val turn = starts.receive()
+        assertEquals("after stop", turn.request)
+        finish(turn)
+        assertEquals(listOf("first", "after stop"), executions.filter { it == "first" || it == "after stop" })
+        assertEquals(listOf("ABANDONED", "COMPLETED"), dao.requestsForSession(CHILD).map { it.status })
+    }
+
+    @Test
+    fun parentCardStopRecordsOnlyTheOwnedChildStopWithoutNotifyingParent() = runTest(dispatcher, timeout = 25.seconds) {
+        useRoomJournal()
+        val vm = fixture.viewModel
+        vm.selectSession(PARENT)
+        val child = manager.executeAgentRequestStream("child from card", projectRoot = "/work", targetSessionId = CHILD)
+        val turn = starts.receive()
+        assertSame(child, turn.owner)
+        val runId = requireNotNull(turn.context.recoveryRunId)
+        vm.stopOwnedSubAgent(PARENT, CHILD)
+        assertParentStoppedChild(child, runId)
+        val entries = database.subAgentInteractionDao().getAllOnce()
+        assertEquals(listOf("STARTED", "STOPPED"), entries.map { it.kind })
+        assertEquals("PARENT", entries.last().origin)
+        assertEquals(runId, entries.last().runId)
+        assertEquals(PARENT, vm.currentSessionId.value)
+    }
+
+    @Test
+    fun parentStopBeforeStartedAbandonsTheClaimWithoutRunningTheWorkflow() = runTest(dispatcher, timeout = 25.seconds) {
+        useRoomJournal()
+        val vm = fixture.viewModel
+        vm.setWorkspace("/work")
+        runCurrent()
+        vm.selectSession(PARENT)
+        assertTrue(fixture.events.tryReserveSlots(SubAgentEventBus.MAX_RUNNING))
+        try {
+            assertTrue(vm.sendSubAgentInstruction(PARENT, CHILD, "waiting for slot").sent)
+            manager.subAgentWaitingSlots.first { CHILD in it }
+            val child = fixture.jobs.getValue(CHILD)
+            val request = dao.requestsForSession(CHILD).single()
+            assertEquals("RUNNING", request.status)
+            val runId = requireNotNull(request.activeRunId)
+            val instruction = database.subAgentInteractionDao().getAllOnce().single()
+            assertEquals("MESSAGE_FROM_PARENT", instruction.kind)
+            assertEquals("USER", instruction.origin)
+            assertEquals(instruction.id, repository.payload(request.id)?.subAgentInstructionId)
+            vm.stopOwnedSubAgent(PARENT, CHILD)
+            assertParentStoppedChild(child, runId)
+            assertFalse(CHILD in manager.subAgentWaitingSlots.value)
+            assertNull(dao.messageRow(request.inputMessageId))
+            val entries = database.subAgentInteractionDao().getAllOnce()
+            assertEquals(3, entries.size)
+            val cancellation = entries.single { it.kind == "INSTRUCTION_CANCELLED" }
+            assertEquals(instruction.id, cancellation.instructionId)
+            assertEquals("SYSTEM", cancellation.origin)
+            assertEquals(PARENT, cancellation.parentSessionId)
+            assertEquals(CHILD, cancellation.subSessionId)
+            assertTrue(cancellation.timestamp > instruction.timestamp)
+            val stop = entries.single { it.kind == "STOPPED" }
+            assertEquals("STOPPED", stop.kind)
+            assertEquals("PARENT", stop.origin)
+            assertEquals(runId, stop.runId)
+            verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+        } finally {
+            fixture.events.releaseSlots(SubAgentEventBus.MAX_RUNNING)
+        }
     }
 
     @Test
@@ -703,6 +970,44 @@ class AgentRunAdmissionConcurrencyTest {
             immediate.closeUi()
             immediate.closeProcessOwner().join()
         }
+    }
+
+    private fun useRoomJournal() {
+        val journal = SubAgentInteractionJournal(database, notifications)
+        coEvery { fixture.journal.record(any(), any()) } coAnswers { journal.record(firstArg(), secondArg()) }
+        coEvery { fixture.journal.recordParentStopOnce(any()) } coAnswers { journal.recordParentStopOnce(firstArg()) }
+        coEvery { fixture.journal.isCurrent(any()) } coAnswers { journal.isCurrent(firstArg()) }
+    }
+
+    private suspend fun assertParentStoppedChild(child: Job, runId: String) {
+        child.join()
+        manager.stoppingSessions.first { CHILD !in it }
+        assertTrue(child.isCancelled)
+        assertFalse(manager.isSessionRunning(CHILD))
+        assertFalse(CHILD in fixture.events.activeSubSessionIds.value)
+        val run = checkNotNull(dao.runRow(runId))
+        assertEquals(CHILD, run.sessionId)
+        assertEquals("ABANDONED", run.status)
+        assertEquals("ABANDONED", dao.requestRow(run.requestId)?.status)
+        assertNoParentDelivery()
+
+        val reopened = RecoveryRepository(database)
+        reopened.initialize()
+        val journal = SubAgentInteractionJournal(database, AgentNotificationCenter(database.agentNotificationDao()))
+        assertTrue(journal.recoverInterrupted().isEmpty())
+        assertEquals("ABANDONED", dao.requestRow(run.requestId)?.status)
+        assertTrue(reopened.observePending(RecoveryScope(PARENT, "/work", 0)).first().isEmpty())
+        assertNoParentDelivery()
+    }
+
+    private suspend fun assertNoParentDelivery() {
+        database.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM agent_notification_outbox WHERE sessionId = ?", arrayOf(PARENT)
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(0, cursor.getInt(0))
+        }
+        assertTrue(dao.requestsForSession(PARENT).isEmpty())
     }
 
     private fun execute(request: String, receipt: Receipt): Job = manager.executeAgentRequestStream(

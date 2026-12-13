@@ -13,6 +13,10 @@ import com.aicode.feature.agent.domain.command.SlashCommandRegistry
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequest
@@ -206,10 +210,17 @@ class RecoverySlashCommandOriginTest {
 
     @Test
     fun cardInstructionAndNotificationSequencesCannotBecomeCommandsWithManualLifecycleFlags() = runTest(dispatcher, timeout = 15.seconds) {
+        val notifications = AgentNotificationCenter(database.agentNotificationDao())
+        val body = "Saved notification body"
+        val seq = notifications.enqueue(PARENT, PendingNotification(
+            AgentNotificationKind.USER_MESSAGE, "source-notification", "", NotificationOutcome.COMPLETED, message = body
+        ), requiresConfirmation = true)
+        assertTrue(seq > 0)
         val base = RecoveryRequestPayload("/usage", "/work", origin = RecoveryOrigin.COMMAND)
         val payloads = listOf(base.copy(origin = RecoveryOrigin.CARD), base.copy(subAgentInstructionId = "original-instruction"),
-            base.copy(notificationSeqs = listOf(37), modelRequest = "Saved notification body"))
+            base.copy(notificationSeqs = listOf(seq), modelRequest = body))
         payloads.forEachIndexed { index, payload -> assertBody(pending("source-$index", payload), payload) }
+        assertEquals(0, notifications.pendingCount(PARENT))
         verify(exactly = 3) { fixture.workflow.executeEvents(any(), any(), any()) }
         verify(exactly = 0) { fixture.commands.resolve(any()) }
         verify(exactly = 0) { handler.execute(any(), any()) }

@@ -15,6 +15,7 @@ import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
 import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.presentation.MessageRole
@@ -39,6 +40,13 @@ import kotlinx.serialization.json.JsonObject
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+internal class CommandCompaction(val sessionId: String, val runId: String, val recovery: RecoveryRepository) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CommandCompaction>
+}
 
 data class CompactionResult(val messages: List<AgentMessage>, val compacted: Boolean)
 
@@ -135,6 +143,18 @@ class ContextCompactor @Inject constructor(
         var splitIndex = CompactionText.selectTailStartIndex(messages, inputBudget)
         if (force && splitIndex <= 0) splitIndex = messages.lastIndex
         splitIndex = CompactionText.adjustSplitIndex(messages, splitIndex)
+        if (sessionId != null && splitIndex > 0) {
+            val pendingIds = agentMessageDao.pendingRecoveryAssistantIdsForCompaction(sessionId).toHashSet()
+            if (pendingIds.isNotEmpty()) {
+                val firstPending = messages.subList(0, splitIndex).indexOfFirst {
+                    it is AgentMessage.AssistantMessage && it.id in pendingIds
+                }
+                if (firstPending >= 0) {
+                    splitIndex = CompactionText.adjustSplitIndex(messages, firstPending)
+                    if (removeCompactionPairs(messages.subList(0, splitIndex)).isEmpty()) return unchanged
+                }
+            }
+        }
         if (!force && currentTokens < inputBudget && splitIndex > 0) {
             val retainedTokens = ContextTokenEstimator.estimate(systemPrompt, messages.drop(splitIndex), tools)
             if (retainedTokens >= threshold) {
@@ -447,7 +467,7 @@ class ContextCompactor @Inject constructor(
                 currentCoroutineContext().ensureActive()
                 // 原子事务一旦开始便等待确定结果；提交事实先于可取消的缓存刷新与事件。
                 withContext(NonCancellable) {
-                    agentMessageDao.commitCompaction(
+                    suspend fun save() = agentMessageDao.commitCompaction(
                         sessionId = sessionId,
                         headIds = headIds,
                         messages = listOf(
@@ -461,6 +481,11 @@ class ContextCompactor @Inject constructor(
                         expectedGeneration = prepared.expectedGeneration,
                         expectedHistory = prepared.expectedHistory
                     )
+                    val command = currentCoroutineContext()[CommandCompaction]
+                    if (command == null) save() else {
+                        check(command.sessionId == sessionId)
+                        command.recovery.commitCommandResult(command.runId, sessionId) { save() }
+                    }
                     savedResult = readyResult
                     discardCheckpoint(sessionId)
                 }

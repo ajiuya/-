@@ -74,6 +74,7 @@ class SubAgentInstructionStateTest {
         ack.complete(SubAgentInstructionResult(true))
         job.join()
         assertEquals("same", state.value.draft)
+        assertFalse(state.value.sentNotice)
         state.edit(" \n\t ")
         state.send { error("whitespace must not send") }
         assertEquals(SubAgentInstructionFailure.EMPTY, state.value.failure)

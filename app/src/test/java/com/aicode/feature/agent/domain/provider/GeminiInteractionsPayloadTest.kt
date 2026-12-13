@@ -250,6 +250,30 @@ class GeminiInteractionsPayloadTest {
     }
 
     @Test
+    fun snapshot_cannot_reintroduce_a_call_already_trimmed_from_history() {
+        val kept = call("c2", "readFile", "b.kt")
+        val stale = """{"type":"function_call","id":"c1","name":"readFile","arguments":{"path":"a.kt"}}"""
+        val current = """{"type":"function_call","id":"c2","name":"readFile","arguments":{"path":"b.kt"}}"""
+        for (declarations in listOf("$stale,$current", stale)) {
+            val snapshot = """[{"type":"thought","signature":"sig-1"},$declarations]"""
+            val result = steps(listOf(
+                AgentMessage.AssistantMessage(content = "", toolCalls = listOf(kept), thinkingBlocksJson = snapshot),
+                AgentMessage.ToolResultMessage(kept.id, kept.name, "ok")
+            ))
+            assertEquals(listOf(InteractionStep.FUNCTION_CALL, InteractionStep.FUNCTION_RESULT), result.map { it.type() })
+            assertEquals(kept.id, result[0]["id"].asString)
+            assertEquals(kept.id, result[1]["call_id"].asString)
+        }
+    }
+
+    @Test
+    fun generate_content_parts_are_not_replayed_as_interaction_steps() {
+        val snapshot = """[{"functionCall":{"name":"readFile","args":{}},"thoughtSignature":"stale"}]"""
+        val result = steps(listOf(AgentMessage.AssistantMessage(content = "ok", thinkingBlocksJson = snapshot)))
+        assertEquals(InteractionStep.MODEL_OUTPUT, result.single().type())
+    }
+
+    @Test
     fun snapshot_drops_echoed_input_steps() {
         // 服务端可能把我们发过去的 user_input / function_result 一并回显，留着下一轮就重复了
         val steps = listOf(

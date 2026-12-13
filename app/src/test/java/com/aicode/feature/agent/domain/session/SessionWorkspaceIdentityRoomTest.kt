@@ -7,11 +7,28 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.AgentNotificationEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryDraftEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
+import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
+import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +54,8 @@ class SessionWorkspaceIdentityRoomTest {
     private val recovery get() = database.agentRecoveryDao()
     private val first = WorkspaceRef.plugin("fixture.first", "backend", "same-workspace")
     private val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
+    private val local = ProjectMemoryIdentity("local_proot", projectRoot = "/same/path", profileId = "profile")
+    private val localRef = WorkspaceRef.nativeLocal(local.profileId, local.projectRoot)
 
     @Before
     fun setUp() {
@@ -255,6 +274,260 @@ class SessionWorkspaceIdentityRoomTest {
     }
 
     @Test
+    fun explicitAssociationCarriesOnlyVerifiedPendingWorkAndFencesTheOldTree() = runBlocking {
+        val original = legacyTree().map { if (it.id == "child") it.copy(executionGeneration = 9) else it }
+        sessions.upsertAll(original)
+        val request = pending("child").copy(generation = 9, status = "INTERRUPTED", activeRunId = "run")
+        val run = RecoveryRunEntity("run", request.id, "child", 9, "old-owner", "INTERRUPTED", 2, 1, 1, 1, 2, 2)
+        val draft = RecoveryDraftEntity(run.id, 2, 1, "partial response", 2)
+        val tool = RecoveryToolEntity(run.id, "call", "editFile", 1, 0, "UNKNOWN", "assistant", null, 2)
+        val waiting = pending("root")
+        val later = waiting.copy(id = "later", inputMessageId = "later-input", queueOrder = 2)
+        val finished = pending("grandchild").copy(status = "ABANDONED")
+        listOf(request, waiting, later, finished).forEach { recovery.insertRequestRow(it) }
+        recovery.insertRunRow(run)
+        recovery.storeDraftRow(draft)
+        recovery.insertToolRows(listOf(tool))
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        expectFailure(SessionManagementFailure.BUSY) { associate(original) }
+        expectFailure(SessionManagementFailure.BUSY) { useCase.checkManagementReady(snapshot) }
+        expectFailure(SessionManagementFailure.BUSY) { useCase.moveForManagement(snapshot, "/other") {} }
+        expectFailure(SessionManagementFailure.BUSY) { useCase.deleteForManagement(snapshot) {} }
+
+        assertEquals(original.map { it.id }, associateExplicitly(snapshot))
+
+        original.forEach {
+            assertEquals(it.copy(backendInstanceId = localRef.backendInstanceId, workspaceId = localRef.workspaceId,
+                executionGeneration = it.executionGeneration + 1), sessions.getById(it.id))
+        }
+        assertEquals(waiting.copy(generation = 4), recovery.requestRow(waiting.id))
+        assertEquals(later.copy(generation = 4), recovery.requestRow(later.id))
+        assertEquals(request.copy(generation = 10), recovery.requestRow(request.id))
+        assertEquals(finished, recovery.requestRow(finished.id))
+        assertEquals(listOf(run.copy(generation = 10)), recovery.runsForRequest(request.id))
+        assertNull(recovery.ownedRunning(run.id, run.ownerFence))
+        assertNull(recovery.claimRequest(waiting.id, waiting.environment, false, "auto", "new-owner", 3))
+        val repository = RecoveryRepository(recovery)
+        val scope = RecoveryScope("root", local.projectRoot, 4)
+        val item = repository.observePending(scope).first().single { it.request.id == request.id }
+        assertEquals(draft.text, item.draft?.text)
+        assertEquals(tool.toolCallId, item.unknownTools.single().toolCallId)
+        val target = item.pendingTarget()
+        assertEquals(10L, target.generation)
+        assertNull(repository.claimPending(scope, target.copy(generation = 9), request.environment, true))
+        assertNull(repository.claimPending(scope, target, request.environment, false))
+        expectFailure(SessionManagementFailure.BUSY) { useCase.checkManagementReady(useCase.managementSnapshot(setOf("root"))) }
+        val confirmed = requireNotNull(repository.claimPending(scope, target, request.environment, true))
+        assertEquals(draft.text, confirmed.resumeSnapshot?.draftText)
+        assertFalse(run.ownerFence == confirmed.ownerFence)
+        assertNull(recovery.ownedRunning(run.id, run.ownerFence))
+    }
+
+    @Test
+    fun explicitAssociationKeepsTheUnstartedCardLinkedToItsExactChild() = runBlocking {
+        sessions.upsertAll(legacyTree())
+        val interactions = database.subAgentInteractionDao()
+        val accepted = SubAgentInteractionEntity("instruction", "root", "child", "MESSAGE_FROM_PARENT", "review", 1,
+            origin = "USER", generation = 3, parentGeneration = 3)
+        interactions.insertIgnore(accepted)
+        val other = accepted.copy(id = "older")
+        interactions.insertIgnore(other)
+        val payload = RecoveryRequestPayload(accepted.content, local.projectRoot, origin = RecoveryOrigin.CARD,
+            subAgentInstructionId = accepted.id)
+        recovery.insertRequestRow(pending("child").copy(payloadJson = Json.encodeToString(payload)))
+        associateExplicitly(useCase.managementSnapshot(setOf("root")))
+        assertEquals(accepted.copy(generation = 4, parentGeneration = 4), interactions.getById(accepted.id))
+        assertEquals(other, interactions.getById(other.id))
+        val repository = RecoveryRepository(database)
+        val scope = RecoveryScope("root", local.projectRoot, 4)
+        val item = repository.observePending(scope).first().single()
+        assertTrue(repository.abandonPending(scope, item.pendingTarget(), AgentNotificationCenter(database.agentNotificationDao())))
+        assertTrue(interactions.hasInstructionResolution("root", "child", accepted.id))
+        assertFalse(interactions.hasInstructionResolution("root", "child", other.id))
+    }
+
+    @Test
+    fun explicitAssociationRejectsMissingDifferentOrIncompleteFrozenIdentityAndInvalidPayload() = runBlocking {
+        val original = legacyTree()
+        sessions.upsertAll(original)
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        val request = pending("grandchild")
+        val sibling = pending("root")
+        recovery.insertRequestRow(sibling)
+        recovery.insertRequestRow(request)
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, capture = null) }
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, WorkspaceRef.nativeLocal("other", local.projectRoot)) }
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, first) }
+        for (identity in listOf(local.copy(profileId = ""), local.copy(mode = "unknown"), local.copy(projectRoot = "/different"))) {
+            recovery.updateRequestRow(request.copy(environment = Json.encodeToString(identity)))
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, capture = ProjectMemoryCapture(identity) {}) }
+        }
+        for (invalid in listOf(
+            request.copy(environment = "/same/path"), request.copy(environment = "{}"),
+            request.copy(environment = Json.encodeToString(local.copy(profileId = "other"))),
+            request.copy(payloadJson = "{}"), request.copy(payloadJson = Json.encodeToString(RecoveryRequestPayload("request", "/other"))),
+            request.copy(payloadJson = Json.encodeToString(RecoveryRequestPayload("request", local.projectRoot,
+                origin = RecoveryOrigin.CARD, subAgentInstructionId = "missing"))),
+            request.copy(generation = 2), request.copy(generation = 4), request.copy(status = "QUEUED"),
+            request.copy(status = "RUNNING"), request.copy(status = "UNRECOGNIZED"), request.copy(activeRunId = "missing")
+        )) {
+            recovery.updateRequestRow(invalid)
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+            assertEquals(invalid, recovery.requestRow(request.id))
+            assertEquals(sibling, recovery.requestRow(sibling.id))
+        }
+        val failed = request.copy(status = "FAILED", activeRunId = "run")
+        val run = RecoveryRunEntity("run", request.id, request.sessionId, 3, "owner", "FAILED", 0, 0, 0, 1, 2, 2)
+        recovery.updateRequestRow(failed)
+        recovery.insertRunRow(run)
+        for (invalid in listOf(run.copy(generation = 2), run.copy(sessionId = "other"), run.copy(endedAt = null))) {
+            recovery.updateRunRow(invalid)
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+            assertEquals(invalid, recovery.runRow(run.id))
+            assertEquals(sibling, recovery.requestRow(sibling.id))
+        }
+        assertEquals(original.toSet(), sessions.getAllOnce().toSet())
+        recovery.updateRunRow(run)
+        assertEquals(snapshot.ids, associateExplicitly(snapshot).toSet())
+        assertEquals(failed.copy(generation = 4), recovery.requestRow(failed.id))
+    }
+
+    @Test
+    fun idleAssociationNeedsNoCaptureButPendingPluginIdentityIncludesBothReferenceFields() = runBlocking {
+        sessions.upsertAll(legacyTree() + session("empty"))
+        assertEquals(listOf("empty"), associateExplicitly(useCase.managementSnapshot(setOf("empty")), first, null))
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        val plugin = ProjectMemoryIdentity("plugin", projectRoot = local.projectRoot,
+            backendInstanceId = first.backendInstanceId, workspaceId = first.workspaceId)
+        val capture = ProjectMemoryCapture(plugin) {}
+        val request = pending("root").copy(environment = Json.encodeToString(plugin))
+        recovery.insertRequestRow(request)
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, second, capture) }
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, first.copy(workspaceId = "other"), capture) }
+        messages.insert(AgentMessageEntity(request.inputMessageId, "empty", "USER", "foreign", 1))
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, first, capture) }
+        messages.deleteMessageById(request.inputMessageId)
+        assertEquals(snapshot.ids, associateExplicitly(snapshot, first, capture).toSet())
+        assertEquals(request.copy(generation = 4), recovery.requestRow(request.id))
+    }
+
+    @Test
+    fun remoteAssociationNeedsExactEndpointAndFrozenSourceUntilCommit() = runBlocking {
+        val original = legacyTree()
+        sessions.upsertAll(original)
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        val remote = ProjectMemoryIdentity("remote_ssh", "example.invalid", 2200, "user", local.projectRoot)
+        val ref = WorkspaceRef.nativeSsh(remote.host, remote.port, remote.username, remote.projectRoot)
+        val request = pending("root").copy(environment = Json.encodeToString(remote))
+        recovery.insertRequestRow(request)
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, ref, ProjectMemoryCapture(remote) {}) }
+        val wrong = WorkspaceRef.nativeSsh(remote.host, 22, remote.username, remote.projectRoot)
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot, wrong, ProjectMemoryCapture(remote, "7") {}) }
+        var validations = 0
+        val stale = ProjectMemoryCapture(remote, "7") {
+            if (++validations == 2) throw CancellationException("connection changed")
+        }
+        assertTrue(runCatching { associateExplicitly(snapshot, ref, stale) }.exceptionOrNull() is CancellationException)
+        assertEquals(original.toSet(), sessions.getAllOnce().toSet())
+        assertEquals(request, recovery.requestRow(request.id))
+        assertEquals(snapshot.ids, associateExplicitly(snapshot, ref, ProjectMemoryCapture(remote, "8") {}).toSet())
+        assertEquals(ref, sessions.getById("root")?.workspaceRef)
+    }
+
+    @Test
+    fun explicitAssociationRejectsHeldOrActiveDescendantsAndStaleSnapshots() = runBlocking {
+        val original = legacyTree()
+        sessions.upsertAll(original)
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        recovery.insertRequestRow(pending("root"))
+        for (hold in listOf("PLAN_REJECTED", WORKSPACE_MOVE_PENDING, "USER_STOPPED", "other")) {
+            val held = original.last().copy(autoDispatchBlockedReason = hold)
+            sessions.upsert(held)
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(useCase.managementSnapshot(setOf("root"))) }
+            assertEquals(held, sessions.getById(held.id))
+        }
+        sessions.upsert(original.last())
+        recovery.insertRunRow(RecoveryRunEntity("live", "missing", "child", 3, "owner", "RUNNING", 0, 0, 0, 1, 1, null))
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+        recovery.deleteSessionRunRows("child")
+        sessions.upsert(session("late", "grandchild"))
+        expectFailure(SessionManagementFailure.CHANGED) { associateExplicitly(snapshot) }
+        assertEquals(original.first(), sessions.getById("root"))
+        assertEquals(pending("root"), recovery.requestRow("request-root"))
+    }
+
+    @Test
+    fun descendantPendingWorkProtectsAnOtherwiseEmptyRootBeforeAndAfterAssociation() = runBlocking {
+        sessions.upsertAll(legacyTree())
+        val request = pending("grandchild")
+        recovery.insertRequestRow(request)
+        assertFalse(useCase.isSessionEmpty("root"))
+        assertNull(useCase.getEmptySessionOfWorkspace(local.projectRoot))
+        assertEquals(0, useCase.recycleEmptySessions(local.projectRoot))
+        associateExplicitly(useCase.managementSnapshot(setOf("root")))
+        assertFalse(useCase.isSessionEmpty("root"))
+        assertNull(useCase.getEmptySessionOfWorkspace(localRef))
+        assertEquals(0, useCase.recycleEmptySessions(localRef))
+        assertEquals(request.copy(generation = 4), recovery.requestRow(request.id))
+        assertTrue(recovery.abandonPendingRecoveryRequest(request.id, request.sessionId, 5))
+        assertEquals("root", useCase.getEmptySessionOfWorkspace(localRef)?.id)
+    }
+
+    @Test
+    fun onlyExplicitlyBoundSameGenerationConfirmationNotificationsCanFollowARequest() = runBlocking {
+        sessions.upsertAll(legacyTree())
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        val notices = AgentNotificationCenter(database.agentNotificationDao())
+        val event = PendingNotification(AgentNotificationKind.SUBAGENT, "child", "Task", NotificationOutcome.STOPPED,
+            eventId = "interrupted:child")
+        val seq = notices.enqueue("root", event, generation = 3, requiresConfirmation = true)
+        val bound = RecoveryRequestPayload("Review", local.projectRoot, modelRequest = AgentNotificationFormatter.buildMessage(listOf(event)),
+            origin = RecoveryOrigin.NOTIFICATION, notificationSeqs = listOf(seq))
+        val request = pending("root")
+        recovery.insertRequestRow(request)
+        for (payload in listOf(bound.copy(notificationSeqs = emptyList()), bound.copy(notificationSeqs = listOf(seq + 1)),
+            bound.copy(notificationSeqs = listOf(seq, seq)), bound.copy(origin = RecoveryOrigin.USER))) {
+            recovery.updateRequestRow(request.copy(payloadJson = Json.encodeToString(payload)))
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+        }
+        recovery.updateRequestRow(request.copy(payloadJson = Json.encodeToString(bound)))
+        val extra = notices.enqueue("root", event.copy(eventId = "unbound"), requiresConfirmation = true)
+        expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+        notices.discard("root", listOf(extra))
+        assertEquals(snapshot.ids, associateExplicitly(snapshot).toSet())
+        assertTrue(notices.peek("root").isEmpty())
+        assertEquals(listOf(event.copy(seq = seq)), notices.pendingForConfirmation("root"))
+        assertEquals(seq, notices.enqueue("root", event, generation = 4, requiresConfirmation = true))
+        assertTrue(recovery.runsForRequest(request.id).isEmpty())
+    }
+
+    @Test
+    fun explicitlyReferencedButUnverifiableNotificationsAreNeverPromoted() = runBlocking {
+        val original = legacyTree()
+        sessions.upsertAll(original)
+        val snapshot = useCase.managementSnapshot(setOf("root"))
+        val notices = AgentNotificationCenter(database.agentNotificationDao())
+        val event = PendingNotification(AgentNotificationKind.SUBAGENT, "child", "Task", NotificationOutcome.STOPPED,
+            eventId = "interrupted:child")
+        val malformed = database.agentNotificationDao().insertIgnore(AgentNotificationEntity(sessionId = "root", generation = 3,
+            eventKey = "4:root:3:malformed", payloadJson = "{}", createdAt = 1, requiresConfirmation = true))
+        val request = pending("root")
+        recovery.insertRequestRow(request)
+        suspend fun rejectSeq(seq: Long) {
+            val payload = RecoveryRequestPayload("Review", local.projectRoot, origin = RecoveryOrigin.NOTIFICATION,
+                notificationSeqs = listOf(seq))
+            recovery.updateRequestRow(request.copy(payloadJson = Json.encodeToString(payload)))
+            expectFailure(SessionManagementFailure.BUSY) { associateExplicitly(snapshot) }
+            assertEquals(original.toSet(), sessions.getAllOnce().toSet())
+            notices.discard("root", listOf(seq))
+        }
+        rejectSeq(malformed)
+        rejectSeq(notices.enqueue("root", event.copy(sourceId = "foreign"), requiresConfirmation = true))
+        rejectSeq(notices.enqueue("root", event.copy(eventId = "live"), requiresConfirmation = false))
+        rejectSeq(notices.enqueue("child", event.copy(sourceId = "grandchild"), requiresConfirmation = true))
+    }
+
+    @Test
     fun associationOverflowOrLateSqlFailureRollsBackTheWholeTree() = runBlocking {
         val original = legacyTree()
         sessions.upsertAll(original)
@@ -386,6 +659,16 @@ class SessionWorkspaceIdentityRoomTest {
         messages.insertAll((1..501).map { AgentMessageEntity("many-$it", "a", "USER", "many", it.toLong()) })
         assertEquals(500, messages.searchInWorkspaceRef(first.backendInstanceId, first.workspaceId, "many", Int.MAX_VALUE).size)
     }
+
+    private fun pending(id: String) = RecoveryRequestEntity("request-$id", id, 3, Json.encodeToString(local),
+        "input-$id", 1, Json.encodeToString(RecoveryRequestPayload("request", local.projectRoot)),
+        "AWAITING_CONFIRMATION", null, 1, 2, 3, 1, 2)
+
+    private suspend fun associateExplicitly(
+        snapshot: SessionManagementSnapshot,
+        ref: WorkspaceRef = localRef,
+        capture: ProjectMemoryCapture? = ProjectMemoryCapture(local) {}
+    ) = useCase.associateLegacySessionsForManagement(snapshot, ref, capture) {}
 
     private suspend fun associate(rows: List<ChatSessionEntity>) = useCase.associateLegacySessions(
         setOf("root"), "/same/path", rows.associate { it.id to it.executionGeneration }, first

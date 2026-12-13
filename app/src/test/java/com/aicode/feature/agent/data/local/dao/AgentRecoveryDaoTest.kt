@@ -4,6 +4,8 @@ import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryResumeSnapshot
 import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryStage
@@ -138,6 +140,128 @@ class AgentRecoveryDaoTest {
     }
 
     @Test
+    fun processDeathAfterFinalAnswerBeforeFinishSettlesOnlyTheProvenTurnOnce() = runTest {
+        val run = ready()
+        val next = fixture.enqueue("next")
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(), 4_000, finalAnswer = true))
+        dao.initializeRecovery("owner", 4_100)
+        assertEquals("RUNNING", fixture.requests.getValue("request").status)
+        dao.initializeRecovery("second-process", 5_000)
+        dao.initializeRecovery("third-process", 6_000)
+        assertEquals("COMPLETED", fixture.requests.getValue("request").status)
+        assertEquals("COMPLETED", fixture.runs.getValue(run.id).status)
+        assertEquals(5_000L, fixture.runs.getValue(run.id).endedAt)
+        assertEquals("AWAITING_CONFIRMATION", fixture.requests.getValue(next.id).status)
+        assertNull(dao.claimRequest("request", "local", true, "retry", "third-process", 7_000))
+        assertEquals(listOf(assistant()), fixture.messages.values.toList())
+    }
+
+    @Test
+    fun missingFinalMessageOrUnprovenTextDoesNotBecomeSuccessOnRestart() = runTest {
+        val run = ready()
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(), 4_000, finalAnswer = true))
+        fixture.messages.remove("assistant")
+        dao.initializeRecovery("second-process", 5_000)
+        assertEquals("INTERRUPTED", fixture.requests.getValue("request").status)
+        val retry = fixture.claim(runId = "retry", confirmed = true, owner = "second-process")
+        val retryStep = checkNotNull(dao.beginRecoveryStep(retry.id, "second-process", 6_000))
+        assertTrue(dao.commitRecoveryAssistant(retry.id, "second-process", retryStep, assistant(), 7_000))
+        dao.initializeRecovery("third-process", 8_000)
+        assertEquals("INTERRUPTED", fixture.requests.getValue("request").status)
+        assertNull(fixture.runs.getValue(retry.id).confirmedFinalMessageId())
+    }
+
+    @Test
+    fun cleanupFailureAfterProvenAnswerDoesNotReopenTheRequest() = runTest {
+        val run = ready()
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(), 4_000, finalAnswer = true))
+        assertTrue(dao.finishRecoveryRun(run.id, "owner", "FAILED", null, 5_000))
+        assertEquals("COMPLETED", fixture.runs.getValue(run.id).status)
+        assertEquals("COMPLETED", fixture.requests.getValue(run.requestId).status)
+        assertNull(dao.claimRequest(run.requestId, "local", true, "retry", "next", 6_000))
+    }
+
+    @Test
+    fun rejectedPlanResultSurvivesDeathBeforeTheRejectionEvent() = runTest {
+        val run = ready()
+        val queued = fixture.enqueue("next")
+        val plan = ToolCall("call", "submitPlan", emptyMap())
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(listOf(plan)), 4_000))
+        assertTrue(dao.markRecoveryTool(run.id, "owner", plan.id, true, 5_000))
+        assertTrue(dao.commitRecoveryToolResult(run.id, "owner", toolResult().copy(
+            toolName = plan.name, content = """{"code":"PLAN_REJECTED"}""", isError = true
+        ), 6_000))
+        dao.initializeRecovery("new-owner", 7_000)
+        dao.initializeRecovery("third-owner", 8_000)
+        assertEquals("ABANDONED", fixture.runs.getValue(run.id).status)
+        assertEquals("ABANDONED", fixture.requests.getValue(run.requestId).status)
+        assertEquals("PLAN_REJECTED", fixture.sessions.getValue("session").autoDispatchBlockedReason)
+        assertEquals("AWAITING_CONFIRMATION", fixture.requests.getValue(queued.id).status)
+        assertNull(dao.claimRequest(queued.id, "local", true, "retry", "third-owner", 9_000))
+        assertTrue(dao.clearRecoveryHold("session"))
+        assertNull(dao.claimRequest(run.requestId, "local", true, "original", "third-owner", 10_000))
+    }
+
+    @Test
+    fun explicitRejectionBeforeToolPersistenceSettlesOnlyItsRunAndOnlyPlanHoldsTheSession() = runTest {
+        for (plan in listOf(false, true)) {
+            val ledger = RecoveryDaoFixture()
+            val repository = RecoveryRepository(ledger.dao)
+            val request = repository.enqueue("session", RecoveryRequestPayload("test", "/work"), "local")
+            val run = checkNotNull(repository.claim(request.id, "local"))
+            val step = checkNotNull(repository.beginStep(run.id))
+            val proposed = if (plan) ToolCall("call", "submitPlan", emptyMap()) else call
+            assertTrue(repository.commitAssistant(run.id, step, assistant(listOf(proposed))))
+            assertTrue(repository.markToolWaitingApproval(run.id, proposed.id))
+            if (plan) assertTrue(repository.markToolStarted(run.id, proposed.id))
+            repository.recordRejection(run.id, proposed.id, plan)
+            assertEquals(proposed.id, snapshot(ledger.runs.getValue(run.id)).rejectedToolCallId)
+            RecoveryRepository(ledger.dao).initialize()
+            assertEquals("ABANDONED", ledger.requests.getValue(request.id).status)
+            assertEquals(if (plan) "PLAN_REJECTED" else null, ledger.sessions.getValue("session").autoDispatchBlockedReason)
+            assertNull(repository.claim(request.id, "local", confirmed = true))
+        }
+    }
+
+    @Test
+    fun missingCallAndWrongStepCannotTurnPendingApprovalIntoRejection() = runTest {
+        val repository = RecoveryRepository(dao)
+        val request = repository.enqueue("session", RecoveryRequestPayload("test", "/work"), "local")
+        val run = checkNotNull(repository.claim(request.id, "local"))
+        val step = checkNotNull(repository.beginStep(run.id))
+        assertTrue(repository.commitAssistant(run.id, step, assistant(listOf(call))))
+        assertTrue(repository.markToolWaitingApproval(run.id, call.id))
+        repository.recordRejection(run.id, "different-call", plan = false)
+        repository.recordRejection(run.id, call.id, plan = true)
+        val stored = fixture.runs.getValue(run.id)
+        assertNull(stored.resumeSnapshot()?.rejectedToolCallId)
+        fixture.runs[run.id] = stored.copy(resumeSnapshotJson = Json.encodeToString(RecoveryResumeSnapshot(
+            RecoveryStage.TOOLS_NOT_EXECUTED, "", run.id, step.step, step.revision + 1, rejectedToolCallId = call.id)))
+        RecoveryRepository(dao).initialize()
+        assertEquals("INTERRUPTED", fixture.requests.getValue(request.id).status)
+        assertNull(fixture.sessions.getValue("session").autoDispatchBlockedReason)
+    }
+
+    @Test
+    fun deferredSecondPlanIsNotARejectionOfTheActivePlan() = runTest {
+        val run = ready()
+        val plan = ToolCall("first", "submitPlan", emptyMap())
+        val deferred = plan.copy(id = "call")
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(listOf(plan, deferred)), 4_000))
+        assertTrue(dao.commitRecoveryToolResult(run.id, "owner", toolResult().copy(
+            toolName = deferred.name, content = """{"code":"PLAN_BATCH_DEFERRED"}""", isError = true
+        ), 6_000))
+        dao.initializeRecovery("new-owner", 7_000)
+        assertEquals("INTERRUPTED", fixture.requests.getValue(run.requestId).status)
+        assertNull(fixture.sessions.getValue("session").autoDispatchBlockedReason)
+    }
+
+    @Test
     fun startupInterruptsOldRunAndMarksOnlyStartedToolsUnknownWithoutDispatch() = runTest {
         fixture.enqueue()
         fixture.enqueue("queued")
@@ -160,6 +284,31 @@ class AgentRecoveryDaoTest {
         assertNull(dao.ownedRunning(run.id, "owner"))
         assertEquals(1, fixture.runs.size)
         assertEquals(1, fixture.messages.size)
+    }
+
+    @Test
+    fun coldStartProjectsUnexecutedAndUnknownPlaceholdersBeforeAnyResume() = runTest {
+        val run = ready()
+        val waiting = call.copy(id = "waiting")
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(listOf(call, waiting)), 4_000))
+        for (item in listOf(call, waiting)) {
+            assertTrue(dao.markRecoveryTool(run.id, "owner", item.id, item == call, 5_000))
+            assertTrue(dao.commitRecoveryToolPlaceholder(run.id, "owner", toolResult().copy(
+                id = "tool_${item.id}", toolCallId = item.id, content = "[running] pending")))
+        }
+        dao.initializeRecovery("after-death", 6_000)
+        for ((id, code) in listOf(call.id to "RESULT_UNKNOWN", waiting.id to "NOT_EXECUTED")) {
+            val result = fixture.messages.getValue("tool_$id")
+            assertTrue(result.isError)
+            assertTrue(result.content.contains(code))
+            assertEquals(toolResult().toolArgs, result.toolArgs)
+        }
+        assertEquals("UNKNOWN", fixture.tools.getValue(run.id to call.id).status)
+        assertEquals("WAITING_APPROVAL", fixture.tools.getValue(run.id to waiting.id).status)
+        val previous = fixture.messages.toMap()
+        dao.initializeRecovery("after-another-death", 7_000)
+        assertEquals(previous, fixture.messages)
     }
 
     @Test
@@ -530,6 +679,18 @@ class AgentRecoveryDaoTest {
         assertEquals("input_request", fixture.requests.getValue("request").inputMessageId)
         assertTrue(dao.finishRecoveryRun(run.id, "owner", "INTERRUPTED", null, 3_000))
         assertFalse(dao.commitRecoverySupplementalInput(run.id, "owner", continuation.copy(id = "late")))
+    }
+
+    @Test
+    fun toolCannotAcknowledgeANotificationBoundAfterSelection() = runTest {
+        val run = runningTool()
+        val other = fixture.enqueue("other")
+        val payload = RecoveryRequestPayload("bound", "~/workspace", notificationSeqs = listOf(9L))
+        fixture.requests[other.id] = other.copy(payloadJson = Json.encodeToString(payload))
+        assertFalse(dao.commitRecoveryToolResult(run.id, "owner", toolResult(), 6_000, listOf(9L)))
+        assertEquals("STARTED", fixture.tools.getValue(run.id to call.id).status)
+        assertTrue(fixture.deliveredNotificationSeqs.isEmpty())
+        assertNull(dao.messageRow("tool_call"))
     }
 
     @Test

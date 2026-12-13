@@ -1,12 +1,22 @@
 package com.aicode.feature.agent.domain.notification
 
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryResumeResolver
+import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.presentation.BACKGROUND_NOTIFICATION_PREFIX
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 /**
  * 通知两种送达形态的格式：兜底的 user 消息文本（UI 提示条按 <status>/<summary> 正则提取，
@@ -67,6 +77,68 @@ class AgentNotificationFormatterTest {
         action = AgentMessageAction.CORRECTION,
         targetTitle = "探索员",
     )
+
+    @Test
+    fun boundedFlushKeepsShortMessagesAndOnlyClaimsTheRenderedPrefix() {
+        val items = listOf(backgroundTask.copy(seq = 1), userMessage.copy(seq = 2))
+        val large = subAgent.copy(seq = 3, resultExcerpt = "&".repeat(80_000))
+        val payload = AgentNotificationFormatter.buildBoundedPayload(items + large, "/workspace")!!
+        assertEquals(AgentNotificationFormatter.buildMessage(items), payload.request)
+        assertEquals(payload.request, payload.modelRequest)
+        assertEquals(RecoveryOrigin.NOTIFICATION, payload.origin)
+        assertEquals(listOf(1L, 2L), payload.notificationSeqs)
+        assertEquals(userMessage.message,
+            AgentNotificationFormatter.buildBoundedPayload(listOf(items.last()), "/workspace")!!.modelRequest)
+    }
+
+    @Test
+    fun boundedTerminalAccountsForXmlJsonAndSnapshotMetadataWithoutSplittingUnicode() {
+        val output = "\u0001\"\\\n<&>中\uD840\uDC00".repeat(60_000) + "LAST-ERROR"
+        val item = backgroundTask.copy(seq = 5, tailOutput = output)
+        val payload = AgentNotificationFormatter.buildBoundedPayload(listOf(item), "/workspace", "Handle event")!!
+        val text = payload.modelRequest
+        val snapshot = ModelInputSnapshot.prepare(AgentContext(null, null, payload.projectRoot, null,
+            originalUserRequest = payload.request,
+            projectMemoryIdentity = ProjectMemoryIdentity("local", projectRoot = payload.projectRoot),
+            projectMemoryContext = "\\".repeat(ProjectMemoryResumeResolver.MAX_BYTES)), text)
+        assertTrue(Json.encodeToString(snapshot).toByteArray().size <= MessagePersistenceUseCase.MAX_SNAPSHOT_BYTES)
+        assertTrue(Json.encodeToString(payload).toByteArray().size <= RecoveryRepository.MAX_PAYLOAD_BYTES)
+        assertEquals("Handle event", payload.request)
+        assertEquals(listOf(5L), payload.notificationSeqs)
+        assertEquals(text, text.toByteArray().decodeToString())
+        assertTrue(text.contains("<status>failed</status>"))
+        assertTrue(text.contains("<command>./gradlew assemble</command>"))
+        assertTrue(text.contains("省略"))
+        assertTrue(text.contains("&lt;&amp;&gt;中\uD840\uDC00LAST-ERROR</tail-output>"))
+        assertTrue(text.contains("</task-notification>"))
+    }
+
+    @Test
+    fun boundedUserMessageAccountsForAppendedContentAndKeepsBothEnds() {
+        val item = userMessage.copy(message = "HEAD\n\n" + "\"".repeat(30_000) + "END")
+        val payload = AgentNotificationFormatter.buildBoundedPayload(listOf(item), "/workspace", "HEAD")!!
+        val snapshot = ModelInputSnapshot.prepare(AgentContext(null, null, payload.projectRoot, null,
+            originalUserRequest = payload.request), payload.modelRequest)
+        assertTrue(Json.encodeToString(snapshot).toByteArray().size <= MessagePersistenceUseCase.MAX_SNAPSHOT_BYTES)
+        assertTrue(payload.modelRequest.startsWith("HEAD\n\n"))
+        assertTrue(payload.modelRequest.endsWith("END"))
+        assertTrue(payload.modelRequest.contains("省略"))
+        assertNull(AgentNotificationFormatter.buildBoundedPayload(emptyList(), "/workspace"))
+        assertNull(AgentNotificationFormatter.buildBoundedPayload(listOf(item), "x".repeat(RecoveryRepository.MAX_PAYLOAD_BYTES)))
+    }
+
+    @Test
+    fun boundedPayloadAlsoFitsWhenEscapedMetadataConsumesMostOfRecoveryBudget() {
+        val item = digestSubAgent.copy(seq = 7, title = "标题".repeat(40_000),
+            resultExcerpt = "excerpt".repeat(20_000), changedFiles = List(50_000) { "a&b.kt" })
+        val root = "\\".repeat(250_000)
+        val payload = AgentNotificationFormatter.buildBoundedPayload(listOf(item), root, "Check")!!
+        assertEquals(root, payload.projectRoot)
+        assertEquals(listOf(7L), payload.notificationSeqs)
+        assertTrue(Json.encodeToString(payload).toByteArray().size <= RecoveryRepository.MAX_PAYLOAD_BYTES)
+        assertTrue(payload.modelRequest.contains("省略"))
+        assertTrue(payload.modelRequest.contains("</subagent-notification>"))
+    }
 
     @Test
     fun unknownBackgroundTaskDoesNotClaimCompletionFailureOrAnObservedExitCode() {
