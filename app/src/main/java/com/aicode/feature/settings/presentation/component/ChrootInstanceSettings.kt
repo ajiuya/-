@@ -37,6 +37,7 @@ internal fun chrootStatusResource(state: LocalRuntimeState?, action: ChrootInsta
     action == ChrootInstanceAction.STOP || action == ChrootInstanceAction.REMOVE ||
         action == ChrootInstanceAction.RECOVER_REMOVE -> R.string.container_chroot_status_cleanup
     state?.removalPending == true -> R.string.container_chroot_status_removal_pending
+    state?.unpublishedInstall == true -> R.string.container_chroot_status_unpublished
     state == null || state.recoveryRequired || !state.journalHealthy -> R.string.container_chroot_status_unknown
     state.busy -> R.string.container_chroot_status_busy
     state.instance == null -> R.string.container_chroot_status_not_installed
@@ -138,6 +139,14 @@ internal fun ChrootSettingsDialogs(
                     verticalArrangement = Arrangement.spacedBy(Spacing.md)
                 ) {
                     SummaryField(R.string.container_chroot_summary_profile, "${confirmation.profile.name}\n${confirmation.profile.id}")
+                    if (confirmation.action.removesProfile) {
+                        confirmation.snapshot.chrootRemovalFallback(confirmation.profile)?.let { fallback ->
+                            val remote = fallback.rootfsSource as? RootfsSource.RemoteSsh
+                            if (remote != null) Text(stringResource(R.string.container_chroot_remove_ssh_fallback,
+                                fallback.name, remote.connectionId))
+                        }
+                        if (confirmation.importCopy != null) Text(stringResource(R.string.container_chroot_remove_import_copy))
+                    }
                     SummaryField(R.string.container_chroot_summary_configuration, confirmation.snapshot.configurationRevision.toString())
                     SummaryField(R.string.container_chroot_summary_image, when (val source = confirmation.profile.rootfsSource) {
                         is RootfsSource.Asset -> source.path
@@ -178,7 +187,11 @@ internal fun ChrootSettingsDialogs(
         AlertDialog(
             onDismissRequest = onClearError,
             title = { Text(stringResource(R.string.container_chroot_error_title)) },
-            text = { Text(stringResource(R.string.container_chroot_error_message, stringResource(error))) },
+            text = {
+                val reason = stringResource(error)
+                Text(if (error == R.string.container_chroot_status_unpublished) reason
+                    else stringResource(R.string.container_chroot_error_message, reason))
+            },
             confirmButton = { TextButton(onClick = onClearError) { Text(stringResource(R.string.common_confirm)) } }
         )
     }

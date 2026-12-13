@@ -21,6 +21,7 @@ import com.aicode.feature.agent.domain.memory.ProjectMemoryPathResolver
 import com.aicode.feature.agent.domain.memory.ProjectMemoryRuntimeBindings
 import com.aicode.feature.agent.domain.memory.ProjectMemorySessionCoordinator
 import com.aicode.feature.agent.domain.memory.ProjectProgressTerminalTracker
+import com.aicode.feature.agent.domain.mention.FileMentionRepository
 import com.aicode.feature.agent.domain.model.SpeedTier
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
@@ -111,6 +112,7 @@ internal class SubAgentViewModelQueueFixture(
     val agentDefinitions = mockk<AgentDefinitionRepository>(relaxed = true)
     val messages = mockk<AgentMessageDao>(relaxed = true)
     val commands = mockk<SlashCommandRegistry>(relaxed = true)
+    var fileMentionRepository: FileMentionRepository? = null
     val journal = mockk<SubAgentInteractionJournal>(relaxed = true)
     val interactionReader = mockk<SubAgentInteractionReader>(relaxed = true)
     val events = SubAgentEventBus(journal)
@@ -421,7 +423,7 @@ internal class SubAgentViewModelQueueFixture(
         sessionUseCase = sessions,
         messagePersistenceUseCase = persistence,
         slashCommandRegistry = commands,
-        fileMentionRepository = mockk(relaxed = true),
+        fileMentionRepository = fileMentionRepository ?: mockk(relaxed = true),
         backupManager = mockk(relaxed = true),
         mcpManager = mockk(relaxed = true),
         containerSettingsRepository = containerSettings,

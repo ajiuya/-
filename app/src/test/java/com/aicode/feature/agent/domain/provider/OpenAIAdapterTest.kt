@@ -485,6 +485,7 @@ class OpenAIAdapterTest {
         val body = (lines.joinToString("\n") + "\n").toResponseBody(null)
         val call = mockk<Call<ResponseBody>>()
         var canceled = false
+        every { call.request() } returns okhttp3.Request.Builder().url("https://fixture.invalid/").build()
         every { call.enqueue(any()) } answers {
             firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body))
         }

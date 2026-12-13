@@ -1,7 +1,14 @@
 package com.aicode.feature.agent.domain.mention
 
+import com.aicode.feature.agent.domain.container.BoundedOutput
 import com.aicode.feature.agent.domain.container.CommandEngine
+import com.aicode.feature.agent.domain.container.CommandResult
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * @ 文件引用的文件清单来源：调用容器内 ripgrep 列出工作区文件，并提供内存模糊匹配。
@@ -20,23 +27,45 @@ class FileMentionRepository @Inject constructor(
      */
     suspend fun loadFiles(projectPath: String): LoadResult {
         if (projectPath.isBlank()) return LoadResult.Unavailable
-        val result = commandEngine.runCommandSyncIfReady(
-            command = RG_FILES_COMMAND,
-            projectPath = projectPath,
-            timeoutMs = TIMEOUT_MS
-        ) ?: return LoadResult.Unavailable
-        // rg 无匹配时退出码为 1（这里即空目录），仅 >1 视为执行错误。
-        if (isRgMissing(result.output) || result.exitCode == 127) return LoadResult.Unavailable
-        if (result.exitCode != null && result.exitCode > 1) {
-            return LoadResult.Failed(result.output.ifBlank { "rg 执行失败" })
+        val result = try {
+            commandEngine.runCommandSyncIfReady(RG_FILES_COMMAND, projectPath, TIMEOUT_MS)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            return when (failure) {
+                is ContainerNotInitializedException, is LocalRuntimeAuthorizationRequired,
+                is UnsupportedOperationException -> LoadResult.Unavailable
+                else -> LoadResult.Failed("File listing failed")
+            }
         }
-        val files = result.output.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(MAX_FILES)
-            .toList()
-        return LoadResult.Success(files)
+        currentCoroutineContext().ensureActive()
+        if (result == null || result.exitCode == 127 || isRgMissing(result.output)) return LoadResult.Unavailable
+        if (result.exitCode == 1 && !result.outputTruncated && result.output.isBlank()) return LoadResult.Success(emptyList())
+        if (result.exitCode != 0) return LoadResult.Failed("rg exit: ${result.exitCode}")
+        val lines = result.completeLines() ?: return LoadResult.Failed("Incomplete file listing")
+        val files = linkedSetOf<String>()
+        for (line in lines) {
+            val path = line.trim()
+            if (path.isEmpty()) continue
+            if (path.startsWith('/') || path.startsWith("rg: ") || path.startsWith("sh: ") || path.startsWith("bash: ") ||
+                path.any { it.isISOControl() } || path.split('/').any { it == ".." }) {
+                return LoadResult.Failed("Invalid file listing")
+            }
+            files.add(path)
+            if (files.size == MAX_FILES) break
+        }
+        return LoadResult.Success(files.toList())
+    }
+
+    private fun CommandResult.completeLines(): Sequence<String>? {
+        if (!outputTruncated) return output.lineSequence()
+        val tailStart = output.length - BoundedOutput.DEFAULT_TAIL
+        if (tailStart <= BoundedOutput.DEFAULT_HEAD || !output.startsWith("\n\n…[", BoundedOutput.DEFAULT_HEAD) ||
+            !output.startsWith("]…\n\n", tailStart - 4)) return null
+        val head = output.take(BoundedOutput.DEFAULT_HEAD).substringBeforeLast('\n', "")
+        val tail = output.substring(tailStart).substringAfter('\n', "")
+        return head.lineSequence() + tail.lineSequence()
     }
 
     /**
@@ -84,7 +113,7 @@ class FileMentionRepository @Inject constructor(
     }
 
     private companion object {
-        const val RG_FILES_COMMAND = "rg --files --color never"
+        const val RG_FILES_COMMAND = "rg --files --color never 2>/dev/null"
         const val TIMEOUT_MS = 10_000L
         const val MAX_FILES = 20_000
 

@@ -261,7 +261,7 @@ class NativePluginViewModel @Inject constructor(
         val token = dependencies.confirm(request)
         when (val result = dependencies.prepareDependencies(capture, token, request.inputDigest)) {
             is PluginDependencyResult.Ready -> mutableState.update { it.copy(notice = R.string.plugin_dependencies_ready) }
-            is PluginDependencyResult.MissingRuntime -> mutableState.update { it.copy(action = null, problems = listOf(PluginProblem("PLUGIN_RUNTIME_MISSING", R.string.plugin_error_runtime_missing, result.message))) }
+            is PluginDependencyResult.MissingRuntime -> mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem("PLUGIN_RUNTIME_MISSING", result.message))) }
             is PluginDependencyResult.Failed -> mutableState.update { it.copy(action = null, problems = listOf(runtimeProblem(result.code ?: "PLUGIN_DEPENDENCY_FAILED", result.message))) }
         }
     }
@@ -357,10 +357,17 @@ internal fun runtimeProblem(code: String, detail: String, method: String? = null
     "OVERLAY_SERVICE_FAILED" -> R.string.plugin_error_overlay_failed
     "METHOD_NOT_SUPPORTED", "TOOL_NOT_ALLOWED", "TOOL_NOT_FOUND", "HANDLER_NOT_FOUND", "RUNTIME_REQUIRED", "PLUGIN_METHOD_NOT_SUPPORTED" -> R.string.plugin_error_not_supported
     ContainerNotInitializedException.CODE -> R.string.common_container_not_initialized
-    "PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_DEPENDENCY_TOOL" -> R.string.plugin_error_runtime_missing
+    "PLUGIN_RUNTIME_UNAVAILABLE" -> R.string.plugin_error_runtime_unavailable
+    "PLUGIN_BUSY", "PLUGIN_HOST_BUSY" -> R.string.plugin_error_busy
+    "PLUGIN_RUNTIME_MISSING" -> R.string.plugin_error_runtime_missing
+    "PLUGIN_DEPENDENCY_TOOL" -> R.string.plugin_error_dependency_tool
+    "PLUGIN_EXITED" -> R.string.plugin_error_exited
+    "PLUGIN_START_FAILED" -> R.string.plugin_error_start_failed
+    "PLUGIN_CLEANUP_UNKNOWN" -> R.string.plugin_error_cleanup_unknown
     "PLUGIN_DEPENDENCIES_REQUIRED", "DEPENDENCIES_NOT_READY" -> R.string.plugin_error_dependencies
-    "PLUGIN_CONFIRMATION_REQUIRED", "PLUGIN_DEPENDENCY_CHANGED" -> R.string.plugin_error_dependency_confirmation
-    "CONTEXT_CHANGED", "CONTEXT_REQUIRED", "STALE_CONTEXT", "STALE_CAPTURE", "CONTENT_CHANGED", "PLUGIN_CAPTURE_MISMATCH" -> R.string.plugin_error_context
+    "PLUGIN_CONFIRMATION_REQUIRED", "PLUGIN_DEPENDENCY_CHANGED", "PLUGIN_DEPENDENCY_TARGET_CHANGED" -> R.string.plugin_error_dependency_confirmation
+    "CONTEXT_CHANGED", "CONTEXT_REQUIRED", "STALE_CONTEXT", "STALE_CAPTURE", "CONTENT_CHANGED",
+    "PLUGIN_CAPTURE_MISMATCH", "PLUGIN_CONTEXT_REQUIRED", "PLUGIN_CONTEXT_MISMATCH" -> R.string.plugin_error_context
     "USER_REJECTED", "SYSTEM_DENIED", "PATH_FORBIDDEN", "OVERLAY_DENIED", "SYSTEM_PROTECTED" -> R.string.plugin_error_denied
     else -> R.string.plugin_error_runtime
 }, detail.filterNot { it.isISOControl() }.take(2048))

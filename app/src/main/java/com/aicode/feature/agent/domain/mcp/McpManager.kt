@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -75,8 +76,10 @@ class McpManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val reloadMutex = Mutex()
 
-    private val activeClients = mutableMapOf<String, McpClient>()
-    private val registeredToolNames = mutableSetOf<String>()
+    private class Connection(val client: McpClient, val tools: List<McpTool>, val stdio: StdioTransport?)
+    private val activeClients = mutableMapOf<String, Connection>()
+    private val invalidatedStdio = mutableSetOf<String>()
+    private val failedStdio = ConcurrentHashMap<String, McpServerEntry>()
     private data class PluginRevision(val id: String, val revision: String, val hash: String, val epoch: Long, val config: McpServerConfig)
     private class PluginConnection(val revision: PluginRevision, val capture: PluginCapture, val client: McpClient, val tools: List<McpTool>)
     private val pluginClients = mutableMapOf<String, PluginConnection>()
@@ -152,7 +155,9 @@ class McpManager @Inject constructor(
         source.checkCurrent()
         return StdioTransport(cfg.name, containerEngine, cfg.command!!, cfg.args, workspace, cfg.env, profile,
             runtimeCommands = runtimeCommands, runtimeCapture = capture, checkSource = source::checkCurrent,
-            sourceChanges = sourceChanges)
+            sourceChanges = sourceChanges, onClosed = { transport ->
+                if (entry != null) stdioClosed(cfg.name, transport)
+            })
     }
 
     init {
@@ -205,6 +210,11 @@ class McpManager @Inject constructor(
                 reload()
             }
         }
+        scope.launch {
+            configRepository.effectiveEntriesFlow.collect {
+                reloadMutex.withLock { clearStaleStdioFailures() }
+            }
+        }
         // 容器 profile 切换：stdio server 的进程跑在旧容器的 rootfs 上，必须重建才能用新容器；
         // HTTP server 不依赖容器，不受影响。drop(1) 跳过启动首帧（reload 已处理）。
         scope.launch {
@@ -255,9 +265,7 @@ class McpManager @Inject constructor(
 
         // 合并禁用项与连接结果，保持原始顺序。
         val byName = results.associateBy { it.name }
-        _statuses.value = servers.map { entry ->
-            byName[entry.server.name] ?: McpServerStatus(entry.server.name, McpServerStatus.State.DISABLED)
-        }
+        _statuses.update { current -> current.map { byName[it.name] ?: it } }
     }
 
     private suspend fun connectOne(entry: McpServerEntry): McpServerStatus {
@@ -288,22 +296,24 @@ class McpManager @Inject constructor(
                     authorizationProvider = { oauthManager.cachedToken(cfg.name) }
                 )
             }
-            checkSource()
             val client = McpClient(serverName = cfg.name, transport = transport)
             ownedClient = client
-            client.connect()
             checkSource()
-
-            val tools = client.tools.map { McpTool(client, it, checkSource) }
+            client.connect()
+            currentCoroutineContext().ensureActive()
+            checkSource()
+            val stdio = transport as? StdioTransport
+            val tools = client.tools.map { descriptor ->
+                McpTool(client, descriptor) { checkSource(); stdio?.checkCurrent() }
+            }
             val enabledTools = tools.filter { it.remoteName !in cfg.disabledTools }
+            stdio?.checkCurrent()
             synchronized(activeClients) {
                 checkSource()
-                if (cfg.isStdio) stdioSources[cfg.name]?.connected = true
-                activeClients[cfg.name] = client
-                enabledTools.forEach { tool ->
-                    toolRegistry.register(tool.name, tool)
-                    registeredToolNames.add(tool.name)
-                }
+                if (stdio?.isClosed == true) throw CancellationException("MCP stdio closed before registration")
+                if (stdio != null) stdioSources[cfg.name]?.connected = true
+                activeClients[cfg.name] = Connection(client, enabledTools, stdio)
+                enabledTools.forEach { toolRegistry.register(it.name, it) }
             }
             ownedClient = null
             FileLogger.i(TAG, "[${cfg.name}] 连接成功，注册 ${enabledTools.size}/${tools.size} 个工具（${System.currentTimeMillis() - t0}ms）")
@@ -313,8 +323,10 @@ class McpManager @Inject constructor(
             McpServerStatus(cfg.name, McpServerStatus.State.NEEDS_AUTH)
         } catch (e: CancellationException) {
             // reload 被新的配置/工作区变更取消是正常流程，不当连接失败上报。
+            if (cfg.isStdio) _statuses.update { list -> list.filterNot { it.name == cfg.name } }
             throw e
         } catch (e: Exception) {
+            if (cfg.isStdio) failedStdio[cfg.name] = entry
             FileLogger.e(TAG, "[${cfg.name}] 连接失败（${System.currentTimeMillis() - t0}ms）", e)
             McpServerStatus(cfg.name, McpServerStatus.State.FAILED, error = e.message)
         } finally {
@@ -324,29 +336,29 @@ class McpManager @Inject constructor(
 
     fun getServerTools(serverName: String): List<McpToolDescriptor> {
         return synchronized(activeClients) {
-            activeClients[serverName]?.tools ?: pluginClients[serverName]?.client?.tools ?: emptyList()
+            activeClients[serverName]?.client?.tools ?: pluginClients[serverName]?.client?.tools ?: emptyList()
         }
     }
 
     /**
-     * 仅重连单个 server（保存/启用开关/编辑刷新用），其他 server 的连接与已注册工具不受影响。
+     * 重连指定 server 和因来源失效丢失的既有 stdio 连接，不启动其他新增项。
      * 配置中不存在该 name 时静默返回。
      */
     suspend fun reloadServer(name: String) = reloadMutex.withLock {
         if (name.startsWith(PLUGIN_MCP_PREFIX)) { syncPluginServersLocked(forceName = name); return@withLock }
-        val entry = configRepository.getEffectiveEntries().firstOrNull { it.server.name == name } ?: return@withLock
-        val cfg = entry.server
+        val servers = configRepository.getEffectiveEntries()
+        val invalidated = pruneStdio(servers)
+        val entry = servers.firstOrNull { it.server.name == name } ?: return@withLock
         teardownServer(name)
-        if (_statuses.value.none { it.name == name }) {
-            _statuses.value = _statuses.value + McpServerStatus(name, McpServerStatus.State.CONNECTING)
+        if (entry.server.enabled) {
+            reconnectOne(entry)
+        } else {
+            stdioSources.remove(name)?.active = false
+            setStatus(McpServerStatus(name, McpServerStatus.State.DISABLED))
         }
-        if (!cfg.enabled) {
-            _statuses.value = _statuses.value.map {
-                if (it.name == name) McpServerStatus(name, McpServerStatus.State.DISABLED) else it
-            }
-            return@withLock
+        for (other in servers) {
+            if (other.server.name != name && other.server.name in invalidated) reconnectOne(other)
         }
-        reconnectOne(entry)
     }
 
     /**
@@ -355,9 +367,11 @@ class McpManager @Inject constructor(
      */
     suspend fun reconnectUnconnected() = reloadMutex.withLock {
         syncPluginServersLocked()
-        val servers = configRepository.getEffectiveEntries().filter { it.server.enabled && !it.server.name.startsWith(PLUGIN_MCP_PREFIX) }
+        val servers = configRepository.getEffectiveEntries()
+        pruneStdio(servers)
         for (entry in servers) {
             val cfg = entry.server
+            if (!cfg.enabled || cfg.name.startsWith(PLUGIN_MCP_PREFIX)) continue
             val connected = synchronized(activeClients) { activeClients.containsKey(cfg.name) }
             if (connected) continue
             reconnectOne(entry)
@@ -372,16 +386,20 @@ class McpManager @Inject constructor(
         scope.launch { reconnectUnconnected() }
     }
 
+    private fun setStatus(status: McpServerStatus) {
+        _statuses.update { current ->
+            if (current.none { it.name == status.name }) current + status
+            else current.map { if (it.name == status.name) status else it }
+        }
+    }
+
     private suspend fun reconnectOne(entry: McpServerEntry) {
-        val cfg = entry.server
-        if (_statuses.value.none { it.name == cfg.name }) {
-            _statuses.value = _statuses.value + McpServerStatus(cfg.name, McpServerStatus.State.CONNECTING)
-        }
-        _statuses.value = _statuses.value.map {
-            if (it.name == cfg.name) McpServerStatus(cfg.name, McpServerStatus.State.CONNECTING) else it
-        }
+        val name = entry.server.name
+        synchronized(activeClients) { invalidatedStdio.remove(name) }
+        failedStdio.remove(name)
+        setStatus(McpServerStatus(name, McpServerStatus.State.CONNECTING))
         val result = withContext(Dispatchers.IO) { connectOne(entry) }
-        _statuses.value = _statuses.value.map { if (it.name == cfg.name) result else it }
+        _statuses.update { current -> current.map { if (it.name == name) result else it } }
     }
 
     /**
@@ -390,7 +408,9 @@ class McpManager @Inject constructor(
      */
     private suspend fun reloadStdioServers() = reloadMutex.withLock {
         syncPluginServersLocked(forceStdio = true)
-        val servers = configRepository.getEffectiveEntries().filter { it.server.enabled && it.server.isStdio && !it.server.name.startsWith(PLUGIN_MCP_PREFIX) }
+        val entries = configRepository.getEffectiveEntries()
+        pruneStdio(entries)
+        val servers = entries.filter { it.server.enabled && it.server.isStdio && !it.server.name.startsWith(PLUGIN_MCP_PREFIX) }
         if (servers.isEmpty()) return@withLock
         FileLogger.i(TAG, "容器配置变化，重建 ${servers.size} 个 stdio MCP server")
         for (entry in servers) {
@@ -401,11 +421,7 @@ class McpManager @Inject constructor(
     }
 
     /** 删除 server 时仅断开其连接并反注册其工具，不影响其他 server。 */
-    suspend fun removeServer(name: String) = reloadMutex.withLock {
-        stdioSources.remove(name)?.active = false
-        teardownServer(name)
-        _statuses.value = _statuses.value.filterNot { it.name == name }
-    }
+    suspend fun removeServer(name: String) = removeServers(listOf(name))
 
     /**
      * 批量删除：一次持锁断开多个 server（列表多选批量删除）。
@@ -414,7 +430,7 @@ class McpManager @Inject constructor(
     suspend fun removeServers(names: Collection<String>) = reloadMutex.withLock {
         if (names.isEmpty()) return@withLock
         names.forEach { stdioSources.remove(it)?.active = false; teardownServer(it) }
-        _statuses.value = _statuses.value.filterNot { it.name in names }
+        _statuses.update { current -> current.filterNot { it.name in names } }
     }
 
     /** 触发某个 server 的 OAuth 授权；成功后重连使其工具可用。 */
@@ -448,16 +464,62 @@ class McpManager @Inject constructor(
         oauthManager.cancel(name)
     }
 
-    private fun teardownServer(name: String) {
-        synchronized(activeClients) {
-            val client = activeClients.remove(name) ?: return
-            stdioSources[name]?.takeIf { it.connected }?.active = false
-            runCatching { client.close() }
-            client.tools.forEach { tool ->
-                toolRegistry.unregister(tool.name)
-                registeredToolNames.remove(tool.name)
+    private fun clearStaleStdioFailures() {
+        for ((name, entry) in failedStdio) {
+            try {
+                configRepository.checkEntryCurrent(entry)
+            } catch (_: CancellationException) {
+                failedStdio.remove(name)
+                stdioSources.remove(name)?.active = false
+                _statuses.update { current -> current.filterNot { it.name == name } }
             }
         }
+    }
+
+    private fun pruneStdio(servers: List<McpServerEntry>): Set<String> {
+        clearStaleStdioFailures()
+        val enabled = servers.filter { it.server.enabled && it.server.isStdio }.mapTo(mutableSetOf()) { it.server.name }
+        val clients = synchronized(activeClients) { activeClients.toMap() }
+        for ((name, client) in clients) {
+            val transport = client.stdio ?: continue
+            if (name in enabled) {
+                try {
+                    transport.checkCurrent()
+                    continue
+                } catch (_: Exception) { }
+            }
+            transport.close()
+            stdioClosed(name, transport)
+        }
+        return synchronized(activeClients) {
+            invalidatedStdio.retainAll(enabled)
+            invalidatedStdio.toSet()
+        }
+    }
+
+    private fun stdioClosed(name: String, transport: StdioTransport) {
+        synchronized(activeClients) {
+            if (activeClients[name]?.stdio !== transport) return
+            detachLocked(name)
+            invalidatedStdio.add(name)
+            _statuses.update { current -> current.filterNot { it.name == name } }
+        }
+    }
+
+    private fun detachLocked(name: String): McpClient? {
+        val connection = activeClients.remove(name) ?: return null
+        if (connection.stdio != null) stdioSources.remove(name)?.active = false
+        connection.tools.forEach(toolRegistry::unregisterOwned)
+        return connection.client
+    }
+
+    private fun teardownServer(name: String) {
+        failedStdio.remove(name)
+        val client = synchronized(activeClients) {
+            invalidatedStdio.remove(name)
+            detachLocked(name)
+        }
+        runCatching { client?.close() }
     }
 
     suspend fun syncPluginServers() = reloadMutex.withLock { syncPluginServersLocked() }
@@ -548,14 +610,11 @@ class McpManager @Inject constructor(
     }
 
     private fun teardown() {
-        synchronized(activeClients) {
-            registeredToolNames.forEach { toolRegistry.unregister(it) }
-            registeredToolNames.clear()
-            activeClients.forEach { (name, client) ->
-                stdioSources[name]?.takeIf { it.connected }?.active = false
-                runCatching { client.close() }
-            }
-            activeClients.clear()
+        failedStdio.clear()
+        val clients = synchronized(activeClients) {
+            invalidatedStdio.clear()
+            activeClients.keys.toList().mapNotNull(::detachLocked)
         }
+        clients.forEach { runCatching { it.close() } }
     }
 }

@@ -1,6 +1,9 @@
 package com.aicode.feature.plugin.runtime
 
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginCoreFixtures
 import com.aicode.feature.plugin.domain.PluginManager
@@ -65,6 +68,135 @@ class PluginRuntimeManagerTest {
             assertTrue(process.isAlive)
         } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
     }
+    @Test(timeout = 20_000) fun pageChildrenShareOnlyTheProcessUntilTheirParentCloses() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins)
+        val factory = PluginFakeProcessFactory()
+        val runtime = PluginRuntimeManager(plugins, factory)
+        val page = PluginInvocationContext(capture, null, "/workspace", null, plugins.dataDirectory(capture.id),
+            kotlinx.coroutines.flow.emptyFlow(), sourceIdentity = Any(), runtimeOwner = RuntimeOwner(RuntimeOwnerKind.PLUGIN, "page")) {}
+        try {
+            val child = page.child()
+            val firstContext = child.runtimeContext()
+            val first = async { invoke(runtime, capture, firstContext) }
+            val process = withTimeout(5_000) { factory.started.receive() }
+            val message = process.message()
+            val sibling = page.child()
+            assertEquals("PLUGIN_BUSY", failure { invoke(runtime, capture, sibling.runtimeContext()) }.code)
+            answer(process, message)
+            first.await()
+            child.close()
+            assertThrows(kotlinx.coroutines.CancellationException::class.java) { firstContext.checkCurrent() }
+            firstContext.checkProcess()
+            assertFalse(firstContext.sharesInvocation(sibling.runtimeContext()))
+            val second = async { invoke(runtime, capture, sibling.runtimeContext()) }
+            answer(process, process.message())
+            assertEquals(JsonPrimitive("done"), second.await())
+            sibling.close()
+            assertEquals(1, factory.launches.size)
+            page.close()
+            assertThrows(kotlinx.coroutines.CancellationException::class.java) { firstContext.checkProcess() }
+            withTimeout(5_000) { runtime.awaitClosed() }
+            assertFalse(process.isAlive)
+        } finally { page.close(); runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
+    @Test(timeout = 20_000) fun idleProcessIsNotReusedAcrossExecutionSourcesWithSharedAuthority() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins)
+        val factory = PluginFakeProcessFactory()
+        val runtime = PluginRuntimeManager(plugins, factory)
+        val original = context()
+        try {
+            val first = async { invoke(runtime, capture, original) }
+            val process = withTimeout(5_000) { factory.started.receive() }
+            answer(process, process.message())
+            first.await()
+            val changed = original.withExecutionSource(Any(), requireNotNull(original.runtimeOwner), null, null)
+            val second = async { invoke(runtime, capture, changed) }
+            val replacement = withTimeout(5_000) { factory.started.receive() }
+            assertFalse(process.isAlive)
+            answer(replacement, replacement.message())
+            assertEquals(JsonPrimitive("done"), second.await())
+            assertEquals(2, factory.launches.size)
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
+    @Test(timeout = 20_000) fun resolvedContainerChangeCannotUseTheResidentAsAnImplicitChrootCapture() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins)
+        val factory = PluginFakeProcessFactory()
+        val changing = object : PluginRuntimeProcessFactory by factory {
+            var selected = ContainerProfile.BUILTIN_ALPINE
+            override suspend fun captureProfile() = selected
+        }
+        val runtime = PluginRuntimeManager(plugins, changing)
+        val source = context()
+        try {
+            val first = async { invoke(runtime, capture, source) }
+            val process = withTimeout(5_000) { factory.started.receive() }
+            answer(process, process.message())
+            first.await()
+            changing.selected = changing.selected.copy(id = "other")
+            val second = async { invoke(runtime, capture, source) }
+            val replacement = withTimeout(5_000) { factory.started.receive() }
+            assertFalse(process.isAlive)
+            answer(replacement, replacement.message())
+            second.await()
+            changing.selected = changing.selected.copy(localRuntime = com.aicode.feature.agent.domain.container.LocalContainerRuntime.CHROOT)
+            assertEquals("PLUGIN_CONTEXT_REQUIRED", failure { invoke(runtime, capture, source) }.code)
+            assertTrue(replacement.messages.tryReceive().isFailure)
+            assertEquals(2, factory.launches.size)
+        } finally { runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+    }
+
+    @Test(timeout = 20_000) fun nonresidentHandoffWaitsForCleanupAndRechecksTheSource() = runBlocking<Unit> {
+        val plugins = plugins()
+        val capture = active(plugins, resident = false)
+        for (outcome in listOf("verified", "unknown", "stale")) {
+            val gate = CompletableDeferred<Unit>()
+            val started = kotlinx.coroutines.channels.Channel<PluginCleanupProcess>(2)
+            val factory = object : PluginRuntimeProcessFactory {
+                override suspend fun captureProfile() = ContainerProfile.BUILTIN_ALPINE
+                override fun containerPath(file: File) = file.absolutePath
+                override suspend fun start(launch: PluginLocalLaunch) = PluginCleanupProcess(
+                    result = if (outcome == "unknown") LocalRuntimeCleanup.UNKNOWN else LocalRuntimeCleanup.VERIFIED,
+                    cleanupGate = gate).also { started.send(it) }
+            }
+            val runtime = PluginRuntimeManager(plugins, factory)
+            val secondChecked = CompletableDeferred<Unit>()
+            val current = AtomicBoolean(true)
+            val secondStarted = AtomicBoolean(false)
+            val source = context {
+                if (secondStarted.get()) secondChecked.complete(Unit)
+                if (!current.get()) throw PluginProcessException("STALE", "source changed")
+            }
+            try {
+                val first = async { invoke(runtime, capture, source) }
+                val process = withTimeout(5_000) { started.receive() }
+                answer(process.delegate as PluginFakeProcess, process.delegate.message())
+                first.await()
+                process.stopped.await()
+                secondStarted.set(true)
+                val next = async { runCatching { invoke(runtime, capture, source) } }
+                secondChecked.await()
+                assertNull(kotlinx.coroutines.withTimeoutOrNull(100) { next.await() })
+                assertTrue(started.tryReceive().isFailure)
+                if (outcome == "stale") current.set(false)
+                gate.complete(Unit)
+                if (outcome == "verified") {
+                    val replacement = withTimeout(5_000) { started.receive() }
+                    answer(replacement.delegate as PluginFakeProcess, replacement.delegate.message())
+                    assertEquals(JsonPrimitive("done"), next.await().getOrThrow())
+                } else {
+                    val error = next.await().exceptionOrNull() as PluginProcessException
+                    assertEquals(if (outcome == "unknown") "PLUGIN_CLEANUP_UNKNOWN" else "STALE", error.code)
+                    assertTrue(started.tryReceive().isFailure)
+                }
+            } finally { gate.complete(Unit); runtime.close(); withTimeout(5_000) { runtime.awaitClosed() } }
+        }
+    }
+
     @Test(timeout = 20_000) fun residentRetainsOnlyTheTimedOutRequestIdAndNeverRestartsForTheNextOutboundCall() = runBlocking<Unit> {
         val plugins = plugins()
         val capture = active(plugins)

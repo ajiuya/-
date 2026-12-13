@@ -21,6 +21,7 @@ import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -61,9 +62,12 @@ import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 
@@ -277,7 +281,7 @@ class ChrootRuntimeManagerTest {
     }
 
     /** Observes a real IO runnable returning, rather than assuming a submitted STOP already ran. */
-    private open class StartupIoDispatcher : CoroutineDispatcher() {
+    private open class StartupIoDispatcher(private val delegate: CoroutineDispatcher = Dispatchers.IO) : CoroutineDispatcher() {
         private val submitted = ThreadLocal<CompletableDeferred<Unit>?>()
         private val returning = ThreadLocal<CompletableDeferred<Unit>?>()
 
@@ -296,7 +300,7 @@ class ChrootRuntimeManagerTest {
 
         override fun dispatch(context: CoroutineContext, block: Runnable) {
             val completion = submitted.get()
-            Dispatchers.IO.dispatch(context, Runnable {
+            delegate.dispatch(context, Runnable {
                 try { block.run() } finally {
                     val returned = returning.get()
                     returning.remove()
@@ -308,7 +312,7 @@ class ChrootRuntimeManagerTest {
     }
 
     @OptIn(InternalCoroutinesApi::class)
-    private class CleanupClockDispatcher : StartupIoDispatcher(), Delay {
+    private class CleanupClockDispatcher(dispatcher: CoroutineDispatcher = Dispatchers.IO) : StartupIoDispatcher(dispatcher), Delay {
         private class Timer(val at: Long, val action: Runnable) : DisposableHandle {
             val cancelled = AtomicBoolean()
             override fun dispose() { cancelled.set(true) }
@@ -446,10 +450,12 @@ class ChrootRuntimeManagerTest {
         identity: ChrootAppIdentity = ChrootAppIdentity(10445, 10445, listOf(3003)),
         ioMode: ChrootIoMode = ChrootIoMode.STDIO,
         reviewedFile: ChrootReviewedFile? = null,
-        hostDirectory: Boolean = false
+        hostDirectory: Boolean = false,
+        leaseMs: Int = 15_000,
+        mounts: List<ChrootMount> = emptyList()
     ) = ChrootLaunch.freeze(
         id, launch, owner, token, root, identity,
-        ioMode, 15_000, 30_000, "/", argv, listOf("HOME=/root"), emptyList(),
+        ioMode, leaseMs, 30_000, "/", argv, listOf("HOME=/root"), mounts,
         reviewedFile = reviewedFile, reviewedHostDirectory = hostDirectory
     )
 
@@ -1147,13 +1153,364 @@ class ChrootRuntimeManagerTest {
         }
     }
 
+    private fun Fixture.withHeartbeat(
+        heartbeat: CoroutineDispatcher,
+        clock: () -> Long,
+        warning: (String) -> Unit = {}
+    ): Fixture = copy(manager = ChrootRuntimeManager(authority, factory, recovery, scope, Dispatchers.IO,
+        { controls.getOrPut(it.launchId) { FakeControl() } }, clock, diagnostics,
+        heartbeatDispatcher = heartbeat, heartbeatWarning = warning))
+
+    @Test
+    fun heartbeatRechecksMountAndSourceOnTimeEvenWhilePostGoInputIsBlocked() = runTest {
+        for ((leaseMs, interval) in listOf(60_000 to 5_000L, 15_000 to 5_000L, 5_000 to 1_666L)) {
+            val heartbeat = CleanupClockDispatcher()
+            fixture().withHeartbeat(heartbeat, { heartbeat.now }).use { fixture ->
+                val spec = spec(ioMode = if (leaseMs == 60_000) ChrootIoMode.PTY else ChrootIoMode.STDIO, leaseMs = leaseMs)
+                val mountChecks = AtomicInteger()
+                val sourceChecks = AtomicInteger()
+                val mountCurrent = AtomicBoolean(true)
+                val sourceCurrent = AtomicBoolean(true)
+                val lease = fixture.lease()
+                val permit = checkNotNull(fixture.manager.authorize(lease, spec, 1L))
+                val handle = checkNotNull(fixture.manager.launch(lease, permit, spec, {
+                    mountChecks.incrementAndGet()
+                    check(mountCurrent.get())
+                }) {
+                    sourceChecks.incrementAndGet()
+                    if (leaseMs == 5_000 && !sourceCurrent.get()) fixture.manager.revokeLease(lease)
+                    else check(sourceCurrent.get())
+                })
+                awaitSignal(fixture.control.awaiting)
+                handle.outputStream.close()
+                val blocked = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                fixture.factory.process.beforeInputWrite = {
+                    blocked.complete(Unit)
+                    check(release.await(10L, TimeUnit.SECONDS))
+                }
+                try {
+                    fixture.ready(spec)
+                    awaitSignal(blocked)
+                    eventually { heartbeat.hasPendingDelay(interval) }
+                    val before = sourceChecks.get()
+                    heartbeat.advanceBy(interval - 1L)
+                    assertEquals(1, mountChecks.get())
+                    assertEquals(listOf(ChrootFrameType.GO), fixture.control.sent)
+                    heartbeat.advanceBy(1L)
+                    eventually { heartbeat.hasPendingDelay(interval) }
+                    assertEquals(2, mountChecks.get())
+                    assertEquals(before + 1, sourceChecks.get())
+                    assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT), fixture.control.sent)
+                    if (leaseMs == 15_000) mountCurrent.set(false) else sourceCurrent.set(false)
+                    heartbeat.advanceBy(interval)
+                    eventually { ChrootFrameType.STOP in fixture.control.sent }
+                    assertEquals(3, mountChecks.get())
+                    assertEquals(before + (if (mountCurrent.get()) 2 else 1), sourceChecks.get())
+                    assertEquals(1L, release.count)
+                    assertFalse(heartbeat.hasPendingDelay(interval))
+                    assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP), fixture.control.sent)
+                } finally { release.countDown() }
+                awaitSignal(fixture.factory.process.eofWritten)
+                fixture.finishHelper(handle)
+            }
+        }
+    }
+
+    @Test
+    fun blockedMountCheckDoesNotStarveSiblingHeartbeatAndOwnerRevocationInterruptsIt() = runTest {
+        fixture().use { fixture ->
+            val checks = AtomicInteger()
+            val blocked = CompletableDeferred<Thread>()
+            val returned = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val firstSpec = spec(leaseMs = 5_000)
+            val first = fixture.start(firstSpec) {
+                if (checks.incrementAndGet() > 1) {
+                    blocked.complete(Thread.currentThread())
+                    try { check(release.await(15L, TimeUnit.SECONDS)) } finally { returned.complete(Unit) }
+                }
+            }
+            try {
+                fixture.ready(firstSpec)
+                val worker = awaitSignal(blocked)
+                assertTrue(worker.name.startsWith("chroot-heartbeat"))
+                val sibling = spec(owner = "terminal:second", launch = "abcdef0123456789abcdef01", leaseMs = 5_000)
+                val lease = fixture.lease(owner = sibling.ownerIdentity)
+                val permit = checkNotNull(fixture.manager.authorize(lease, sibling, 1L))
+                val second = checkNotNull(fixture.manager.launch(lease, permit, sibling) {})
+                eventually { fixture.controls.containsKey(sibling.launchId) }
+                val control = fixture.controls.getValue(sibling.launchId)
+                awaitSignal(control.awaiting)
+                val process = fixture.factory.processes[1]
+                val renewed = CompletableDeferred<Thread>()
+                control.onSend = { if (it == ChrootFrameType.HEARTBEAT) renewed.complete(Thread.currentThread()) }
+                process.frame(ChrootFrameType.READY, sibling.token())
+                control.authenticated.complete(Unit)
+                assertNotEquals(worker, awaitSignal(renewed))
+                assertFalse(returned.isCompleted)
+                fixture.manager.revokeOwner(owner)
+                awaitSignal(returned)
+                eventually { ChrootFrameType.STOP in fixture.control.sent }
+                assertEquals(1L, release.count)
+                fixture.finishHelper(first)
+                assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.STOP), fixture.control.sent)
+                assertNull(first.failure.value)
+                assertTrue(second.isAlive)
+                assertFalse(ChrootFrameType.STOP in control.sent)
+                process.exit(0)
+                process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                process.finish()
+                assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(second))
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test
+    fun twoBlockedMountChecksLeaveBothHeartbeatSlotsFreeAndCannotRenewAfterCancellation() = runTest {
+        val heartbeat = CleanupClockDispatcher(Dispatchers.IO.limitedParallelism(2))
+        fixture().withHeartbeat(heartbeat, { heartbeat.now }).use { fixture ->
+            val specs = listOf(
+                spec(ioMode = ChrootIoMode.PTY, leaseMs = 60_000),
+                spec(owner = "terminal:second", launch = "abcdef0123456789abcdef01", ioMode = ChrootIoMode.PTY, leaseMs = 60_000),
+                spec(owner = "file:third", launch = "abcdefabcdefabcdefabcdef")
+            )
+            val controls = specs.map { fixture.controls.getOrPut(it.launchId) { FakeControl() } }
+            val mountChecks = specs.map { AtomicInteger() }
+            val sourceChecks = specs.map { AtomicInteger() }
+            val blocked = CountDownLatch(2)
+            val interrupted = CountDownLatch(2)
+            val release = CountDownLatch(1)
+            val returned = CountDownLatch(2)
+            suspend fun start(index: Int): ChrootLaunchHandle {
+                val spec = specs[index]
+                val lease = fixture.lease(owner = spec.ownerIdentity)
+                val permit = checkNotNull(fixture.manager.authorize(lease, spec, 1L))
+                val handle = checkNotNull(fixture.manager.launch(lease, permit, spec, {
+                    if (mountChecks[index].incrementAndGet() > 1 && index < 2) {
+                        blocked.countDown()
+                        try {
+                            check(release.await(15L, TimeUnit.SECONDS))
+                        } catch (_: InterruptedException) {
+                            interrupted.countDown()
+                            check(release.await(15L, TimeUnit.SECONDS))
+                        } finally { returned.countDown() }
+                    }
+                }) { sourceChecks[index].incrementAndGet() })
+                awaitSignal(controls[index].awaiting)
+                fixture.factory.processes[index].frame(ChrootFrameType.READY, spec.token())
+                controls[index].authenticated.complete(Unit)
+                assertTrue(readyResult(handle))
+                return handle
+            }
+            try {
+                val first = start(0)
+                val second = start(1)
+                eventually { heartbeat.fiveSecondSchedules.get() == 2 }
+                heartbeat.advanceBy(5_000L)
+                eventually { blocked.count == 0L }
+                val third = start(2)
+                val before = sourceChecks.map { it.get() }
+                eventually { heartbeat.hasPendingDelay(5_000L) }
+                repeat(4) { round ->
+                    heartbeat.advanceBy(5_000L)
+                    eventually { heartbeat.hasPendingDelay(5_000L) }
+                    assertEquals(2L, returned.count)
+                    assertEquals(listOf(2, 2, round + 2), mountChecks.map { it.get() })
+                    assertEquals(before[2] + round + 1, sourceChecks[2].get())
+                    assertEquals(listOf(ChrootFrameType.GO) + List(round + 1) { ChrootFrameType.HEARTBEAT }, controls[2].sent)
+                }
+                first.stop(LocalRuntimeStopReason.CALLER_CANCELLED)
+                fixture.manager.revokeOwner(specs[1].ownerIdentity)
+                eventually { interrupted.count == 0L && controls.take(2).all { ChrootFrameType.STOP in it.sent } }
+                assertEquals(2L, returned.count)
+                release.countDown()
+                eventually { returned.count == 0L }
+                heartbeat.advanceBy(5_000L)
+                eventually { controls[2].sent.count { it == ChrootFrameType.HEARTBEAT } == 5 }
+                assertTrue(third.isAlive)
+                assertFalse(ChrootFrameType.STOP in controls[2].sent)
+                for ((index, handle) in listOf(first, second, third).withIndex()) {
+                    val process = fixture.factory.processes[index]
+                    process.exit(0)
+                    process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                    process.finish()
+                    assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
+                    assertNull(handle.failure.value)
+                }
+                for (index in 0..1) {
+                    assertEquals(before[index], sourceChecks[index].get())
+                    assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.STOP), controls[index].sent)
+                }
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test
+    fun rejectedMountDispatcherStopsOnlyTasksRequiringChecksAndNeverBypassesSourceValidation() = runTest {
+        val phone = ChrootMount(ChrootMountKind.DIRECTORY, true, "/storage/emulated/0/Documents/Notes",
+            "/mnt/host/Notes", ChrootFileIdentity(7, 33))
+        for (mounted in listOf(true, false)) {
+            val heartbeat = CleanupClockDispatcher()
+            val attempts = AtomicInteger()
+            val rejected = Executor {
+                attempts.incrementAndGet()
+                throw RejectedExecutionException("credential_marker")
+            }.asCoroutineDispatcher()
+            val warning = CompletableDeferred<String>()
+            fixture().use { original ->
+                val manager = ChrootRuntimeManager(original.authority, original.factory, original.recovery, original.scope,
+                    Dispatchers.IO, { original.control }, { heartbeat.now }, original.diagnostics, heartbeatDispatcher = heartbeat,
+                    heartbeatMountDispatcher = rejected, heartbeatWarning = { warning.complete(it) })
+                val fixture = original.copy(manager = manager)
+                val spec = spec(mounts = if (mounted) listOf(phone) else emptyList())
+                val lease = fixture.lease()
+                if (mounted) {
+                    val denied = checkNotNull(manager.authorize(lease, spec, 1L))
+                    assertNull(manager.launch(lease, denied, spec) {})
+                    assertNull(manager.launch(lease, denied, spec, {}) {})
+                }
+                val mountChecks = AtomicInteger()
+                val sourceCurrent = AtomicBoolean(true)
+                val permit = checkNotNull(manager.authorize(lease, spec, 1L))
+                val checkSource = { check(sourceCurrent.get()) }
+                val handle = checkNotNull(if (mounted) manager.launch(lease, permit, spec, { mountChecks.incrementAndGet() }, checkSource)
+                    else manager.launch(lease, permit, spec, checkSource))
+                awaitSignal(fixture.control.awaiting)
+                fixture.ready(spec)
+                eventually { heartbeat.hasPendingDelay(5_000L) }
+                heartbeat.advanceBy(5_000L)
+                if (mounted) {
+                    assertEquals(ChrootRuntimeFailureStage.CONTROL_WRITE, awaitFailure(handle).stage)
+                    assertEquals("heartbeat=DISPATCH_FAILED mode=STDIO leaseMs=15000 intervalMs=5000 observedAtMonotonicMs=5000 gapMs=5000",
+                        awaitSignal(warning))
+                    assertEquals(1, mountChecks.get())
+                } else {
+                    eventually { heartbeat.hasPendingDelay(5_000L) }
+                    assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT), fixture.control.sent)
+                    sourceCurrent.set(false)
+                    heartbeat.advanceBy(5_000L)
+                }
+                eventually { ChrootFrameType.STOP in fixture.control.sent }
+                assertEquals(if (mounted) 1 else 0, attempts.get())
+                assertEquals(if (mounted) 0 else 1, fixture.control.sent.count { it == ChrootFrameType.HEARTBEAT })
+                assertNull(handle.taskState.value)
+                assertNull(handle.cleanupState.value)
+                fixture.finishHelper(handle)
+            }
+        }
+    }
+
+    @Test
+    fun expiredMountCheckStopsAtLeaseDeadlineWithoutWaitingForLateSuccessfulReturn() = runTest {
+        val heartbeat = CleanupClockDispatcher()
+        fixture().withHeartbeat(heartbeat, { heartbeat.now }).use { fixture ->
+            val checks = AtomicInteger()
+            val blocked = CompletableDeferred<Unit>()
+            val interrupted = CompletableDeferred<Unit>()
+            val returned = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val handle = fixture.start {
+                if (checks.incrementAndGet() > 1) {
+                    blocked.complete(Unit)
+                    try {
+                        check(release.await(15L, TimeUnit.SECONDS))
+                    } catch (_: InterruptedException) {
+                        interrupted.complete(Unit)
+                        check(release.await(15L, TimeUnit.SECONDS))
+                    } finally { returned.complete(Unit) }
+                }
+            }
+            try {
+                fixture.ready()
+                eventually { heartbeat.hasPendingDelay(5_000L) }
+                heartbeat.advanceBy(5_000L)
+                awaitSignal(blocked)
+                eventually { heartbeat.hasPendingDelay(10_000L) }
+                heartbeat.advanceBy(9_999L)
+                assertEquals(listOf(ChrootFrameType.GO), fixture.control.sent)
+                heartbeat.advanceBy(1L)
+                awaitSignal(interrupted)
+                eventually { ChrootFrameType.STOP in fixture.control.sent }
+                assertEquals(ChrootRuntimeFailureKind.TIMEOUT, awaitFailure(handle).kind)
+                assertFalse(returned.isCompleted)
+                assertNull(handle.taskState.value)
+                assertNull(handle.cleanupState.value)
+            } finally { release.countDown() }
+            awaitSignal(returned)
+            heartbeat.advanceBy(15_000L)
+            fixture.finishHelper(handle)
+            assertEquals(2, checks.get())
+            assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.STOP), fixture.control.sent)
+        }
+    }
+
+    @Test
+    fun delayedPtyHeartbeatAndNativeLeaseExpiryLogOnlyMonotonicTimingAndStopRenewing() = runTest {
+        val heartbeat = CleanupClockDispatcher()
+        val now = AtomicLong()
+        val warnings = Collections.synchronizedList(mutableListOf<String>())
+        fixture().withHeartbeat(heartbeat, now::get) { warnings.add(it) }.use { fixture ->
+            val spec = spec(ioMode = ChrootIoMode.PTY, leaseMs = 60_000, argv = listOf("/private/path", "credential_marker"))
+            val handle = fixture.start(spec)
+            fixture.ready(spec)
+            eventually { heartbeat.hasPendingDelay(5_000L) }
+            now.set(5_000L)
+            heartbeat.advanceBy(5_000L)
+            eventually { heartbeat.hasPendingDelay(5_000L) }
+            now.set(23_000L)
+            heartbeat.advanceBy(5_000L)
+            eventually { warnings.size == 1 && heartbeat.hasPendingDelay(5_000L) }
+            assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.HEARTBEAT), fixture.control.sent)
+            now.set(83_000L)
+            fixture.factory.process.frame(ChrootFrameType.STOP_REASON,
+                ByteBuffer.allocate(16).putInt(3).putInt(0).putInt(0).putInt(0).array())
+            eventually { warnings.size == 2 && ChrootFrameType.STOP in fixture.control.sent }
+            assertEquals(listOf(
+                "heartbeat=DELAYED mode=PTY leaseMs=60000 intervalMs=5000 observedAtMonotonicMs=23000 gapMs=18000",
+                "heartbeat=LEASE_EXPIRED mode=PTY leaseMs=60000 intervalMs=5000 observedAtMonotonicMs=83000 gapMs=60000"
+            ), warnings)
+            assertFalse(heartbeat.hasPendingDelay(5_000L))
+            heartbeat.advanceBy(60_000L)
+            assertNull(handle.taskState.value)
+            assertNull(handle.cleanupState.value)
+            fixture.finishHelper(handle)
+            assertEquals(2, fixture.control.sent.count { it == ChrootFrameType.HEARTBEAT })
+        }
+    }
+
+    @Test
+    fun rejectedHeartbeatDispatcherStopsWithoutInventingRenewalOrCleanup() = runTest {
+        val rejected = Executor { throw RejectedExecutionException("credential_marker") }.asCoroutineDispatcher()
+        val warning = CompletableDeferred<String>()
+        fixture().withHeartbeat(rejected, { 0L }) { warning.complete(it) }.use { fixture ->
+            val handle = fixture.start()
+            fixture.ready()
+            assertEquals(ChrootRuntimeFailureStage.CONTROL_WRITE, awaitFailure(handle).stage)
+            assertEquals("heartbeat=DISPATCH_FAILED mode=STDIO leaseMs=15000 intervalMs=5000 observedAtMonotonicMs=0 gapMs=0",
+                awaitSignal(warning))
+            eventually { ChrootFrameType.STOP in fixture.control.sent }
+            eventually { fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId)) != null }
+            val audit = fixture.diagnostics.latestForLaunches(instance, setOf(handle.launchId))!!.stopAudit!!
+            assertEquals(ChrootStopReason.HEARTBEAT_SEND_FAILED, audit.firstReason)
+            assertEquals(ChrootControlKind.HEARTBEAT, audit.lastControl!!.kind)
+            assertEquals(ChrootControlSendResult.NOT_ATTEMPTED, audit.lastControl.result)
+            assertNull(audit.lastHeartbeatMonotonicMs)
+            assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.STOP), fixture.control.sent)
+            assertNull(handle.taskState.value)
+            assertNull(handle.cleanupState.value)
+            fixture.finishHelper(handle)
+        }
+    }
+
     @Test
     fun rejectedResizeAndHeartbeatHaveDifferentFirstReasonsAndActualControlEvidence() = runTest {
         for (kind in listOf(ChrootFrameType.RESIZE, ChrootFrameType.HEARTBEAT)) {
             fixture().use { fixture ->
                 val dispatcher = CleanupClockDispatcher()
                 val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
-                    dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
+                    dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L,
+                    heartbeatDispatcher = dispatcher)
                 val lease = checkNotNull(manager.allowBinding(owner, "profile", 1L, instance, rootfs, fixture.root))
                 val permit = checkNotNull(manager.authorize(lease, spec(), 1L))
                 val handle = checkNotNull(manager.launch(lease, permit, spec()) {})
@@ -1192,7 +1549,8 @@ class ChrootRuntimeManagerTest {
         fixture().use { fixture ->
             val dispatcher = CleanupClockDispatcher()
             val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
-                dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
+                dispatcher, { fixture.control }, { dispatcher.now }, fixture.diagnostics, cleanupTimeoutMs = 4_000L,
+                heartbeatDispatcher = dispatcher)
             val lease = checkNotNull(manager.allowBinding(owner, "profile", 1L, instance, rootfs, fixture.root))
             val permit = checkNotNull(manager.authorize(lease, spec(), 1L))
             val handle = checkNotNull(manager.launch(lease, permit, spec()) {})
@@ -1867,7 +2225,7 @@ class ChrootRuntimeManagerTest {
 
     private fun Fixture.withProductionCleanupBudget(dispatcher: CleanupClockDispatcher): Fixture = copy(
         manager = ChrootRuntimeManager(authority, factory, recovery, scope, dispatcher,
-            { control }, { dispatcher.now }, diagnostics, writeReviews = writeReviews)
+            { control }, { dispatcher.now }, diagnostics, writeReviews = writeReviews, heartbeatDispatcher = dispatcher)
     )
 
     @Test

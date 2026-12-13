@@ -14,6 +14,7 @@ import com.aicode.feature.backup.domain.BackupContentRestoreStatus
 import com.aicode.feature.backup.domain.BackupOptions
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.HostTransferBackend
 import com.aicode.feature.workspace.domain.RemoteAgentConfigCache
@@ -317,6 +318,21 @@ class BackupFileContentServiceTest {
         val result = service.restore(meta, content.directory, BackupContentRestoreSelection())
         assertEquals(BackupContentRestoreStatus.RESTORED, result.status)
         assertEquals("restored", File(project, ".aicode/prompts.custom/01-entry.md").readText())
+    }
+
+    @Test
+    fun restoringProjectContentCannotPopulateAPluginLaunchDirectory() = runBlocking {
+        val launch = PluginLaunchDirectory.prepare(files.resolve("projects"), "sample.plugin", "v1")
+        val serviceRoot = requireNotNull(launch.directory.parentFile)
+        localWorkspaces = listOf(WorkspaceRepository.BackupLocalWorkspace(Workspace(serviceRoot.name, serviceRoot.path)) {})
+        val content = stage(BackupContentKind.MEMORY, BackupContentLocation.PHONE_PROJECT, workspace = serviceRoot.name) {
+            File(it, "entry.md").writeText("restored")
+        }
+        val result = service.restore(content.metadata, content.directory, BackupContentRestoreSelection())
+        assertEquals(BackupContentRestoreStatus.UNAVAILABLE, result.status)
+        assertEquals(0, result.restoredFiles)
+        assertFalse(serviceRoot.resolve(".aicode").exists())
+        launch.checkCurrent()
     }
 
     @Test

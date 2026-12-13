@@ -3216,6 +3216,7 @@ class WorkflowToolTimingTest {
                 requests += arg<ChatCompletionRequest>(3)
                 val body = "data: ${payloads.removeFirst()}\n\ndata: [DONE]\n\n"
                 val call = mockk<Call<ResponseBody>>()
+                every { call.request() } returns okhttp3.Request.Builder().url("https://fixture.invalid/").build()
                 every { call.enqueue(any()) } answers {
                     firstArg<Callback<ResponseBody>>().onResponse(call, Response.success(body.toResponseBody(null)))
                 }

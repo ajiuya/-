@@ -196,9 +196,10 @@ internal class PluginBinaryChannel(
         method: String,
         metaParams: JsonObject = JsonObject(emptyMap()),
         payload: ByteArray = BinaryFrame.EMPTY_BYTES,
-        timeoutMs: Long = 120_000L
+        timeoutMs: Long = 120_000L,
+        checkInvocation: () -> Unit = {}
     ): BinaryResult = exchange(method, payload.size, timeoutMs, Pending()) { id, state ->
-        sendRequest(id, method, metaParams, payload)
+        sendRequest(id, method, metaParams, payload, checkInvocation)
         state.sent = true
         state.response.await()
     }
@@ -207,13 +208,14 @@ internal class PluginBinaryChannel(
         method: String,
         metaParams: JsonObject = JsonObject(emptyMap()),
         payload: ByteArray = BinaryFrame.EMPTY_BYTES,
-        timeoutMs: Long = 120_000L
+        timeoutMs: Long = 120_000L,
+        checkInvocation: () -> Unit = {}
     ): Flow<BinaryStreamChunk> = flow {
         val capacity = if (windowNegotiated) PluginBinaryCodec.STREAM_WINDOW_BYTES / PluginBinaryCodec.MIN_STREAM_FRAME_COST + 1
             else PLUGIN_MAX_INVOCATIONS
         val signals = Channel<StreamItem>(capacity)
         exchange(method, payload.size, timeoutMs, Pending(signals)) { id, state ->
-            sendRequest(id, method, metaParams, payload, streaming = true)
+            sendRequest(id, method, metaParams, payload, checkInvocation, streaming = true)
             state.sent = true
             for (item in signals) {
                 emit(item.chunk)
@@ -228,13 +230,14 @@ internal class PluginBinaryChannel(
         method: String,
         metaParams: JsonObject,
         payload: Flow<ByteArray>,
-        timeoutMs: Long = 120_000L
+        timeoutMs: Long = 120_000L,
+        checkInvocation: () -> Unit = {}
     ): BinaryResult {
         if (!windowNegotiated) throw PluginProcessException("PLUGIN_IPC_UNAVAILABLE", "Streaming upload was not negotiated; request was not sent")
         return exchange(method, 0, timeoutMs, Pending(upload = true)) { id, state ->
             send(makeFrame(BinaryFrameType.REQ, id, buildJsonObject {
                 put("method", method); put("params", metaParams); put("upload", true)
-            }))
+            }), checkInvocation)
             coroutineScope {
                 val sender = launch {
                     var size = 0L
@@ -246,12 +249,12 @@ internal class PluginBinaryChannel(
                             val end = minOf(offset + chunkSize, bytes.size)
                             val cost = PluginBinaryCodec.streamFrameCost(0, end - offset)
                             takeCredit(state.credit, cost)
-                            send(BinaryFrame(BinaryFrameType.STREAM_DATA, id, payload = bytes.copyOfRange(offset, end)))
+                            send(BinaryFrame(BinaryFrameType.STREAM_DATA, id, payload = bytes.copyOfRange(offset, end)), checkInvocation)
                             offset = end
                         }
                     }
                     state.uploadEnding = true
-                    send(BinaryFrame(BinaryFrameType.STREAM_END, id))
+                    send(BinaryFrame(BinaryFrameType.STREAM_END, id), checkInvocation)
                     state.sent = true
                 }
                 try {
@@ -264,14 +267,15 @@ internal class PluginBinaryChannel(
         }
     }
 
-    private suspend fun sendRequest(id: UInt, method: String, params: JsonObject, payload: ByteArray, streaming: Boolean = false) {
+    private suspend fun sendRequest(id: UInt, method: String, params: JsonObject, payload: ByteArray,
+        checkInvocation: () -> Unit, streaming: Boolean = false) {
         val chunked = payload.size > chunkSize
         send(makeFrame(BinaryFrameType.REQ, id, buildJsonObject {
             put("method", method); put("params", params)
             if (streaming && windowNegotiated) put("stream", true)
             if (chunked) put("streamed", true)
-        }, if (chunked) BinaryFrame.EMPTY_BYTES else payload))
-        if (chunked) sendChunks(id, payload)
+        }, if (chunked) BinaryFrame.EMPTY_BYTES else payload), checkInvocation)
+        if (chunked) sendChunks(id, payload, checkInvocation)
     }
 
     private suspend fun <T : Any> exchange(
@@ -772,7 +776,7 @@ internal class PluginBinaryChannel(
     }
 
     private fun remoteError(meta: JsonObject): PluginProcessException = PluginProcessException(
-        (meta["code"] as? JsonPrimitive)?.content?.takeIf { it.length in 1..64 } ?: "PLUGIN_ERROR", "Plugin IPC returned an error")
+        pluginPeerErrorCode((meta["code"] as? JsonPrimitive)?.content), "Plugin IPC returned an error")
     private fun invalid(): Nothing = throw PluginProcessException("PLUGIN_IPC_INVALID", "IPC message is invalid")
     private fun limit(): Nothing = throw PluginProcessException("PLUGIN_OUTPUT_LIMIT", "IPC message exceeds the byte limit")
     private fun inputLimit(): Nothing = throw PluginProcessException("PLUGIN_INPUT_LIMIT", "IPC input exceeds the byte limit")

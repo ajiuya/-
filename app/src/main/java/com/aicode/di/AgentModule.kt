@@ -1,6 +1,7 @@
 package com.aicode.di
 
 import android.content.Context
+import com.aicode.R
 import com.aicode.core.net.applyTcpKeepAlive
 import androidx.room.Room
 import androidx.room.migration.Migration
@@ -22,6 +23,7 @@ import com.aicode.feature.agent.data.remote.ProviderHttpCallFactory
 import com.aicode.feature.plugin.runtime.PluginHookDispatcher
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.gemini.GeminiApi
+import com.aicode.feature.agent.data.remote.openai.ChatCompletionRequestConverterFactory
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
@@ -72,6 +74,7 @@ import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.DelegatingFileAccess
 import com.aicode.feature.workspace.domain.LocalFileAccess
 import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
+import com.google.gson.Gson
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -314,11 +317,18 @@ object AgentModule {
     @Provides
     @Singleton
     @Named("OpenAI")
-    fun provideOpenAIRetrofit(@Named("ProviderHttpCalls") calls: Call.Factory): Retrofit {
+    fun provideOpenAIRetrofit(
+        @Named("ProviderHttpCalls") calls: Call.Factory,
+        @ApplicationContext context: Context
+    ): Retrofit {
+        val gson = Gson()
         return Retrofit.Builder()
             .baseUrl("https://api.openai.com/")
             .callFactory(calls)
-            .addConverterFactory(GsonConverterFactory.create())
+            .addConverterFactory(ChatCompletionRequestConverterFactory(gson) { maxBytes ->
+                context.getString(R.string.agent_request_too_large, maxBytes / 1024 / 1024)
+            })
+            .addConverterFactory(GsonConverterFactory.create(gson))
             .build()
     }
 

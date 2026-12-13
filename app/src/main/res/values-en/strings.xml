@@ -235,7 +235,13 @@
     <string name="plugin_error_trust_expired">Trust confirmation is stale. Review and confirm the current content again.</string>
     <string name="plugin_error_stale">Plugin content or installation changed. Reopen before trying again.</string>
     <string name="plugin_error_dependencies">Plugin dependencies are not ready. Confirm preparation once in plugin details.</string>
-    <string name="plugin_error_runtime_missing">Node.js / Python or its package tool is missing from the current environment. Prepare the environment yourself; the app will not install system software.</string>
+    <string name="plugin_error_runtime_unavailable">The local container source is not ready. Check the selected container and its instance status.</string>
+    <string name="plugin_error_busy">The plugin process is busy with another call or has not yet released its resources. Please wait.</string>
+    <string name="plugin_error_runtime_missing">At startup, the declared command was not found on the local container’s current PATH. During dependency setup, Node.js/npm or Python 3/pip may be missing.</string>
+    <string name="plugin_error_dependency_tool">The dependency tool is unavailable or unsupported. Check the plugin declaration and npm or pip in the selected container.</string>
+    <string name="plugin_error_exited">The plugin process exited. Check the result of the operation before deciding whether to retry.</string>
+    <string name="plugin_error_start_failed">The plugin process failed to start. Check the local container and the plugin startup command.</string>
+    <string name="plugin_error_cleanup_unknown">Could not verify that plugin resources were released. Check the process status and the result of the operation.</string>
     <string name="plugin_error_runtime">The plugin process or host call failed.</string>
     <string name="plugin_error_runtime_code">The plugin process or host call failed (error code: %1$s).</string>
     <string name="plugin_error_capability_required">The required capability has not been granted. Allow it under Permissions and grants in plugin details, then retry.</string>
@@ -951,6 +957,7 @@
     <string name="agent_tool_executing">%1$s running…</string>
     <string name="agent_stop_refusal">The model declined to answer under its content safety policy.</string>
     <string name="agent_stop_context_exceeded">This request exceeds the model\'s context window. Compact the context or start a new session.</string>    <string name="agent_context_no_compaction">No compaction needed (too few messages)</string>
+    <string name="agent_request_too_large">The request exceeds %1$d MiB and was not sent. Reduce attachments or compact the context, then try again.</string>
     <string name="agent_compaction_failed">Compaction failed: %1$s</string>
     <string name="agent_model_not_selected">Not selected</string>
     <!-- About -->
@@ -1243,6 +1250,7 @@
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">Checkpoint &amp; Rewind</string>
     <string name="checkpoint_target_prompt">Target message: %1$s</string>
+    <string name="checkpoint_snapshot_too_large">File %2$s exceeds the %1$d MiB checkpoint limit. The change was not applied.</string>
     <string name="checkpoint_restore_code_and_conversation">Restore code and conversation</string>
     <string name="checkpoint_restore_code_and_conversation_desc">Revert both code and conversation before this checkpoint</string>
     <string name="checkpoint_restore_conversation">Restore conversation only</string>
@@ -2740,6 +2748,7 @@
     <string name="container_chroot_status_stopped">Stopped; a new actual operation may start by policy</string>
     <string name="container_chroot_status_cleanup">Stop or removal cleanup awaiting verification</string>
     <string name="container_chroot_status_unknown">Instance or runtime records need verification. Open Edit to review runtime record repair, or use Delete to handle the abnormal instance.</string>
+    <string name="container_chroot_status_unpublished">An unpublished CHROOT installation record was found. Its instance cannot be linked to a configuration. Creating instances and removing uninstalled configurations are blocked. Repairing runtime records will not resolve this.</string>
     <string name="container_chroot_status_repairing">Repairing runtime records</string>
     <string name="container_chroot_status_removal_pending">Removal incomplete: tap Delete again; no phone restart needed</string>
     <string name="container_chroot_root_disabled">The Root switch is off. This page will not enable it automatically or request permission in the background.</string>
@@ -2755,6 +2764,8 @@
     <string name="container_chroot_remove_configuration_notice">No instance is registered for this configuration. Runtime records must be verified and incomplete installations ruled out before the configuration can be removed.</string>
     <string name="container_chroot_repair_journal_notice">Preserve fault records first, then repair recoverable runtime records. This does not delete the instance or files inside the container system. The instance state must still be checked again after repair.</string>
     <string name="container_chroot_recover_remove_notice">Preserve fault records, repair recoverable runtime records, and stop all tasks for this instance. Once its identity, processes, and mounts are verified, remove the container system and configuration without restarting your phone. Files and installed software inside the container system will not be kept. Remaining processes, changed identity, damaged records, or unexpected mounts cause failure and keep the configuration. Review the state before retrying.</string>
+    <string name="container_chroot_remove_ssh_fallback">Only remote configurations will remain. The app will switch to SSH “%1$s” (connection: %2$s) and try to connect automatically. Cancel to avoid connecting.</string>
+    <string name="container_chroot_remove_import_copy">After successful removal, the app will try to delete its private import copy used only by this configuration. The original file and downloaded images will be kept.</string>
     <string name="container_chroot_info_title">CHROOT operation notice</string>
     <string name="container_chroot_removal_pending">Removal has not completed. No phone restart is needed. Tap Delete again to stop tasks, repeat validation, and clean up files inside the container system. The configuration is removed only after deletion is confirmed complete. Remaining processes, changed identity, or damaged records keep the failure state. Review it before retrying.</string>
     <string name="container_chroot_removal_busy">This instance is still in use by running tasks. Wait for them to stop, then tap Delete again. No phone restart is needed.</string>

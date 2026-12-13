@@ -10,6 +10,7 @@ import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.LinkedList
@@ -233,6 +234,9 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val path = runCatching { file.canonicalPath }.getOrNull() ?: return false
         val base = runCatching { baseDir().canonicalPath }.getOrNull() ?: return false
         if (path == base) return true
+        val projects = File(base, "projects")
+        if (path.startsWith("${projects.path}/") &&
+            PluginLaunchDirectory.isReserved(projects, path.removePrefix("${projects.path}/").substringBefore('/'))) return false
         return listOf("projects", "aicode").any { name ->
             val root = File(base, name).path
             path == root || path.startsWith("$root/")

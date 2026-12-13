@@ -7,6 +7,7 @@ import android.net.Uri
 import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.R
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
 import com.aicode.feature.plugin.data.PluginFiles
 import com.aicode.feature.plugin.data.PluginRecord
@@ -26,7 +27,9 @@ import com.aicode.feature.plugin.runtime.PluginProcessException
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import java.io.File
+import java.time.Duration
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -66,6 +69,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class, manifest = Config.NONE)
@@ -271,6 +275,186 @@ class PluginPageSecurityTest {
             assertEquals("after-release", calls.last())
             assertEquals(33, calls.size)
         } finally { bridge.close(); owner.cancel(); view.destroy() }
+    }
+
+    @Test fun workBuddyFourActionBurstWaitsForCompletionWithoutBlockingOtherMethodsOrPages(): Unit = runTest {
+        val handlers = listOf("readSettings", "listTasks", "loadProfile", "getStatus")
+        val releases = handlers.associateWith { CompletableDeferred<Unit>() }
+        val ui = StandardTestDispatcher(testScheduler)
+        ActionPage(this) { name ->
+            withContext(ui) { releases[name]?.await() }
+            JsonPrimitive(name)
+        }.use { page ->
+            handlers.forEach { page.send(it) }
+            page.send("duplicate", id = handlers[1])
+            val methods = listOf("app.info", "host.plugin.invoke", "ui.close")
+            methods.forEach { page.send(it, method = it) }
+            runCurrent()
+            assertEquals(listOf(handlers.first()) + methods, page.calls)
+            assertEquals(methods.size, page.replies.size)
+            ActionPage(this) { JsonPrimitive("other") }.use { other ->
+                other.send(handlers.first())
+                runCurrent()
+                assertEquals(listOf(handlers.first()), other.calls)
+                assertTrue(other.replies.single().contains("other"))
+            }
+            handlers.forEachIndexed { index, handler ->
+                assertEquals(handlers.take(index + 1), page.calls.filterNot { it in methods })
+                releases.getValue(handler).complete(Unit)
+                runCurrent()
+            }
+            assertEquals(handlers.map { handler -> PluginPageBridge.replyScript(handler, buildJsonObject {
+                put("ok", true); put("data", handler)
+            }) }, page.replies.drop(methods.size))
+            assertEquals(0, page.fixture.invalidations)
+        }
+    }
+
+    @Test fun queuedActionsCountTowardTheLimitAndErrorsReleaseWithoutReplayingCalls(): Unit = runTest {
+        val release = CompletableDeferred<Unit>()
+        ActionPage(this) { name ->
+            when (name) {
+                "action0" -> { release.await(); throw PluginProcessException("PLUGIN_TIMEOUT", "private timeout") }
+                "action1" -> throw PluginHostException("PLUGIN_BUSY", "private busy")
+                "action2" -> throw IllegalStateException("private error")
+                else -> JsonPrimitive(name)
+            }
+        }.use { page ->
+            val handlers = List(32) { "action$it" }
+            handlers.forEach { page.send(it) }
+            runCurrent()
+            page.send("overLimit", method = "app.info")
+            runCurrent()
+            assertEquals(listOf("action0"), page.calls)
+            release.complete(Unit)
+            runCurrent()
+            assertEquals(handlers, page.calls)
+            assertEquals(32, page.replies.size)
+            assertTrue(page.replies[0].contains("PLUGIN_TIMEOUT"))
+            assertFalse(page.replies[0].contains("PLUGIN_BUSY"))
+            assertTrue(page.replies[1].contains("PLUGIN_BUSY"))
+            assertTrue(page.replies[2].contains("INTERNAL"))
+            page.send("fresh", id = "action0")
+            runCurrent()
+            assertEquals(handlers + "fresh", page.calls)
+            assertEquals(0, page.fixture.invalidations)
+        }
+    }
+
+    @Test fun actionWaitBudgetIncludesAdmissionButDoesNotTimeOutAnExecutingCall(): Unit = runTest {
+        val release = CompletableDeferred<Unit>()
+        ActionPage(this) { name -> release.await(); JsonPrimitive(name) }.use { page ->
+            page.send("running")
+            runCurrent()
+            page.send("waiting")
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(90))
+            runCurrent()
+            testScheduler.advanceTimeBy(29_999)
+            runCurrent()
+            assertTrue(page.replies.isEmpty())
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(30))
+            testScheduler.advanceTimeBy(1)
+            runCurrent()
+            val busy = PluginPageBridge.replyScript("waiting", buildJsonObject {
+                put("ok", false)
+                put("error", buildJsonObject {
+                    put("code", "PLUGIN_BUSY"); put("message", page.view.context.getString(R.string.plugin_error_busy))
+                })
+            })
+            assertEquals(listOf(busy), page.replies)
+            testScheduler.advanceTimeBy(120_000)
+            runCurrent()
+            assertEquals(listOf(busy), page.replies)
+            release.complete(Unit)
+            runCurrent()
+            assertEquals(PluginPageBridge.replyScript("running", buildJsonObject {
+                put("ok", true); put("data", "running")
+            }), page.replies[1])
+            page.send("fresh")
+            runCurrent()
+            assertEquals(listOf("running", "fresh"), page.calls)
+            assertEquals(3, page.replies.size)
+            assertEquals(0, page.fixture.invalidations)
+        }
+    }
+
+    @Test fun actionExpiringDuringIntegrityCheckDoesNotStartOrKeepTheLock(): Unit = runTest {
+        var slow = true
+        ActionPage(this, check = {
+            if (slow) {
+                slow = false
+                ShadowSystemClock.advanceBy(Duration.ofSeconds(120))
+            }
+        }) { JsonPrimitive(it) }.use { page ->
+            page.send("expired")
+            runCurrent()
+            assertTrue(page.calls.isEmpty())
+            assertTrue(page.replies.single().contains("PLUGIN_BUSY"))
+            page.send("fresh")
+            runCurrent()
+            assertEquals(listOf("fresh"), page.calls)
+        }
+    }
+
+    @Test fun closingBridgeOrCancellingOwnerDropsQueuedActionsAndLateResults(): Unit = runTest {
+        for (cancelOwner in listOf(false, true)) {
+            val release = CompletableDeferred<Unit>()
+            ActionPage(this) { name -> release.await(); JsonPrimitive(name) }.use { page ->
+                page.send("running"); page.send("waiting")
+                runCurrent()
+                if (cancelOwner) page.owner.cancel() else page.bridge.close()
+                release.complete(Unit)
+                runCurrent()
+                assertEquals(!cancelOwner, page.owner.isActive)
+                assertEquals(listOf("running"), page.calls)
+                assertTrue(page.replies.isEmpty())
+                assertEquals(0, page.fixture.invalidations)
+            }
+        }
+    }
+
+    @Test fun sourceChangeOrLeavingEntryPreventsTheNextActionFromStarting(): Unit = runTest {
+        for (switchSource in listOf(false, true)) {
+            var changed = false
+            val release = CompletableDeferred<Unit>()
+            ActionPage(this, check = {
+                if (changed) {
+                    changed = false
+                    throw kotlinx.coroutines.CancellationException("Context changed")
+                }
+            }) { name -> release.await(); JsonPrimitive(name) }.use { page ->
+                page.send("running"); page.send("waiting")
+                runCurrent()
+                if (switchSource) changed = true else page.view.loadUrl("about:blank")
+                release.complete(Unit)
+                runCurrent()
+                assertTrue(page.owner.isActive)
+                assertEquals(listOf("running"), page.calls)
+                assertTrue(page.replies.isEmpty())
+                assertEquals(if (switchSource) 1 else 0, page.fixture.invalidations)
+            }
+        }
+    }
+
+    @Test fun bridgeDiagnosticsOnlyLogFixedStagesAndAllowlistedCodes(): Unit = runTest {
+        val codes = listOf("PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_DEPENDENCY_TOOL", "PLUGIN_BUSY",
+            "PLUGIN_START_FAILED", "PLUGIN_EXITED", "PLUGIN_CLEANUP_UNKNOWN", "PLUGIN_TIMEOUT")
+        val failures = (codes + "PLUGIN_BUSY private-detail").iterator()
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.w(any(), any(), any()) } returns Unit
+            ActionPage(this) { throw PluginProcessException(failures.next(), "private message") }.use { page ->
+                repeat(codes.size + 1) { page.send("privateHandler$it") }
+                runCurrent()
+                page.send("privateQueued")
+                ShadowSystemClock.advanceBy(Duration.ofSeconds(120))
+                runCurrent()
+                assertEquals(codes.size + 1, page.calls.size)
+                codes.forEach { code -> verify(exactly = 1) { FileLogger.w("PluginPageBridge", "stage=call code=$code", null) } }
+                verify(exactly = 1) { FileLogger.w("PluginPageBridge", "stage=queue code=PLUGIN_BUSY", null) }
+                verify(exactly = codes.size + 1) { FileLogger.w(any(), any(), any()) }
+            }
+        } finally { unmockkObject(FileLogger) }
     }
 
     @Test fun bridgePassesCapturedMethodAndJsonArgumentsAndEncodesUntrustedReplyData(): Unit = runTest {
@@ -578,7 +762,10 @@ class PluginPageSecurityTest {
         val raw = "Node runtime unavailable at /private/runtime/process; secret=process-do-not-show"
         for (language in listOf("zh", "en")) {
             val script = assertBridgeFailure(language, "app.info", PluginProcessException("PLUGIN_RUNTIME_UNAVAILABLE", raw),
-                "PLUGIN_RUNTIME_UNAVAILABLE", R.string.plugin_error_runtime_missing)
+                "PLUGIN_RUNTIME_UNAVAILABLE", R.string.plugin_error_runtime_unavailable)
+            val busy = assertBridgeFailure(language, "plugin.invoke", PluginProcessException("PLUGIN_BUSY", raw),
+                "PLUGIN_BUSY", R.string.plugin_error_busy)
+            assertFalse(busy.contains(raw))
             assertFalse(script.contains(raw))
             assertFalse(script.contains("process-do-not-show"))
             assertFalse(script.contains("/private/runtime/process"))
@@ -669,6 +856,38 @@ class PluginPageSecurityTest {
     @Test fun staleProcessFailuresInvalidateWithoutRepliesOrEnablingPlugin(): Unit = runTest {
         for (code in listOf("STALE_CAPTURE", "CONTENT_CHANGED", "STALE_CONTEXT", "CONTEXT_CHANGED", "PLUGIN_DISABLED", "NOT_INSTALLED")) {
             assertStaleFailure(PluginProcessException(code, "Private stale process diagnostic"))
+        }
+    }
+
+    private inner class ActionPage(
+        scope: TestScope,
+        check: () -> Unit = {},
+        call: suspend (String) -> JsonElement
+    ) : AutoCloseable {
+        val fixture = this@PluginPageSecurityTest.fixture(id = "lcs.workbuddy")
+        private val dispatcher = StandardTestDispatcher(scope.testScheduler)
+        val owner = CoroutineScope(SupervisorJob() + dispatcher)
+        val view = WebView(context).apply { loadUrl(fixture.assets.entryUrl) }
+        val calls = mutableListOf<String>()
+        val replies = mutableListOf<String>()
+        val bridge = PluginPageBridge(view, fixture.assets, owner, {
+            fixture.capture.checkCurrent()
+            check()
+        }, { method, params ->
+            val name = if (method == "plugin.invoke") (params.getValue("handler") as JsonPrimitive).content else method
+            calls += name
+            call(name)
+        }, { fixture.invalidations++ }, dispatcher, { replies += it })
+
+        fun send(handler: String, method: String = "plugin.invoke", id: String = handler) {
+            bridge.onMessage(view, Uri.parse(fixture.assets.origin), true, buildJsonObject {
+                put("id", id); put("method", method)
+                put("params", buildJsonObject { put("handler", handler); put("args", JsonObject(emptyMap())) })
+            }.toString())
+        }
+
+        override fun close() {
+            bridge.close(); owner.cancel(); fixture.assets.close(); view.destroy()
         }
     }
 

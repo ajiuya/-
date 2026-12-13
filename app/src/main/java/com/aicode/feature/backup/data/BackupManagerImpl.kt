@@ -67,6 +67,7 @@ import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_
 import com.aicode.feature.workspace.data.local.dao.RemoteConnectionDao
 import com.aicode.feature.workspace.data.local.entity.RemoteConnectionEntity
 import com.aicode.feature.workspace.data.local.entity.RemoteMountEntity
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.RemoteProtocol
 import com.aicode.feature.workspace.domain.model.Workspace
@@ -660,7 +661,10 @@ class BackupManagerImpl @Inject constructor(
 
     /** 仅备份内部本地工作区；外部本地工作区是用户设备上的目录，不属于 App 私有数据，不纳入备份。 */
     private fun backupLocalWorkspaces(): List<Workspace> =
-        workspaceRepository.workspaces.value.filter { it.type != WorkspaceType.EXTERNAL_LOCAL }
+        workspaceRepository.workspaces.value.filter {
+            it.type != WorkspaceType.EXTERNAL_LOCAL &&
+                (it.type != WorkspaceType.INTERNAL || !PluginLaunchDirectory.isReserved(File(context.filesDir, "projects"), it.name))
+        }
 
     /** 第一遍：统计每个本地工作区将备份的文件数（写 metadata 用）。 */
     private fun collectWorkspaceMetas(): List<WorkspaceBackupMeta> =

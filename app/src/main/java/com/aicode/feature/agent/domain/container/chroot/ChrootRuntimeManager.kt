@@ -1,20 +1,28 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootAuthorityCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeout
@@ -24,6 +32,9 @@ import java.io.IOException
 import java.net.ProtocolException
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
@@ -40,7 +51,10 @@ internal class ChrootRuntimeManager internal constructor(
     private val clock: () -> Long,
     private val diagnostics: ChrootRuntimeDiagnostics? = null,
     private val cleanupTimeoutMs: Long = ChrootRuntimeTimeouts.CLEANUP_TIMEOUT_MS,
-    private val writeReviews: ChrootWriteReviews = ChrootWriteReviews()
+    private val writeReviews: ChrootWriteReviews = ChrootWriteReviews(),
+    private val heartbeatDispatcher: CoroutineDispatcher = sharedHeartbeatDispatcher,
+    private val heartbeatMountDispatcher: CoroutineDispatcher = sharedHeartbeatMountDispatcher,
+    private val heartbeatWarning: (String) -> Unit = { FileLogger.w("ChrootRuntime", it) }
 ) {
     @Inject
     constructor(
@@ -68,8 +82,10 @@ internal class ChrootRuntimeManager internal constructor(
 
     private data class Permit(val lease: Lease, val digest: String, val revision: Long)
 
+    private enum class HeartbeatEvent { DELAYED, LEASE_EXPIRED, DISPATCH_FAILED, RENEWAL_TIMEOUT }
+
     private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit,
-        val checkMountAccess: () -> Unit, clock: () -> Long) {
+        val checkMountAccess: (() -> Unit)?, clock: () -> Long) {
         val stopAudit = ChrootStopAuditRecorder(clock)
         lateinit var handle: ChrootLaunchHandle
         val prepared = CompletableDeferred<Unit>()
@@ -79,7 +95,10 @@ internal class ChrootRuntimeManager internal constructor(
         @Volatile var process: Process? = null
         @Volatile var control: ChrootControlTransport? = null
         @Volatile var stopOnly = false
-        @Volatile var go = false
+        @Volatile var goAtMonotonicMs: Long? = null
+        val go get() = goAtMonotonicMs != null
+        var heartbeatJob: Job? = null
+        val needsHeartbeat get() = go && !stopOnly && !finished && !exitReceived
         @Volatile var finished = false
         @Volatile var startupStage = ChrootRuntimeFailureStage.HELPER_CAPTURE
         @Volatile var journalFailure: ChrootJournalFailure? = null
@@ -255,13 +274,13 @@ internal class ChrootRuntimeManager internal constructor(
         permitId: String,
         spec: ChrootLaunch,
         checkSource: () -> Unit
-    ): ChrootLaunchHandle? = launch(leaseId, permitId, spec, {}, checkSource)
+    ): ChrootLaunchHandle? = launch(leaseId, permitId, spec, null, checkSource)
 
     suspend fun launch(
         leaseId: String,
         permitId: String,
         spec: ChrootLaunch,
-        checkMountAccess: () -> Unit,
+        checkMountAccess: (() -> Unit)?,
         checkSource: () -> Unit
     ): ChrootLaunchHandle? {
         authority.accessSnapshot()
@@ -272,6 +291,7 @@ internal class ChrootRuntimeManager internal constructor(
             if (permit.lease != lease || permit.digest != spec.digest || !validLeaseLocked(lease, current) ||
                 !matches(lease, spec, permit.revision) || !availableLocked() ||
                 spec.launchId in active ||
+                (checkMountAccess == null && spec.mounts.any { ChrootHostMountPolicy.isHostTarget(it.target) }) ||
                 !sourceValid(checkSource)) return@withLock null
             Execution(lease, spec, checkSource, checkMountAccess, clock).also { execution ->
                 execution.handle = ChrootLaunchHandle(
@@ -424,7 +444,7 @@ internal class ChrootRuntimeManager internal constructor(
             }
             execution.startupStage = ChrootRuntimeFailureStage.GO
             // Android SAF and filesystem queries must not hold the Root authority lock or delay revocation.
-            if (!sourceValid(execution.checkMountAccess)) {
+            if (execution.checkMountAccess != null && !sourceValid(execution.checkMountAccess)) {
                 requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
                 return
             }
@@ -435,7 +455,10 @@ internal class ChrootRuntimeManager internal constructor(
                     if (!canRunLocked(execution) || !execution.ready) false
                     else attemptControl(execution, ChrootFrameType.GO).also { sent ->
                         if (sent) {
-                            execution.go = true
+                            execution.goAtMonotonicMs = clock().coerceAtLeast(0L)
+                            execution.heartbeatJob = scope.launch(heartbeatDispatcher, start = CoroutineStart.LAZY) {
+                                maintainLease(execution)
+                            }
                             // EXIT is consumed under the same authority gate. Publish successful
                             // startup before a fast task can complete and resolve readiness false.
                             execution.handle.markReady()
@@ -451,20 +474,10 @@ internal class ChrootRuntimeManager internal constructor(
                 requestStop(execution, ChrootStopReason.STARTUP_FAILED)
                 return
             }
+            startHeartbeat(execution)
             flushInputEof(execution)
             execution.startupStage = ChrootRuntimeFailureStage.RUNNING_JOURNAL
             recovery.recordPhase(execution.spec.launchId, ChrootRecoveryPhase.RUNNING)
-            scope.launch(dispatcher) {
-                while (!execution.finished && !execution.stopOnly && !execution.exitReceived) {
-                    delay((execution.spec.leaseMs / 3L).coerceAtLeast(1_000L))
-                    if (execution.finished || execution.stopOnly || execution.exitReceived) break
-                    if (!sourceValid(execution.checkMountAccess)) {
-                        requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
-                        break
-                    }
-                    if (!sendControl(execution, ChrootFrameType.HEARTBEAT)) break
-                }
-            }
         } catch (_: TimeoutCancellationException) {
             execution.stopAudit.recordReason(ChrootStopReason.STARTUP_FAILED)
             recordFailure(execution, ChrootRuntimeFailureKind.TIMEOUT, execution.startupStage)
@@ -486,6 +499,79 @@ internal class ChrootRuntimeManager internal constructor(
         }
     }
 
+    @OptIn(InternalCoroutinesApi::class)
+    private fun startHeartbeat(execution: Execution) {
+        val job = checkNotNull(execution.heartbeatJob)
+        job.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if (cause == null || !scope.isActive || !execution.needsHeartbeat) return@invokeOnCompletion
+            failHeartbeat(execution, HeartbeatEvent.DISPATCH_FAILED)
+        }
+        job.start()
+    }
+
+    private fun failHeartbeat(execution: Execution, event: HeartbeatEvent) {
+        val failed = authority.withLock {
+            if (!execution.needsHeartbeat) return@withLock false
+            execution.stopAudit.recordControl(ChrootControlKind.HEARTBEAT, ChrootControlSendResult.NOT_ATTEMPTED)
+            markStopOnlyLocked(execution, ChrootStopReason.HEARTBEAT_SEND_FAILED)
+            true
+        }
+        if (failed) {
+            val kind = if (event == HeartbeatEvent.RENEWAL_TIMEOUT) ChrootRuntimeFailureKind.TIMEOUT else ChrootRuntimeFailureKind.TRANSPORT
+            recordFailure(execution, kind, ChrootRuntimeFailureStage.CONTROL_WRITE)
+            scope.launch(dispatcher) { stopExecution(execution) }
+            warnHeartbeat(execution, event)
+        }
+    }
+
+    private suspend fun CoroutineScope.maintainLease(execution: Execution) {
+        val interval = ChrootRuntimeTimeouts.heartbeatIntervalMs(execution.spec.leaseMs)
+        var lastSent = checkNotNull(execution.goAtMonotonicMs)
+        var due = lastSent + interval
+        var nextWarning = 0L
+        while (execution.needsHeartbeat) {
+            delay((due - clock()).coerceIn(1L, interval))
+            if (!execution.needsHeartbeat) return
+            due = clock() + interval
+            val check = execution.checkMountAccess
+            val valid = if (check == null) true else {
+                val validation = async(heartbeatMountDispatcher) { runInterruptible { sourceValid(check) } }
+                val remaining = execution.spec.leaseMs - (clock() - lastSent)
+                withTimeoutOrNull(remaining) { validation.await() }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!execution.needsHeartbeat) return
+            if (valid == null || clock() - lastSent >= execution.spec.leaseMs) {
+                failHeartbeat(execution, HeartbeatEvent.RENEWAL_TIMEOUT)
+                return
+            }
+            if (!valid) {
+                requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
+                return
+            }
+            if (!sendControl(execution, ChrootFrameType.HEARTBEAT)) return
+            val sent = checkNotNull(execution.stopAudit.snapshot().lastHeartbeatMonotonicMs)
+            if (sent - lastSent >= interval + 1_000L && sent >= nextWarning) {
+                warnHeartbeat(execution, HeartbeatEvent.DELAYED, sent, lastSent)
+                nextWarning = sent + 60_000L
+            }
+            lastSent = sent
+        }
+    }
+
+    private fun warnHeartbeat(
+        execution: Execution,
+        event: HeartbeatEvent,
+        at: Long = clock(),
+        previous: Long? = execution.stopAudit.snapshot().lastHeartbeatMonotonicMs ?: execution.goAtMonotonicMs
+    ) {
+        val lease = execution.spec.leaseMs
+        val interval = ChrootRuntimeTimeouts.heartbeatIntervalMs(lease)
+        val message = "heartbeat=$event mode=${execution.spec.ioMode} leaseMs=$lease intervalMs=$interval observedAtMonotonicMs=$at" +
+            (previous?.let { " gapMs=${(at - it).coerceAtLeast(0L)}" } ?: "")
+        scope.launch(dispatcher) { runCatching { heartbeatWarning(message) } }
+    }
+
     private fun canRunLocked(execution: Execution): Boolean {
         if (execution.stopOnly || execution.finished) return false
         val current = authority.accessState.value
@@ -501,7 +587,7 @@ internal class ChrootRuntimeManager internal constructor(
             markStopOnlyLocked(execution, reason)
             scope.launch(dispatcher) { stopExecution(execution) }
         }
-        return reason == null
+        return reason == null && !execution.stopOnly && !execution.finished
     }
 
     private fun sendControl(execution: Execution, type: ChrootFrameType, body: ByteArray = byteArrayOf()): Boolean {
@@ -509,20 +595,22 @@ internal class ChrootRuntimeManager internal constructor(
         val signal = if (type == ChrootFrameType.SIGNAL) body.single().toInt() else null
         var attempted = false
         val sent = authority.withCurrent(execution.lease.root.authorityId, execution.lease.root.generation) {
+            if (type == ChrootFrameType.HEARTBEAT && !execution.needsHeartbeat) return@withCurrent null
             if (!canRunLocked(execution) || !execution.go || execution.exitReceived) false else {
                 signal?.let { execution.stopAudit.recordReason(ChrootStopReason.EXPLICIT_SIGNAL) }
                 attempted = true
                 attemptControl(execution, type, body)
             }
-        } == true
+        }
+        if (sent == null && type == ChrootFrameType.HEARTBEAT && !execution.needsHeartbeat) return false
         if (!attempted) execution.stopAudit.recordControl(kind, ChrootControlSendResult.NOT_ATTEMPTED, signal)
-        if (!sent && !execution.finished) {
+        if (sent != true && !execution.finished) {
             val reason = if (type == ChrootFrameType.HEARTBEAT) ChrootStopReason.HEARTBEAT_SEND_FAILED else ChrootStopReason.CONTROL_SEND_FAILED
             execution.stopAudit.recordReason(reason)
             recordFailure(execution, ChrootRuntimeFailureKind.TRANSPORT, ChrootRuntimeFailureStage.CONTROL_WRITE)
             requestStop(execution, reason)
         }
-        return sent
+        return sent == true
     }
 
     private fun attemptControl(execution: Execution, type: ChrootFrameType, body: ByteArray = byteArrayOf()): Boolean {
@@ -633,7 +721,7 @@ internal class ChrootRuntimeManager internal constructor(
         execution.reviewJob = scope.launch(dispatcher) {
             try {
                 val allow = withTimeoutOrNull(REVIEW_TIMEOUT_MS) { choice.await() } == true
-                if (allow && !sourceValid(execution.checkMountAccess)) {
+                if (allow && execution.checkMountAccess != null && !sourceValid(execution.checkMountAccess)) {
                     requestStop(execution, ChrootStopReason.SOURCE_REVOKED)
                     return@launch
                 }
@@ -716,6 +804,7 @@ internal class ChrootRuntimeManager internal constructor(
                                 val result = ChrootWireProtocol.exit(frame.body)
                                 execution.stopAudit.recordReason(if (result.signal == null) ChrootStopReason.NATURAL_EXIT else ChrootStopReason.TASK_SIGNAL_EXIT)
                                 execution.exitReceived = true
+                                execution.heartbeatJob?.cancel()
                                 discardWriteReviewLocked(execution)
                                 // The bootstrap can exit after STOP without ever executing the
                                 // requested command. Its exit is not a successful task execution.
@@ -752,7 +841,12 @@ internal class ChrootRuntimeManager internal constructor(
                     failChannel(execution, ChrootStopReason.PROTOCOL_FAILED)
                     return
                 }
-                if (frame.type == ChrootFrameType.STOP_REASON) scope.launch(dispatcher) { stopExecution(execution) }
+                if (frame.type == ChrootFrameType.STOP_REASON) {
+                    scope.launch(dispatcher) { stopExecution(execution) }
+                    if (execution.stopAudit.snapshot().nativeStop?.reason == ChrootNativeStopReason.LEASE_EXPIRED) {
+                        warnHeartbeat(execution, HeartbeatEvent.LEASE_EXPIRED)
+                    }
+                }
                 if (frame.type == ChrootFrameType.CLEANUP || frame.type == ChrootFrameType.EXIT) {
                     scheduleStopDeadline(execution,
                         if (frame.type == ChrootFrameType.EXIT) ChrootStopTrigger.TASK_EXIT else ChrootStopTrigger.CLEANUP)
@@ -809,6 +903,7 @@ internal class ChrootRuntimeManager internal constructor(
     private fun markStopOnlyLocked(execution: Execution, reason: ChrootStopReason?) {
         reason?.let { execution.stopAudit.recordReason(it) }
         execution.stopOnly = true
+        execution.heartbeatJob?.cancel()
         discardWriteReviewLocked(execution)
         (execution.process as? ChrootBrokerProcess)?.cancelPendingLaunch()
         execution.handle.markStopOnly()
@@ -1018,6 +1113,16 @@ internal class ChrootRuntimeManager internal constructor(
     }
 
     private companion object {
+        val sharedHeartbeatDispatcher: CoroutineDispatcher by lazy {
+            ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(64),
+                { task -> Thread(task, "chroot-heartbeat").apply { isDaemon = true } })
+                .apply { allowCoreThreadTimeOut(true) }.asCoroutineDispatcher()
+        }
+        const val MAX_BROKER_JOBS = 32
+        val sharedHeartbeatMountDispatcher: CoroutineDispatcher by lazy {
+            ThreadPoolExecutor(0, MAX_BROKER_JOBS, 30L, TimeUnit.SECONDS, SynchronousQueue(),
+                { task -> Thread(task, "chroot-heartbeat-mount").apply { isDaemon = true } }).asCoroutineDispatcher()
+        }
         const val START_TIMEOUT_MS = 5_000L
         const val REVIEW_TIMEOUT_MS = 120_000L
         const val HELPER_EXIT_WAIT_MS = 500L

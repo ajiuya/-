@@ -88,15 +88,28 @@ class PluginRuntimeProblemsTest {
     @Test fun missingContainerUsesInitializationGuidanceWithoutChangingRuntimeAndContextFailures(): Unit {
         assertMapping("CONTAINER_NOT_INITIALIZED", R.string.common_container_not_initialized)
         assertMapping("CONTAINER_NOT_INITIALIZED", R.string.common_container_not_initialized, "host.bash")
-        for (code in listOf("RUNTIME_UNAVAILABLE", "PLUGIN_START_FAILED", "HOST_ERROR", "ROOT_DISABLED", "CHROOT_INSTANCE_INVALID")) {
+        for (code in listOf("RUNTIME_UNAVAILABLE", "HOST_ERROR", "ROOT_DISABLED", "CHROOT_INSTANCE_INVALID")) {
             assertMapping(code, R.string.plugin_error_runtime)
         }
     }
 
-    @Test fun missingRuntimeAndToolCodesKeepEnvironmentGuidance(): Unit {
-        for (code in listOf("PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE", "PLUGIN_DEPENDENCY_TOOL")) {
-            assertMapping(code, R.string.plugin_error_runtime_missing)
-        }
+    @Test fun pluginRuntimeFailuresHaveDistinctGuidance(): Unit {
+        assertMapping("PLUGIN_RUNTIME_UNAVAILABLE", R.string.plugin_error_runtime_unavailable)
+        assertMapping("PLUGIN_BUSY", R.string.plugin_error_busy)
+        assertMapping("PLUGIN_HOST_BUSY", R.string.plugin_error_busy)
+        assertMapping("PLUGIN_RUNTIME_MISSING", R.string.plugin_error_runtime_missing)
+        assertMapping("PLUGIN_DEPENDENCY_TOOL", R.string.plugin_error_dependency_tool)
+        assertMapping("PLUGIN_EXITED", R.string.plugin_error_exited)
+        assertMapping("PLUGIN_START_FAILED", R.string.plugin_error_start_failed)
+        assertMapping("PLUGIN_CLEANUP_UNKNOWN", R.string.plugin_error_cleanup_unknown)
+    }
+
+    @Test fun pageInitializationKeepsExit127AsAProcessExit(): Unit {
+        val detail = "Plugin process exited with code 127"
+        val problem = pluginPageInitializationProblem(
+            com.aicode.feature.plugin.runtime.PluginProcessException("PLUGIN_EXITED", detail)
+        )
+        assertEquals(PluginProblem("PLUGIN_EXITED", R.string.plugin_error_exited, detail), problem)
     }
 
     @Test fun dependencyReadinessCodesKeepDependencyGuidance(): Unit {
@@ -106,13 +119,14 @@ class PluginRuntimeProblemsTest {
     }
 
     @Test fun dependencyConfirmationCodesKeepConfirmationGuidance(): Unit {
-        for (code in listOf("PLUGIN_CONFIRMATION_REQUIRED", "PLUGIN_DEPENDENCY_CHANGED")) {
+        for (code in listOf("PLUGIN_CONFIRMATION_REQUIRED", "PLUGIN_DEPENDENCY_CHANGED", "PLUGIN_DEPENDENCY_TARGET_CHANGED")) {
             assertMapping(code, R.string.plugin_error_dependency_confirmation)
         }
     }
 
     @Test fun staleAndChangedContextCodesKeepContextGuidance(): Unit {
-        for (code in listOf("CONTEXT_CHANGED", "CONTEXT_REQUIRED", "STALE_CONTEXT", "STALE_CAPTURE", "CONTENT_CHANGED", "PLUGIN_CAPTURE_MISMATCH")) {
+        for (code in listOf("CONTEXT_CHANGED", "CONTEXT_REQUIRED", "STALE_CONTEXT", "STALE_CAPTURE", "CONTENT_CHANGED",
+            "PLUGIN_CAPTURE_MISMATCH", "PLUGIN_CONTEXT_REQUIRED", "PLUGIN_CONTEXT_MISMATCH")) {
             assertMapping(code, R.string.plugin_error_context)
         }
     }

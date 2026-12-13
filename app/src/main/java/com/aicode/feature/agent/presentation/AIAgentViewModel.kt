@@ -611,6 +611,7 @@ class AIAgentViewModel @Inject constructor(
     fun setWorkspace(path: String, selectionId: String? = null, workspaceRef: WorkspaceRef? = null) {
         val selection = WorkspaceSelection(path, selectionId, workspaceRef)
         if (_workspaceSelection.value == selection) return
+        dismissFileMention()
         managedSelectionRequest++
         selectionLoadedWorkspace.value = null
         _sessionSelectionLoading.value = path.isNotBlank()
@@ -981,6 +982,7 @@ class AIAgentViewModel @Inject constructor(
         attachmentDraftController.close()
         draftPrefs.unregisterOnSharedPreferenceChangeListener(draftListener)
         pendingAttachmentSelection = null
+        dismissFileMention()
         browseOwnerActive.set(false)
         super.onCleared()
     }
@@ -1641,6 +1643,7 @@ class AIAgentViewModel @Inject constructor(
                     ).onStart { emit(Unit) }.map { source }
                 }
                 .collectLatest { (workspaceSelection, profile, mode, selectionRevision, configurationRevision) ->
+                    invalidateStaleFileMention()
                     val workspace = workspaceSelection.path
                     if (workspace.isBlank()) return@collectLatest
                     try {
@@ -2056,22 +2059,82 @@ class AIAgentViewModel @Inject constructor(
     val fileMentionState: StateFlow<FileMentionState> = _fileMentionState.asStateFlow()
 
     private var fileMentionJob: Job? = null
+    private var checkFileMentionSource: (() -> Unit)? = null
+
+    private fun invalidateStaleFileMention() {
+        try {
+            checkFileMentionSource?.invoke()
+        } catch (_: Exception) {
+            dismissFileMention()
+        }
+    }
+
+    private fun fileMentionPath(selection: WorkspaceSelection, execution: WorkspaceExecutionContext): String {
+        val source = execution.runtimeWorkspaceSource
+        val mapping = execution.localMapping
+        val selected = source?.selection ?: mapping?.workspaceSelection
+        val path = source?.sourcePath ?: mapping?.workspaceSourcePath ?: execution.remoteSource?.workspaceRoot
+            ?: execution.workspacePath ?: execution.localRuntimeCapture?.workspacePath
+        val ref = execution.workspaceRef
+        val backendMatches = when (ref?.backendKind) {
+            WorkspaceRef.BackendKind.NATIVE_LOCAL -> execution.mode == ExecutionMode.LOCAL_PROOT &&
+                ref.profileId == (execution.localRuntimeCapture?.profileId ?: mapping?.profile?.id)
+            WorkspaceRef.BackendKind.NATIVE_SSH -> execution.mode == ExecutionMode.REMOTE_SSH
+            WorkspaceRef.BackendKind.PLUGIN -> ref == selection.ref
+            null -> selection.ref == null
+        }
+        if (!backendMatches || execution.runtimeOwner != fileRuntimeOwner() ||
+            (selection.ref != null && ref != selection.ref) || (path != null && path != selection.path) ||
+            (selected != null && (selected.workspace?.available != true || selection.id != null && selected.id != selection.id))) {
+            throw CancellationException("File mention workspace changed")
+        }
+        return execution.localRuntimeCapture?.workspacePath ?: selection.path
+    }
 
     /**
      * 打开 `@` 菜单：当前无清单时拉取一次；一次 `@` 会话内（[dismissFileMention] 前）不重复拉取。
      */
     fun requestFileMention() {
+        invalidateStaleFileMention()
         val current = _fileMentionState.value
         if (current is FileMentionState.Ready || current is FileMentionState.Loading) return
         fileMentionJob?.cancel()
+        val selection = _workspaceSelection.value
+        if (selection.path.isBlank()) {
+            _fileMentionState.value = FileMentionState.Unavailable
+            return
+        }
+        val modeRevision = executionModeHolder.modeSelectionRevision
+        val profileRevision = containerSettingsRepository.activeProfileSelectionRevision
+        val configurationRevision = containerSettingsRepository.profileConfigurationRevision
+        val checkSelection = {
+            if (_workspaceSelection.value !== selection || executionModeHolder.modeSelectionRevision != modeRevision ||
+                containerSettingsRepository.activeProfileSelectionRevision != profileRevision ||
+                containerSettingsRepository.profileConfigurationRevision != configurationRevision) {
+                throw CancellationException("File mention execution source changed")
+            }
+        }
+        checkFileMentionSource = checkSelection
         _fileMentionState.value = FileMentionState.Loading
         fileMentionJob = viewModelScope.launch {
-            val result = fileMentionRepository.loadFiles(_currentWorkspace.value)
-            _fileMentionState.value = when (result) {
-                is FileMentionRepository.LoadResult.Success -> FileMentionState.Ready(result.files)
-                FileMentionRepository.LoadResult.Unavailable -> FileMentionState.Unavailable
-                is FileMentionRepository.LoadResult.Failed -> FileMentionState.Error(result.message)
+            val next = try {
+                val execution = withContext(Dispatchers.IO) { freezeFileExecution(checkUiSource = checkSelection) }
+                execution.checkCurrent()
+                val path = fileMentionPath(selection, execution)
+                checkFileMentionSource = execution::checkCurrent
+                val result = withContext(Dispatchers.IO + execution) { fileMentionRepository.loadFiles(path) }
+                execution.checkCurrent()
+                when (result) {
+                    is FileMentionRepository.LoadResult.Success -> FileMentionState.Ready(result.files)
+                    FileMentionRepository.LoadResult.Unavailable -> FileMentionState.Unavailable
+                    is FileMentionRepository.LoadResult.Failed -> FileMentionState.Error(result.message)
+                }
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                FileMentionState.Unavailable
             }
+            currentCoroutineContext().ensureActive()
+            if (_workspaceSelection.value === selection) _fileMentionState.value = next
         }
     }
 
@@ -2079,6 +2142,7 @@ class AIAgentViewModel @Inject constructor(
     fun dismissFileMention() {
         fileMentionJob?.cancel()
         fileMentionJob = null
+        checkFileMentionSource = null
         _fileMentionState.value = FileMentionState.Idle
     }
 

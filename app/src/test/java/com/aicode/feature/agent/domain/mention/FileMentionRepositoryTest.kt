@@ -1,11 +1,17 @@
 package com.aicode.feature.agent.domain.mention
 
+import com.aicode.feature.agent.domain.container.BoundedOutput
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandResult
+import com.aicode.feature.agent.domain.container.ContainerNotInitializedException
+import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import io.mockk.coEvery
 import io.mockk.mockk
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -56,6 +62,60 @@ class FileMentionRepositoryTest {
         )
         val result = repository.loadFiles("/root/workspace") as FileMentionRepository.LoadResult.Success
         assertEquals(listOf("a.kt", "sub/b.kt"), result.files)
+    }
+
+    @Test
+    fun loadFiles_rejectsUnknownStatusAndDiagnosticsInsteadOfOfferingThemAsFiles() = runTest {
+        for (result in listOf(
+            CommandResult("partial.kt\n[timeout]", null),
+            CommandResult("partial.kt", -1),
+            CommandResult("cd: cannot access workspace", 1),
+            CommandResult("a.kt\nrg: Permission denied", 2),
+            CommandResult("rg: IO error for operation on .", 0),
+            CommandResult("partial.kt", 0, outputTruncated = true)
+        )) {
+            coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } returns result
+            assertTrue(result.toString(), repository.loadFiles("/work") is FileMentionRepository.LoadResult.Failed)
+        }
+        coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } returns CommandResult("\n", 1)
+        assertEquals(FileMentionRepository.LoadResult.Success(emptyList()), repository.loadFiles("/work"))
+    }
+
+    @Test
+    fun loadFiles_truncatedEngineOutputOnlyOffersCompletePaths() = runTest {
+        val output = BoundedOutput().apply {
+            append("head.kt\n")
+            repeat(4000) { append("folder/entry.kt\n") }
+            append("tail.kt\n")
+        }
+        assertTrue(output.truncated)
+        coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } returns CommandResult(output.build(), 0, output.truncated)
+        assertEquals(
+            FileMentionRepository.LoadResult.Success(listOf("head.kt", "folder/entry.kt", "tail.kt")),
+            repository.loadFiles("/work")
+        )
+    }
+
+    @Test
+    fun loadFiles_missingRgAndUnavailableRuntimeAreNotCommandResults() = runTest {
+        for (result in listOf(CommandResult("", 127), CommandResult("sh: rg: not found", 1),
+            CommandResult("bash: line 1: rg: command not found", null))) {
+            coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } returns result
+            assertEquals(FileMentionRepository.LoadResult.Unavailable, repository.loadFiles("/work"))
+        }
+        for (failure in listOf(LocalRuntimeAuthorizationRequired(), ContainerNotInitializedException(), UnsupportedOperationException())) {
+            coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } throws failure
+            assertEquals(FileMentionRepository.LoadResult.Unavailable, repository.loadFiles("/work"))
+        }
+    }
+
+    @Test
+    fun loadFiles_commandExceptionIsHandledButCancellationIsRethrown() = runTest {
+        coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } throws IOException("transport failed")
+        assertTrue(repository.loadFiles("/work") is FileMentionRepository.LoadResult.Failed)
+        val cancellation = CancellationException("cancelled")
+        coEvery { engine.runCommandSyncIfReady(any(), any(), any()) } throws cancellation
+        assertSame(cancellation, runCatching { repository.loadFiles("/work") }.exceptionOrNull())
     }
 
     @Test

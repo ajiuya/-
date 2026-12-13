@@ -67,6 +67,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -77,6 +78,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -163,6 +165,75 @@ class WorkspaceInitializationTest {
             }
             settingsOwner.cancelAndJoin()
         } finally { unmockkObject(FileLogger) }
+    }
+
+    @Test
+    fun concurrentPluginLaunchesStayOutOfLocalSelectionAndBothWorkspaceInventories() = runBlocking {
+        val projects = repository.pluginLaunchProjects
+        val launches = (1..12).map { index ->
+            async(Dispatchers.IO) { PluginLaunchDirectory.prepare(projects, "sample.${index % 2}", "v1") }
+        }.awaitAll()
+        assertEquals(2, launches.map { it.directory }.distinct().size)
+        val base = requireNotNull(launches.first().directory.parentFile)
+        assertTrue(PluginLaunchDirectory.isReserved(projects, base.name))
+        launches.forEach { it.checkCurrent() }
+        repository.initialize()
+        assertEquals("default", repository.current.value?.name)
+        repository.selectWorkspace(base.name)
+        assertEquals("default", repository.current.value?.name)
+        localDirectory(".ordinary")
+        localDirectory("${base.name}-other")
+        repository.refreshAvailability()
+        val expected = setOf("default", ".ordinary", "${base.name}-other")
+        assertEquals(expected, repository.workspaces.value.map { it.name }.toSet())
+        assertEquals(expected, repository.captureBackupLocalWorkspaces().map { it.workspace.name }.toSet())
+        assertNull(repository.createWorkspace(base.name))
+        repository.deleteWorkspace(base.name)
+        launches.forEach { it.checkCurrent() }
+    }
+
+    @Test
+    fun aUserDirectoryWithTheLaunchNameIsNotClaimedHiddenOrModified() = runBlocking {
+        val user = localDirectory(".ajiu-plugin-launch")
+        val sentinel = File(user, "keep.txt").apply { writeText("existing project") }
+        assertThrows(IOException::class.java) {
+            PluginLaunchDirectory.prepare(repository.pluginLaunchProjects, "sample.plugin", "v1")
+        }
+        repository.initialize()
+        assertEquals(user.path, repository.current.value?.path)
+        assertEquals(user.path, repository.workspaces.value.single().path)
+        assertEquals(user.path, repository.captureBackupLocalWorkspaces().single().workspace.path)
+        assertEquals(listOf(sentinel), user.listFiles()!!.toList())
+        assertEquals("existing project", sentinel.readText())
+    }
+
+    @Test
+    fun recheckRejectsReplacedParentEvenWhenTheOriginalLaunchLeafWasMovedBack() {
+        val projects = repository.pluginLaunchProjects
+        val launch = PluginLaunchDirectory.prepare(projects, "sample.plugin", "v1")
+        val base = requireNotNull(launch.directory.parentFile)
+        val moved = temporary.root.resolve("moved")
+        Files.move(base.toPath(), moved.toPath())
+        assertThrows(IOException::class.java) { launch.checkCurrent() }
+        assertFalse(base.exists())
+        assertTrue(base.mkdir())
+        Files.move(moved.resolve(launch.directory.name).toPath(), launch.directory.toPath())
+        assertThrows(IOException::class.java) { launch.checkCurrent() }
+        assertFalse(PluginLaunchDirectory.isReserved(projects, base.name))
+        assertThrows(IOException::class.java) { PluginLaunchDirectory.prepare(projects, "sample.plugin", "v1") }
+    }
+
+    @Test
+    fun linkedProjectsOrServiceParentCannotReceiveLaunchFiles() {
+        val projects = repository.pluginLaunchProjects
+        val target = temporary.newFolder("elsewhere")
+        Files.createSymbolicLink(projects.toPath(), target.toPath())
+        assertThrows(IOException::class.java) { PluginLaunchDirectory.prepare(projects, "sample.plugin", "v1") }
+        Files.delete(projects.toPath())
+        assertTrue(projects.mkdir())
+        Files.createSymbolicLink(projects.resolve(".ajiu-plugin-launch").toPath(), target.toPath())
+        assertThrows(IOException::class.java) { PluginLaunchDirectory.prepare(projects, "sample.plugin", "v1") }
+        assertTrue(target.list()!!.isEmpty())
     }
 
     @Test

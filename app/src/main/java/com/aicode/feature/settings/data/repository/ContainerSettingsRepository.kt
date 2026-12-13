@@ -2,6 +2,7 @@ package com.aicode.feature.settings.data.repository
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -12,19 +13,22 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
+import com.aicode.feature.agent.domain.container.chroot.PinnedChrootEntry
+import com.aicode.feature.agent.domain.container.chroot.openChrootEntry
 import com.aicode.feature.agent.domain.container.ExecutionBackend
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.versionFromDownloadFileName
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -32,6 +36,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.Collections
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -77,10 +82,15 @@ private fun ContainerProfile.frozenProfile(): ContainerProfile = copy(
     env = Collections.unmodifiableMap(env.toMap())
 )
 
+private fun List<ContainerProfile>.preferredLocal(defaultId: String): ContainerProfile? =
+    firstOrNull { it.id == defaultId && it.isNativeLocal } ?: firstOrNull { it.isNativeLocal }
+
 private fun List<ContainerProfile>.defaultRuntimeProfile(defaultId: String): ContainerProfile =
-    firstOrNull { it.id == defaultId && it.isNativeLocal }
-        ?: firstOrNull { it.isNativeLocal }
-        ?: ContainerProfile.BUILTIN_ALPINE.frozenProfile()
+    preferredLocal(defaultId) ?: ContainerProfile.BUILTIN_ALPINE.frozenProfile()
+
+private fun List<ContainerProfile>.afterChrootRemoval(defaultId: String): ContainerProfile? =
+    preferredLocal(defaultId) ?: firstOrNull { it.mode == ExecutionMode.REMOTE_SSH && it.rootfsSource is RootfsSource.RemoteSsh }
+        ?: ContainerProfile.BUILTIN_ALPINE.takeIf { isEmpty() }
 
 class ContainerProfileSnapshot internal constructor(
     val selectedProfileId: String,
@@ -94,6 +104,11 @@ class ContainerProfileSnapshot internal constructor(
     val activeProfile: ContainerProfile = this.profiles.firstOrNull { it.id == selectedProfileId }
         ?: this.profiles.firstOrNull()
         ?: ContainerProfile.BUILTIN_ALPINE
+
+    internal fun chrootRemovalFallback(removed: ContainerProfile): ContainerProfile? =
+        if (selectedProfileId == removed.id && removed.isChroot) {
+            profiles.filterNot { it.id == removed.id }.afterChrootRemoval(defaultContainerId)
+        } else null
 
     fun resolveRuntimeProfile(useDefault: Boolean): ContainerProfile =
         profiles.firstOrNull { !useDefault && it.id == selectedProfileId && it.isNativeLocal }
@@ -121,10 +136,13 @@ class ContainerRuntimeProfileSnapshot internal constructor(
 @Singleton
 class ContainerSettingsRepository internal constructor(
     private val dataStore: DataStore<Preferences>,
+    private val filesDir: File? = null,
+    private val openImportDirectory: (File) -> PinnedChrootEntry = { openChrootEntry(it, true) },
     private val verifyDirectories: (List<ChrootHostDirectory>) -> Unit = { require(it.isEmpty()) }
 ) {
     @Inject
-    constructor(@ApplicationContext context: Context) : this(context.containerDataStore, { ChrootHostDirectories.verifyAll(context, it) })
+    constructor(@ApplicationContext context: Context) : this(context.containerDataStore, context.filesDir,
+        verifyDirectories = { ChrootHostDirectories.verifyAll(context, it) })
 
     private companion object {
         val ACTIVE_PROFILE_ID_KEY = stringPreferencesKey("active_profile_id")
@@ -182,9 +200,7 @@ class ContainerSettingsRepository internal constructor(
         ContainerProfileSnapshot(
             prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID,
             prefs[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID,
-            prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList(),
+            prefs.profilesOrEmpty(),
             activeProfileSelectionRevision,
             profileConfigurationRevision,
             snapshotIdentity
@@ -253,18 +269,21 @@ class ContainerSettingsRepository internal constructor(
         prefs[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
     }
 
-    /** 用户自定义 profile 列表（不含内置）。解析失败回退空列表。 */
-    val customProfilesFlow: Flow<List<ContainerProfile>> = dataStore.data.map { prefs ->
-        prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
+    private fun Preferences.profilesOrEmpty(): List<ContainerProfile> =
+        this[CUSTOM_PROFILES_KEY]?.let { raw ->
             runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
         } ?: emptyList()
-    }
+
+    /** 用户自定义 profile 列表（不含内置）。解析失败回退空列表。 */
+    val customProfilesFlow: Flow<List<ContainerProfile>> = dataStore.data.map { it.profilesOrEmpty() }
 
     /**
      * 当前选中的 profile。id 在列表中已不存在（被删除）时回退列表首项，列表为空回退内置 Alpine，
      * 保证调用方总能拿到一个可用 profile。
      */
-    val activeProfileFlow: Flow<ContainerProfile> = combine(activeProfileIdFlow, customProfilesFlow) { id, profiles ->
+    val activeProfileFlow: Flow<ContainerProfile> = dataStore.data.map { prefs ->
+        val id = prefs[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+        val profiles = prefs.profilesOrEmpty()
         profiles.firstOrNull { it.id == id }
             ?: profiles.firstOrNull()
             ?: ContainerProfile.BUILTIN_ALPINE
@@ -385,7 +404,7 @@ class ContainerSettingsRepository internal constructor(
         } ?: emptyList()
     }
 
-    suspend fun upsertDownloadedImage(record: DownloadedImageRecord) {
+    suspend fun upsertDownloadedImage(record: DownloadedImageRecord): Unit = profileMutation.withLock {
         dataStore.edit { prefs ->
             val current = prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
@@ -395,7 +414,7 @@ class ContainerSettingsRepository internal constructor(
         }
     }
 
-    suspend fun removeDownloadedImage(entryId: String) {
+    suspend fun removeDownloadedImage(entryId: String): Unit = profileMutation.withLock {
         dataStore.edit { prefs ->
             val current = prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
                 runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
@@ -454,6 +473,27 @@ class ContainerSettingsRepository internal constructor(
         if (changed) publishProfileConfigurationChange()
     }
 
+    private fun MutablePreferences.updateChrootRemovalReferences(
+        snapshot: ContainerProfileSnapshot,
+        profile: ContainerProfile,
+        next: List<ContainerProfile>
+    ): Boolean {
+        val selected = this[ACTIVE_PROFILE_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+        val default = this[DEFAULT_CONTAINER_ID_KEY]?.takeIf { it.isNotBlank() } ?: ContainerProfile.BUILTIN_ID
+        if (selected != snapshot.selectedProfileId || default != snapshot.defaultContainerId) {
+            throw CancellationException("CHROOT selection changed before removal")
+        }
+        if (selected == profile.id) {
+            val fallback = next.afterChrootRemoval(default)
+            if (fallback == null || fallback != snapshot.chrootRemovalFallback(profile)) {
+                throw CancellationException("CHROOT removal fallback changed")
+            }
+            this[ACTIVE_PROFILE_ID_KEY] = fallback.id
+        }
+        if (default == profile.id) this[DEFAULT_CONTAINER_ID_KEY] = next.defaultRuntimeProfile(default).id
+        return selected == profile.id
+    }
+
     suspend fun publishChrootInstance(
         snapshot: ContainerProfileSnapshot,
         profile: ContainerProfile,
@@ -484,16 +524,7 @@ class ContainerSettingsRepository internal constructor(
             }
             profileChangePending.set(true)
             prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, next)
-            if (instance == null) {
-                val fallback = next.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID
-                if (prefs[ACTIVE_PROFILE_ID_KEY] == profile.id) {
-                    prefs[ACTIVE_PROFILE_ID_KEY] = fallback
-                    selectionChanged = true
-                }
-                if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) {
-                    prefs[DEFAULT_CONTAINER_ID_KEY] = next.defaultRuntimeProfile(profile.id).id
-                }
-            }
+            if (instance == null) selectionChanged = prefs.updateChrootRemovalReferences(snapshot, profile, next)
         }
         if (selectionChanged) {
             val revision = profileSelectionRevision.incrementAndGet()
@@ -522,20 +553,67 @@ class ContainerSettingsRepository internal constructor(
             val next = current.filterNot { it.id == profile.id }
             profileChangePending.set(true)
             prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, next)
-            val fallback = next.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID
-            if (prefs[ACTIVE_PROFILE_ID_KEY] == profile.id) {
-                prefs[ACTIVE_PROFILE_ID_KEY] = fallback
-                selectionChanged = true
-            }
-            if (prefs[DEFAULT_CONTAINER_ID_KEY] == profile.id) {
-                prefs[DEFAULT_CONTAINER_ID_KEY] = next.defaultRuntimeProfile(profile.id).id
-            }
+            selectionChanged = prefs.updateChrootRemovalReferences(snapshot, profile, next)
         }
         if (selectionChanged) {
             val revision = profileSelectionRevision.incrementAndGet()
             _profileSelectionRevisions.update { maxOf(it, revision) }
         }
         publishProfileConfigurationChange()
+    }
+
+    internal suspend fun reviewChrootImportCopy(
+        snapshot: ContainerProfileSnapshot,
+        profile: ContainerProfile
+    ): ChrootImportCopy? {
+        val base = filesDir ?: return null
+        if (profile.rootfsSource !is RootfsSource.LocalFile) return null
+        checkProfileSnapshot(snapshot)
+        return withContext(Dispatchers.IO) {
+            val prefs = dataStore.data.first()
+            currentCoroutineContext().ensureActive()
+            captureChrootImport(base, prefs, snapshot, profile)
+        }
+    }
+
+    private fun captureChrootImport(
+        base: File,
+        prefs: Preferences,
+        snapshot: ContainerProfileSnapshot,
+        profile: ContainerProfile
+    ): ChrootImportCopy? = try {
+        val profiles = prefs[CUSTOM_PROFILES_KEY]?.let { json.decodeFromString(profileSerializer, it) }
+        val downloads = prefs[DOWNLOADED_IMAGES_KEY]?.let { json.decodeFromString(downloadedImageSerializer, it) }.orEmpty()
+        if (profiles == null || profiles != snapshot.profiles || profiles.singleOrNull { it.id == profile.id } != profile) null
+        else ChrootImportCopy.capture(base, profile, profiles.filterNot { it.id == profile.id }, downloads)
+    } catch (_: Exception) { null }
+
+    internal suspend fun finishChrootRemoval(
+        reviewed: ContainerProfileSnapshot,
+        removed: ContainerProfile,
+        importCopy: ChrootImportCopy?,
+        applyMode: suspend (ExecutionMode) -> Unit
+    ) = profileMutation.withLock {
+        if (reviewed.repositoryIdentity !== snapshotIdentity || !removed.isChroot || removed.isBuiltin ||
+            reviewed.profiles.singleOrNull { it.id == removed.id } != removed ||
+            profileConfigurationRevision != reviewed.configurationRevision + 1) return@withLock
+        val prefs = dataStore.data.first()
+        val profiles = prefs[CUSTOM_PROFILES_KEY]?.let { json.decodeFromString(profileSerializer, it) } ?: return@withLock
+        if (profiles.any { it.id == removed.id }) return@withLock
+        val target = reviewed.chrootRemovalFallback(removed)
+        if (target != null && activeProfileSelectionRevision == reviewed.selectionRevision + 1 &&
+            prefs[ACTIVE_PROFILE_ID_KEY] == target.id && (profiles.singleOrNull { it.id == target.id } == target ||
+                (profiles.isEmpty() && target == ContainerProfile.BUILTIN_ALPINE))) {
+            currentCoroutineContext().ensureActive()
+            applyMode(target.mode)
+        }
+        if (importCopy != null && filesDir != null) withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val downloads = prefs[DOWNLOADED_IMAGES_KEY]?.let { json.decodeFromString(downloadedImageSerializer, it) }.orEmpty()
+                importCopy.deleteIfUnchanged(filesDir, removed, profiles, downloads, openImportDirectory)
+            } catch (_: Exception) { }
+        }
     }
 
     suspend fun deleteCustomProfile(id: String): Unit = mutateProfiles {

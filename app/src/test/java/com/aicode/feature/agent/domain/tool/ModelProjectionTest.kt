@@ -75,4 +75,9 @@ class ModelProjectionTest {
     fun nonFileToolIsNotProjected() {
         assertNull(modelToolResultText("readFile", editFileResult))
     }
+
+    @Test
+    fun nonFileToolSkipsProjectionBeforeReadingStatusShape() {
+        assertNull(modelToolResultText("readFile", """{"status":{},"data":{}}"""))
+    }
 }

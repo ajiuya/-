@@ -8,15 +8,19 @@ import com.aicode.feature.agent.domain.tool.FileVersionRegistry
 import com.aicode.feature.agent.domain.tool.WorkspaceFileLock
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.FileEntry
+import com.aicode.feature.workspace.domain.FileReadTooLargeException
 import com.aicode.feature.workspace.domain.sha256Fingerprint
 import com.aicode.testutil.TestFileAccessProvider
 import kotlinx.coroutines.test.runTest
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.Charset
 
@@ -33,6 +37,7 @@ class CheckpointManagerSessionIsolationTest {
     private val filesDir = File(root, "files").apply { mkdirs() }
     private val workspace = File(root, "workspace").apply { mkdirs() }
 
+    private val snapshotLimit = 8L * 1024 * 1024
     private val dao = FakeCheckpointDao()
     private val fileAccess = LocalFileAccess()
     private val versions = FileVersionRegistry()
@@ -47,6 +52,45 @@ class CheckpointManagerSessionIsolationTest {
     @After
     fun tearDown() {
         root.deleteRecursively()
+    }
+
+    @Test
+    fun beforeFileModified_atLimitUsesOneBoundedReadForFingerprintAndUtf8Snapshot() = runTest {
+        val original = ByteArray(snapshotLimit.toInt()) { 'x'.code.toByte() }
+        "快照".encodeToByteArray().copyInto(original)
+        original[original.lastIndex] = 0xff.toByte()
+        val path = File(workspace, "limit.txt").apply { writeBytes(original) }.absolutePath
+        val cp = manager.createCheckpoint("sessionA", "msgA", "A 的请求")
+
+        manager.beforeFileModified("sessionA", path)
+        File(path).writeText("updated")
+        manager.beforeFileModified("sessionA", path)
+
+        assertEquals(listOf("readBytes($path, $snapshotLimit)"), fileAccess.reads)
+        val snapshot = dao.getFileSnapshotsForCheckpoint(cp.id).single()
+        assertEquals(sha256Fingerprint(original), snapshot.fingerprint)
+        val backup = File(filesDir, "checkpoints/${snapshot.snapshotRelativePath}")
+        assertArrayEquals(original.decodeToString().encodeToByteArray(), backup.readBytes())
+    }
+
+    @Test
+    fun beforeFileModified_oneByteOverLimitPreservesSourceAndLeavesNoSnapshot() = runTest {
+        val original = ByteArray(snapshotLimit.toInt() + 1) { 'x'.code.toByte() }
+        val source = File(workspace, "oversize.txt").apply { writeBytes(original) }
+        val cp = manager.createCheckpoint("sessionA", "msgA", "A 的请求")
+
+        val failure = try {
+            manager.beforeFileModified("sessionA", source.absolutePath)
+            throw AssertionError("超出快照上限应抛出 IOException")
+        } catch (e: IOException) {
+            e
+        }
+
+        assertEquals(listOf("readBytes(${source.absolutePath}, $snapshotLimit)"), fileAccess.reads)
+        assertSame(checkNotNull(fileAccess.tooLarge), generateSequence(failure.cause) { it.cause }.lastOrNull())
+        assertArrayEquals(original, source.readBytes())
+        assertTrue(File(filesDir, "checkpoints").walkTopDown().none { it.isFile })
+        assertTrue(dao.getFileSnapshotsForCheckpoint(cp.id).isEmpty())
     }
 
     @Test
@@ -279,7 +323,13 @@ class CheckpointManagerSessionIsolationTest {
     }
 
     private class LocalFileAccess : FileAccessProvider {
-        override fun readFile(path: String): String = File(path).readText()
+        val reads = mutableListOf<String>()
+        var tooLarge: FileReadTooLargeException? = null
+
+        override fun readFile(path: String): String {
+            reads += "readFile($path)"
+            return File(path).readText()
+        }
         override fun writeFile(path: String, content: String, overwrite: Boolean, encoding: Charset) {
             File(path).parentFile?.mkdirs()
             File(path).writeText(content, encoding)
@@ -298,15 +348,26 @@ class CheckpointManagerSessionIsolationTest {
 
         /** 真实实现而非抛异常：checkpoint 回滚前要按指纹判断文件是否已被其他会话改动。 */
         override fun fingerprint(path: String): String? {
+            reads += "fingerprint($path)"
             val file = File(path)
             if (!file.isFile) return null
             return sha256Fingerprint(file.readBytes())
         }
         override fun permissions(path: String): String = throw UnsupportedOperationException()
         override fun listFiles(path: String): List<FileEntry> = throw UnsupportedOperationException()
-        override fun readBytes(path: String): ByteArray = throw UnsupportedOperationException()
-        override fun readBytes(path: String, maxBytes: Long): ByteArray =
-            TestFileAccessProvider().readBytes(path, maxBytes)
+        override fun readBytes(path: String): ByteArray {
+            reads += "readBytes($path)"
+            throw UnsupportedOperationException()
+        }
+        override fun readBytes(path: String, maxBytes: Long): ByteArray {
+            reads += "readBytes($path, $maxBytes)"
+            return try {
+                TestFileAccessProvider().readBytes(path, maxBytes)
+            } catch (e: FileReadTooLargeException) {
+                tooLarge = e
+                throw e
+            }
+        }
         override fun resolvePath(path: String, followFinalLink: Boolean): String =
             TestFileAccessProvider().resolvePath(path, followFinalLink)
         override fun writeBytes(path: String, bytes: ByteArray, overwrite: Boolean) {

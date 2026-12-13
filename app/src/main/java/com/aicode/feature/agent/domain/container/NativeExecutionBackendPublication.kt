@@ -47,6 +47,8 @@ class NativeExecutionBackendPublication @Inject constructor(
             }
             var previousModeRevision: Long? = null
             var previousProfileRevision: Long? = null
+            var localPublication: ExecutionBackendRegistry.Publication? = null
+            var remotePublication: ExecutionBackendRegistry.Publication? = null
             combine(settings.activeProfileFlow, settings.profileConfigurationRevisions,
                 modes.modeSelectionRevisions, connection.identityState) { _, _, _, _ -> Unit }
                 .collectLatest {
@@ -56,21 +58,26 @@ class NativeExecutionBackendPublication @Inject constructor(
                     val local = profile.profiles.firstOrNull { it.id == profile.selectedProfileId && it.mode == ExecutionMode.LOCAL_PROOT }
                         ?: profile.profiles.firstOrNull { it.id == profile.defaultContainerId && it.mode == ExecutionMode.LOCAL_PROOT }
                         ?: profile.profiles.firstOrNull { it.mode == ExecutionMode.LOCAL_PROOT }
+                        ?: ContainerProfile.BUILTIN_ALPINE.takeIf { profile.profiles.isEmpty() }
                     fun checkProfile() {
                         settings.checkProfileSnapshot(profile)
                         if (modes.modeSelectionRevision != modeRevision) throw CancellationException("Native backend selection changed")
                     }
                     if (local != null) {
-                        registry.publish(NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
+                        localPublication = registry.publish(NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
                             WorkspaceRef.nativeLocal(local.id, "/").backendInstanceId, local.name,
                             BackendCapabilities(terminal = true, isRemoteEnvironment = false,
                                 projectConfigLocation = ProjectConfigLocation.WORKSPACE_DIR),
                             localCommands, localFiles, localTerminals), profile, ::checkProfile)
+                    } else {
+                        checkProfile()
+                        localPublication?.let(registry::revoke)
+                        localPublication = null
                     }
                     val config = connection.config
-                    if (config != null) {
+                    if (config != null && profile.profiles.any { it.mode == ExecutionMode.REMOTE_SSH && it.rootfsSource is RootfsSource.RemoteSsh }) {
                         val identity = connection.identityState.value
-                        registry.publish(NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID,
+                        remotePublication = registry.publish(NativeExecutionBackend(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID,
                             WorkspaceRef.nativeSsh(config.host, config.port, config.username, "/").backendInstanceId,
                             profile.profiles.firstOrNull { it.id == profile.selectedProfileId }?.name ?: "SSH",
                             BackendCapabilities(terminal = true, isRemoteEnvironment = true),
@@ -80,6 +87,10 @@ class NativeExecutionBackendPublication @Inject constructor(
                                 throw CancellationException("Native SSH backend changed")
                             }
                         }
+                    } else {
+                        checkProfile()
+                        remotePublication?.let(registry::revoke)
+                        remotePublication = null
                     }
                     val nativeSelectionChanged = previousModeRevision != null &&
                         (previousModeRevision != modeRevision || previousProfileRevision != profile.selectionRevision)

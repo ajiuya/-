@@ -65,40 +65,83 @@ data class PluginDependencyRequest(
 class PluginDependencyPreparer internal constructor(
     private val pluginManager: PluginManager,
     private val runtimeManager: PluginRuntimeManager,
-    private val clock: () -> Long = System::currentTimeMillis
+    private val launches: PluginLaunchCaptureFactory?,
+    private val clock: () -> Long
 ) {
-    @Inject constructor(pluginManager: PluginManager, runtimeManager: PluginRuntimeManager) :
-        this(pluginManager, runtimeManager, System::currentTimeMillis)
+    @Inject constructor(pluginManager: PluginManager, runtimeManager: PluginRuntimeManager, launches: PluginLaunchCaptureFactory) :
+        this(pluginManager, runtimeManager, launches, System::currentTimeMillis)
 
-    private class Pending(val request: PluginDependencyRequest, val target: PluginDependencyTarget, val checkCurrent: () -> Unit)
+    constructor(pluginManager: PluginManager, runtimeManager: PluginRuntimeManager) :
+        this(pluginManager, runtimeManager, null, System::currentTimeMillis)
+
+    internal constructor(pluginManager: PluginManager, runtimeManager: PluginRuntimeManager, clock: () -> Long) :
+        this(pluginManager, runtimeManager, null, clock)
+
+    private class Lease(private val expiresAt: Long, private val clock: () -> Long) {
+        private enum class State { PENDING, IN_USE, CLOSED }
+        @Volatile private var state = State.PENDING
+
+        fun checkCurrent() {
+            val current = state
+            if (current == State.CLOSED || current == State.PENDING && clock() >= expiresAt) {
+                throw CancellationException("Dependency preparation source expired")
+            }
+        }
+
+        fun consume() { state = State.IN_USE }
+        fun close() { state = State.CLOSED }
+    }
+
+    private class Pending(val request: PluginDependencyRequest, val target: PluginDependencyTarget,
+        val capture: PluginCapture, val lease: Lease)
     private val lock = Any()
+    private var describing = 0
     private val requests = mutableMapOf<String, Pending>()
     private val confirmations = mutableMapOf<String, Pending>()
 
     suspend fun describe(capture: PluginCapture): PluginDependencyRequest? = withContext(Dispatchers.IO) {
         capture.checkCurrent()
         if (capture.content.runtime?.dependencies == null) return@withContext null
+        if (capture.cleanup) throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "An active plugin is required to prepare dependencies")
         val inputs = PluginDependencyImage.inputs(capture)
-        val target = runtimeManager.captureDependencyTarget()
-        capture.checkCurrent()
         val request = PluginDependencyRequest(UUID.randomUUID().toString(), capture.id, capture.installRevision,
             capture.activationEpoch, inputs.digest, inputs.tool, clock() + 5 * 60_000)
+        val lease = Lease(request.expiresAt, clock)
         synchronized(lock) {
             prune()
-            if (requests.size + confirmations.size >= 32) throw PluginProcessException("PLUGIN_DEPENDENCY_BUSY", "Dependency confirmation limit reached")
-            requests[request.requestId] = Pending(request, target, capture::checkActive)
+            if (requests.size + confirmations.size + describing >= 32) throw PluginProcessException("PLUGIN_DEPENDENCY_BUSY", "Dependency confirmation limit reached")
+            describing++
         }
-        request
+        try {
+            val source = launches?.captureDependencySource(capture, request, lease::checkCurrent)
+            val target = runtimeManager.captureDependencyTarget(source)
+            capture.checkCurrent()
+            currentCoroutineContext().ensureActive()
+            lease.checkCurrent()
+            synchronized(lock) { requests[request.requestId] = Pending(request, target, capture, lease) }
+            request
+        } catch (failure: Throwable) {
+            lease.close()
+            throw failure
+        } finally {
+            synchronized(lock) { describing-- }
+        }
     }
 
     fun confirm(request: PluginDependencyRequest): String = synchronized(lock) {
         prune()
         val pending = requests.remove(request.requestId)
-        if (pending == null || pending.request != request || request.expiresAt <= clock()) {
-            throw PluginProcessException("PLUGIN_CONFIRMATION_REQUIRED", "A current native dependency confirmation is required")
+        try {
+            if (pending == null || pending.request != request || request.expiresAt <= clock()) {
+                throw PluginProcessException("PLUGIN_CONFIRMATION_REQUIRED", "A current native dependency confirmation is required")
+            }
+            pending.capture.checkActive()
+            pending.target.source?.snapshot?.checkCurrent()
+            UUID.randomUUID().toString().also { confirmations[it] = pending }
+        } catch (failure: Throwable) {
+            pending?.lease?.close()
+            throw failure
         }
-        pending.checkCurrent()
-        UUID.randomUUID().toString().also { confirmations[it] = pending }
     }
 
     suspend fun prepareDependencies(
@@ -107,11 +150,14 @@ class PluginDependencyPreparer internal constructor(
         expectedDigest: String
     ): PluginDependencyResult = withContext(Dispatchers.IO) {
         val pending = synchronized(lock) { prune(); confirmations.remove(confirmedToken) }
-        if (pending == null || pending.request.expiresAt <= clock() ||
+        if (pending == null || pending.request.expiresAt <= clock() || capture.cleanup ||
+            pending.capture.contentHash != capture.contentHash || pending.capture.installDir != capture.installDir ||
             pending.request.pluginId != capture.id || pending.request.installRevision != capture.installRevision ||
             pending.request.activationEpoch != capture.activationEpoch || pending.request.inputDigest != expectedDigest) {
+            pending?.lease?.close()
             return@withContext PluginDependencyResult.Failed("A current one-use native dependency confirmation is required", "PLUGIN_CONFIRMATION_REQUIRED")
         }
+        pending.lease.consume()
         try {
             runtimeManager.withDependencyPreparation(capture, pending.target) {
                 if (pending.request.expiresAt <= clock()) {
@@ -140,21 +186,15 @@ class PluginDependencyPreparer internal constructor(
                         checkCurrent()
                         val directory = if (generation.shared) generation.directory else generation.image(capture)
                         val command = if (inputs.tool == "npm") {
-                            listOf("/bin/sh", "-c",
-                                "command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || exit 127; exec npm \"\$@\"",
-                                "plugin-dependencies") + if (inputs.hasLock) {
+                            listOf("npm") + if (inputs.hasLock) {
                                 listOf("ci", "--no-audit", "--no-fund")
                             } else listOf("install", "--no-audit", "--no-fund", "--package-lock=false")
                         } else {
-                            listOf("/bin/sh", "-c",
-                                "command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1 || exit 127; exec python3 -m pip \"\$@\"",
-                                "plugin-dependencies", "install", "--disable-pip-version-check", "--no-input", "--target",
+                            listOf("python3", "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--target",
                                 containerPath(generation.output("pip")), "-r", inputs.relativeFile)
                         }
-                        val result = run(directory, command)
+                        val result = run(directory, command, inputs.tool)
                         checkCurrent()
-                        if (result == 127) return@withDependencyPreparation PluginDependencyResult.MissingRuntime(
-                            "Install node/npm or python3/pip in the local container environment before retrying")
                         if (result != 0) return@withDependencyPreparation PluginDependencyResult.Failed(
                             "Dependency preparation failed (exit $result)", "PLUGIN_DEPENDENCY_FAILED")
                         if (PluginDependencyImage.inputs(capture).digest != expectedDigest) {
@@ -172,6 +212,7 @@ class PluginDependencyPreparer internal constructor(
                         preparationContext.ensureActive()
                         checkCurrent()
                         store.verify(capture, selection.directory, pending.target.fingerprint)
+                        checkCurrent()
                     }) {
                         is PluginOperationResult.Failure -> PluginDependencyResult.Failed(
                             "Plugin changed before dependency preparation completed", "PLUGIN_DEPENDENCY_CHANGED")
@@ -186,18 +227,27 @@ class PluginDependencyPreparer internal constructor(
         } catch (error: ContainerNotInitializedException) {
             PluginDependencyResult.Failed(error.message.orEmpty(), ContainerNotInitializedException.CODE)
         } catch (error: PluginProcessException) {
-            if (error.code in setOf("PLUGIN_RUNTIME_MISSING", "PLUGIN_RUNTIME_UNAVAILABLE")) {
-                PluginDependencyResult.MissingRuntime("Initialize the local container and install the declared runtime before retrying")
+            if (error.code == "PLUGIN_RUNTIME_MISSING") {
+                PluginDependencyResult.MissingRuntime("A required command was not found in the selected local container")
             } else PluginDependencyResult.Failed(error.message.take(240), error.code)
+        } catch (error: PluginHostException) {
+            PluginDependencyResult.Failed(error.message.orEmpty().take(240), error.code)
         } catch (_: Exception) {
             PluginDependencyResult.Failed("Dependency preparation failed; review the local runtime and confirm again", "PLUGIN_DEPENDENCY_FAILED")
+        } finally {
+            pending.lease.close()
         }
     }
 
     private fun prune() {
         val now = clock()
-        requests.entries.removeAll { it.value.request.expiresAt <= now }
-        confirmations.entries.removeAll { it.value.request.expiresAt <= now }
+        fun expired(pending: Pending): Boolean {
+            if (pending.request.expiresAt > now) return false
+            pending.lease.close()
+            return true
+        }
+        requests.values.removeAll(::expired)
+        confirmations.values.removeAll(::expired)
     }
 }
 
@@ -354,6 +404,7 @@ internal class PluginPreparationProcess(
     private val checkCurrent: () -> Unit,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val onClosed: () -> Unit,
+    private val verifyLauncher: (java.io.InputStream) -> Unit = {},
     private val onCleanup: (LocalRuntimeCleanup) -> Unit = {}
 ) : PluginOwnedProcess {
     private val lock = Any()
@@ -386,7 +437,11 @@ internal class PluginPreparationProcess(
                         }
                         target.outputStream.close()
                         coroutineScope {
-                            val output = async { drain(target.inputStream, PLUGIN_MAX_OUTPUT_BYTES) }
+                            val output = async {
+                                val stdout = target.inputStream
+                                verifyLauncher(stdout)
+                                drain(stdout, PLUGIN_MAX_OUTPUT_BYTES)
+                            }
                             val errors = async { drain(target.errorStream, PLUGIN_MAX_STDERR_BYTES) }
                             try {
                                 while (!target.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {

@@ -71,7 +71,7 @@ internal fun chrootEnvironment(
 ): List<String> {
     val environment = (mapOf(
         "HOME" to "/root",
-        "PATH" to "/root/.aicode/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH" to "${ChrootEnvironmentTool.BIN}:/root/.aicode/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         "TMPDIR" to "/tmp", "LANG" to "C.UTF-8", "TERM" to "xterm-256color"
     ) + ChrootNetworkConfig.proxyEnvironment(proxyEnvironment) + profileEnvironment + extraEnvironment).toMutableMap()
     // Preserve caller Git configuration entries, then append only our exact workspace trust and helper include.

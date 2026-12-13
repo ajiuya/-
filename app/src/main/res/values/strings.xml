@@ -235,7 +235,13 @@
     <string name="plugin_error_trust_expired">信任确认已失效，请重新检查并确认当前内容。</string>
     <string name="plugin_error_stale">插件内容或安装状态已变化，请重新打开后操作。</string>
     <string name="plugin_error_dependencies">插件依赖尚未准备，请在详情中单次确认。</string>
-    <string name="plugin_error_runtime_missing">当前环境缺少 Node.js / Python 或依赖工具。请自行准备环境；应用不会自动安装系统软件。</string>
+    <string name="plugin_error_runtime_unavailable">本地容器来源尚未就绪，请检查所选容器及其实例状态。</string>
+    <string name="plugin_error_busy">插件进程繁忙，其他调用仍在执行或资源尚未释放。请稍候。</string>
+    <string name="plugin_error_runtime_missing">启动插件时，本地容器当前的 PATH 中找不到声明的启动命令；准备依赖时，可能缺少 Node.js / npm 或 Python 3 / pip。</string>
+    <string name="plugin_error_dependency_tool">依赖工具不可用或不受支持。请检查插件声明及当前容器中的 npm 或 pip。</string>
+    <string name="plugin_error_exited">插件进程已退出。请先核对操作结果，再决定是否重试。</string>
+    <string name="plugin_error_start_failed">插件进程启动失败，请检查本地容器和插件的启动命令。</string>
+    <string name="plugin_error_cleanup_unknown">无法确认插件资源是否已释放，请先核对进程状态和操作结果。</string>
     <string name="plugin_error_runtime">插件进程或宿主调用失败。</string>
     <string name="plugin_error_runtime_code">插件进程或宿主调用失败（错误码：%1$s）。</string>
     <string name="plugin_error_capability_required">尚未授予所需能力。请在插件详情的“权限与授权”中允许后重试。</string>
@@ -951,6 +957,7 @@
     <string name="agent_tool_executing">%1$s 执行中…</string>
     <string name="agent_stop_refusal">模型基于内容安全策略拒绝了本次回答。</string>
     <string name="agent_stop_context_exceeded">本次输入超出模型上下文窗口，请先压缩上下文或新建会话。</string>    <string name="agent_context_no_compaction">当前上下文无需压缩（消息过少）</string>
+    <string name="agent_request_too_large">请求内容超过 %1$d MiB，未发送。请减少附件或压缩上下文后重试。</string>
     <string name="agent_compaction_failed">压缩失败：%1$s</string>
     <string name="agent_model_not_selected">未选择</string>
     <!-- About -->
@@ -1243,6 +1250,7 @@
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">检查点与撤销</string>
     <string name="checkpoint_target_prompt">目标消息：%1$s</string>
+    <string name="checkpoint_snapshot_too_large">文件 %2$s 超过检查点的 %1$d MiB 上限，未执行修改。</string>
     <string name="checkpoint_restore_code_and_conversation">恢复代码与对话</string>
     <string name="checkpoint_restore_code_and_conversation_desc">将代码与对话均回滚至此检查点之前</string>
     <string name="checkpoint_restore_conversation">仅恢复对话</string>
@@ -2739,6 +2747,7 @@
     <string name="container_chroot_status_stopped">已停止，新的实际操作可按策略启动</string>
     <string name="container_chroot_status_cleanup">停止或删除清理待确认</string>
     <string name="container_chroot_status_unknown">实例或运行记录待核验，请在编辑页查看修复运行记录，或通过删除入口处理异常实例</string>
+    <string name="container_chroot_status_unpublished">检测到未发布的 CHROOT 安装记录，无法确认实例归属。暂不能创建实例或删除未安装配置。修复运行记录不能解决此问题。</string>
     <string name="container_chroot_status_repairing">正在修复运行记录</string>
     <string name="container_chroot_status_removal_pending">删除未完成：可再次点击删除，无需重启手机</string>
     <string name="container_chroot_root_disabled">Root 总开关未启用；此处不会自动开启或在后台申请权限。</string>
@@ -2754,6 +2763,8 @@
     <string name="container_chroot_remove_configuration_notice">此配置尚未登记实例。将先核验运行记录，并确认没有未完成的实例安装，再删除此配置。</string>
     <string name="container_chroot_repair_journal_notice">将先保留故障记录，再修复可恢复的运行记录。修复不会删除实例或容器系统内的文件；完成后仍需重新核验实例状态。</string>
     <string name="container_chroot_recover_remove_notice">将保留故障记录，并修复可恢复的运行记录，停止此实例的全部任务；核验实例身份、进程和挂载后直接删除容器系统及配置，无需重启手机。删除后不保留容器系统内的文件和已安装软件。若仍有占用、身份变化、记录损坏或异常挂载，会报告失败并保留配置，请核对后重试。</string>
+    <string name="container_chroot_remove_ssh_fallback">删除后只剩远程配置，将切换到 SSH「%1$s」（通道：%2$s）并尝试自动连接。如不希望连接，请取消。</string>
+    <string name="container_chroot_remove_import_copy">删除成功后，应用会尝试清理此配置独用的导入副本。原文件和下载镜像将保留。</string>
     <string name="container_chroot_info_title">CHROOT 操作提示</string>
     <string name="container_chroot_removal_pending">删除尚未完成，无需重启手机。请再次点击删除以停止任务、重新核验并清理容器系统内的文件；只有确认删除完成后才会移除配置。若仍有占用、身份变化或记录损坏，会保留失败状态，请核对后重试。</string>
     <string name="container_chroot_removal_busy">实例仍被运行中的任务占用。请等待任务停止后再次点击删除，无需重启手机。</string>

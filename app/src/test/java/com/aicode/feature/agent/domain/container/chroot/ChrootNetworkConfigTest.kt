@@ -73,6 +73,14 @@ class ChrootNetworkConfigTest {
     }
 
     @Test
+    fun environmentSelectsTheChrootToolAheadOfTheSharedBinUnlessExplicitlyOverridden() {
+        val defaults = chrootEnvironment(emptyMap(), emptyMap(), emptyMap())
+        assertTrue(defaults.single { it.startsWith("PATH=") }.startsWith("PATH=/root/.aicode/bin/chroot:/root/.aicode/bin:"))
+        assertTrue("PATH=/custom" in chrootEnvironment(mapOf("PATH" to "/custom"), emptyMap(), emptyMap()))
+        assertTrue("PATH=/task" in chrootEnvironment(mapOf("PATH" to "/custom"), mapOf("PATH" to "/task"), emptyMap()))
+    }
+
+    @Test
     fun gitTrustDefaultsToTheGuestWorkspaceWithoutChangingUserConfiguration() {
         val defaults = chrootEnvironment(emptyMap(), emptyMap(), emptyMap()).associate {
             it.substringBefore('=') to it.substringAfter('=')

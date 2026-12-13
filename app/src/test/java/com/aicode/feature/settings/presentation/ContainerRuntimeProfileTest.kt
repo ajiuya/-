@@ -237,6 +237,19 @@ class ContainerRuntimeProfileTest {
     }
 
     @Test
+    fun unpublishedInstallDoesNotSuggestRuntimeRepairOrAllowRemovalOfAnUnregisteredProfile() {
+        val fresh = requireNotNull(build(runtime = LocalContainerRuntime.CHROOT, useBundled = true))
+        val root = com.aicode.feature.agent.domain.root.RootAccessState(true, 7, "test-authority")
+        val blocked = LocalRuntimeState(null, true, true, true, 0, 0, false, unpublishedInstall = true)
+        assertEquals(R.string.container_chroot_status_unpublished, chrootStatusResource(blocked, null))
+        assertEquals(R.string.container_chroot_status_unknown,
+            chrootStatusResource(blocked.copy(unpublishedInstall = false, journalHealthy = false), null))
+        assertEquals(R.string.container_chroot_status_installing,
+            chrootStatusResource(blocked, ChrootInstanceAction.CREATE))
+        ChrootInstanceAction.entries.forEach { assertFalse(it.isAvailable(fresh, blocked, root)) }
+    }
+
+    @Test
     fun newProfileIdentityUsesUuidAndDeepFreezesAllMutableFormCollections() {
         val bindings = mutableListOf("/selected:/workspace")
         val args = mutableListOf("--kill-on-exit")

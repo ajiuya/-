@@ -11,8 +11,11 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeRemoval
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions
 import com.aicode.feature.agent.domain.root.RootAccessState
+import com.aicode.feature.settings.data.repository.ChrootImportCopy
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.settings.data.repository.ExecutionModeRepository
 import com.aicode.feature.settings.data.repository.RootAccessSettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -27,7 +30,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-internal enum class ChrootInstanceAction { CREATE, STOP, REMOVE, REPAIR_JOURNAL, RECOVER_REMOVE }
+internal enum class ChrootInstanceAction {
+    CREATE, STOP, REMOVE, REPAIR_JOURNAL, RECOVER_REMOVE;
+
+    val removesProfile: Boolean get() = this == REMOVE || this == RECOVER_REMOVE
+}
 
 /** Shared by the list, edit sheet and both stages of explicit user confirmation. */
 internal fun ChrootInstanceAction.isAvailable(
@@ -37,7 +44,7 @@ internal fun ChrootInstanceAction.isAvailable(
 ): Boolean {
     if (!profile.isChroot || state == null || state.busy || state.instance != profile.chrootInstance) return false
     val rootAvailable = root.enabled && state.rootEnabled
-    val healthy = state.journalHealthy && !state.recoveryRequired && !state.removalPending
+    val healthy = state.journalHealthy && !state.recoveryRequired && !state.removalPending && !state.unpublishedInstall
     return when (this) {
         ChrootInstanceAction.CREATE -> rootAvailable && healthy && state.instance == null
         ChrootInstanceAction.STOP -> healthy && state.instance != null
@@ -60,7 +67,8 @@ internal sealed interface ChrootConfirmation {
         val action: ChrootInstanceAction,
         val profile: ContainerProfile,
         override val rootState: RootAccessState,
-        val snapshot: ContainerProfileSnapshot
+        val snapshot: ContainerProfileSnapshot,
+        val importCopy: ChrootImportCopy? = null
     ) : ChrootConfirmation
 
     data class Authorization(val authorization: LocalRuntimeAuthorization) : ChrootConfirmation {
@@ -84,7 +92,9 @@ internal data class ChrootSettingsUiState(
 internal class ChrootSettingsViewModel @Inject constructor(
     private val runtime: LocalRuntimeUserActions,
     private val containers: ContainerSettingsRepository,
-    private val rootSettings: RootAccessSettingsRepository
+    private val rootSettings: RootAccessSettingsRepository,
+    private val modeSettings: ExecutionModeRepository,
+    private val modeHolder: ExecutionModeHolder
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ChrootSettingsUiState())
     val uiState = _uiState.asStateFlow()
@@ -150,6 +160,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
                 if (rootSettings.snapshot() != root) throw CancellationException("Root authority changed during Add")
                 if (!root.enabled) throw AddRootDisabled()
                 val state = runtime.state(fresh)
+                if (state.unpublishedInstall) throw UnpublishedInstall()
                 require(state.rootEnabled && state.journalHealthy && !state.recoveryRequired && !state.busy && state.instance == null) {
                     "CHROOT authority or cleanup state is unavailable"
                 }
@@ -188,9 +199,14 @@ internal class ChrootSettingsViewModel @Inject constructor(
             val root = rootSettings.snapshot()
             val state = runtime.state(profile)
             val reviewedAction = if (action == ChrootInstanceAction.REMOVE) chrootRemovalAction(state) else action
+            if (state.unpublishedInstall && reviewedAction != ChrootInstanceAction.REPAIR_JOURNAL) throw UnpublishedInstall()
             require(reviewedAction.isAvailable(profile, state, root)) { "CHROOT action is unavailable" }
+            val copy = if (reviewedAction.removesProfile) {
+                require(snapshot.selectedProfileId != profile.id || snapshot.chrootRemovalFallback(profile) != null)
+                containers.reviewChrootImportCopy(snapshot, profile)
+            } else null
             containers.checkProfileSnapshot(snapshot)
-            _uiState.update { it.copy(confirmation = ChrootConfirmation.Instance(reviewedAction, profile, root, snapshot)) }
+            _uiState.update { it.copy(confirmation = ChrootConfirmation.Instance(reviewedAction, profile, root, snapshot, copy)) }
         }
     }
 
@@ -214,7 +230,15 @@ internal class ChrootSettingsViewModel @Inject constructor(
             require(rootSettings.snapshot() == confirmation.rootState) { "Root authority changed; review a new summary" }
             containers.checkProfileSnapshot(confirmation.snapshot)
             val profile = confirmation.profile
+            if (confirmation.action.removesProfile) {
+                val current = containers.captureProfileSnapshot()
+                containers.checkProfileSnapshot(confirmation.snapshot)
+                if (current.chrootRemovalFallback(profile) != confirmation.snapshot.chrootRemovalFallback(profile)) {
+                    throw CancellationException("CHROOT removal fallback changed after review")
+                }
+            }
             val state = runtime.state(profile)
+            if (state.unpublishedInstall && confirmation.action != ChrootInstanceAction.REPAIR_JOURNAL) throw UnpublishedInstall()
             require(confirmation.action.isAvailable(profile, state, confirmation.rootState)) { "CHROOT action is no longer available" }
             when (confirmation.action) {
                 ChrootInstanceAction.CREATE -> runtime.createInstanceFromUser(profile, confirmation.rootState)
@@ -223,11 +247,14 @@ internal class ChrootSettingsViewModel @Inject constructor(
                         "CHROOT stop did not verify complete cleanup"
                     }
                 }
-                ChrootInstanceAction.REMOVE -> runtime.removeInstanceFromUser(profile, confirmation.rootState)
+                ChrootInstanceAction.REMOVE -> {
+                    runtime.removeInstanceFromUser(profile, confirmation.rootState)
+                    finishRemoval(confirmation)
+                }
                 ChrootInstanceAction.REPAIR_JOURNAL -> runtime.repairJournalFromUser(profile, confirmation.rootState)
                 ChrootInstanceAction.RECOVER_REMOVE -> {
                     when (runtime.recoverAndRemoveInstanceFromUser(profile, confirmation.rootState)) {
-                        LocalRuntimeRemoval.REMOVED -> Unit
+                        LocalRuntimeRemoval.REMOVED -> finishRemoval(confirmation)
                         LocalRuntimeRemoval.RETRY_REQUIRED -> _uiState.update {
                             it.copy(info = R.string.container_chroot_removal_pending)
                         }
@@ -237,7 +264,16 @@ internal class ChrootSettingsViewModel @Inject constructor(
         }
     }
 
+    private suspend fun finishRemoval(confirmation: ChrootConfirmation.Instance) {
+        currentCoroutineContext().ensureActive()
+        containers.finishChrootRemoval(confirmation.snapshot, confirmation.profile, confirmation.importCopy) { mode ->
+            modeSettings.setExecutionMode(mode)
+            modeHolder.setMode(mode)
+        }
+    }
+
     private class AddRootDisabled : IllegalStateException()
+    private class UnpublishedInstall : IllegalStateException()
 
     private fun runAction(
         profileId: String,
@@ -264,6 +300,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
             } catch (failure: Exception) {
                 fail(when (failure) {
                     is AddRootDisabled -> R.string.container_chroot_root_disabled
+                    is UnpublishedInstall -> R.string.container_chroot_status_unpublished
                     is ChrootRemovalBusyException -> R.string.container_chroot_removal_busy
                     else -> R.string.container_chroot_operation_failed
                 })

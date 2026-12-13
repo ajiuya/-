@@ -3,9 +3,17 @@ package com.aicode.feature.settings.data.repository
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.NativeExecutionBackendPublication
+import com.aicode.feature.agent.domain.container.RemoteConnectionConfig
+import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.RootfsSource
+import io.mockk.every
+import io.mockk.mockk
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,7 +27,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -113,6 +124,166 @@ class ContainerRuntimeProfileResolutionTest {
         backends.select(backends.ssh)
         assertEquals(ContainerProfile.BUILTIN_ALPINE, settings.captureRuntimeProfileSnapshot(backends.registry).profile)
         assertEquals(listOf(ssh), settings.customProfilesFlow.first())
+    }
+
+    @Test fun chrootRemovalPrefersTheConfiguredLocalThenTheFirstLocalEvenWhenSshIsFirst() = runBlocking<Unit> {
+        for (installed in listOf(false, true)) for (deleteDefault in listOf(false, true)) {
+            val settings = ContainerSettingsRepository(store())
+            val removed = local("removed").copy(localRuntime = LocalContainerRuntime.CHROOT,
+                chrootInstance = if (installed) ChrootInstance("0123456789abcdef01234567", 7, 8, 9) else null)
+            val preferred = local("preferred")
+            val first = local("first")
+            val ssh = remote("ssh")
+            listOf(preferred, first, ssh, removed).forEach { settings.upsertCustomProfile(it) }
+            settings.setActiveProfile(removed.id)
+            settings.setDefaultContainerId(if (deleteDefault) removed.id else preferred.id)
+            val before = settings.captureProfileSnapshot()
+            val expected = if (deleteDefault) first else preferred
+            assertEquals(expected, before.chrootRemovalFallback(removed))
+            var revoked = 0
+            settings.registerConfigurationRevocation { revoked++ }
+
+            if (installed) settings.publishChrootInstance(before, removed, null)
+            else settings.removeUninstalledChrootProfile(before, removed) { settings.checkProfileSnapshot(before) }
+
+            val after = settings.captureProfileSnapshot()
+            assertEquals(listOf(ssh, first, preferred), after.profiles)
+            assertEquals(expected.id, after.selectedProfileId)
+            assertEquals(expected.id, after.defaultContainerId)
+            assertEquals(expected, after.activeProfile)
+            assertEquals(expected, settings.activeProfileFlow.first())
+            assertEquals(before.selectionRevision + 1, after.selectionRevision)
+            assertEquals(before.configurationRevision + 1, after.configurationRevision)
+            assertEquals(1, revoked)
+        }
+    }
+
+    @Test fun remoteOnlyChrootFallbackIsReviewedAndALateCompletionCannotSwitchBackAfterReselection() = runBlocking<Unit> {
+        for (installed in listOf(false, true)) {
+            val settings = ContainerSettingsRepository(store())
+            val removed = local("removed").copy(localRuntime = LocalContainerRuntime.CHROOT,
+                chrootInstance = if (installed) ChrootInstance("0123456789abcdef01234567", 7, 8, 9) else null)
+            val ssh = remote("ssh")
+            val other = remote("different-ssh")
+            listOf(other, ssh, removed).forEach { settings.upsertCustomProfile(it) }
+            settings.setActiveProfile(removed.id)
+            settings.setDefaultContainerId(removed.id)
+            val before = settings.captureProfileSnapshot()
+            assertEquals(ssh, before.chrootRemovalFallback(removed))
+            if (installed) settings.publishChrootInstance(before, removed, null)
+            else settings.removeUninstalledChrootProfile(before, removed) {}
+            val after = settings.captureProfileSnapshot()
+            assertEquals(listOf(ssh, other), after.profiles)
+            assertEquals(ssh.id, after.selectedProfileId)
+            assertEquals(ContainerProfile.BUILTIN_ID, after.defaultContainerId)
+            val changes = mutableListOf<ExecutionMode>()
+            settings.finishChrootRemoval(before, removed, null) { changes += it }
+            assertEquals(listOf(ExecutionMode.REMOTE_SSH), changes)
+            settings.setActiveProfile(other.id)
+            settings.setActiveProfile(ssh.id)
+            settings.finishChrootRemoval(before, removed, null) { changes += it }
+            assertEquals(listOf(ExecutionMode.REMOTE_SSH), changes)
+        }
+    }
+
+    @Test fun lastChrootIsUnpublishedWhenOnlySshRemainsAndAnEmptyListDoesNotReviveIt() = runBlocking<Unit> {
+        val settings = ContainerSettingsRepository(store())
+        val chroot = local("device").copy(localRuntime = LocalContainerRuntime.CHROOT,
+            chrootInstance = ChrootInstance("0123456789abcdef01234567", 7, 8, 9))
+        val ssh = remote("ssh")
+        settings.upsertCustomProfile(ssh)
+        settings.upsertCustomProfile(chroot)
+        settings.setActiveProfile(chroot.id)
+        val registry = ExecutionBackendRegistry()
+        val modes = ExecutionModeHolder()
+        val preferences = mockk<ExecutionModeRepository>(relaxUnitFun = true)
+        every { preferences.selectedBackendIdFlow } returns flowOf(null)
+        val connection = mockk<RemoteSshConnection>()
+        val identity = MutableStateFlow<RemoteConnectionIdentity?>(null)
+        every { connection.identityState } returns identity
+        every { connection.config } returns null
+        val publisher = NativeExecutionBackendPublication(registry, settings, modes, preferences, connection,
+            mockk(), mockk(), mockk(), mockk(), mockk(), mockk())
+        val scope = publisher.javaClass.getDeclaredField("scope").apply { isAccessible = true }.get(publisher) as CoroutineScope
+        try {
+            publisher.start()
+            val localId = ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+            withTimeout(5_000) { registry.activeBackend.first { it?.id == localId } }
+            val old = checkNotNull(registry.publication(localId))
+            assertEquals(chroot, (old.owner as ContainerProfileSnapshot).activeProfile)
+            val before = settings.captureProfileSnapshot()
+            settings.publishChrootInstance(before, chroot, null)
+            settings.finishChrootRemoval(before, chroot, null) { modes.setMode(it) }
+            val remote = withTimeout(5_000) {
+                registry.snapshots.first { it.selection.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID }
+            }
+            assertNull(remote.selection.publication)
+            assertFalse(remote.publications.any { it.backend.id == localId })
+            assertNull(registry.publication(localId))
+            val cached = mockk<RemoteConnectionConfig>()
+            every { cached.host } returns "fixture.invalid"
+            every { cached.port } returns 22
+            every { cached.username } returns "fixture"
+            every { connection.config } returns cached
+            identity.value = mockk<RemoteConnectionIdentity>()
+            val sshId = ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+            withTimeout(5_000) { registry.activeBackend.first { it?.id == sshId } }
+            identity.value = null
+            settings.deleteCustomProfile(ssh.id)
+            modes.setMode(ExecutionMode.LOCAL_PROOT)
+            val empty = withTimeout(5_000) { registry.snapshots.first { it.selection.publication?.backend?.id == localId } }
+            assertEquals(listOf(localId), empty.publications.map { it.backend.id })
+            assertNull(registry.publication(sshId))
+            val fallback = checkNotNull(empty.selection.publication)
+            assertEquals(ContainerProfile.BUILTIN_ALPINE, (fallback.owner as ContainerProfileSnapshot).activeProfile)
+            assertTrue(settings.customProfilesFlow.first().isEmpty())
+            assertThrows(CancellationException::class.java) { old.checkCurrent() }
+        } finally {
+            scope.coroutineContext.job.cancelAndJoin()
+        }
+    }
+
+    @Test fun changingTheFirstSshAfterRemovalReviewDoesNotSelectAnUnreviewedConnection() = runBlocking<Unit> {
+        val settings = ContainerSettingsRepository(store())
+        val removed = local("removed").copy(localRuntime = LocalContainerRuntime.CHROOT)
+        val first = remote("first")
+        val other = remote("other")
+        listOf(other, first, removed).forEach { settings.upsertCustomProfile(it) }
+        settings.setActiveProfile(removed.id)
+        val before = settings.captureProfileSnapshot()
+        settings.reorderCustomProfiles(listOf(removed.id, other.id, first.id))
+        assertTrue(runCatching {
+            settings.removeUninstalledChrootProfile(before, removed) {}
+        }.exceptionOrNull() is CancellationException)
+        assertEquals(removed, settings.activeProfileFlow.first())
+    }
+
+    @Test fun completingRemovalCannotWriteTheOldModeAfterAnotherProfileIsSelected() = runBlocking<Unit> {
+        val settings = ContainerSettingsRepository(store())
+        val removed = local("removed").copy(localRuntime = LocalContainerRuntime.CHROOT)
+        val ssh = remote("first")
+        val other = remote("other")
+        listOf(other, ssh, removed).forEach { settings.upsertCustomProfile(it) }
+        settings.setActiveProfile(removed.id)
+        val before = settings.captureProfileSnapshot()
+        settings.removeUninstalledChrootProfile(before, removed) {}
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val completion = async {
+            settings.finishChrootRemoval(before, removed, null) { mode ->
+                assertEquals(ExecutionMode.REMOTE_SSH, mode)
+                entered.complete(Unit)
+                release.await()
+                assertEquals(ssh.id, settings.activeProfileIdFlow.first())
+            }
+        }
+        withTimeout(5_000) { entered.await() }
+        val next = async(start = CoroutineStart.UNDISPATCHED) { settings.setActiveProfile(other.id) }
+        try {
+            assertFalse(next.isCompleted)
+        } finally { release.complete(Unit) }
+        withTimeout(5_000) { completion.await(); next.await() }
+        assertEquals(other.id, settings.activeProfileIdFlow.first())
     }
 
     @Test fun ordinaryDeletionPublishesProfilesSelectionAndTheFirstLocalDefaultInOneMutation() = runBlocking<Unit> {

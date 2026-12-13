@@ -52,6 +52,7 @@ internal class PluginProcessTransport(
     private val onClosed: () -> Unit = {},
     private val ipcConfig: PluginIpcConfig? = null,
     private val resident: Boolean = false,
+    private val verifyLauncher: (InputStream) -> Unit = {},
     private val onCleanup: (LocalRuntimeCleanup) -> Unit = {}
 ) : AutoCloseable, PluginOwnedProcess {
     private class AuthorityLease(
@@ -104,9 +105,10 @@ internal class PluginProcessTransport(
     val isClosed: Boolean get() = failure != null
     val hasLiveCallbacks: Boolean get() = synchronized(lock) { authorities.any { it.runningCallbacks > 0 } }
 
-    fun keepAlive() = synchronized(lock) {
-        failure?.let { throw it }
+    fun tryKeepAlive(): Boolean = synchronized(lock) {
+        if (failure != null) return false
         closeWhenIdle = false
+        true
     }
 
     fun closeWhenQuiescent() {
@@ -121,7 +123,7 @@ internal class PluginProcessTransport(
         hostRequest: suspend (String, JsonObject) -> JsonElement,
         timeoutMs: Long
     ): JsonElement = withInvocation(context, hostRequest, timeoutMs) { invocation, channel, remaining ->
-        if (channel != null) decodeBinaryResult(channel.request(method, params, timeoutMs = remaining))
+        if (channel != null) decodeBinaryResult(channel.request(method, params, timeoutMs = remaining) { checkInvocation(invocation) })
         else {
             val id = nextId.incrementAndGet()
             val response = CompletableDeferred<JsonElement>()
@@ -156,8 +158,8 @@ internal class PluginProcessTransport(
         hostRequest: suspend (String, JsonObject) -> JsonElement,
         timeoutMs: Long,
         payload: ByteArray = BinaryFrame.EMPTY_BYTES
-    ): BinaryResult = withInvocation(context, hostRequest, timeoutMs) { _, channel, remaining ->
-        requireBinary(channel).request(method, params, payload, remaining)
+    ): BinaryResult = withInvocation(context, hostRequest, timeoutMs) { invocation, channel, remaining ->
+        requireBinary(channel).request(method, params, payload, remaining) { checkInvocation(invocation) }
     }
 
     fun requestStream(
@@ -175,7 +177,7 @@ internal class PluginProcessTransport(
                     collector.cancel(CancellationException("Plugin invocation closed").also { it.initCause(failure) })
                 }
                 try {
-                    requireBinary(channel).openStream(method, params, payload, remaining).collect { chunk ->
+                    requireBinary(channel).openStream(method, params, payload, remaining) { checkInvocation(invocation) }.collect { chunk ->
                         checkInvocation(invocation)
                         emit(chunk)
                         checkInvocation(invocation)
@@ -199,7 +201,7 @@ internal class PluginProcessTransport(
                 emit(bytes)
                 checkInvocation(invocation)
             }
-        }, remaining)
+        }, remaining) { checkInvocation(invocation) }
     }
 
     private fun requireBinary(channel: PluginBinaryChannel?): PluginBinaryChannel = channel
@@ -493,7 +495,7 @@ internal class PluginProcessTransport(
     private suspend fun ensureStarted() {
         val task = synchronized(lock) {
             failure?.let { throw it }
-            startup ?: scope.async {
+            startup ?: scope.async<Unit> {
                 var acquired: Process? = null
                 try {
                     checkStart()
@@ -504,10 +506,13 @@ internal class PluginProcessTransport(
                         failure?.let { throw it }
                         owner.ensureActive()
                         process = target
-                        scope.launch { readLoop(target) }
-                        scope.launch { drainStderr(target) }
                         acquired = null
+                        scope.launch { drainStderr(target) }
                     }
+                    val stdout = target.inputStream
+                    verifyLauncher(stdout)
+                    owner.ensureActive()
+                    scope.launch { readLoop(stdout) }
                 } catch (cancelled: CancellationException) {
                     close(PluginProcessException("PLUGIN_CANCELLED", "Plugin process start was cancelled"))
                     throw cancelled
@@ -557,14 +562,20 @@ internal class PluginProcessTransport(
         }.await()
     }
 
-    private suspend fun readLoop(target: Process) {
+    private suspend fun readLoop(stdout: InputStream) {
         try {
-            val reader = PluginBoundedLineReader(target.inputStream, checkCurrent = {
+            var chunkOwner: Invocation? = null
+            val reader = PluginBoundedLineReader(stdout, checkCurrent = {
                 synchronized(lock) { active.firstOrNull() ?: idle }?.let { checkInvocation(it) }
-            }, onBytes = outputBudget::consume)
+            }, onBytes = { count ->
+                chunkOwner = synchronized(lock) { active.firstOrNull() ?: idle }
+                outputBudget.consume(count)
+            })
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val line = reader.readLine() ?: break
+                // A buffered or partial callback must not acquire the next action's authority.
+                var lineOwner: Invocation? = null
+                val line = reader.readLine { lineOwner = chunkOwner } ?: break
                 if (line.isBlank()) continue
                 val value = try { PluginJson.parse(line) as? JsonObject } catch (_: Exception) { null }
                     ?: throw PluginProcessException("PLUGIN_RPC_INVALID", "Plugin stdout is not a JSON-RPC object")
@@ -588,7 +599,7 @@ internal class PluginProcessTransport(
                         if (synchronized(lock) { protocol == Protocol.BINARY }) {
                             throw PluginProcessException("PLUGIN_IPC_INVALID", "IPC callbacks must use the authenticated channel")
                         }
-                        handlePeerRequest(id, method, params)
+                        handlePeerRequest(id, method, params, lineOwner)
                     }
                 } else if (id != null) {
                     if (synchronized(lock) { protocol == Protocol.BINARY }) {
@@ -599,9 +610,7 @@ internal class PluginProcessTransport(
                     throw PluginProcessException("PLUGIN_RPC_INVALID", "Plugin RPC message has no method or id")
                 }
             }
-            val missing = runCatching { target.exitValue() == 127 }.getOrDefault(false)
-            close(if (missing) PluginProcessException("PLUGIN_RUNTIME_MISSING", "Install the declared runtime in the local container before retrying")
-                else PluginProcessException("PLUGIN_EXITED", "Plugin stdout closed"))
+            close(PluginProcessException("PLUGIN_EXITED", "Plugin stdout closed"))
         } catch (error: Exception) {
             close(error as? PluginProcessException ?: PluginProcessException("PLUGIN_STREAM_FAILED", "Plugin stdout failed"))
         }
@@ -627,7 +636,7 @@ internal class PluginProcessTransport(
             pending.remove(number) ?: throw PluginProcessException("PLUGIN_RPC_INVALID", "Plugin response id is unknown")
         }
         if (error is JsonObject) {
-            val code = (error["code"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.length in 1..64 } ?: "PLUGIN_ERROR"
+            val code = pluginPeerErrorCode((error["code"] as? JsonPrimitive)?.contentOrNull)
             response.completeExceptionally(PluginProcessException(code, "Plugin RPC returned an error"))
         } else response.complete(value.getValue("result"))
     }
@@ -636,7 +645,7 @@ internal class PluginProcessTransport(
         if (callbacksQuarantined) throw PluginProcessException("PLUGIN_CONTEXT_REQUIRED", "Plugin callbacks were isolated after timeout")
     }
 
-    private suspend fun handlePeerRequest(id: JsonElement, method: String, params: JsonObject) {
+    private suspend fun handlePeerRequest(id: JsonElement, method: String, params: JsonObject, receivedBy: Invocation?) {
         val primitive = id as? JsonPrimitive
         if (primitive == null || id == JsonNull || (!primitive.isString && primitive.longOrNull == null) || id.toString().length > 128) {
             throw PluginProcessException("PLUGIN_RPC_INVALID", "Plugin host request id is invalid")
@@ -646,7 +655,8 @@ internal class PluginProcessTransport(
             failure?.let { throw it }
             checkCallbacksAllowed()
             if (!peerIds.add(peerKey)) throw PluginProcessException("PLUGIN_RPC_INVALID", "Plugin host request id is duplicated")
-            active.firstOrNull() ?: idle?.takeIf { method.removePrefix("host.") in IDLE_METHODS }
+            val current = active.firstOrNull() ?: idle?.takeIf { method.removePrefix("host.") in IDLE_METHODS }
+            current?.takeIf { it === receivedBy }
         }
         if (invocation == null) {
             try { replyError(id, "PLUGIN_CONTEXT_REQUIRED") } finally { peerIds.remove(peerKey) }
@@ -800,7 +810,7 @@ internal class PluginBoundedLineReader(
     private var length = 0
     private var total = 0L
 
-    fun readLine(): String? {
+    fun readLine(onStart: () -> Unit = {}): String? {
         val output = ByteArrayOutputStream(minOf(maxLineBytes, 8192))
         while (true) {
             if (position == length) {
@@ -817,6 +827,7 @@ internal class PluginBoundedLineReader(
                 total += length
                 if (total > maxTotalBytes) throw PluginProcessException("PLUGIN_OUTPUT_LIMIT", "Plugin stdout exceeded the byte limit")
             }
+            if (output.size() == 0) onStart()
             val value = chunk[position++].toInt() and 0xff
             if (value == '\n'.code) {
                 val bytes = output.toByteArray()

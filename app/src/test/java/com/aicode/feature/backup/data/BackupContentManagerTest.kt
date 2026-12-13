@@ -41,6 +41,7 @@ import com.aicode.feature.settings.data.repository.SyncSettingsRepository
 import com.aicode.feature.settings.data.repository.SyncSettingsSnapshot
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
 import com.aicode.feature.workspace.data.local.dao.RemoteConnectionDao
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
@@ -341,6 +342,37 @@ class BackupContentManagerTest {
         assertArrayEquals(before, sentinel.readBytes())
         assertEquals(listOf("sentinel.txt"), directory.list()!!.toList())
         assertNoCoreWrites()
+        assertCacheClean()
+    }
+
+    @Test
+    fun pluginLaunchWorkspaceIsNotArchivedAndAConflictingRestoreGetsANewName() = runTest {
+        val phoneFiles = temporary.newFolder("phone-files")
+        every { context.filesDir } returns phoneFiles
+        val projects = phoneFiles.resolve("projects")
+        val launch = PluginLaunchDirectory.prepare(projects, "workflow.alpha", "v1")
+        val service = requireNotNull(launch.directory.parentFile)
+        val sentinel = launch.directory.resolve("keep.txt").apply { writeText("service data") }
+        val ordinary = projects.resolve(".ordinary").apply { check(mkdir()) }
+        ordinary.resolve("note.txt").writeText("user data")
+        every { sync.ignoredPatterns } returns MutableStateFlow("")
+        every { workspaces.workspaces } returns MutableStateFlow(listOf(Workspace(service.name, service.path),
+            Workspace(ordinary.name, ordinary.path)))
+        val output = ByteArrayOutputStream()
+        manager.export(null, noCoreOptions.copy(workspaceFiles = true), output)
+        val exported = entries(output.toByteArray())
+        assertEquals(listOf("workspaces/.ordinary/note.txt"), exported.keys.filter { it.startsWith("workspaces/") })
+        val header = json.decodeFromString<BackupMetadata>(String(exported.getValue("metadata.json"), Charsets.UTF_8))
+        assertEquals(listOf(ordinary.name), header.workspaces.map { it.name })
+        coEvery { workspaces.captureBackupLocalWorkspaces() } returns emptyList()
+        val metadata = metadata(emptyList()).copy(workspaces = listOf(WorkspaceBackupMeta(service.name, 1)))
+        val archived = archive(metadata, listOf("workspaces/${service.name}/restored.txt" to "restored".toByteArray()))
+        val stats = manager.import(ByteArrayInputStream(archived), null).getOrThrow()
+        assertEquals(1, stats.workspaceFiles)
+        assertEquals("restored", projects.resolve("${service.name} (2)/restored.txt").readText())
+        assertFalse(service.resolve("restored.txt").exists())
+        assertEquals("service data", sentinel.readText())
+        launch.checkCurrent()
         assertCacheClean()
     }
 

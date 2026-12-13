@@ -16,7 +16,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 
-internal class PluginFakeProcess : Process() {
+internal class PluginFakeProcess(wrapOutput: (InputStream) -> InputStream = { it }) : Process() {
     val messages = Channel<JsonObject>(Channel.UNLIMITED)
     val destroyed = AtomicInteger()
     val outputClosed = AtomicBoolean()
@@ -26,6 +26,7 @@ internal class PluginFakeProcess : Process() {
     private val exited = CountDownLatch(1)
     private var code = 0
     private val stdout = QueueInput(outputClosed)
+    private val output = wrapOutput(stdout)
     private val stderr = QueueInput(errorClosed)
     private val stdin = object : OutputStream() {
         private val bytes = ByteArrayOutputStream()
@@ -52,7 +53,7 @@ internal class PluginFakeProcess : Process() {
         exited.countDown()
     }
     override fun getOutputStream(): OutputStream = stdin
-    override fun getInputStream(): InputStream = stdout
+    override fun getInputStream(): InputStream = output
     override fun getErrorStream(): InputStream = stderr
     override fun waitFor(): Int { exited.await(); return code }
     override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = exited.await(timeout, unit)

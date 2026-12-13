@@ -138,7 +138,10 @@ class TerminalChrootSessionManagerTest {
         assertNull(manager.getOwnedTabOutput("term-1", owner))
         assertFalse(manager.sendOwnedInput("term-1", owner, "must-not-write"))
         assertEquals(3, capturedOwners.size)
-        coVerify(exactly = 1) { runtime.startPty(match { it.owner == capturedOwners.first() }, listOf("/bin/sh", "-i"), null, emptyMap(), 80, 24) }
+        coVerify(exactly = 1) {
+            runtime.startPty(match { it.owner == capturedOwners.first() },
+                listOf("/bin/sh", "/root/.aicode/bin/chroot/aicode", "--first-run", "/bin/sh"), null, emptyMap(), 80, 24)
+        }
         verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
         coVerify(exactly = 0) { engine.ensureInstalled() }
     }
@@ -193,6 +196,40 @@ class TerminalChrootSessionManagerTest {
         verify(exactly = 0) { engine.buildProotInvocation(any(), any()) }
         coVerify(exactly = 0) { engine.ensureInstalled() }
         coVerify(exactly = 0) { history.create(any()) }
+    }
+
+    @Test
+    fun keepAliveUsesAShellLineBoundaryAndNeverInvokesTheFirstRunMenu() = runTest(dispatcher) {
+        val scripts = mutableListOf<List<String>>()
+        coEvery { runtime.startPty(any(), capture(scripts), any(), any(), any(), any()) } coAnswers { TestTerminalRuntimeProcess() }
+        val commands = listOf("printf ok;", "printf ok\n", "printf ok &", "printf ok # comment", "cat <<'EOF'\nok\nEOF")
+        for (command in commands) {
+            withContext(execution(owner)) { manager.startOwnedBackgroundCommand(command, null, false, owner) }
+            val argv = scripts.last()
+            assertEquals(listOf("/bin/sh", "-c", "$command\nexec '/bin/sh' -i"), argv)
+            val process = ProcessBuilder(argv).redirectErrorStream(true).start()
+            process.outputStream.bufferedWriter().use { it.write("printf continued; exit 0\n") }
+            assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS))
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            assertEquals(command, 0, process.exitValue())
+            assertTrue(output, "ok" in output && "continued" in output && "EOF" !in output)
+        }
+        assertEquals(commands.size, scripts.size)
+    }
+
+    @Test
+    fun customInteractiveShellIsOneArgumentAndBlankPathsResolveToSh() = runTest(dispatcher) {
+        for (configured in listOf("/custom dir/it's a shell", "  ")) {
+            coEvery { factory.freeze(any(), any(), any()) } coAnswers {
+                execution(requireNotNull(secondArg<RuntimeOwner?>()), selected = profile.copy(shellPath = configured))
+            }
+            coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returns TestTerminalRuntimeProcess()
+            manager.createInteractiveTab()
+            coVerify(exactly = 1) {
+                runtime.startPty(any(), listOf("/bin/sh", "/root/.aicode/bin/chroot/aicode", "--first-run", configured.ifBlank { "/bin/sh" }),
+                    null, emptyMap(), 80, 24)
+            }
+        }
     }
 
     @Test
@@ -743,11 +780,12 @@ class TerminalChrootSessionManagerTest {
         owner: RuntimeOwner,
         cancellationJob: Job? = null,
         runtimeCheck: () -> Unit = {},
+        selected: ContainerProfile = profile,
         check: () -> Unit = {}
     ): WorkspaceExecutionContext {
         val capture = LocalRuntimeCapture(owner, profile.id, 1, requireNotNull(profile.chrootInstance),
             "/data/user/0/com.moli/files/projects/fixture", "/root", "fixture-digest", Any()) { check(); runtimeCheck() }
-        val snapshot = ContainerProfileSnapshot(profile.id, profile.id, listOf(profile), 1, 1, Any())
+        val snapshot = ContainerProfileSnapshot(selected.id, selected.id, listOf(selected), 1, 1, Any())
         return WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "fixture", mockk(), null, null,
             runtimeOwner = owner, localRuntimeCapture = capture, profileSnapshot = snapshot,
             cancellationJob = cancellationJob, checkSource = check)

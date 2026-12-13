@@ -18,6 +18,7 @@ import com.aicode.feature.settings.domain.model.StorageDetail
 import com.aicode.feature.settings.domain.model.StorageDetailKey
 import com.aicode.feature.settings.domain.model.StorageEntry
 import com.aicode.feature.settings.domain.model.formatStorageSize
+import com.aicode.feature.workspace.data.repository.PluginLaunchDirectory
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -169,7 +170,8 @@ class StorageUsageScanner @Inject constructor(
     private fun workspacesEntry(cancelled: () -> Boolean): StorageEntry {
         val root = File(context.filesDir, PROJECTS_DIR)
         val projects = root.listFiles { f: File -> f.isDirectory }?.sortedBy { it.name } ?: emptyList()
-        val details = projects.map { project ->
+        val (services, workspaces) = projects.partition { PluginLaunchDirectory.isReserved(root, it.name) }
+        val details = workspaces.map { project ->
             val attachments = dirSize(File(project, ATTACHMENTS_RELATIVE), cancelled)
             StorageDetail(
                 label = project.name,
@@ -180,7 +182,8 @@ class StorageUsageScanner @Inject constructor(
             )
         }
         val looseFiles = root.listFiles { f: File -> f.isFile }?.sumOf { it.length() } ?: 0L
-        return StorageEntry(StorageCategory.Workspaces, details.sumOf { it.bytes } + looseFiles, details)
+        val serviceBytes = services.sumOf { dirSize(it, cancelled) }
+        return StorageEntry(StorageCategory.Workspaces, details.sumOf { it.bytes } + looseFiles + serviceBytes, details)
     }
 
     /** AI 配置与产物：`filesDir/aicode`，按子目录拆开（工具输出与识图会话可清理）。 */

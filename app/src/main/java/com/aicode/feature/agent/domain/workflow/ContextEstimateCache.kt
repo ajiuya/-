@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.Writer
 
 internal class ContextEstimateCache(
     private val maxMessageEntries: Int = 8_192,
@@ -96,15 +97,25 @@ internal class ContextEstimateCache(
         }
         messages.remove(key)
         messageMaterializations++
-        val text = when (current) {
-            is UserText -> current.content
-            is AssistantText -> current.content + current.reasoning +
-                current.calls.joinToString { it.name + gson.toJson(it.arguments) }
-            is ToolText -> current.name + if (current.project) {
-                modelToolResultText(current.name, current.result) ?: current.result
-            } else current.result
+        val counter = TokenCountingWriter()
+        when (current) {
+            is UserText -> counter.write(current.content)
+            is AssistantText -> {
+                counter.write(current.content)
+                counter.write(current.reasoning)
+                current.calls.forEachIndexed { index, call ->
+                    if (index > 0) counter.write(", ")
+                    counter.write(call.name)
+                    gson.toJson(call.arguments, counter)
+                }
+            }
+            is ToolText -> {
+                counter.write(current.name)
+                val projected = if (current.project) modelToolResultText(current.name, current.result) else null
+                counter.write(projected ?: current.result)
+            }
         }
-        val tokens = ModelContextPolicy.estimateTextTokens(text, charsPerToken)
+        val tokens = counter.tokens(charsPerToken)
         val budget = RetainedBudget(maxMessageBytes)
         if (maxMessageEntries > 0 && budget.add(384) && budget.include(key.id) && budget.include(current)) {
             val snapshot = when (current) {
@@ -136,7 +147,11 @@ internal class ContextEstimateCache(
         schemas.remove(key)
         schemaMaterializations++
         val schema = if (current is CustomSchema) current.schema else tool.toModelJsonSchema()
-        val tokens = ModelContextPolicy.estimateTextTokens(name + description + gson.toJson(schema), charsPerToken)
+        val counter = TokenCountingWriter()
+        counter.write(name)
+        counter.write(description)
+        gson.toJson(schema, counter)
+        val tokens = counter.tokens(charsPerToken)
         val budget = RetainedBudget(maxSchemaBytes)
         if (maxSchemaEntries > 0 && budget.add(384) && budget.include(key.name) && budget.include(current)) {
             val snapshot = when (current) {
@@ -209,6 +224,33 @@ internal class ContextEstimateCache(
 
     @Suppress("UNCHECKED_CAST")
     private fun freezeMap(value: Map<String, Any>): Map<String, Any> = freezeValue(value) as Map<String, Any>
+
+    // Gson 写入的各个片段属于同一条消息或定义；ASCII 字符只在最后统一取整。
+    private class TokenCountingWriter : Writer() {
+        private var ascii = 0
+        private var other = 0
+
+        fun tokens(charsPerToken: Int): Int = ModelContextPolicy.estimateTokens(ascii, charsPerToken) + other
+
+        override fun write(str: String) = write(str, 0, str.length)
+
+        override fun write(str: String, off: Int, len: Int) {
+            for (i in off until off + len) count(str[i])
+        }
+
+        override fun write(cbuf: CharArray, off: Int, len: Int) {
+            for (i in off until off + len) count(cbuf[i])
+        }
+
+        override fun write(c: Int) = count(c.toChar())
+
+        private fun count(c: Char) {
+            if (c.code < 128) ascii++ else other++
+        }
+
+        override fun flush() = Unit
+        override fun close() = Unit
+    }
 
     private class RetainedBudget(private val limit: Long) {
         var bytes = 0L

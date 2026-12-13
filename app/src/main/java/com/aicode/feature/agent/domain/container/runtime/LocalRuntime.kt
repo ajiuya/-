@@ -116,7 +116,8 @@ data class LocalRuntimeState(
     val authorizedOwners: Int,
     val busy: Boolean,
     val journalRepairAvailable: Boolean = false,
-    val removalPending: Boolean = false
+    val removalPending: Boolean = false,
+    val unpublishedInstall: Boolean = false
 ) {
     val installed: Boolean get() = instance != null && !recoveryRequired && journalHealthy
 }

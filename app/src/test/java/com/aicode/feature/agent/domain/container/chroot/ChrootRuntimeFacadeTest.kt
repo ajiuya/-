@@ -756,6 +756,9 @@ class ChrootRuntimeFacadeTest {
             try {
                 val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
                 val result = awaitIo { fixture.facade.exec(capture, "fixture-output", null, 10_000, unbounded = true) }
+                assertEquals(ChrootIoMode.STDIO, launch.get().ioMode)
+                assertEquals(15_000, launch.get().leaseMs)
+                assertEquals(10_000, launch.get().commandTimeoutMs)
                 assertEquals(expected, result.output)
                 assertEquals(7, result.exitCode)
                 assertFalse(result.outputTruncated)
@@ -765,7 +768,7 @@ class ChrootRuntimeFacadeTest {
     }
 
     @Test fun callerCancellationStillStopsStdioAndFileWorkerWithoutTerminalHandoff() = runTest {
-        for (fileWorker in listOf(false, true)) {
+        for (kind in listOf("stdio", "worker", "reviewed")) {
             val process = TaskProcess()
             val launch = AtomicReference<ChrootLaunch>()
             val stopped = CompletableDeferred<Unit>()
@@ -788,13 +791,22 @@ class ChrootRuntimeFacadeTest {
                 val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
                 val returned = CompletableDeferred<LocalRuntimeProcess>()
                 val caller = async {
-                    val task = if (fileWorker) fixture.facade.startFileWorker(capture)
-                    else fixture.facade.startStdio(capture, "/bin/sh", emptyList())
+                    val task = when (kind) {
+                        "worker" -> fixture.facade.startFileWorker(capture)
+                        "reviewed" -> fixture.facade.startReviewedStdio(capture,
+                            ChrootReviewedFile("/system/etc/hosts", ChrootFileIdentity(5, 20), ChrootFileIdentity(5, 21), readOnly = true),
+                            "/bin/sh", emptyList())
+                        else -> fixture.facade.startStdio(capture, "/bin/sh", emptyList())
+                    }
                     returned.complete(task)
                     awaitCancellation()
                 }
                 try {
                     val task = awaitIo { returned.await() }
+                    assertEquals(ChrootIoMode.STDIO, launch.get().ioMode)
+                    assertEquals(15_000, launch.get().leaseMs)
+                    assertEquals(0, launch.get().commandTimeoutMs)
+                    assertEquals(kind == "reviewed", launch.get().reviewedFileView)
                     assertFalse(stopped.isCompleted)
                     assertTrue(runCatching { task.retainForTerminal(capture::checkCurrent) }.exceptionOrNull() is IllegalStateException)
                     caller.cancel()
@@ -897,8 +909,9 @@ class ChrootRuntimeFacadeTest {
             }
             try {
                 val task = awaitIo { returned.await() }
+                assertEquals(ChrootIoMode.PTY, launch.get().ioMode)
                 assertEquals(0, launch.get().commandTimeoutMs)
-                assertEquals(15_000, launch.get().leaseMs)
+                assertEquals(60_000, launch.get().leaseMs)
                 caller.cancel()
                 caller.join()
                 assertFalse(stopped.isCompleted)
