@@ -1403,8 +1403,12 @@ class StatefulAgentWorkflow @Inject constructor(
                     val (committedResult, notificationSeqs) = notificationSelection.withLock {
                         val sessionId = context.sessionId ?: return@withLock result to emptyList<Long>()
                         if (toolCall.name == SubmitPlanTool.NAME && result.isError) return@withLock result to emptyList<Long>()
-                        val notifications = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
-                            .asSequence().filterNot { it.seq in reservedNotifications }
+                        val pending = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
+                        val profile = context.projectMemoryIdentity?.takeIf { it.mode == "local_proot" }?.profileId
+                        val original = if (profile != null && pending.any { it.localProfileId == null }) {
+                            sessionUseCase.getSessionById(sessionId)?.workspaceRef?.profileId
+                        } else null
+                        val notifications = pending.asSequence().filter { it.matchesProfile(profile, original) && it.seq !in reservedNotifications }
                             .take(AgentNotificationFormatter.MAX_BATCH_ITEMS).toList()
                         if (notifications.isEmpty() || result.raw.length + notifications.sumOf { it.notificationChars() } >
                             MessagePersistenceUseCase.MAX_CONTENT_BYTES) return@withLock result to emptyList<Long>()

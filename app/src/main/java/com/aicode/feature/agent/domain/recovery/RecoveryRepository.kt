@@ -15,6 +15,7 @@ import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
@@ -376,7 +377,9 @@ class RecoveryRepository private constructor(
             if (!abandon(requestId)) return@notificationTransaction 0L
             val seq = notifications.enqueue(sessionId, PendingNotification(
                 kind = AgentNotificationKind.USER_MESSAGE, sourceId = requestId, title = "",
-                outcome = NotificationOutcome.COMPLETED, message = input.request, eventId = requestId
+                outcome = NotificationOutcome.COMPLETED, message = input.request, eventId = requestId,
+                localProfileId = runCatching { json.decodeFromString<ProjectMemoryIdentity>(row.environment) }.getOrNull()
+                    ?.takeIf { it.mode == "local_proot" }?.profileId
             ), generation)
             check(seq > 0) { "Notification recipient changed during handoff" }
             if (gate.autoDispatchBlockedReason != null) check(clearExplicitHold(sessionId))
@@ -404,11 +407,14 @@ class RecoveryRepository private constructor(
         return recoveryDao.holdRecoverySession(sessionId, reason, System.currentTimeMillis())
     }
 
-    suspend fun discardUnboundNotifications(sessionId: String, notifications: AgentNotificationCenter) =
-        notificationTransaction(notifications) {
-            val unbound = unboundNotifications(sessionId, notifications.peek(sessionId))
-            if (unbound.isNotEmpty()) notifications.discard(sessionId, unbound.map { it.seq })
+    suspend fun discardUnboundNotifications(
+        sessionId: String, notifications: AgentNotificationCenter, activeProfile: String? = null, originalProfile: String? = null
+    ) = notificationTransaction(notifications) {
+        val unbound = unboundNotifications(sessionId, notifications.peek(sessionId)).filter {
+            it.matchesProfile(activeProfile, originalProfile)
         }
+        if (unbound.isNotEmpty()) notifications.discard(sessionId, unbound.map { it.seq })
+    }
 
     suspend fun clearExplicitHold(sessionId: String): Boolean = recoveryDao.clearRecoveryHold(sessionId)
 

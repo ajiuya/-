@@ -2,6 +2,7 @@ package com.aicode.feature.settings.presentation
 
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.domain.session.chatKey
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
@@ -35,11 +36,12 @@ data class WorkspaceBucket(
 }
 
 internal fun managedWorkspaceKey(ref: WorkspaceRef?, path: String): String =
-    ref?.let { "ref:${it.stableKey}" } ?: "legacy:${path.length}:$path"
+    ref?.let { "ref:${it.chatKey}" } ?: "legacy:${path.length}:$path"
 
 internal val ChatSessionEntity.managementWorkspaceKey: String
-    get() = if (!hasInvalidWorkspaceIdentity) managedWorkspaceKey(workspaceRef, workspacePath)
-    else "invalid:" + listOf(backendInstanceId, workspaceId, workspacePath).joinToString("") {
+    get() = if (!hasInvalidWorkspaceIdentity && (workspaceRef?.profileId == null || workspacePath == workspaceId)) {
+        managedWorkspaceKey(workspaceRef, workspacePath)
+    } else "invalid:" + listOf(backendInstanceId, workspaceId, workspacePath).joinToString("") {
         if (it == null) "-1:" else "${it.length}:$it"
     }
 
@@ -49,7 +51,7 @@ internal val Workspace.managementWorkspaceKey: String
         .joinToString("") { "${it.length}:$it" }
 
 internal fun sameManagedSessionWorkspace(left: ChatSessionEntity, right: ChatSessionEntity): Boolean =
-    left.managementWorkspaceKey == right.managementWorkspaceKey
+    left.backendInstanceId == right.backendInstanceId && left.workspaceId == right.workspaceId && left.workspacePath == right.workspacePath
 
 internal fun sameManagedTarget(source: ChatSessionEntity, target: Workspace): Boolean =
     !source.hasInvalidWorkspaceIdentity && source.managementWorkspaceKey == target.managementWorkspaceKey
@@ -127,7 +129,7 @@ internal fun buildWorkspaceBuckets(
     projectsRoot: String
 ): List<WorkspaceBucket> {
     val roots = sessions.filter { it.parentId == null }.groupBy { it.managementWorkspaceKey }
-    val listed = workspaces.distinctBy { it.managementWorkspaceKey }.map { workspace ->
+    val listed = workspaces.sortedByDescending { it == current }.distinctBy { it.managementWorkspaceKey }.map { workspace ->
         WorkspaceBucket(
             path = workspace.path,
             name = workspace.name,

@@ -49,6 +49,7 @@ class SessionUseCaseWorkspaceDeletionTest {
         val chatDao = mockk<ChatSessionDao>(relaxed = true)
         val messageDao = mockk<AgentMessageDao>(relaxed = true)
         val interactionDao = mockk<SubAgentInteractionDao>(relaxed = true)
+        coEvery { chatDao.getById("root") } returns session("root", "/ws")
         coEvery { chatDao.getSubSessionsByParentOnce("root") } returns listOf(session("sub", "/ws", "root"))
         val useCase = SessionUseCase(chatDao, messageDao, interactionDao)
 
@@ -66,6 +67,7 @@ class SessionUseCaseWorkspaceDeletionTest {
         val chatDao = mockk<ChatSessionDao>(relaxed = true)
         val messageDao = mockk<AgentMessageDao>(relaxed = true)
         val interactionDao = mockk<SubAgentInteractionDao>(relaxed = true)
+        coEvery { chatDao.getById("sub") } returns session("sub", "/ws", "root")
         coEvery { chatDao.getSubSessionsByParentOnce("sub") } returns emptyList()
         val useCase = SessionUseCase(chatDao, messageDao, interactionDao)
 

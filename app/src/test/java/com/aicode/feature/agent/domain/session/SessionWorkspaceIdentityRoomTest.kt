@@ -7,6 +7,8 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.AgentNotificationEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.data.local.entity.CheckpointEntity
+import com.aicode.feature.agent.data.local.entity.CheckpointFileSnapshotEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryDraftEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
@@ -23,6 +25,9 @@ import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryScope
+import com.aicode.feature.agent.domain.subagent.SubAgentEvent
+import com.aicode.feature.agent.domain.subagent.SubAgentEventType
+import com.aicode.feature.agent.domain.subagent.SubAgentInteractionJournal
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -56,6 +61,10 @@ class SessionWorkspaceIdentityRoomTest {
     private val second = WorkspaceRef.plugin("fixture.second", "backend", "same-workspace")
     private val local = ProjectMemoryIdentity("local_proot", projectRoot = "/same/path", profileId = "profile")
     private val localRef = WorkspaceRef.nativeLocal(local.profileId, local.projectRoot)
+    private val chrootRef = WorkspaceRef.nativeLocal("chroot-profile", local.projectRoot)
+    private val sshRef = WorkspaceRef.nativeSsh("example.invalid", 22, "user", local.projectRoot)
+    private val pluginPathRef = first.copy(workspaceId = local.projectRoot)
+    private val otherPathRef = localRef.copy(workspaceId = "/other/path")
 
     @Before
     fun setUp() {
@@ -80,6 +89,7 @@ class SessionWorkspaceIdentityRoomTest {
         sessions.upsertAll(listOf(a, aChild, b, third, legacy, corrupt))
 
         assertEquals(listOf(a), useCase.getSessionsOfWorkspace(first).first())
+        assertEquals(setOf(a, aChild), useCase.getSessionsOfWorkspace(first, rootsOnly = false).first().toSet())
         assertEquals(setOf(a, aChild), sessions.getAllSessionsByWorkspaceRefOnce(first.backendInstanceId, first.workspaceId).toSet())
         assertEquals(listOf(b), useCase.getSessionsOfWorkspace(second).first())
         assertEquals(listOf(legacy), sessions.getRootSessionsByWorkspaceOnce("/same/path"))
@@ -96,6 +106,170 @@ class SessionWorkspaceIdentityRoomTest {
         assertEquals(a, useCase.getMostRecentSessionOfWorkspace(first))
         assertEquals(a, useCase.getEmptySessionOfWorkspace(first))
         assertEquals(legacy, useCase.getEmptySessionOfWorkspace("/same/path"))
+    }
+
+    @Test
+    fun localProfilesShareOrderedRootAndChildHistoryButKeepExactStoredRefs() = runBlocking {
+        val pinned = bound("proot", localRef).copy(isPinned = true, updatedAt = 10)
+        val recent = bound("chroot", chrootRef).copy(updatedAt = 20)
+        val child = bound("child", chrootRef, recent.id).copy(updatedAt = 30)
+        val isolated = outsideLocalHistory()
+        sessions.upsertAll(listOf(recent, pinned, child) + isolated)
+
+        val freshRef = WorkspaceRef.nativeLocal("fresh-profile", local.projectRoot)
+        for (ref in listOf(localRef, chrootRef, freshRef)) {
+            assertEquals(listOf(pinned, recent), useCase.getSessionsOfWorkspace(ref).first())
+            assertEquals(listOf(pinned, child, recent), useCase.getSessionsOfWorkspace(ref, rootsOnly = false).first())
+            assertEquals(pinned, useCase.getFirstSessionOfWorkspace(ref))
+            assertEquals(recent, useCase.getMostRecentSessionOfWorkspace(ref))
+        }
+        assertEquals(pinned, useCase.getSessionById(pinned.id, chrootRef))
+        assertEquals(recent, useCase.getSessionById(recent.id, localRef))
+        assertEquals(child, useCase.getSessionById(child.id, localRef))
+        isolated.forEach { assertNull(it.id, useCase.getSessionById(it.id, localRef)) }
+
+        assertEquals(listOf(recent), sessions.getRootSessionsByWorkspaceRefOnce(chrootRef.backendInstanceId, chrootRef.workspaceId))
+        assertEquals(listOf(child, recent), sessions.getAllSessionsByWorkspaceRefOnce(chrootRef.backendInstanceId, chrootRef.workspaceId))
+        assertEquals(listOf("ssh"), useCase.getSessionsOfWorkspace(sshRef).first().map { it.id })
+        assertEquals(listOf("plugin"), useCase.getSessionsOfWorkspace(pluginPathRef).first().map { it.id })
+        assertEquals(listOf("other-path"), useCase.getSessionsOfWorkspace(otherPathRef).first().map { it.id })
+        assertEquals(listOf("legacy"), sessions.getAllSessionsByWorkspaceOnce(local.projectRoot).map { it.id })
+    }
+
+    @Test
+    fun localSearchFiltersNewerForeignHitsBeforeApplyingOneLimitAcrossProfiles() = runBlocking {
+        val isolated = outsideLocalHistory()
+        sessions.upsertAll(listOf(bound("proot", localRef), bound("chroot", chrootRef)) + isolated)
+        messages.insertAll(isolated.map { AgentMessageEntity(it.id, it.id, "USER", "needle", 1000) })
+        messages.insertAll((1..501).map {
+            val sessionId = if (it % 2 == 0) "proot" else "chroot"
+            AgentMessageEntity("hit-$it", sessionId, "USER", "needle", it.toLong())
+        })
+
+        suspend fun hits(ref: WorkspaceRef, limit: Int) =
+            messages.searchInWorkspaceRef(ref.backendInstanceId, ref.workspaceId, "needle", limit).map { it.messageId }
+
+        assertEquals(listOf("hit-501", "hit-500"), hits(localRef, 2))
+        assertEquals((501 downTo 2).map { "hit-$it" }, hits(chrootRef, Int.MAX_VALUE))
+        assertTrue(hits(localRef, -1).isEmpty())
+        assertEquals(listOf("ssh"), hits(sshRef, 10))
+        assertEquals(listOf("plugin"), hits(pluginPathRef, 10))
+        assertEquals(listOf("other-path"), hits(otherPathRef, 10))
+    }
+
+    @Test
+    fun localEmptyRootsAreReusedAndRecycledAcrossProfilesWithTheirStoredRefs() = runBlocking {
+        val keep = bound("keep", chrootRef).copy(isPinned = true)
+        val spare = listOf(bound("spare-proot", localRef).copy(updatedAt = 20), bound("spare-chroot", chrootRef))
+        val retained = listOf(
+            bound("history", chrootRef), bound("child", chrootRef, "history"),
+            bound("child-only", chrootRef), bound("active-child", chrootRef, "child-only"),
+            bound("held", chrootRef).copy(autoDispatchBlockedReason = "PLAN_REJECTED"),
+            bound("pending", localRef)
+        ).map { it.copy(isPinned = true, updatedAt = 30) } + outsideLocalHistory()
+        sessions.upsertAll(retained + spare + keep)
+        val input = AgentMessageEntity("input", "history", "USER", "keep", 1)
+        messages.insert(input)
+        messages.insert(input.copy(id = "child-input", sessionId = "active-child"))
+        val request = pending("pending")
+        recovery.insertRequestRow(request)
+
+        assertFalse(useCase.isSessionEmpty("child-only"))
+        assertEquals(keep, useCase.getEmptySessionOfWorkspace(localRef))
+        assertEquals(2, useCase.recycleEmptySessions(localRef, keepId = keep.id))
+        assertEquals((retained + keep).toSet(), sessions.getAllOnce().toSet())
+        assertEquals(1, useCase.recycleEmptySessions(localRef))
+        assertNull(useCase.getEmptySessionOfWorkspace(chrootRef))
+        assertEquals(retained.toSet(), sessions.getAllOnce().toSet())
+        assertEquals(input, messages.getMessageById(input.id))
+        assertEquals(request, recovery.requestRow(request.id))
+    }
+
+    @Test
+    fun childNotificationsKeepTheRunProfileRatherThanTheParentRowsStorageProfile() = runBlocking {
+        sessions.upsertAll(listOf(bound("root", localRef), bound("child", localRef, "root")))
+        val notices = AgentNotificationCenter(database.agentNotificationDao())
+        val journal = SubAgentInteractionJournal(database, notices)
+        val repo = RecoveryRepository(database)
+        val execution = Json.encodeToString(local.copy(profileId = "chroot-profile"))
+        val request = repo.enqueue("child", RecoveryRequestPayload("task", local.projectRoot), execution)
+        val run = requireNotNull(repo.claim(request.id, execution))
+        journal.record(SubAgentEvent("child", "root", SubAgentEventType.MESSAGE_FROM_SUB, detail = "working"))
+        journal.record(SubAgentEvent("child", "root", SubAgentEventType.COMPLETED, detail = "done", runId = run.id))
+        val events = notices.peek("root")
+        assertEquals(2, events.size)
+        assertTrue(events.all { it.matchesProfile(chrootRef.profileId, localRef.profileId) })
+        assertTrue(events.none { it.matchesProfile(localRef.profileId, localRef.profileId) })
+        repo.discardUnboundNotifications("root", notices, localRef.profileId, localRef.profileId)
+        assertEquals(events, notices.peek("root"))
+        repo.discardUnboundNotifications("root", notices, chrootRef.profileId, localRef.profileId)
+        assertTrue(notices.peek("root").isEmpty())
+    }
+
+    @Test
+    fun restoreChecksEverySnapshotInRangeAcrossLocalContainerChanges() = runBlocking {
+        sessions.upsert(bound("root", localRef))
+        val checkpoints = database.checkpointDao()
+        val environments = listOf(local, local.copy(profileId = "chroot-profile")).map { Json.encodeToString(it) }
+        environments.forEachIndexed { index, environment ->
+            val request = pending("root").copy(id = "request-$index", inputMessageId = "input-$index", environment = environment,
+                queueOrder = index.toLong() + 1)
+            recovery.insertRequestRow(request)
+            val checkpoint = CheckpointEntity("cp-$index", "root", request.inputMessageId, "prompt", index.toLong())
+            checkpoints.insertCheckpoint(checkpoint)
+            checkpoints.insertFileSnapshot(CheckpointFileSnapshotEntity("file-$index", checkpoint.id, "/file", "copy", "MODIFY"))
+        }
+        assertEquals(environments.toSet(), checkpoints.restoreEnvironments("root", "input-0").toSet())
+        assertEquals(listOf(environments.last()), checkpoints.restoreEnvironments("root", "input-1"))
+        assertTrue(checkpoints.restoreEnvironments("root", "unrelated").isEmpty())
+    }
+
+    @Test
+    fun deletingASharedChatByIdRemovesOnlyItsOriginalTreeFromBothProfiles() = runBlocking {
+        val first = bound("root", localRef)
+        val child = bound("child", localRef, first.id)
+        val second = bound("other", chrootRef)
+        val rows = listOf(first, child, second)
+        sessions.upsertAll(rows)
+        messages.insertAll(rows.map { AgentMessageEntity("message-${it.id}", it.id, "USER", it.id, 1) })
+        val shared = requireNotNull(useCase.getSessionById(first.id, chrootRef))
+        assertEquals(listOf(first.id, child.id), useCase.deleteSession(shared.id))
+        for (ref in listOf(localRef, chrootRef)) {
+            assertEquals(listOf(second), useCase.getSessionsOfWorkspace(ref, rootsOnly = false).first())
+        }
+        assertEquals(listOf(second.id), messages.getAllOnce().map { it.sessionId })
+    }
+
+    @Test
+    fun localWorkspaceDeletionRemovesBothProfileTreesAndOnlyTheirMessages() = runBlocking {
+        val shared = listOf(bound("proot", localRef), bound("proot-child", localRef, "proot"),
+            bound("chroot", chrootRef), bound("chroot-child", chrootRef, "chroot"))
+        val isolated = outsideLocalHistory()
+        val rows = shared + isolated
+        sessions.upsertAll(rows)
+        messages.insertAll(rows.map { AgentMessageEntity("message-${it.id}", it.id, "USER", it.id, 1) })
+
+        assertTrue(useCase.deleteSession("chroot", localRef).isEmpty())
+        assertEquals(shared.size, useCase.deleteSessionsByWorkspace(localRef))
+        assertEquals(isolated.toSet(), sessions.getAllOnce().toSet())
+        assertEquals(isolated.map { "message-${it.id}" }.toSet(), messages.getAllOnce().map { it.id }.toSet())
+        assertEquals(0, useCase.deleteSessionsByWorkspace(chrootRef))
+    }
+
+    @Test
+    fun localWorkspaceDeletionStillRejectsAParentAndChildWithDifferentStoredProfiles() = runBlocking {
+        val rows = listOf(bound("root", localRef), bound("child", chrootRef, "root"))
+        sessions.upsertAll(rows)
+
+        assertEquals(0, useCase.recycleEmptySessions(localRef))
+        expectFailure(SessionManagementFailure.CHANGED) { useCase.deleteSessionsByWorkspace(localRef) }
+        expectFailure(SessionManagementFailure.CHANGED) { useCase.deleteSession("root") }
+        val notices = AgentNotificationCenter(database.agentNotificationDao())
+        val journal = SubAgentInteractionJournal(database, notices)
+        val event = SubAgentEvent("child", "root", SubAgentEventType.MESSAGE_FROM_SUB, detail = "unrelated")
+        assertTrue(runCatching { journal.record(event) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(notices.peek("root").isEmpty())
+        assertEquals(rows.toSet(), sessions.getAllOnce().toSet())
     }
 
     @Test
@@ -679,6 +853,19 @@ class SessionWorkspaceIdentityRoomTest {
         assertTrue("Expected $expected, got $error", error is SessionManagementException)
         assertEquals(expected, (error as SessionManagementException).failure)
     }
+
+    private fun outsideLocalHistory() = listOf(
+        bound("ssh", sshRef),
+        bound("other-ssh", WorkspaceRef.nativeSsh("example.invalid", 2200, "user", local.projectRoot)),
+        bound("plugin", pluginPathRef),
+        session("legacy"),
+        session("backend-only").copy(backendInstanceId = localRef.backendInstanceId),
+        session("workspace-only").copy(workspaceId = localRef.workspaceId),
+        bound("malformed", localRef).copy(backendInstanceId = "v1:NATIVE_LOCAL:9:a"),
+        bound("other-path", otherPathRef).copy(workspacePath = otherPathRef.workspaceId),
+        bound("wrong-workspace-id", otherPathRef),
+        bound("wrong-path", localRef).copy(workspacePath = otherPathRef.workspaceId)
+    ).map { it.copy(isPinned = true, updatedAt = 100) }
 
     private fun legacyTree() = listOf(session("root"), session("child", "root"), session("grandchild", "child"))
     private fun bound(id: String, ref: WorkspaceRef, parent: String? = null) = session(id, parent).copy(

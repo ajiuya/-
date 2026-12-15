@@ -44,6 +44,7 @@ class SessionUseCaseRecoveryTest {
         mockkObject(FileLogger)
         every { FileLogger.i(any(), any()) } returns Unit
         every { FileLogger.e(any(), any(), any()) } returns Unit
+        coEvery { sessionDao.getById(any()) } answers { session(firstArg()) }
         coEvery { sessionDao.getRecoveryGate(any()) } returns null
         coEvery { sessionDao.hasPendingRecovery(any()) } returns false
         coEvery { messageDao.hasMessages(any()) } returns false

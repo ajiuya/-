@@ -7,6 +7,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.presentation.BACKGROUND_NOTIFICATION_PREFIX
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 
@@ -406,14 +407,30 @@ interface AgentMessageDao {
         SELECT m.id AS messageId, m.sessionId AS sessionId, s.title AS sessionTitle,
                m.role AS role, m.content AS content, m.timestamp AS timestamp, s.workspacePath AS workspacePath
         FROM agent_messages m JOIN chat_sessions s ON s.id = m.sessionId
-        WHERE s.backendInstanceId = :backendInstanceId AND s.workspaceId = :workspaceId
+        WHERE s.backendInstanceId IN (:backends) AND s.workspaceId = :workspaceId
+          AND (:local = 0 OR s.workspacePath = :workspaceId)
           AND m.isCompacted = 0 AND m.isContextSummary = 0 AND m.isCompactionMarker = 0
           AND m.role IN ('USER', 'ASSISTANT')
           AND m.content LIKE '%' || :escapedQuery || '%' ESCAPE '!'
         ORDER BY m.timestamp DESC, m.id DESC
         LIMIT MAX(0, MIN(:limit, 500))
     """)
-    suspend fun searchInWorkspaceRef(backendInstanceId: String, workspaceId: String, escapedQuery: String, limit: Int): List<ChatSearchMatch>
+    suspend fun searchWorkspaceBackends(
+        backends: List<String>, workspaceId: String, local: Boolean, escapedQuery: String, limit: Int
+    ): List<ChatSearchMatch>
+
+    @Query("SELECT DISTINCT backendInstanceId FROM chat_sessions WHERE workspacePath = :path AND workspaceId = :path AND backendInstanceId IS NOT NULL")
+    suspend fun chatBackendsAtPath(path: String): List<String>
+
+    @Transaction
+    suspend fun searchInWorkspaceRef(backendInstanceId: String, workspaceId: String, escapedQuery: String, limit: Int): List<ChatSearchMatch> {
+        val local = WorkspaceRef.kindOf(backendInstanceId) == WorkspaceRef.BackendKind.NATIVE_LOCAL
+        val backends = if (local) chatBackendsAtPath(workspaceId).filter {
+            runCatching { WorkspaceRef.kindOf(it) }.getOrNull() == WorkspaceRef.BackendKind.NATIVE_LOCAL
+        } else listOf(backendInstanceId)
+        if (backends.isEmpty()) return emptyList()
+        return searchWorkspaceBackends(backends, workspaceId, local, escapedQuery, limit)
+    }
 
     @Query("""
         SELECT m.id AS messageId, m.sessionId AS sessionId, s.title AS sessionTitle,

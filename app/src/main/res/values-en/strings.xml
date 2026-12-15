@@ -435,9 +435,9 @@
     <string name="settings_startup_session_new">New session</string>
     <string name="settings_startup_session_new_desc">Reuse an empty session, otherwise start a new one</string>
     <string name="settings_startup_session_recent">Recent session</string>
-    <string name="settings_startup_session_recent_desc">Open the most recently updated session</string>
+    <string name="settings_startup_session_recent_desc">Prefer the last session selected in this workspace. Local containers share this selection.</string>
     <string name="settings_delete_external_workspace_sessions">Delete external workspace chats</string>
-    <string name="settings_delete_external_workspace_sessions_desc">Also delete a workspace\'s chats when an external local workspace is removed</string>
+    <string name="settings_delete_external_workspace_sessions_desc">When removing an external local workspace, also delete its chats shared across local containers</string>
     <string name="settings_general_network">Network</string>
     <string name="settings_first_byte_timeout">First byte timeout</string>
     <string name="settings_first_byte_timeout_desc">Max wait for the first response chunk</string>
@@ -1250,6 +1250,7 @@
 
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">Checkpoint &amp; Rewind</string>
+    <string name="checkpoint_container_mismatch">This range includes file snapshots from another container. Switch back to that container, choose a more recent checkpoint, or restore the conversation only.</string>
     <string name="checkpoint_target_prompt">Target message: %1$s</string>
     <string name="checkpoint_snapshot_too_large">File %2$s exceeds the %1$d MiB checkpoint limit. The change was not applied.</string>
     <string name="checkpoint_restore_code_and_conversation">Restore code and conversation</string>

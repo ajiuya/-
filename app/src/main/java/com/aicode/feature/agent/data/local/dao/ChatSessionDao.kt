@@ -10,15 +10,30 @@ import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import kotlinx.coroutines.flow.Flow
 
-private const val PENDING_RECOVERY_ANCESTORS = """
-    WITH RECURSIVE recovery_ancestors(id) AS (
-        SELECT s.parentId FROM chat_sessions s WHERE s.parentId IS NOT NULL AND EXISTS (
-            SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = s.id AND q.generation = s.executionGeneration
-                AND q.status NOT IN ('COMPLETED', 'ABANDONED')
+private const val NON_EMPTY_ANCESTORS = """
+    WITH RECURSIVE non_empty_ancestors(id) AS (
+        SELECT s.parentId FROM chat_sessions s WHERE s.parentId IS NOT NULL AND (
+            s.autoDispatchBlockedReason IS NOT NULL OR EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = s.id)
+            OR EXISTS (SELECT 1 FROM chat_sessions p WHERE p.id = s.parentId AND (p.workspacePath != s.workspacePath
+                OR p.backendInstanceId IS NOT s.backendInstanceId OR p.workspaceId IS NOT s.workspaceId))
+            OR EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = s.id AND q.generation = s.executionGeneration
+                AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
         )
         UNION
-        SELECT s.parentId FROM chat_sessions s JOIN recovery_ancestors a ON s.id = a.id WHERE s.parentId IS NOT NULL
+        SELECT s.parentId FROM chat_sessions s JOIN non_empty_ancestors a ON s.id = a.id WHERE s.parentId IS NOT NULL
     )
+"""
+
+private const val LOCAL_CHAT_ROWS = """
+    SELECT * FROM chat_sessions WHERE workspacePath = :path AND workspaceId = :path AND backendInstanceId IS NOT NULL
+"""
+
+private const val EMPTY_ROOT = """
+    AND parentId IS NULL AND autoDispatchBlockedReason IS NULL AND id NOT IN (SELECT id FROM non_empty_ancestors)
+    AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = chat_sessions.id)
+    AND NOT EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = chat_sessions.id
+        AND q.generation = chat_sessions.executionGeneration AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
+    ORDER BY isPinned DESC, updatedAt DESC, id ASC
 """
 
 @Dao
@@ -38,14 +53,9 @@ interface ChatSessionDao {
     @Query("SELECT * FROM chat_sessions WHERE workspacePath = :workspacePath AND backendInstanceId IS NULL AND workspaceId IS NULL AND parentId IS NULL ORDER BY isPinned DESC, updatedAt DESC")
     suspend fun getRootSessionsByWorkspaceOnce(workspacePath: String): List<ChatSessionEntity>
 
-    @Query(PENDING_RECOVERY_ANCESTORS + """
-        SELECT * FROM chat_sessions WHERE workspacePath = :workspacePath AND backendInstanceId IS NULL AND workspaceId IS NULL AND parentId IS NULL
-          AND autoDispatchBlockedReason IS NULL AND id NOT IN (SELECT id FROM recovery_ancestors)
-          AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = chat_sessions.id)
-          AND NOT EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = chat_sessions.id
-              AND q.generation = chat_sessions.executionGeneration AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
-        ORDER BY isPinned DESC, updatedAt DESC LIMIT 1
-    """)
+    @Query(NON_EMPTY_ANCESTORS + """
+        SELECT * FROM chat_sessions WHERE workspacePath = :workspacePath AND backendInstanceId IS NULL AND workspaceId IS NULL
+    """ + EMPTY_ROOT + " LIMIT 1")
     suspend fun getEmptyRootSessionByWorkspace(workspacePath: String): ChatSessionEntity?
 
     /** 最近更新的根会话（忽略置顶，仅按 updatedAt 降序），供启动时「打开最近会话」。 */
@@ -64,14 +74,18 @@ interface ChatSessionDao {
     @Query("SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId AND parentId IS NULL ORDER BY isPinned DESC, updatedAt DESC")
     suspend fun getRootSessionsByWorkspaceRefOnce(backendInstanceId: String, workspaceId: String): List<ChatSessionEntity>
 
-    @Query(PENDING_RECOVERY_ANCESTORS + """
-        SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId AND parentId IS NULL
-          AND autoDispatchBlockedReason IS NULL AND id NOT IN (SELECT id FROM recovery_ancestors)
-          AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = chat_sessions.id)
-          AND NOT EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = chat_sessions.id
-              AND q.generation = chat_sessions.executionGeneration AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
-        ORDER BY isPinned DESC, updatedAt DESC LIMIT 1
-    """)
+    @Query(LOCAL_CHAT_ROWS + " AND (:rootsOnly = 0 OR parentId IS NULL) ORDER BY isPinned DESC, updatedAt DESC, id ASC")
+    fun observeLocalChatCandidates(path: String, rootsOnly: Boolean): Flow<List<ChatSessionEntity>>
+
+    @Query(LOCAL_CHAT_ROWS + " AND (:rootsOnly = 0 OR parentId IS NULL) ORDER BY isPinned DESC, updatedAt DESC, id ASC")
+    suspend fun localChatCandidates(path: String, rootsOnly: Boolean): List<ChatSessionEntity>
+
+    @Query(NON_EMPTY_ANCESTORS + LOCAL_CHAT_ROWS + EMPTY_ROOT)
+    suspend fun emptyLocalChatCandidates(path: String): List<ChatSessionEntity>
+
+    @Query(NON_EMPTY_ANCESTORS + """
+        SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId
+    """ + EMPTY_ROOT + " LIMIT 1")
     suspend fun getEmptyRootSessionByWorkspaceRef(backendInstanceId: String, workspaceId: String): ChatSessionEntity?
 
     @Query("SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId AND parentId IS NULL ORDER BY updatedAt DESC LIMIT 1")
@@ -268,8 +282,8 @@ interface ChatSessionDao {
     """)
     suspend fun hasPendingRecovery(id: String): Boolean
 
-    @Query(PENDING_RECOVERY_ANCESTORS + "SELECT EXISTS(SELECT 1 FROM recovery_ancestors WHERE id = :id)")
-    suspend fun hasPendingRecoveryDescendant(id: String): Boolean
+    @Query(NON_EMPTY_ANCESTORS + "SELECT EXISTS(SELECT 1 FROM non_empty_ancestors WHERE id = :id)")
+    suspend fun hasNonEmptyDescendant(id: String): Boolean
 
     /** 单个会话的实时流（根会话与子会话通用）。 */
     @Query("SELECT * FROM chat_sessions WHERE id = :id")

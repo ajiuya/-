@@ -23,6 +23,7 @@ import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.memory.ProjectProgressCollector
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentImage
@@ -41,6 +42,9 @@ import com.aicode.feature.agent.domain.session.SessionManagementFailure
 import com.aicode.feature.agent.domain.session.SessionManagementSnapshot
 import com.aicode.feature.agent.domain.session.WORKSPACE_MOVE_PENDING
 import com.aicode.feature.agent.domain.session.SessionExecutionGeneration
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
+import com.aicode.feature.agent.domain.session.chatKey
+import com.aicode.feature.agent.domain.session.isStoredChildOf
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.subagent.SubAgentDigest
@@ -77,6 +81,7 @@ import com.aicode.feature.agent.presentation.notification.AgentLiveNotificationM
 import com.aicode.feature.agent.presentation.preview.PreparingToolPreviewSnapshot
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.terminal.domain.TabFinishedEvent
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import java.util.Calendar
@@ -238,10 +243,18 @@ class AgentRunManager internal constructor(
         }
     }
 
+    private fun RunSource.matchesChat(session: ChatSessionEntity): Boolean {
+        if (session.hasInvalidWorkspaceIdentity) return false
+        val ref = workspaceRef ?: return session.workspaceRef == null
+        if (!session.belongsToChatWorkspace(ref)) return false
+        if (ref.backendKind != WorkspaceRef.BackendKind.NATIVE_LOCAL) return true
+        val selected = workspaceSelection?.workspace ?: return false
+        return mode == ExecutionMode.LOCAL_PROOT && selected.ref == ref && selected.path == session.workspacePath
+    }
+
     private fun checkSessionSource(session: ChatSessionEntity, source: RunSource) {
         checkSource(source)
-        if (session.hasInvalidWorkspaceIdentity || source.workspaceRef != null && session.workspaceRef != source.workspaceRef ||
-            session.workspaceRef != null && source.workspaceRef == null) {
+        if (!source.matchesChat(session)) {
             throw CancellationException("Session requires its bound workspace or explicit legacy association")
         }
     }
@@ -896,7 +909,7 @@ class AgentRunManager internal constructor(
         if (event.parentGeneration != null && parent.executionGeneration != event.parentGeneration) return false
         val child = sessionUseCase.getSessionById(event.subSessionId)
         return if (child == null) event.type == SubAgentEventType.DELETED
-        else child.parentId == parent.id && (event.generation == null || child.executionGeneration == event.generation)
+        else child.isStoredChildOf(parent) && (event.generation == null || child.executionGeneration == event.generation)
     }
 
     private suspend fun spawnSubAgentWorkflow(event: SubAgentEvent) {
@@ -1036,7 +1049,10 @@ class AgentRunManager internal constructor(
                     projectProgressTerminalTracker.finished(event.sourceSessionId, event.tabId, event.exitCode.takeIf { event.exitKnown },
                         event.sourceMode, event.channelGeneration)
                 }
-                handleBackgroundCommandFinished(event)
+                val profile = event.localProfileId ?: session.workspaceRef?.profileId
+                if (profile == null || profile == workspaceRepository?.currentWorkspaceRef()?.profileId) {
+                    handleBackgroundCommandFinished(event)
+                }
                 terminalSessionProvider.acknowledgeFinishedEvent(event)
             }
         }
@@ -1080,7 +1096,8 @@ class AgentRunManager internal constructor(
             listOf("Task history could not be saved; $status.", tailOutput.orEmpty())
                 .joinToString("\n")
         },
-        eventId = deliveryId
+        eventId = deliveryId,
+        localProfileId = localProfileId
     )
 
     private fun flushPendingNotifications(sessionId: String, drainFence: QueueMutationFence) {
@@ -1095,12 +1112,18 @@ class AgentRunManager internal constructor(
                     deferQueueDrain(sessionId, permit)
                     return@withLock
                 }
-                val items = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
+                val pending = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
+                val session = if (pending.isEmpty()) null else sessionUseCase.getSessionById(sessionId)
+                val source = permit.source?.getOrThrow() ?: return@withLock
+                val profile = source.workspaceRef?.profileId
+                val original = session?.workspaceRef?.profileId
+                val items = pending.filter { it.matchesProfile(profile, original) }
                 if (items.isEmpty()) {
                     if (_queuedRequests.value[sessionId].isNullOrEmpty()) consumeQueueDrain(sessionId)
                     return@withLock
                 }
-                val root = sessionUseCase.getSessionById(sessionId)?.workspacePath ?: return@withLock
+                if (session == null || !source.matchesChat(session)) return@withLock
+                val root = session.workspacePath
                 val payload = withContext(Dispatchers.Default) { AgentNotificationFormatter.buildBoundedPayload(items, root) }
                     ?: return@withLock
                 synchronized(admissionLock) {
@@ -2071,7 +2094,8 @@ class AgentRunManager internal constructor(
         onAcceptance: ((String?) -> Unit)? = null,
         handoff: AdmissionHandoff? = null,
         onAdmitted: (() -> Unit)? = null,
-        enqueueIfResolvedBusy: Boolean = false
+        enqueueIfResolvedBusy: Boolean = false,
+        userInvokedPrompt: Boolean = false
     ): Job = withRequestAcceptance(onAcceptance) { acceptance ->
         if (targetSessionId != null && (targetSessionId in managedSessions || targetSessionId in deletedSessionIds)) {
             acceptance?.invoke(null)
@@ -2122,6 +2146,7 @@ class AgentRunManager internal constructor(
             private var planRejected = false
             private var goalActiveAtTurn = currentSession.goalStatus == GoalStatus.ACTIVE.name
             private var turnHadActivity = false
+            private var localProfileChanged = false
             private var pendingTitleRequest: (() -> Unit)? = null
             private val hasCustomWorkflow = currentSession.workflowId?.let {
                 it != com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID
@@ -2163,10 +2188,27 @@ class AgentRunManager internal constructor(
                 val fixedSource = source.getOrThrow()
                 checkSessionSource(currentSession, fixedSource)
                 val inheritedProject = currentSession.parentId?.let(projectMemoryRuntimeBindings::get)
+                val previous = projectMemoryJournal.sessionIdentity(sessionId)
+                val profile = fixedSource.workspaceRef?.profileId
+                val expected = previous ?: inheritedProject?.identity
+                    ?: currentSession.parentId?.let { projectMemoryJournal.sessionIdentity(it) }
+                // 已排队的目标轮次还会按入队时冻结的来源及数据库中的执行环境校验。
+                val queuedGoal = isGoalTurn && recoveryRequestId != null && acceptedRecoveryRun == null
+                val newLocalTurn = profile != null && (explicitInput || userInvokedPrompt || queuedGoal)
                 val executionCapture = acceptedCapture ?: projectMemoryIdentityResolver.capture(root,
-                    projectMemoryJournal.sessionIdentity(sessionId) ?: inheritedProject?.identity
-                        ?: currentSession.parentId?.let { projectMemoryJournal.sessionIdentity(it) },
-                    headless = isAutoTrigger || isSubSession)
+                    if (newLocalTurn && expected?.mode == "local_proot") expected.copy(profileId = requireNotNull(profile)) else expected,
+                    headless = (isAutoTrigger || isSubSession) && !newLocalTurn)
+                if (profile != null) {
+                    val identity = executionCapture?.identity ?: throw CancellationException("Local chat environment unavailable")
+                    if (identity.mode != "local_proot" || identity.profileId != profile ||
+                        previous != null && previous.copy(profileId = profile) != identity) {
+                        throw CancellationException("Local chat environment changed")
+                    }
+                    localProfileChanged = (previous?.profileId ?: currentSession.workspaceRef?.profileId) != profile
+                    if (localProfileChanged && !newLocalTurn && acceptedCapture == null && expected == null) {
+                        throw CancellationException("Missing original chat environment")
+                    }
+                }
                 checkSessionIdentity()
                 val sourceCapture = executionCapture?.let { freezeCapture(it, fixedSource) }
                     ?: throw IllegalStateException(context.getString(R.string.recovery_request_not_saved))
@@ -2198,7 +2240,7 @@ class AgentRunManager internal constructor(
                 val userMsgId = if (resuming) "resume_${ownedRun.id}" else accepted.inputMessageId
                 persistInput(accepted, ownedRun, userMsgId, isFirst, fixedSource, sourceCapture)
                 val agentContext = prepareWorkflow(accepted, ownedRun, userMsgId, history, frozenCapture, fixedSource,
-                    inheritedProject?.projectId)
+                    inheritedProject?.takeIf { it.identity == frozenCapture.identity }?.projectId)
                 if (resuming) {
                     val snapshot = withContext(Dispatchers.Default) {
                         recoveryContinuationSnapshot(requireNotNull(ownedRun.resumeSnapshot),
@@ -2271,7 +2313,20 @@ class AgentRunManager internal constructor(
                         !requestJob.isActive) throw CancellationException("Request acceptance changed")
                     acceptance(sessionId)
                 }
-                if (resuming) fileVersions.beginRecovery(sessionId)
+                if (resuming || localProfileChanged) fileVersions.beginRecovery(sessionId)
+                if (localProfileChanged) {
+                    checkpointManager.setActiveCheckpointId(sessionId, null)
+                    agentWorkflow.discardCompactionCheckpoint(sessionId)
+                    if (goalActiveAtTurn && !isGoalTurn && acceptedRecoveryRun == null) {
+                        sessionUseCase.updateGoalStatus(sessionId, GoalStatus.PAUSED)
+                        goalActiveAtTurn = false
+                    }
+                    val workflow = currentSession.workflowId
+                    if (workflow != null && currentSession.workflowState != null && !sessionUseCase.updateWorkflowState(
+                            sessionId, requireNotNull(currentSession.workspaceRef), ownedRun.generation, workflow, null
+                        )) throw CancellationException("Workflow state binding changed")
+                    frozenCapture.assertCurrent()
+                }
                 return accepted
             }
 
@@ -2427,7 +2482,7 @@ class AgentRunManager internal constructor(
                     agentDefinition = agentDefinition,
                     isSubagent = isSubSession,
                     recoveryRunId = ownedRun.id,
-                    requireFreshFileRead = resuming,
+                    requireFreshFileRead = resuming || localProfileChanged,
                     projectMemoryIdentity = frozenCapture.identity,
                     projectMemoryContext = resumeContext,
                     projectMemoryProjectId = projectSelection.projectId,
@@ -2973,7 +3028,10 @@ class AgentRunManager internal constructor(
             val queueDrainFence = rememberQueueDrainFence(sessionId, requestJob, source, epoch)
             val currentSession = sessionUseCase.getSessionById(sessionId)
             if (acceptedRecoveryRun == null && recoveryRequestId == null && !resuming && notificationSeqs.isNotEmpty()) {
+                val profile = source.getOrThrow().workspaceRef?.profileId
+                val original = currentSession?.workspaceRef?.profileId
                 val available = recoveryRepository.unboundNotifications(sessionId, agentNotificationCenter.peek(sessionId))
+                    .filter { it.matchesProfile(profile, original) }
                 if (!available.map { it.seq }.containsAll(notificationSeqs)) return@launch
             }
             if (currentSession == null || currentSession.id != sessionId || currentSession.workspacePath != projectRoot ||
@@ -3106,15 +3164,19 @@ class AgentRunManager internal constructor(
                     recipients.clear()
                     if (stoppedWorkspace != null) for (id in affected + agentNotificationCenter.pendingRecipientIds()) {
                         val session = sessionUseCase.getSessionById(id) ?: continue
-                        if (session.workspaceRef == stoppedWorkspace && session.workspacePath == stoppedPath &&
-                            (id in affected || agentNotificationCenter.peek(id).isNotEmpty())) recipients.add(id)
+                        if (session.workspacePath != stoppedPath || !session.belongsToChatWorkspace(stoppedWorkspace)) continue
+                        val original = session.workspaceRef?.profileId
+                        if (id in affected || agentNotificationCenter.peek(id).any { it.matchesProfile(stoppedWorkspace.profileId, original) }) {
+                            recipients.add(id)
+                        }
                     }
                 }
                 planRejectedSessions.addAll(recipients)
                 jobs.forEach { it.join() }
                 for (id in recipients) {
                     recoveryRepository.holdSession(id, "USER_STOPPED")
-                    recoveryRepository.discardUnboundNotifications(id, agentNotificationCenter)
+                    recoveryRepository.discardUnboundNotifications(id, agentNotificationCenter, stoppedWorkspace?.profileId,
+                        sessionUseCase.getSessionById(id)?.workspaceRef?.profileId)
                 }
             } finally {
                 pendingNotificationStops--
@@ -3154,8 +3216,7 @@ class AgentRunManager internal constructor(
         managerScope.launch {
             val parent = sessionUseCase.getSessionById(parentId) ?: return@launch
             val child = sessionUseCase.getSessionById(childId) ?: return@launch
-            if (!stillSelected() || child.parentId != parentId || child.workspacePath != parent.workspacePath ||
-                child.hasInvalidWorkspaceIdentity || parent.hasInvalidWorkspaceIdentity || child.workspaceRef != parent.workspaceRef) return@launch
+            if (!stillSelected() || !child.isStoredChildOf(parent)) return@launch
             subAgentEventBus.emit(SubAgentEvent(childId, parentId, SubAgentEventType.STOPPED,
                 context.getString(R.string.agent_stopped_by_user), origin = "PARENT", stopTarget = target,
                 generation = child.executionGeneration, parentGeneration = parent.executionGeneration))
@@ -3353,7 +3414,7 @@ class AgentRunManager internal constructor(
             sessionUseCase.checkManagementReady(snapshot)
             val session = snapshot.sessions.singleOrNull { it.id == sessionId } ?: return@manageSessions emptySet()
             val ref = session.workspaceRef
-            if (session.hasInvalidWorkspaceIdentity || ref == null || ref != source.workspaceRef) {
+            if (ref == null || !source.matchesChat(session)) {
                 return@manageSessions emptySet()
             }
             if (selected != null && workflowRegistry?.findDescriptor(selected) == null) return@manageSessions emptySet()
@@ -3405,7 +3466,7 @@ class AgentRunManager internal constructor(
     ): Set<String> = manageSessions(ids) { snapshot ->
         if (targetWorkspacePath.isBlank() || snapshot.sessions.any {
                 it.hasInvalidWorkspaceIdentity || if (targetWorkspaceRef == null) it.workspacePath == targetWorkspacePath
-                    else it.workspaceRef == targetWorkspaceRef
+                    else it.belongsToChatWorkspace(targetWorkspaceRef)
             }) {
             throw SessionManagementException(SessionManagementFailure.INVALID_TARGET, snapshot.ids)
         }
@@ -3539,8 +3600,7 @@ class AgentRunManager internal constructor(
                     deletedSessionIds.add(id)
                     val deletedSession = sessionUseCase.getSessionById(id)
                     if (deletedSession?.parentId != null) subAgentEventBus.release(id)
-                    checkpointManager.clearSessionCheckpoints(id)
-                    allDeletedIds.addAll(sessionUseCase.deleteSession(id))
+                    allDeletedIds.addAll(deleteSessionRecords(id))
                 }
             }
             if (!notifyParent) allDeletedIds.forEach { clearSessionRuntimeState(it) }
@@ -3554,6 +3614,22 @@ class AgentRunManager internal constructor(
         deleteSessionNow(id)
     }.await()
 
+    private suspend fun deleteSessionRecords(id: String): Set<String> {
+        val deleted = try {
+            sessionUseCase.deleteSession(id).toSet()
+        } catch (failure: SessionManagementException) {
+            if (failure.failure != SessionManagementFailure.CHANGED) throw failure
+            emptySet()
+        }
+        if (id !in deleted) {
+            deletedSessionIds.remove(id)
+            setAgentState(id, AgentUIState.Error(context.getString(R.string.session_mgmt_operation_failed)))
+        } else {
+            deleted.forEach { checkpointManager.clearSessionCheckpoints(it) }
+        }
+        return deleted
+    }
+
     private suspend fun deleteSessionNow(id: String): Set<String> {
         deletedSessionIds.add(id)
         val deletedSession = sessionUseCase.getSessionById(id)
@@ -3564,8 +3640,8 @@ class AgentRunManager internal constructor(
             ))
         }
         val stoppedSubAgent = deletedSession?.takeIf { it.parentId != null && subAgentEventBus.release(id) }
-        checkpointManager.clearSessionCheckpoints(id)
-        val deletedIds = sessionUseCase.deleteSession(id).toSet()
+        val deletedIds = deleteSessionRecords(id)
+        if (deletedIds.isEmpty()) return emptySet()
         deletedIds.forEach { clearSessionRuntimeState(it) }
         stoppedSubAgent?.let { sub ->
             notifyParentSubAgentFinished(
@@ -3609,6 +3685,19 @@ class AgentRunManager internal constructor(
                 val fixed = source.getOrThrow()
                 val current = requireSessionFence(sessionId, revision, expected.workspacePath, expected.executionGeneration)
                 checkSessionSource(current, fixed)
+                val profile = fixed.workspaceRef?.profileId
+                if (profile != null && option != RewindOption.RESTORE_CONVERSATION) {
+                    val environments = checkpointDao.restoreEnvironments(sessionId, messageId)
+                    checkSessionSource(current, fixed)
+                    val expected = ProjectMemoryIdentity("local_proot", projectRoot = current.workspacePath, profileId = profile)
+                    if (environments.any { saved ->
+                            if (saved.isEmpty()) current.workspaceRef != fixed.workspaceRef
+                            else runCatching { recoveryCodec.decodeFromString<ProjectMemoryIdentity>(saved) }.getOrNull() != expected
+                        }) {
+                        setAgentState(sessionId, AgentUIState.Error(context.getString(R.string.checkpoint_container_mismatch)))
+                        return@async null
+                    }
+                }
                 agentNotificationCenter.clear(sessionId)
                 if (!recoveryRepository.invalidateSession(sessionId, "rewind")) throw CancellationException("Session no longer exists")
                 val invalidated = requireSessionFence(sessionId, revision, expected.workspacePath, expected.executionGeneration + 1)
@@ -3713,14 +3802,15 @@ class AgentRunManager internal constructor(
     fun initProject(
         sessionId: String?, workspacePath: String, prompt: String,
         currentFile: String? = null, selectedCode: String? = null
-    ): Job = executeAgentRequestStream(request = prompt, currentFile = currentFile, selectedCode = selectedCode,
-        projectRoot = workspacePath, targetSessionId = sessionId, isAutoTrigger = true)
+    ): Job = executeAdmittedRequest(request = prompt, currentFile = currentFile, selectedCode = selectedCode,
+        projectRoot = workspacePath, targetSessionId = sessionId, isAutoTrigger = true, userInvokedPrompt = true)
 
     fun runSkill(
         sessionId: String?, workspacePath: String, skill: Skill, args: String,
         currentFile: String? = null, selectedCode: String? = null
-    ): Job = executeAgentRequestStream(request = SlashCommandRegistry.buildSkillPrompt(skill.copy(requiredTools = skill.requiredTools.toList()), args),
-        currentFile = currentFile, selectedCode = selectedCode, projectRoot = workspacePath, targetSessionId = sessionId, isAutoTrigger = true)
+    ): Job = executeAdmittedRequest(request = SlashCommandRegistry.buildSkillPrompt(skill.copy(requiredTools = skill.requiredTools.toList()), args),
+        currentFile = currentFile, selectedCode = selectedCode, projectRoot = workspacePath, targetSessionId = sessionId,
+        isAutoTrigger = true, userInvokedPrompt = true)
 
     fun showUsage(sessionId: String?, workspacePath: String): Job = launchLocalCommand(sessionId, workspacePath) { sid, source -> showUsageNow(sid, source) }
 
@@ -4055,6 +4145,10 @@ class AgentRunManager internal constructor(
                 }
                 if (customWorkflowId == null && commandRunId != null) snapshot = snapshot.copy(recoveryRunId = commandRunId)
                 if (customWorkflowId != null) {
+                    val profile = fixedSource.workspaceRef?.profileId
+                    if (profile != null && profile != (projectMemoryJournal.sessionIdentity(sid)?.profileId ?: entity.workspaceRef?.profileId)) {
+                        throw CancellationException("Workflow compaction environment changed")
+                    }
                     val contribution = requireNotNull(pluginManager).get().workflows().firstOrNull { it.value.key == customWorkflowId }
                         ?: throw com.aicode.feature.agent.domain.workflow.WorkflowNotFoundException(customWorkflowId)
                     val execution = workspaceExecutionContextFactory.freeze(capture, runtimeOwner = RuntimeOwner(RuntimeOwnerKind.AGENT, sid))
@@ -4140,7 +4234,7 @@ class AgentRunManager internal constructor(
         checkSource(captured)
         val id = existing?.id ?: createAndUpsertSession(workspacePath, captured)
         checkSource(captured)
-        _resolvedSessions.value += (ref?.stableKey ?: workspacePath) to id
+        _resolvedSessions.value += (ref?.chatKey ?: workspacePath) to id
         return id
     }
 

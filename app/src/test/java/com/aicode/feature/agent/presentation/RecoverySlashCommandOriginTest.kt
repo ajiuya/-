@@ -8,9 +8,12 @@ import com.aicode.R
 import com.aicode.feature.agent.data.local.dao.AgentRecoveryDao
 import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.data.local.entity.CheckpointEntity
+import com.aicode.feature.agent.data.local.entity.CheckpointFileSnapshotEntity
 import com.aicode.feature.agent.domain.command.ActionCommandHandler
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
@@ -25,17 +28,20 @@ import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryStage
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
 import com.aicode.feature.agent.domain.subagent.SubAgentEventType
 import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
+import com.aicode.feature.agent.presentation.component.RewindOption
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.Runs
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -126,6 +132,7 @@ class RecoverySlashCommandOriginTest {
                 every { it.workspaceRepository } returns workspaces
                 every { it.agentMessageDao } returns database.agentMessageDao()
                 every { it.chatSessionDao } returns database.chatSessionDao()
+                every { it.checkpointDao } returns database.checkpointDao()
                 every { it.messagePersistenceUseCase } returns persistence
                 every { it.todoItemDao } returns database.todoItemDao()
             }
@@ -139,7 +146,7 @@ class RecoverySlashCommandOriginTest {
             }
             coEvery { sessions.getSessionById(any()) } coAnswers { database.chatSessionDao().getById(firstArg()) }
             coEvery { sessions.getSessionById(any(), any<WorkspaceRef>()) } coAnswers {
-                database.chatSessionDao().getById(firstArg())?.takeIf { it.workspaceRef == secondArg<WorkspaceRef>() }
+                database.chatSessionDao().getById(firstArg())?.takeIf { it.belongsToChatWorkspace(secondArg()) }
             }
             coEvery { sessions.getMostRecentSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers { database.chatSessionDao().getById(PARENT) }
             val registry = SlashCommandRegistry(setOf(handler), mockk(relaxed = true), context, executionFactory)
@@ -165,6 +172,61 @@ class RecoverySlashCommandOriginTest {
             unmockkObject(TaskKeepaliveController)
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun explicitLocalTurnsKeepRoomHistoryAcrossProfileSwitchAndReturn() = runTest(dispatcher, timeout = 25.seconds) {
+        var last: ProjectMemoryIdentity? = null
+        every { fixture.projectJournal.sessionIdentity(PARENT) } answers { last }
+        every { fixture.projectJournal.rememberSessionIdentity(PARENT, any()) } answers { last = secondArg() }
+        coEvery { fixture.projectIdentityResolver.capture(any(), any(), any()) } coAnswers {
+            val selected = selection.value
+            val identity = fixture.projectIdentity.copy(profileId = requireNotNull(selected.workspace?.ref?.profileId))
+            check(secondArg<ProjectMemoryIdentity?>()?.let { it == identity } != false)
+            ProjectMemoryCapture(identity) { check(selection.value === selected) }
+        }
+        val inputs = mutableListOf<String>()
+        for ((index, profile) in listOf("test", "chroot", "test").withIndex()) {
+            val active = WorkspaceRef.nativeLocal(profile, "/work")
+            selection.value = WorkspaceRepository.Selection(Workspace("Recovery", "/work", ref = active))
+            vm.setWorkspace("/work", selection.value.id, active)
+            vm.selectSession(PARENT)
+            val input = "turn-$index"
+            fixture.manager.executeAgentRequestStream(input, projectRoot = "/work", targetSessionId = PARENT, skipTitleUpdate = true)
+            val call = workflows.receive()
+            assertEquals(profile, call.context.projectMemoryIdentity?.profileId)
+            assertEquals(PARENT, call.context.sessionId)
+            assertEquals(inputs, call.context.history.filterIsInstance<AgentMessage.UserMessage>().map { it.content })
+            assertEquals(index > 0, call.context.requireFreshFileRead)
+            complete(call)
+            inputs.add(input)
+            assertEquals(inputs, database.agentMessageDao().getMessagesBySessionOnce(PARENT).filter { it.role == "USER" }.map { it.content })
+            assertEquals(ref, database.chatSessionDao().getById(PARENT)?.workspaceRef)
+        }
+        assertEquals(3, dao.requestsForSession(PARENT).count { it.status == "COMPLETED" })
+    }
+
+    @Test
+    fun sharedChatRejectsForeignFileRestoreBeforeInvalidatingHistoryButAllowsConversationRewind() = runTest(dispatcher, timeout = 20.seconds) {
+        fixture.manager.executeAgentRequestStream("before switch", projectRoot = "/work", targetSessionId = PARENT, skipTitleUpdate = true)
+        val first = workflows.receive()
+        complete(first)
+        val input = first.context.inputMessageId
+        val original = requireNotNull(database.chatSessionDao().getById(PARENT))
+        database.checkpointDao().insertCheckpoint(CheckpointEntity("cp", PARENT, input, "before switch", 1))
+        database.checkpointDao().insertFileSnapshot(CheckpointFileSnapshotEntity("file", "cp", "/work/file", "snapshot", "MODIFY"))
+        val other = WorkspaceRef.nativeLocal("chroot", "/work")
+        selection.value = WorkspaceRepository.Selection(Workspace("Recovery", "/work", ref = other))
+        coEvery { fixture.projectIdentityResolver.capture(any(), any(), any()) } returns
+            ProjectMemoryCapture(fixture.projectIdentity.copy(profileId = "chroot")) {}
+        for (option in listOf(RewindOption.RESTORE_CODE_AND_CONVERSATION, RewindOption.RESTORE_CODE)) {
+            assertEquals(null, fixture.manager.rewind(PARENT, input, option))
+            assertEquals(original, database.chatSessionDao().getById(PARENT))
+            assertEquals("before switch", database.agentMessageDao().getMessageById(input)?.content)
+        }
+        assertEquals("before switch", fixture.manager.rewind(PARENT, input, RewindOption.RESTORE_CONVERSATION)?.fillPrompt)
+        val checkpoints = fixture.dependencies.checkpointManager
+        coVerify(exactly = 0) { checkpoints.restoreCodeToCheckpoint(any(), any()) }
     }
 
     @Test

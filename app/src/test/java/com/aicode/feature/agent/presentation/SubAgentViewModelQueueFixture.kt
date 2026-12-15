@@ -38,6 +38,8 @@ import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionSelectionStore
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.agent.domain.session.WORKSPACE_MOVE_PENDING
 import com.aicode.feature.agent.domain.subagent.AgentDefinitionRepository
 import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
@@ -357,6 +359,11 @@ internal class SubAgentViewModelQueueFixture(
         every { tools.getAvailableTools() } returns emptyList()
         every { workflow.executeEvents(any(), any(), any()) } returns emptyFlow()
         coEvery { sessions.getSessionById(any()) } answers { sessionRows[firstArg<String>()] }
+        every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>(), any()) } answers {
+            val ref = firstArg<WorkspaceRef>()
+            val rootsOnly = secondArg<Boolean>()
+            flowOf(sessionRows.values.filter { it.belongsToChatWorkspace(ref) && (!rootsOnly || it.parentId == null) })
+        }
         coEvery { sessions.getMostRecentSessionOfWorkspace(any<String>()) } answers {
             val workspace = firstArg<String>()
             sessionRows.values.firstOrNull { it.workspacePath == workspace && it.parentId == null }

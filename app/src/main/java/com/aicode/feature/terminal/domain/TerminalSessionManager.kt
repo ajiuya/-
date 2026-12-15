@@ -1001,7 +1001,8 @@ class TerminalSessionManager @Inject constructor(
             historyId = tab.historyId,
             historyError = tab.historyError,
             exitKnown = (tab.runState as? RunState.Finished)?.exitKnown ?: true,
-            executionGeneration = tab.executionGeneration
+            executionGeneration = tab.executionGeneration,
+            localProfileId = tab.capturedExecution?.workspaceRef?.profileId ?: tab.capturedExecution?.profileSnapshot?.activeProfile?.id
         )
         synchronized(managementGate) { pendingFinishedDeliveries[tab.id] = event }
         _tabFinishedEvents.tryEmit(event)

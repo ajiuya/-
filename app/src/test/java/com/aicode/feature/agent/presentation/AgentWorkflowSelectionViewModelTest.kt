@@ -5,6 +5,8 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.R
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
+import com.aicode.feature.agent.domain.session.chatKey
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
@@ -61,25 +63,17 @@ class AgentWorkflowSelectionViewModelTest {
             sessionRows[FOREIGN] = row(FOREIGN, other)
             sessionRows[PLUGIN] = row(PLUGIN, plugin)
             sessionRows[INVALID] = row(INVALID).copy(backendInstanceId = "broken", workspaceId = "workspace")
-            every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>()) } answers {
-                val ref = firstArg<WorkspaceRef>()
-                flowOf(sessionRows.values.filter { it.workspaceRef == ref && it.parentId == null })
-            }
             every { chatSessions.getRootSessionsByWorkspace(any<String>()) } answers {
                 flowOf(sessionRows.values.filter { it.workspacePath == firstArg<String>() && it.backendInstanceId == null && it.workspaceId == null && it.parentId == null })
             }
-            every { chatSessions.getAllSessionsByWorkspaceRef(any(), any()) } answers {
-                val backend = firstArg<String>(); val workspace = secondArg<String>()
-                flowOf(sessionRows.values.filter { it.backendInstanceId == backend && it.workspaceId == workspace })
-            }
             coEvery { sessions.getMostRecentSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
                 val ref = firstArg<WorkspaceRef>()
-                sessionRows.values.firstOrNull { it.workspaceRef == ref && it.parentId == null }
+                sessionRows.values.firstOrNull { it.belongsToChatWorkspace(ref) && it.parentId == null }
             }
             coEvery { sessions.getEmptySessionOfWorkspace(any<WorkspaceRef>()) } returns null
             coEvery { sessions.getFirstSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
                 val ref = firstArg<WorkspaceRef>()
-                sessionRows.values.firstOrNull { it.workspaceRef == ref && it.parentId == null }
+                sessionRows.values.firstOrNull { it.belongsToChatWorkspace(ref) && it.parentId == null }
             }
             every { sessions.newSessionEntity(any<WorkspaceRef>(), any<String>(), any(), any(), any(), any(), any()) } answers {
                 row(CREATED, firstArg<WorkspaceRef>())
@@ -153,12 +147,34 @@ class AgentWorkflowSelectionViewModelTest {
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
     }
 
-    @Test fun nativeListMergesOnlyItsBoundSessionsAndUnassociatedLegacyHistory() = runTest(dispatcher) {
+    @Test fun nativeListSharesBothProfilesAndKeepsTheSelectedChatWhenSwitching() = runTest(dispatcher) {
+        fixture.sessionRows[CHILD] = row(CHILD, other).copy(parentId = FOREIGN)
         vm.setWorkspace("/work", "local-selection", local); runCurrent()
-        assertEquals(setOf(PARENT, BOUND), vm.sessions.value.mapTo(hashSetOf()) { it.id })
+        assertEquals(setOf(PARENT, BOUND, FOREIGN), vm.sessions.value.mapTo(hashSetOf()) { it.id })
         assertEquals(BOUND, vm.currentSessionId.value)
-        assertFalse(vm.sessions.value.any { it.id in setOf(FOREIGN, PLUGIN, INVALID) })
-        assertEquals(BOUND, fixture.savedSelections["workspace-ref:${local.stableKey}"])
+        assertEquals(listOf(CHILD), vm.subSessionsByParent.value[FOREIGN]?.map { it.id })
+        assertTrue(vm.openManagedSession(FOREIGN, "/work", "local-selection") {})
+        runCurrent()
+        assertEquals(FOREIGN, fixture.savedSelections["workspace-ref:${local.chatKey}"])
+        vm.setWorkspace("", "switching"); runCurrent()
+        vm.setWorkspace("/work", "other-selection", other); runCurrent()
+        assertEquals(FOREIGN, vm.currentSessionId.value)
+        assertEquals(setOf(PARENT, BOUND, FOREIGN), vm.sessions.value.mapTo(hashSetOf()) { it.id })
+        vm.setWorkspace("/work", "returned", local); runCurrent()
+        assertEquals(FOREIGN, vm.currentSessionId.value)
+        assertEquals(other, fixture.sessionRows.getValue(FOREIGN).workspaceRef)
+        assertFalse(vm.openManagedSession(PLUGIN, "/work", "returned") {})
+        coVerify(exactly = 0) { fixture.sessions.upsertSession(any()) }
+    }
+
+    @Test fun sharedDirectoryDoesNotAuthorizeAnUnrelatedChildFromAnotherProfile() = runTest(dispatcher) {
+        fixture.sessionRows[CHILD] = row(CHILD, other).copy(parentId = BOUND)
+        vm.setWorkspace("/work", "local-selection", local)
+        runCurrent()
+        assertTrue(vm.subSessionsByParent.value[BOUND].isNullOrEmpty())
+        vm.openSubAgentSession(BOUND, CHILD)
+        runCurrent()
+        assertEquals(BOUND, vm.currentSessionId.value)
     }
 
     @Test fun samePathPluginSwitchShowsOnlyTheExactReference() = runTest(dispatcher) {
@@ -167,7 +183,7 @@ class AgentWorkflowSelectionViewModelTest {
         assertEquals(listOf(PLUGIN), vm.sessions.value.map { it.id })
         assertEquals(PLUGIN, vm.currentSessionId.value)
         assertEquals(PLUGIN, fixture.savedSelections["workspace-ref:${plugin.stableKey}"])
-        assertEquals(BOUND, fixture.savedSelections["workspace-ref:${local.stableKey}"])
+        assertEquals(BOUND, fixture.savedSelections["workspace-ref:${local.chatKey}"])
     }
 
     @Test fun newBoundSessionDoesNotReuseAnEmptyLegacySessionAtTheSamePath() = runTest(dispatcher) {
@@ -189,12 +205,17 @@ class AgentWorkflowSelectionViewModelTest {
         coVerify(exactly = 0) { fixture.sessions.associateLegacySessions(any(), any(), any(), any()) }
     }
 
-    @Test fun workspaceMatchingRejectsForeignReferencesAndMalformedIdentity() {
+    @Test fun workspaceMatchingSharesOnlyValidLocalReferencesAtTheSameRoot() {
         val legacy = fixture.sessionRows.getValue(PARENT)
         assertTrue(sessionMatchesWorkspace(legacy, "/work", local))
         assertFalse(sessionMatchesWorkspace(legacy, "/work", local, allowLegacy = false))
         assertFalse(sessionMatchesWorkspace(legacy, "/work", plugin))
-        assertFalse(sessionMatchesWorkspace(fixture.sessionRows.getValue(FOREIGN), "/work", local))
+        val shared = fixture.sessionRows.getValue(FOREIGN)
+        assertTrue(sessionMatchesWorkspace(shared, "/work", local, allowLegacy = false))
+        assertFalse(sessionMatchesWorkspace(shared, "/other", local))
+        assertFalse(sessionMatchesWorkspace(shared, "/work", WorkspaceRef.nativeSsh("host", 22, "user", "/work")))
+        assertFalse(sessionMatchesWorkspace(shared, "/work", plugin))
+        assertFalse(sessionMatchesWorkspace(shared.copy(workspacePath = "/other"), "/work", local))
         assertFalse(sessionMatchesWorkspace(fixture.sessionRows.getValue(INVALID), "/work", local))
         assertFalse(sessionMatchesWorkspace(fixture.sessionRows.getValue(BOUND), "/work", null))
     }

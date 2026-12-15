@@ -24,6 +24,17 @@ interface CheckpointDao {
     @Query("SELECT * FROM session_checkpoints WHERE sessionId = :sessionId AND userMessageId = :messageId LIMIT 1")
     suspend fun getCheckpointBySessionAndMessage(sessionId: String, messageId: String): CheckpointEntity?
 
+    @Query("""
+        SELECT DISTINCT COALESCE(q.environment, '') FROM session_checkpoints c
+        JOIN session_checkpoints target ON target.sessionId = c.sessionId AND target.userMessageId = :messageId
+        LEFT JOIN agent_recovery_runs r ON c.userMessageId = 'resume_' || r.id AND r.sessionId = c.sessionId
+        LEFT JOIN agent_recovery_requests q ON q.sessionId = c.sessionId
+            AND (q.inputMessageId = c.userMessageId OR q.id = r.requestId)
+        WHERE c.sessionId = :sessionId AND c.createdAt >= target.createdAt
+          AND EXISTS (SELECT 1 FROM checkpoint_file_snapshots f WHERE f.checkpointId = c.id)
+    """)
+    suspend fun restoreEnvironments(sessionId: String, messageId: String): List<String>
+
     @Query("SELECT * FROM session_checkpoints WHERE id = :checkpointId LIMIT 1")
     suspend fun getCheckpointById(checkpointId: String): CheckpointEntity?
 

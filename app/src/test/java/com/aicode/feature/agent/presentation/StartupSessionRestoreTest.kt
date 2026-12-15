@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.recovery.RecoveryItem
 import com.aicode.feature.agent.domain.recovery.RecoveryRequest
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
@@ -40,6 +41,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -143,6 +146,25 @@ class StartupSessionRestoreTest {
     }
 
     @Test
+    fun recentSelectionSurvivesColdStartInAnotherProfileAtTheSameRoot() = runTest(dispatcher) {
+        val stored = WorkspaceRef.nativeLocal("proot", WORKSPACE)
+        val selected = WorkspaceRef.nativeLocal("chroot", WORKSPACE)
+        val saved = row(OTHER).copy(backendInstanceId = stored.backendInstanceId, workspaceId = stored.workspaceId)
+        val recent = row(PARENT).copy(backendInstanceId = selected.backendInstanceId, workspaceId = selected.workspaceId)
+        fixture.sessionRows[OTHER] = saved
+        fixture.sessionRows[PARENT] = recent
+        fixture.savedSelections["workspace-ref:local:$WORKSPACE"] = OTHER
+        fixture.savedSelections["workspace-ref:${selected.stableKey}"] = PARENT
+        coEvery { fixture.generalSettings.startupSessionMode() } returns StartupSessionMode.RECENT_SESSION
+        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(selected) } returns recent
+        vm.setWorkspace(WORKSPACE, SOURCE, selected)
+        runCurrent()
+        assertEquals(OTHER, vm.currentSessionId.value)
+        assertEquals(stored, fixture.sessionRows.getValue(OTHER).workspaceRef)
+        assertNoNewExecution()
+    }
+
+    @Test
     fun coldStartWithoutUiEnvelopeShowsBoundSavedParentForItsPendingDirectChild() = runTest(dispatcher) {
         val ref = WorkspaceRef.nativeLocal("profile", WORKSPACE)
         val key = "workspace-ref:${ref.stableKey}"
@@ -152,11 +174,12 @@ class StartupSessionRestoreTest {
         listOf(recent, saved, child).forEach { fixture.sessionRows[it.id] = it }
         fixture.savedSelections[key] = OTHER
         every { fixture.sessions.getSessionsOfWorkspace(ref) } returns flowOf(listOf(recent, saved))
-        every { fixture.chatSessions.getAllSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId) } returns
+        every { fixture.sessions.getSessionsOfWorkspace(ref, rootsOnly = false) } returns
             flowOf(listOf(recent, saved, child))
         coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(ref) } returns recent
+        val environment = Json.encodeToString(ProjectMemoryIdentity("local_proot", projectRoot = WORKSPACE, profileId = "profile"))
         every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 3)) } returns
-            flowOf(listOf(pending(CHILD, 6)))
+            flowOf(listOf(pending(CHILD, 6, environment)))
         vm.setWorkspace("", "initializing")
         runCurrent()
         vm.setWorkspace(WORKSPACE, SOURCE, ref)
@@ -164,6 +187,25 @@ class StartupSessionRestoreTest {
         assertEquals(OTHER, vm.currentSessionId.value)
         assertEquals(OTHER, fixture.savedSelections[key])
         coVerify(exactly = 0) { fixture.sessions.recycleEmptySessions(ref, any()) }
+        assertNoNewExecution()
+    }
+
+    @Test
+    fun pendingTurnUsesItsExecutionProfileRatherThanTheProfileThatCreatedTheChat() = runTest(dispatcher) {
+        val original = WorkspaceRef.nativeLocal("proot", WORKSPACE)
+        val selected = WorkspaceRef.nativeLocal("chroot", WORKSPACE)
+        val saved = row(OTHER).copy(backendInstanceId = original.backendInstanceId, workspaceId = original.workspaceId)
+        val recent = row(PARENT).copy(backendInstanceId = selected.backendInstanceId, workspaceId = selected.workspaceId)
+        fixture.sessionRows[OTHER] = saved
+        fixture.sessionRows[PARENT] = recent
+        fixture.savedSelections["workspace-ref:local:$WORKSPACE"] = OTHER
+        coEvery { fixture.sessions.getMostRecentSessionOfWorkspace(selected) } returns recent
+        val environment = Json.encodeToString(ProjectMemoryIdentity("local_proot", projectRoot = WORKSPACE, profileId = "chroot"))
+        every { fixture.recoveryRepository.observePending(RecoveryScope(OTHER, WORKSPACE, 0)) } returns
+            flowOf(listOf(pending(OTHER, environment = environment)))
+        vm.setWorkspace(WORKSPACE, SOURCE, selected)
+        runCurrent()
+        assertEquals(OTHER, vm.currentSessionId.value)
         assertNoNewExecution()
     }
 
@@ -490,8 +532,8 @@ class StartupSessionRestoreTest {
         assertNoNewExecution()
     }
 
-    private fun pending(id: String, generation: Long = 0) = RecoveryItem(
-        RecoveryRequest("request-$id", id, generation, "environment", "input-$id", 0,
+    private fun pending(id: String, generation: Long = 0, environment: String = "environment") = RecoveryItem(
+        RecoveryRequest("request-$id", id, generation, environment, "input-$id", 0,
             RecoveryStatus.AWAITING_CONFIRMATION, null, 0, 0, 0, 1, 1),
         RecoveryRequestPayload("pending", WORKSPACE), null, null, emptyList(), emptyList(), null
     )

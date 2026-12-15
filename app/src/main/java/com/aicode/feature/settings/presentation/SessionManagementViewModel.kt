@@ -98,7 +98,7 @@ class SessionManagementViewModel internal constructor(
                     val fresh = rows.firstOrNull { it.id == oldDetail.id }
                     when {
                         fresh == null -> closeDetail()
-                        !sameManagedSessionWorkspace(fresh, oldDetail) || fresh.workspacePath != oldDetail.workspacePath || fresh.executionGeneration != oldDetail.executionGeneration ->
+                        !sameManagedSessionWorkspace(fresh, oldDetail) || fresh.executionGeneration != oldDetail.executionGeneration ->
                             openDetail(fresh.id)
                         else -> _state.update { it.copy(detail = it.detail.copy(session = fresh, children = descendants(fresh.id))) }
                     }
@@ -289,7 +289,7 @@ class SessionManagementViewModel internal constructor(
     }
 
     private fun sameSessionSource(session: ChatSessionEntity): Boolean = entities.any {
-        it.id == session.id && sameManagedSessionWorkspace(it, session) && it.workspacePath == session.workspacePath && it.executionGeneration == session.executionGeneration
+        it.id == session.id && sameManagedSessionWorkspace(it, session) && it.executionGeneration == session.executionGeneration
     }
 
     fun canManage(sessionId: String): Boolean {
@@ -350,7 +350,7 @@ class SessionManagementViewModel internal constructor(
                 if (!targetIsCurrent(target.validate)) return@launch
                 val fresh = withContext(ioDispatcher) { sessionUseCase.getSessionById(sessionId) }
                 if (!targetIsCurrent(target.validate)) return@launch
-                if (fresh == null || fresh.parentId != null || !bucket.matches(fresh) || fresh.workspacePath != session.workspacePath ||
+                if (fresh == null || fresh.parentId != null || !sameManagedSessionWorkspace(fresh, session) ||
                     fresh.executionGeneration != session.executionGeneration || !sameSessionSource(session)) return@launch
                 eventChannel.trySend(SessionManagementEvent.Open(target.workspace, sessionId, target.validate))
             } catch (error: CancellationException) {

@@ -9,6 +9,7 @@ import com.aicode.feature.agent.domain.shizuku.ShizukuManager
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.SubAgentInteractionDao
@@ -125,11 +126,19 @@ class SessionUseCase @Inject constructor(
         workspaceId = workspaceRef.workspaceId
     )
 
-    fun getSessionsOfWorkspace(ref: WorkspaceRef): Flow<List<ChatSessionEntity>> =
-        chatSessionDao.getRootSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+    fun getSessionsOfWorkspace(ref: WorkspaceRef, rootsOnly: Boolean = true): Flow<List<ChatSessionEntity>> = when {
+        ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL ->
+            chatSessionDao.observeLocalChatCandidates(ref.workspaceId, rootsOnly).map { rows ->
+                rows.filter { it.belongsToChatWorkspace(ref) }
+            }
+        rootsOnly -> chatSessionDao.getRootSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+        else -> chatSessionDao.getAllSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+    }
 
     suspend fun getSessionById(id: String, ref: WorkspaceRef): ChatSessionEntity? =
-        chatSessionDao.getByIdAndWorkspaceRef(id, ref.backendInstanceId, ref.workspaceId)
+        if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) {
+            chatSessionDao.getById(id)?.takeIf { it.belongsToChatWorkspace(ref) }
+        } else chatSessionDao.getByIdAndWorkspaceRef(id, ref.backendInstanceId, ref.workspaceId)
 
     suspend fun updateWorkflow(
         id: String,
@@ -159,6 +168,7 @@ class SessionUseCase @Inject constructor(
 
     /** 删除会话及其全部子代理会话（消息 + 会话记录一并删除）。返回被删除的会话 id 列表。 */
     suspend fun deleteSession(id: String): List<String> {
+        chatSessionDao.getById(id)?.workspaceRef?.let { return deleteSession(id, it) }
         val deleted = linkedSetOf(id)
         var descendants = listOf(id)
         while (descendants.isNotEmpty()) {
@@ -194,6 +204,7 @@ class SessionUseCase @Inject constructor(
         val database = managementDatabase ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE, setOf(id))
         return database.withTransaction {
             val sessions = chatSessionDao.getAllSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId)
+                .filter { it.belongsToChatWorkspace(ref) }
             if (sessions.none { it.id == id }) return@withTransaction emptyList()
             val children = sessions.groupBy { it.parentId }
             val deleted = linkedSetOf<String>()
@@ -218,14 +229,18 @@ class SessionUseCase @Inject constructor(
     suspend fun deleteSessionsByWorkspace(ref: WorkspaceRef): Int {
         val database = managementDatabase ?: throw SessionManagementException(SessionManagementFailure.STORAGE_FAILURE)
         return database.withTransaction {
-            val sessions = chatSessionDao.getAllSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId)
-            assertSubtreeWorkspaceIdentity(sessions.mapTo(linkedSetOf()) { it.id }, ref)
+            val sessions = if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) {
+                chatSessionDao.localChatCandidates(ref.workspaceId, rootsOnly = false).filter { it.belongsToChatWorkspace(ref) }
+            } else chatSessionDao.getAllSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId)
+            for ((owner, rows) in sessions.groupBy { requireNotNull(it.workspaceRef) }) {
+                assertSubtreeWorkspaceIdentity(rows.mapTo(linkedSetOf()) { it.id }, owner)
+            }
             sessions.forEach { recoveryRepository?.deleteSession(it.id, "session_deleted") }
             sessions.forEach {
                 subAgentInteractionDao.deleteByParent(it.id)
                 agentMessageDao.deleteBySession(it.id)
+                chatSessionDao.delete(it.id)
             }
-            chatSessionDao.deleteByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
             sessions.size
         }
     }
@@ -549,20 +564,30 @@ class SessionUseCase @Inject constructor(
         return chatSessionDao.getEmptyRootSessionByWorkspace(workspacePath)
     }
 
+    private suspend fun localRoots(ref: WorkspaceRef): List<ChatSessionEntity> =
+        chatSessionDao.localChatCandidates(ref.workspaceId, rootsOnly = true).filter { it.belongsToChatWorkspace(ref) }
+
     suspend fun getFirstSessionOfWorkspace(ref: WorkspaceRef): ChatSessionEntity? =
-        chatSessionDao.getRootSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId).firstOrNull()
+        if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) localRoots(ref).firstOrNull()
+        else chatSessionDao.getRootSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId).firstOrNull()
 
     suspend fun getMostRecentSessionOfWorkspace(ref: WorkspaceRef): ChatSessionEntity? =
-        chatSessionDao.getLatestRootSessionByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+        if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) localRoots(ref).maxByOrNull { it.updatedAt }
+        else chatSessionDao.getLatestRootSessionByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
 
     suspend fun getEmptySessionOfWorkspace(ref: WorkspaceRef): ChatSessionEntity? =
-        chatSessionDao.getEmptyRootSessionByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+        if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) {
+            chatSessionDao.emptyLocalChatCandidates(ref.workspaceId).firstOrNull { it.belongsToChatWorkspace(ref) }
+        } else chatSessionDao.getEmptyRootSessionByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
 
     suspend fun recycleEmptySessions(ref: WorkspaceRef, keepId: String? = null): Int {
         var count = 0
-        chatSessionDao.getRootSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId).forEach { session ->
+        val roots = if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) {
+            chatSessionDao.emptyLocalChatCandidates(ref.workspaceId).filter { it.belongsToChatWorkspace(ref) }
+        } else chatSessionDao.getRootSessionsByWorkspaceRefOnce(ref.backendInstanceId, ref.workspaceId)
+        roots.forEach { session ->
             if (session.id != keepId && isSessionEmpty(session.id)) {
-                deleteSession(session.id, ref)
+                deleteSession(session.id, requireNotNull(session.workspaceRef))
                 count++
             }
         }
@@ -675,6 +700,6 @@ class SessionUseCase @Inject constructor(
         return !agentMessageDao.hasMessages(sessionId) &&
             !chatSessionDao.hasPendingRecovery(sessionId) &&
             chatSessionDao.getRecoveryGate(sessionId)?.autoDispatchBlockedReason == null &&
-            !chatSessionDao.hasPendingRecoveryDescendant(sessionId)
+            !chatSessionDao.hasNonEmptyDescendant(sessionId)
     }
 }
