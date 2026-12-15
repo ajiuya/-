@@ -1697,6 +1697,9 @@
     <string name="git_toast_load_more_failed">加载更多失败：%1$s</string>
     <string name="git_toast_action_success">%1$s成功</string>
     <string name="git_toast_action_failed">%1$s失败：%2$s</string>
+    <string name="git_proxy_auth_failed">代理认证失败，请检查代理设置；使用内置 Xray 时请重新启动节点。</string>
+    <string name="git_proxy_tunnel_failed">无法通过代理建立连接，请检查代理状态和节点可用性。</string>
+    <string name="git_tls_failed">远程仓库的 TLS 握手或证书校验失败，请检查系统时间、证书和代理。</string>
     <string name="git_toast_checkout_success">已切换到 %1$s</string>
     <string name="git_toast_checkout_failed">切换失败：%1$s</string>
     <string name="git_toast_not_repo">该目录不是 Git 仓库</string>
@@ -2541,6 +2544,9 @@
     <string name="proxy_xray_error_start">Xray 启动失败，请检查节点配置后重试。</string>
     <string name="proxy_xray_error_stop">Xray 停止失败，请重试。</string>
     <string name="proxy_xray_error_timeout">延迟测试超时（10 秒），请检查网络和节点后重试。</string>
+    <string name="proxy_xray_error_listener">本地代理端口尚未就绪，请重新启动节点。</string>
+    <string name="proxy_xray_error_tls">测试连接的 TLS 握手或证书校验失败，请检查系统时间和节点配置。</string>
+    <string name="proxy_xray_error_response">测试地址未返回预期的 HTTP 204，请检查节点和网络。</string>
     <string name="proxy_xray_error_probe">经节点发送的 HTTPS 测试请求失败，请检查网络和节点是否可用。</string>
 
     <!-- 供应商编辑：代理（可选） -->

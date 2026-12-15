@@ -3,6 +3,7 @@ package com.aicode.feature.settings.domain
 import com.aicode.core.net.LoopbackProxy
 import com.aicode.feature.settings.data.remote.XrayCore
 import com.aicode.feature.settings.data.repository.XrayNodeStore
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -11,9 +12,16 @@ import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.BindException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -51,6 +59,7 @@ class XrayProxyManagerTest {
         every { socksPort } returns 11080
         every { username } returns "fixture"
         every { password } returns "fixture-local-only"
+        coEvery { awaitReady(any()) } returns Unit
     }
     private val saved = XrayState(name = "Alpha", saved = true)
     private val active = saved.copy(running = true, httpPort = proxy.httpPort, socksPort = proxy.socksPort)
@@ -59,7 +68,7 @@ class XrayProxyManagerTest {
     private val stopCalls = listOf("stopXray", "getXrayState")
     private var running = false
     private var reply: (String) -> String? = { null }
-    private var probe: () -> Long = { 27L }
+    private var probe: suspend () -> Long = { 27L }
 
     @Before
     fun stubPorts() {
@@ -96,8 +105,8 @@ class XrayProxyManagerTest {
                 events += if (it == null) "release" else "publish"
                 onPublish(it)
             },
-            measure = {
-                assertTrue(it === proxy)
+            measure = { route, _ ->
+                assertTrue(route === proxy)
                 events += "measure"
                 probe()
             }
@@ -271,6 +280,102 @@ class XrayProxyManagerTest {
         assertSettled(manager, saved.copy(latencyMs = 27L))
         assertEquals(startCalls + "measure" + stopCalls, events)
         assertTrue(store.exists())
+    }
+
+    @Test
+    fun localPortTimeoutDoesNotPublishOrMeasure() = runTest {
+        val manager = manager()
+        coEvery { proxy.awaitReady(any()) } throws SocketTimeoutException(detail)
+        manager.start()
+        assertSettled(manager, saved.copy(error = XrayError.LISTENER))
+        assertEquals(startCalls + stopCalls, events)
+        events.clear()
+        manager.testLatency()
+        assertSettled(manager, saved.copy(error = XrayError.LISTENER))
+        assertEquals(startCalls + stopCalls, events)
+    }
+
+    @Test
+    fun transientColdConnectionFailureCanRecoverWithinOneProbe() = runTest {
+        val manager = manager()
+        var attempts = 0
+        probe = {
+            if (++attempts == 1) throw ConnectException(detail)
+            31L
+        }
+        manager.testLatency()
+        testScheduler.advanceUntilIdle()
+        assertSettled(manager, saved.copy(latencyMs = 31))
+        assertEquals(startCalls + listOf("measure", "measure") + stopCalls, events)
+    }
+
+    @Test
+    fun socksConnectionRefusalCanRecoverButAuthenticationFailureIsFinal() = runTest {
+        val manager = manager()
+        var attempts = 0
+        probe = {
+            if (++attempts == 1) throw SocketException("SOCKS: Connection refused")
+            19L
+        }
+        manager.testLatency()
+        testScheduler.advanceUntilIdle()
+        assertSettled(manager, saved.copy(latencyMs = 19))
+        assertEquals(2, attempts)
+        events.clear()
+        probe = { throw SocketException("SOCKS authentication failed") }
+        manager.testLatency()
+        testScheduler.advanceUntilIdle()
+        assertSettled(manager, saved.copy(error = XrayError.PROBE))
+        assertEquals(startCalls + "measure" + stopCalls, events)
+    }
+
+    @Test
+    fun persistentEarlyEofHasABoundedRetryAndClosesOnlyOnce() = runTest {
+        val manager = manager()
+        probe = { throw java.io.EOFException(detail) }
+        manager.testLatency()
+        testScheduler.advanceUntilIdle()
+        assertSettled(manager, saved.copy(error = XrayError.PROBE))
+        assertEquals(startCalls + List(3) { "measure" } + stopCalls, events)
+    }
+
+    @Test
+    fun certificateAndHttpFailuresAreNotRetried() = runTest {
+        val manager = manager()
+        for ((failure, error) in listOf(
+            SSLHandshakeException(detail).apply { initCause(java.security.cert.CertificateException()) } to XrayError.TLS,
+            SSLPeerUnverifiedException(detail) to XrayError.TLS,
+            java.net.ProtocolException(detail) to XrayError.RESPONSE
+        )) {
+            events.clear()
+            probe = { throw failure }
+            manager.testLatency()
+            testScheduler.advanceUntilIdle()
+            assertSettled(manager, saved.copy(error = error))
+            assertEquals(startCalls + "measure" + stopCalls, events)
+        }
+    }
+
+    @Test
+    fun cancellationBeforeDispatchReleasesTheLockAndBusyState() = runTest {
+        val manager = manager()
+        manager.testLatency()
+        coroutineContext[Job]!!.children.single().cancel()
+        assertSettled(manager, saved)
+        assertTrue(events.isEmpty())
+        manager.testLatency()
+        assertSettled(manager, saved.copy(latencyMs = 27L))
+    }
+
+    @Test
+    fun cancellationDuringMeasurementClosesTheTemporaryCoreOnlyOnce() = runTest {
+        val manager = manager()
+        probe = { awaitCancellation() }
+        manager.testLatency()
+        testScheduler.runCurrent()
+        coroutineContext[Job]!!.children.single().cancel()
+        assertSettled(manager, saved)
+        assertEquals(startCalls + "measure" + stopCalls, events)
     }
 
     @Test

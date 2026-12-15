@@ -1,6 +1,8 @@
 package com.aicode.feature.git.domain
 
+import com.aicode.R
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -78,6 +80,94 @@ class GitErrorMessageTest {
     fun passwordAuthenticationNotSupported_returnsCredentialHint() {
         val raw = "remote: Password authentication is not supported for GitHub."
         assertEquals("远程鉴权失败，未提供有效凭据，请检查凭据配置", GitErrorMessage.friendly(raw))
+    }
+
+    private val accessError = "fatal: unable to access 'https://git.example.invalid/team/repo.git/': "
+
+    @Test
+    fun proxyAuthentication_precedesTunnelAndRemoteAccessErrors() {
+        listOf(
+            "The requested URL returned error: 407",
+            "CONNECT tunnel failed, response 407",
+            "Received HTTP code 407 from proxy after CONNECT",
+            "HTTP/1.1 407 Proxy Authentication Required",
+            "RPC failed; HTTP 407 curl 22",
+            "Proxy authentication failed",
+            "User was rejected by the SOCKS5 server (1 1).",
+            "SOCKS5 authentication failed"
+        ).forEach { error ->
+            assertEquals(error, R.string.git_proxy_auth_failed, GitErrorMessage.networkFailureResource(accessError + error))
+        }
+    }
+
+    @Test
+    fun proxyFailures_precedeGenericConnectionAndAccessErrors() {
+        listOf(
+            "Could not resolve proxy: proxy.example.invalid",
+            "Failed to connect to proxy.example.invalid port 8080: Connection refused",
+            "Proxy CONNECT aborted",
+            "CONNECT tunnel failed, response 502",
+            "Received HTTP code 403 from proxy after CONNECT",
+            "cannot complete SOCKS5 connection to git.example.invalid. (5)"
+        ).forEach { error ->
+            assertEquals(error, R.string.git_proxy_tunnel_failed, GitErrorMessage.networkFailureResource(accessError + error))
+        }
+    }
+
+    @Test
+    fun tlsFailures_precedeGenericAccessAndRpcErrors() {
+        listOf(
+            accessError + "SSL certificate problem: unable to get local issuer certificate",
+            accessError + "server certificate verification failed. CAfile: none",
+            accessError + "gnutls_handshake() failed: Error in the pull function.",
+            accessError + "TLS handshake failed",
+            "error: RPC failed; curl 35 OpenSSL SSL_connect: Connection reset by peer"
+        ).forEach { raw ->
+            assertEquals(R.string.git_tls_failed, GitErrorMessage.networkFailureResource(raw))
+        }
+    }
+
+    @Test
+    fun legacyFriendly_preservesSpecificCertificateHintInsideAccessError() {
+        val cause = "SSL certificate problem: unable to get local issuer certificate"
+        assertEquals(GitErrorMessage.friendly(cause), GitErrorMessage.friendly(accessError + cause))
+    }
+
+    @Test
+    fun ordinaryAuthenticationAndDirectConnection_doNotBecomeProxyFailures() {
+        listOf(
+            "fatal: Authentication failed for 'https://proxy.example.invalid:407/socks5/SSL_connect.git/'",
+            "remote: HTTP Basic: Access denied",
+            "git@git.example.invalid: Permission denied (publickey).",
+            accessError + "The requested URL returned error: 401",
+            accessError + "The requested URL returned error: 403",
+            accessError + "Could not resolve host: git.example.invalid",
+            accessError + "Failed to connect to git.example.invalid port 407: Connection refused"
+        ).forEach { raw ->
+            assertNull(GitErrorMessage.networkFailureResource(raw))
+        }
+    }
+
+    @Test
+    fun unmatchedRemoteOrSensitiveOutput_usesSafeFallback() {
+        val remote = "fatal: unexpected response\ntrace details"
+        assertEquals("fallback", GitErrorMessage.friendlyForAction(remote, remote = true, fallback = "fallback"))
+        listOf(
+            "fatal: unexpected response from https://user@git.example.invalid/private.git/",
+            "fatal: unexpected response from git@git.example.invalid:team/repo.git",
+            "trace: Proxy-Authorization: [redacted]",
+            "trace: password=[redacted]"
+        ).forEach { raw ->
+            assertEquals("fallback", GitErrorMessage.friendlyForAction(raw, remote = false, fallback = "fallback"))
+        }
+    }
+
+    @Test
+    fun localDiagnosticsAndKnownRemoteAuthentication_keepTheirExistingHints() {
+        val local = "fatal: bad config line 1 in file .git/config"
+        val auth = "fatal: Authentication failed for 'https://git.example.invalid/repo.git/'"
+        assertEquals(local, GitErrorMessage.friendlyForAction(local, remote = false, fallback = "fallback"))
+        assertEquals(GitErrorMessage.friendly(auth), GitErrorMessage.friendlyForAction(auth, remote = true, fallback = "fallback"))
     }
 
     // ── 仓库不存在 ──────────────────────────────────────────────

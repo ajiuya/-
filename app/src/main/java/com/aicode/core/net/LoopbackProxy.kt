@@ -1,10 +1,15 @@
 package com.aicode.core.net
 
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.delay
 import okhttp3.Authenticator
 import okhttp3.Credentials
 
@@ -12,6 +17,32 @@ internal class LoopbackProxy private constructor(val httpPort: Int, val socksPor
     val username = "local"
     val password = UUID.randomUUID().toString()
     val http = Proxy(Proxy.Type.HTTP, InetSocketAddress(HOST, httpPort))
+    val socks = Proxy(Proxy.Type.SOCKS, InetSocketAddress(HOST, socksPort))
+
+    suspend fun awaitReady(deadlineNanos: Long) {
+        fun remainingMs() = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+        fun timeout() = remainingMs().takeIf { it > 0 }?.coerceAtMost(200)?.toInt()
+            ?: throw SocketTimeoutException()
+        while (remainingMs() > 0) {
+            try {
+                // 仅协商认证方式，不发送凭据和目标地址，也不触发出站请求。
+                Socket(Proxy.NO_PROXY).use { socket ->
+                    socket.connect(socks.address(), timeout())
+                    socket.getOutputStream().write(byteArrayOf(5, 1, 2))
+                    socket.soTimeout = timeout()
+                    val input = socket.getInputStream()
+                    if (input.read() != 5) throw IOException()
+                    socket.soTimeout = timeout()
+                    if (input.read() != 2) throw IOException()
+                }
+                Socket(Proxy.NO_PROXY).use { it.connect(http.address(), timeout()) }
+                return
+            } catch (_: IOException) {
+                delay(remainingMs().coerceIn(0, 50))
+            }
+        }
+        throw SocketTimeoutException()
+    }
 
     val authenticator = Authenticator { route, response ->
         if (route?.proxy != http || response.code != 407 || response.request.header("Proxy-Authorization") != null) {

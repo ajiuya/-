@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container
 
+import com.aicode.core.net.AppProxy
 import com.aicode.core.util.BoundedLineReader
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LINE_TRUNCATED_NOTE
@@ -9,6 +10,7 @@ import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -993,7 +995,11 @@ class LinuxContainerEngine @Inject constructor(
             "TZ" to containerTimeZone(profile)
             // 全局 HTTP 代理：开启时注入 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY，
             // 容器内 curl/git/npm/pip 等一律走代理；关闭或配置不完整时为空 map 不影响直连。
-        ) + com.aicode.core.net.AppProxy.proxyEnv(context)
+        ) + AppProxy.proxyEnv(context).let { environment ->
+            if (WorkspaceExecutionContext.current()?.runtimeOwner?.kind == RuntimeOwnerKind.GIT) {
+                AppProxy.forLocalGit(environment)
+            } else environment
+        }
     }
 
     /**

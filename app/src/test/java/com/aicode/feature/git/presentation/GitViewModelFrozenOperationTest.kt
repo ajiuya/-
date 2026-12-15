@@ -63,6 +63,8 @@ class GitViewModelFrozenOperationTest {
     private lateinit var root: String
     @Volatile private var probeResult = CommandResult("true", 0)
     @Volatile private var refsOutput = ""
+    private var hasRemote = false
+    private var captures = 0
     private val commands = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
 
     @Before fun setup() {
@@ -75,6 +77,7 @@ class GitViewModelFrozenOperationTest {
         every { settings.profileConfigurationRevision } returns 1L
         every { engine.notReadyHint() } returns null
         coEvery { factory.freeze(any(), any(), any()) } answers {
+            captures++
             val owner = secondArg<com.aicode.feature.agent.domain.container.runtime.RuntimeOwner?>()
             val check = thirdArg<(() -> Unit)?>() ?: {}
             check()
@@ -87,6 +90,8 @@ class GitViewModelFrozenOperationTest {
             if (command.contains("--is-inside-work-tree")) probeResult
             else CommandResult(when {
                 command.contains("status") -> "## main"
+                hasRemote && command.endsWith(" remote") -> "origin"
+                hasRemote && command.contains("@{upstream}") -> "origin/main"
                 command.contains("for-each-ref") -> refsOutput
                 else -> ""
             }, 0)
@@ -104,6 +109,15 @@ class GitViewModelFrozenOperationTest {
         withTimeout(5_000L) { viewModel.state.first { !it.loading && (it.branchesLoaded || it.toast != null) } }
     }
 
+    private suspend fun awaitAction(action: Int) {
+        // 仓库快照在 Dispatchers.Default 上加载，推进测试时钟不能保证它已经返回。
+        val state = withContext(Dispatchers.Default) {
+            withTimeout(5_000L) { viewModel.state.first { !it.busy && it.toast != null } }
+        }
+        val context = RuntimeEnvironment.getApplication()
+        assertEquals(context.getString(R.string.git_toast_action_success, context.getString(action)), state.toast)
+    }
+
     @Test fun refreshKeepsParallelSnapshotAndBackgroundBranchesOnOneFrozenRepository() = testScope.runTest {
         createViewModel()
         advanceUntilIdle()
@@ -114,6 +128,90 @@ class GitViewModelFrozenOperationTest {
         assertTrue(commands.isNotEmpty())
         assertTrue(commands.all { it.second == root })
         assertTrue(viewModel.state.value.toast.isNullOrBlank())
+    }
+
+    @Test fun pullFreezesTheCurrentRuntimeOnceForTheDisplayedRepository() = testScope.runTest {
+        hasRemote = true
+        createViewModel()
+        advanceUntilIdle()
+        awaitSnapshot()
+        val before = captures
+        viewModel.pull()
+        awaitAction(R.string.git_pull)
+        assertEquals(before + 1, captures)
+        assertEquals(1, commands.toList().count { it.first.endsWith(" pull") && it.second == root })
+        assertFalse(viewModel.state.value.busy)
+    }
+
+    @Test fun eachNewRemoteActionUsesOneFreshLocalRuntimeIncludingItsRefresh() = testScope.runTest {
+        hasRemote = true
+        createViewModel()
+        advanceUntilIdle()
+        awaitSnapshot()
+        val before = captures
+        viewModel.push()
+        awaitAction(R.string.git_push)
+        assertEquals(before + 1, captures)
+        assertEquals(1, commands.toList().count { it.first.endsWith(" push") })
+        viewModel.deleteRemoteBranch("origin/test-branch")
+        awaitAction(R.string.git_action_delete_remote_branch)
+        assertEquals(before + 2, captures)
+        assertEquals(1, commands.toList().count { it.first.endsWith(" push origin --delete test-branch") })
+        viewModel.cloneRepo("https://fixture.invalid/test.git")
+        awaitAction(R.string.git_action_clone)
+        assertEquals(before + 3, captures)
+        assertEquals(1, commands.toList().count { it.first.endsWith(" clone https://fixture.invalid/test.git .") })
+        assertFalse(viewModel.state.value.busy)
+    }
+
+    @Test fun staleFirstPushConfirmationCannotStartANewOperation() = testScope.runTest {
+        hasRemote = true
+        createViewModel()
+        advanceUntilIdle()
+        awaitSnapshot()
+        coEvery { engine.runCommandSyncUnbounded(match { it.contains("@{upstream}") }, any(), any()) } returns CommandResult("", 0)
+        coEvery { engine.runCommandSyncUnbounded(match { it.endsWith("--abbrev-ref HEAD") }, any(), any()) } returns CommandResult("master", 0)
+        var prompted = false
+        viewModel.push { prompted = true }
+        advanceUntilIdle()
+        assertTrue(prompted)
+        viewModel.refresh()
+        advanceUntilIdle()
+        awaitSnapshot()
+        val before = captures
+        viewModel.pushDirectly()
+        advanceUntilIdle()
+        assertEquals(before, captures)
+        assertTrue(commands.none { it.first.contains(" push") })
+    }
+
+    @Test fun aDifferentRepositoryCannotBeSelectedByRefreshingThePullRuntime() = testScope.runTest {
+        hasRemote = true
+        createViewModel()
+        advanceUntilIdle()
+        awaitSnapshot()
+        val before = captures
+        repository.setRepoPath("$root/other")
+        repository.setRepoPath(root)
+        viewModel.pull()
+        advanceUntilIdle()
+        assertEquals(before, captures)
+        assertTrue(commands.none { it.first.endsWith(" pull") })
+        assertFalse(viewModel.state.value.toast.isNullOrBlank())
+    }
+
+    @Test fun cancelledPullCannotRemainBusyOrBeReplayed() = testScope.runTest {
+        hasRemote = true
+        createViewModel()
+        advanceUntilIdle()
+        awaitSnapshot()
+        coEvery { engine.runCommandSyncUnbounded(match { it.endsWith(" pull") }, any(), any()) } throws
+            kotlinx.coroutines.CancellationException("fixture source changed")
+        viewModel.pull()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { engine.runCommandSyncUnbounded(match { it.endsWith(" pull") }, any(), any()) }
+        assertFalse(viewModel.state.value.busy)
+        assertFalse(viewModel.state.value.toast.isNullOrBlank())
     }
 
     @Test fun refreshReportsDubiousOwnershipInsteadOfNonRepository() = testScope.runTest {

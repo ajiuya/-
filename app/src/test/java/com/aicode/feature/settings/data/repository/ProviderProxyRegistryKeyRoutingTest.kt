@@ -139,7 +139,7 @@ class ProviderProxyRegistryKeyRoutingTest {
         )
         assertNull(registry.findByUrl("default.example.test", "/root/models"))
         assertNull(registry.findByUrl("override.example.test", "/team/models"))
-        assertNull(registry.findByProxyHost(config.proxyHost))
+        assertNull(registry.findByProxyHost(config.proxyHost, config.proxyPort))
     }
 
     @Test
@@ -148,12 +148,14 @@ class ProviderProxyRegistryKeyRoutingTest {
         val second = config.copy(id = "second", baseUrl = "https://second.example.test/", multiKeyEnabled = false,
             proxyUsername = "fake-second-user", proxyPassword = "fake-second-password")
         val registry = registry(first, second)
-        val entry = registry.findByProxyHost("PROXY.EXAMPLE.TEST")
+        val entry = registry.findByProxyHost("PROXY.EXAMPLE.TEST", first.proxyPort)
+        assertNull(registry.findByProxyHost(first.proxyHost, first.proxyPort + 1))
+        assertNull(registry(second).findByProxyHost(second.proxyHost, second.proxyPort))
         assertEquals("first", entry?.providerId)
         assertEquals(ProxyType.SOCKS5, entry?.type)
         assertEquals("fake-user", entry?.username)
         assertEquals("fake-password", entry?.password)
-        assertNull(registry.findByProxyHost("unknown-proxy.example.test"))
+        assertNull(registry.findByProxyHost("unknown-proxy.example.test", first.proxyPort))
     }
 
     @Test

@@ -31,6 +31,7 @@ import com.aicode.feature.git.presentation.component.DiffRow
 import com.aicode.feature.git.presentation.component.highlightCode
 import com.aicode.feature.git.presentation.component.inferSyntaxLanguage
 import com.aicode.feature.settings.data.repository.AppThemeMode
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -143,11 +145,23 @@ class GitViewModel @Inject constructor(
     private var displayedOperation: FrozenGitOperation? = null
     private var pendingPushOperation: FrozenGitOperation? = null
 
-    private fun captureUiOperation(): FrozenGitOperation? = try {
-        (displayedOperation ?: repository.captureOperation()).also { it.checkCurrent() }
-    } catch (failure: Exception) {
-        showOperationFailure(failure)
-        null
+    private fun captureUiOperation(forRemote: Boolean = false): FrozenGitOperation? {
+        if (forRemote && _state.value.busy) return null
+        return try {
+            val displayed = displayedOperation
+            displayed?.checkCurrent()
+            if (forRemote && displayed?.mode == ExecutionMode.LOCAL_PROOT) {
+                // 页面快照可能早于代理启停；新操作只能更新同一仓库的运行环境。
+                repository.captureOperation().also {
+                    displayed.checkCurrent()
+                    if (it.owner != displayed.owner) throw GitOperationExpiredException()
+                    displayedOperation = it
+                }
+            } else displayed ?: repository.captureOperation()
+        } catch (failure: Exception) {
+            showOperationFailure(failure)
+            null
+        }
     }
 
     private fun showOperationFailure(failure: Exception) {
@@ -169,14 +183,19 @@ class GitViewModel @Inject constructor(
         ((failure as? GitCommandFailureException)?.output ?: failure.message.orEmpty())
             .ifBlank { context.getString(R.string.git_repository_error) }
 
-    private fun launchOperation(operation: FrozenGitOperation, block: suspend () -> Unit) {
+    private fun launchOperation(operation: FrozenGitOperation, action: Boolean = false, block: suspend () -> Unit) {
         viewModelScope.launch {
             try {
                 operation.checkCurrent()
                 block()
             } catch (failure: Exception) {
-                if (failure is CancellationException) throw failure
                 val displayed = displayedOperation
+                if (failure is CancellationException) {
+                    if (action && isActive && (displayed == null || displayed.owner == operation.owner)) {
+                        showOperationFailure(GitOperationExpiredException())
+                    }
+                    throw failure
+                }
                 if (displayed == null || displayed === operation || displayed.owner == operation.owner ||
                     runCatching { displayed.checkCurrent() }.isFailure) showOperationFailure(failure)
             }
@@ -337,7 +356,7 @@ class GitViewModel @Inject constructor(
         if (_state.value.busy || operation == null) return
         try { operation.checkCurrent() } catch (failure: Exception) { showOperationFailure(failure); return }
         publish(operation) { it.copy(busy = true, toast = null) }
-        launchOperation(operation) {
+        launchOperation(operation, action = true) {
             val name = context.getString(nameRes)
             val msg = try {
                 action(operation)
@@ -345,9 +364,20 @@ class GitViewModel @Inject constructor(
                 context.getString(R.string.git_toast_action_success, name)
             } catch (e: Exception) {
                 if (e is CancellationException || e is GitOperationExpiredException || e is LocalRuntimeAuthorizationRequired) throw e
-                FileLogger.e(TAG, "${name}失败", e)
-                val reason = (e as? GitCommandFailureException)?.output ?: e.message
-                context.getString(R.string.git_toast_action_failed, name, GitErrorMessage.friendly(reason ?: ""))
+                val raw = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                val networkFailure = GitErrorMessage.networkFailureResource(raw)
+                val remote = nameRes == R.string.git_action_clone || nameRes == R.string.git_pull ||
+                    nameRes == R.string.git_push || nameRes == R.string.git_action_delete_remote_branch
+                val category = when (networkFailure) {
+                    R.string.git_proxy_auth_failed -> "proxy_auth"
+                    R.string.git_proxy_tunnel_failed -> "proxy_tunnel"
+                    R.string.git_tls_failed -> "tls"
+                    else -> if (remote) "remote" else "local"
+                }
+                FileLogger.e(TAG, "$name failed [$category]")
+                val reason = networkFailure?.let { context.getString(it) }
+                    ?: GitErrorMessage.friendlyForAction(raw, remote, context.getString(R.string.common_error_unknown))
+                context.getString(R.string.git_toast_action_failed, name, reason)
             }
             // 刷新以反映新状态；失败也刷新，让 UI 与仓库一致。
             try {
@@ -479,9 +509,11 @@ class GitViewModel @Inject constructor(
     }
 
     /** 在当前工作区克隆远程仓库；成功后 runAction 末尾自动刷新进仓库态。 */
-    fun cloneRepo(url: String) = runAction(R.string.git_action_clone, { operation -> repository.cloneRepo(url, operation) })
+    fun cloneRepo(url: String) = runAction(
+        R.string.git_action_clone, { operation -> repository.cloneRepo(url, operation) }, captureUiOperation(forRemote = true)
+    )
     fun pull() {
-        val operation = captureUiOperation() ?: return
+        val operation = captureUiOperation(forRemote = true) ?: return
         if (!_state.value.hasRemote) {
             publish(operation) { it.copy(toast = context.getString(R.string.git_toast_no_remote_pull)) }
             return
@@ -489,7 +521,7 @@ class GitViewModel @Inject constructor(
         runAction(R.string.git_pull, { captured -> repository.pull(captured) }, operation)
     }
     fun push(onPromptRenameMaster: () -> Unit = {}) {
-        val operation = captureUiOperation() ?: return
+        val operation = captureUiOperation(forRemote = true) ?: return
         if (!_state.value.hasRemote) {
             publish(operation) { it.copy(toast = context.getString(R.string.git_toast_no_remote_push)) }
             return
@@ -514,7 +546,7 @@ class GitViewModel @Inject constructor(
 
     /** 用户在首次推送 master 时选择保留 master 直接推送。 */
     fun pushDirectly() {
-        val operation = pendingPushOperation ?: captureUiOperation() ?: return
+        val operation = pendingPushOperation ?: return
         pendingPushOperation = null
         runAction(R.string.git_push, { captured -> repository.push(captured) }, operation)
     }
@@ -628,7 +660,8 @@ class GitViewModel @Inject constructor(
      */
     fun deleteRemoteBranch(ref: String) {
         if (ref.isBlank()) return
-        runAction(R.string.git_action_delete_remote_branch, { operation -> repository.deleteRemoteBranch(ref, operation) })
+        runAction(R.string.git_action_delete_remote_branch, { operation -> repository.deleteRemoteBranch(ref, operation) },
+            captureUiOperation(forRemote = true))
     }
 
     /**

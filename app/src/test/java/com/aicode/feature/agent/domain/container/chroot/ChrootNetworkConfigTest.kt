@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.container.chroot
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import com.aicode.core.net.AppProxy
+import com.aicode.core.net.LoopbackProxy
 import io.mockk.every
 import io.mockk.mockk
 import java.net.InetAddress
@@ -126,6 +128,20 @@ class ChrootNetworkConfigTest {
         assertThrows(IllegalArgumentException::class.java) {
             chrootEnvironment(mapOf("GIT_CONFIG_COUNT" to "1"), emptyMap(), emptyMap())
         }
+    }
+
+    @Test
+    fun gitUsesSocksForHttpsWithoutChangingTheTerminalOrAptEnvironment() {
+        val proxy = LoopbackProxy.allocate().environment("localhost,127.0.0.1")
+        val git = chrootEnvironment(emptyMap(), emptyMap(), AppProxy.forLocalGit(proxy))
+        val terminal = chrootEnvironment(emptyMap(), emptyMap(), proxy)
+        for (key in listOf("HTTPS_PROXY", "https_proxy")) {
+            assertTrue("$key=${proxy.getValue("ALL_PROXY")}" in git)
+            assertTrue("$key=${proxy.getValue("HTTP_PROXY")}" in terminal)
+        }
+        assertTrue(ChrootNetworkConfig.aptRuntimeConfig(proxy).contains("Acquire::https::Proxy \"${proxy.getValue("HTTP_PROXY")}\";"))
+        assertTrue("GIT_TERMINAL_PROMPT=0" in git)
+        assertTrue("no_proxy=localhost,127.0.0.1" in git)
     }
 
     @Test
