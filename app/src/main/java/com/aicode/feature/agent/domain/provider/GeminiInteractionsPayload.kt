@@ -95,9 +95,17 @@ private fun AgentMessage.AssistantMessage.toModelSteps(keptCalls: List<ToolCall>
     // 有图片的轮不走快照：快照会携大 base64（4K 图约 10MB）撑爆数据库行，且快照不含图片回放
     // 就断了多轮编辑。宁可重建（此轮几乎不涉及工具，thought signature 丢失影响可控），
     // 把图片 block 并入 model_output 完整回传。
-    decodeInteractionSteps(thinkingBlocksJson)
-        ?.takeIf { keptCalls.size == toolCalls.size && images.isEmpty() }
-        ?.let { return it }
+    if (keptCalls.size == toolCalls.size && images.isEmpty()) {
+        decodeInteractionSteps(thinkingBlocksJson)?.let { steps ->
+            val declared = steps.filter { it.stepType() == InteractionStep.FUNCTION_CALL }
+            val intact = declared.size == keptCalls.size && declared.indices.all { i ->
+                val step = declared[i]
+                step["id"]?.takeIf { it.isJsonPrimitive }?.asString == keptCalls[i].id &&
+                    step["name"]?.takeIf { it.isJsonPrimitive }?.asString == keptCalls[i].name
+            }
+            if (intact) return steps
+        }
+    }
 
     val steps = mutableListOf<Any>()
     val contentBlocks = buildList {
@@ -118,7 +126,7 @@ private fun AgentMessage.AssistantMessage.toModelSteps(keptCalls: List<ToolCall>
                 "type" to InteractionStep.FUNCTION_CALL,
                 "id" to call.id,
                 "name" to call.name,
-                "arguments" to call.argumentsAsJson()
+                "arguments" to call.geminiArgumentsAsJson()
             )
         )
     }
@@ -183,7 +191,7 @@ internal fun decodeInteractionSteps(json: String): List<JsonObject>? {
         JsonParser.parseString(json).asJsonArray
             .mapNotNull { it.takeIf { el -> el.isJsonObject }?.asJsonObject }
             .filter { it.stepType() !in ECHOED_STEP_TYPES }
-            .takeIf { it.isNotEmpty() }
+            .takeIf { steps -> steps.isNotEmpty() && steps.all { it.stepType() != null } }
     }.getOrNull()
 }
 
@@ -191,7 +199,7 @@ internal fun decodeInteractionSteps(json: String): List<JsonObject>? {
  * 工具入参 → Gson 树。直接把 kotlinx 的 JsonObject 交给 Gson 会按反射序列化它的内部字段
  * （得到 `{"body":...,"isString":true}` 这种垃圾），必须先转成文本再让 Gson 解析回来。
  */
-private fun ToolCall.argumentsAsJson(): JsonElement =
+internal fun ToolCall.geminiArgumentsAsJson(): JsonElement =
     runCatching {
         JsonParser.parseString(kotlinx.serialization.json.JsonObject(arguments).toString())
     }.getOrElse { JsonObject() }

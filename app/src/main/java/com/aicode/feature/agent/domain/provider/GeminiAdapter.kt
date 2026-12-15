@@ -13,6 +13,7 @@ import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_
 import com.aicode.feature.settings.domain.model.ProviderKey
 import com.google.gson.JsonParser
 import com.google.gson.JsonObject
+import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -27,6 +28,16 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+
+private const val LOCAL_CALL_SUFFIX = "_ajiu_gemini_local"
+private val localCallIdPattern = Regex("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$LOCAL_CALL_SUFFIX")
+
+private fun JsonObject.nativeCallId(): String? =
+    get("id")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+
+private fun JsonObject.callId(): String = nativeCallId() ?: "${UUID.randomUUID()}$LOCAL_CALL_SUFFIX"
+
+private fun JsonObject.callName(): String = get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
 
 class GeminiAdapter @Inject constructor(
     private val api: GeminiApi
@@ -163,14 +174,9 @@ class GeminiAdapter @Inject constructor(
                         if (isThought) thinkingText += text else contentText += text
                     }
                     part.inlineImagePart()?.let { images.add(it) }
-                    if (part.has("functionCall")) {
-                        val fnCall = part.get("functionCall")?.takeIf { it.isJsonObject }?.asJsonObject
-                        val name = fnCall?.get("name")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                        // 并行调用时服务端会给 id；缺失才退回用函数名（同名工具调两次会撞 id）。
-                        val callId = fnCall?.get("id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() } ?: name
-                        val argsStr = fnCall?.get("args")?.takeIf { it.isJsonObject }?.asJsonObject?.toString() ?: "{}"
-                        val argsJson = parseArgs(argsStr)
-                        toolCalls.add(ToolCall(id = callId, name = name, arguments = argsJson))
+                    part.get("functionCall")?.takeIf { it.isJsonObject }?.asJsonObject?.let { fnCall ->
+                        val argsStr = fnCall.get("args")?.takeIf { it.isJsonObject }?.toString() ?: "{}"
+                        toolCalls.add(ToolCall(id = fnCall.callId(), name = fnCall.callName(), arguments = parseArgs(argsStr)))
                     }
                 }
                 partsSnapshot = snapshotOf(parts)
@@ -347,13 +353,12 @@ class GeminiAdapter @Inject constructor(
                                         }
                                         if (part.has("functionCall")) {
                                             val fnCall = part.getAsJsonObject("functionCall")
-                                            val name = fnCall.get("name")?.asString ?: ""
+                                            val name = fnCall.callName()
                                             // 工具名一出现就通知 UI，把「正在思考」换成具体场景
                                             if (name.isNotEmpty()) send(AIStreamChunk.ToolCallDeclared(name))
-                                            val callId = fnCall.get("id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() } ?: name
+                                            val callId = fnCall.callId()
                                             val argsStr = fnCall.getAsJsonObject("args")?.toString() ?: "{}"
-                                            val wireId = fnCall.get("id")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
-                                            argumentPreviews.update(wireId, name, argsStr, force = true)?.let { send(it) }
+                                            argumentPreviews.update(callId, name, argsStr, force = true)?.let { send(it) }
                                             val argsJson = parseArgs(argsStr)
                                             toolCalls.add(ToolCall(id = callId, name = name, arguments = argsJson))
                                         }
@@ -736,7 +741,12 @@ class GeminiAdapter @Inject constructor(
     private fun decodeSnapshotParts(json: String): com.google.gson.JsonArray? {
         if (json.isBlank()) return null
         return runCatching {
-            JsonParser.parseString(json).asJsonArray.takeIf { it.size() > 0 }
+            JsonParser.parseString(json).asJsonArray.takeIf { parts ->
+                parts.size() > 0 && parts.all { element ->
+                    val part = element.asJsonObject
+                    !part.has("type") && (!part.has("functionCall") || part["functionCall"].isJsonObject)
+                }
+            }
         }.getOrNull()
     }
 
@@ -768,13 +778,7 @@ class GeminiAdapter @Inject constructor(
 
     private fun convertToGeminiContents(messages: List<AgentMessage>): List<Map<String, Any>> {
         val result = mutableListOf<Map<String, Any>>()
-        // 防御性跟踪：上一个 assistant(即 model) 消息是否包含 functionCall
-        var lastModelHadFunctionCall = false
-        // 同一 model 轮次的多个工具结果必须并进同一个 user content：并行调用时 Gemini 与各家兼容
-        // 网关都按「一轮回传全部 functionResponse」配对，拆成多轮会被判成 tool 结果缺失（HTTP 400）。
-        var pendingToolResponseParts: MutableList<Map<String, Any>>? = null
-
-        for (message in messages) {
+        for ((index, message) in messages.withIndex()) {
             when (message) {
                 is AgentMessage.UserMessage -> {
                     val parts = mutableListOf<Map<String, Any>>()
@@ -790,70 +794,61 @@ class GeminiAdapter @Inject constructor(
                             "parts" to parts
                         )
                     )
-                    lastModelHadFunctionCall = false
-                    pendingToolResponseParts = null
                 }
                 is AgentMessage.AssistantMessage -> {
-                    lastModelHadFunctionCall = message.toolCalls.isNotEmpty()
-                    pendingToolResponseParts = null
-                    // 上轮 model 输出存有原样快照时直接原样回传：thoughtSignature 是 part 级元数据，
-                    // 重建 parts 会丢失签名，Gemini 3 系就接不上上一轮的推理上下文。
+                    val available = mutableMapOf<String, ArrayDeque<AgentMessage.ToolResultMessage>>()
+                    for (j in index + 1 until messages.size) {
+                        val response = messages[j] as? AgentMessage.ToolResultMessage ?: break
+                        available.getOrPut(response.id) { ArrayDeque() }.addLast(response)
+                    }
+                    val paired = message.toolCalls.mapNotNull { call ->
+                        available[call.id]?.removeFirstOrNull()?.let { call to it }
+                    }
                     val snapshot = decodeSnapshotParts(message.thinkingBlocksJson)
-                    if (snapshot != null) {
+                    val original = snapshot?.mapNotNull { it.asJsonObject.getAsJsonObject("functionCall") }.orEmpty()
+                    val explicitIds = original.mapNotNull { fn -> fn.nativeCallId()?.let { it to fn.callName() } }.toSet()
+                    fun ToolCall.wireId(): String? = when {
+                        (id to name) in explicitIds -> id
+                        id.isBlank() || id == name || localCallIdPattern.matches(id) -> null
+                        else -> id
+                    }
+                    val intact = original.size == paired.size && original.indices.all { i ->
+                        val fn = original[i]
+                        val call = paired[i].first
+                        val id = fn.nativeCallId()
+                        fn.callName() == call.name && id == call.wireId() &&
+                            (id != null || (fn["args"] ?: JsonObject()) == call.geminiArgumentsAsJson())
+                    }
+                    if (snapshot != null && intact) {
                         result.add(mapOf("role" to "model", "parts" to snapshot))
-                        continue
-                    }
-                    val parts = mutableListOf<Map<String, Any>>()
-                    if (message.content.isNotEmpty()) {
-                        parts.add(mapOf("text" to message.content))
-                    }
-                    message.images.forEach { image ->
-                        parts.add(image.toGeminiInlineDataPart())
-                    }
-                    for (toolCall in message.toolCalls) {
-                        val functionCall = mutableMapOf<String, Any>(
-                            "name" to toolCall.name,
-                            "args" to toolCall.arguments
-                        )
-                        if (toolCall.id.isNotBlank() && toolCall.id != toolCall.name) {
-                            functionCall["id"] = toolCall.id
+                    } else {
+                        val parts = mutableListOf<Map<String, Any>>()
+                        if (message.content.isNotEmpty()) parts.add(mapOf("text" to message.content))
+                        message.images.forEach { parts.add(it.toGeminiInlineDataPart()) }
+                        for ((call, _) in paired) {
+                            val fn = mutableMapOf<String, Any>("name" to call.name, "args" to call.geminiArgumentsAsJson())
+                            call.wireId()?.let { fn["id"] = it }
+                            parts.add(mapOf("functionCall" to fn))
                         }
-                        parts.add(mapOf("functionCall" to functionCall))
+                        if (parts.isNotEmpty()) result.add(mapOf("role" to "model", "parts" to parts))
                     }
-                    if (parts.isNotEmpty()) {
-                        result.add(
-                            mapOf(
-                                "role" to "model",
-                                "parts" to parts
-                            )
+                    if (paired.isEmpty()) continue
+                    val parts = mutableListOf<Map<String, Any>>()
+                    for ((call, response) in paired) {
+                        val modelText = response.modelResult
+                            ?: modelToolResultText(call.name, response.result)
+                            ?: response.result
+                        val fn = mutableMapOf<String, Any>(
+                            "name" to call.name,
+                            "response" to mapOf("result" to modelText)
                         )
+                        call.wireId()?.let { fn["id"] = it }
+                        parts.add(mapOf("functionResponse" to fn))
+                        response.images.forEach { parts.add(it.toGeminiInlineDataPart()) }
                     }
+                    result.add(mapOf("role" to "user", "parts" to parts))
                 }
-                is AgentMessage.ToolResultMessage -> {
-                    // 防御性清理：跳过没有配对 functionCall 的孤立 functionResponse
-                    if (!lastModelHadFunctionCall) continue
-                    val parts = pendingToolResponseParts ?: mutableListOf<Map<String, Any>>().also {
-                        result.add(mapOf("role" to "user", "parts" to it))
-                        pendingToolResponseParts = it
-                    }
-                    // 文件类工具喂模型用精简投影文本，UI/持久化仍走完整 result。
-                    val modelText = message.modelResult
-                        ?: modelToolResultText(message.toolName, message.result)
-                        ?: message.result
-                    // name 发函数名，并行调用时额外带 id 回去配对（旧数据的 id 就是函数名，此时不发 id）。
-                    val functionName = message.toolName.ifBlank { message.id }
-                    val functionResponse = mutableMapOf<String, Any>(
-                        "name" to functionName,
-                        "response" to mapOf("result" to modelText)
-                    )
-                    if (message.id.isNotBlank() && message.id != functionName) {
-                        functionResponse["id"] = message.id
-                    }
-                    parts.add(mapOf("functionResponse" to functionResponse))
-                    message.images.forEach { image ->
-                        parts.add(image.toGeminiInlineDataPart())
-                    }
-                }
+                is AgentMessage.ToolResultMessage -> continue
             }
         }
         return result

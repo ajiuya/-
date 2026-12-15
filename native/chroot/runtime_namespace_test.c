@@ -50,7 +50,8 @@ static long namespace_syscall(long number, ...);
 #define CHECK(value) do { if (!(value)) { fprintf(stderr, "Native namespace mock check line %d\n", __LINE__); exit(1); } ++checks; } while (0)
 static unsigned int checks;
 enum { N_ROOT, N_DATA, N_APP, N_SESSION, N_PACKAGE, N_LIB, N_NATIVE, N_RUNTIME,
-    N_WORKER, N_RUNNING, N_DIRECTORY_SOURCE, N_FILE_SOURCE, N_TREE, N_LOCAL, N_BASE, NODES };
+    N_WORKER, N_RUNNING, N_DIRECTORY_SOURCE, N_FILE_SOURCE, N_TREE, N_LOCAL, N_BASE,
+    N_ROOTFS, N_MANIFEST, N_VIEWS, NODES };
 struct mock_fd { bool issued, live; unsigned int node, namespace_id; struct stat st; };
 static struct mock_fd descriptors[256];
 static struct stat nodes[NODES];
@@ -64,7 +65,8 @@ static char executable_path[256];
 static int receipt_error;
 static mode_t receipt_mode;
 static unsigned int receipt_checks, rootfs_opens, lock_checks;
-static bool recovery_fixture, lock_held;
+static bool recovery_fixture, installed_fixture, lock_held;
+static uint64_t manifest_header[AJIU_MANIFEST_HEADER_WORDS], node_mounts[NODES];
 
 static unsigned int live_fds(void)
 {
@@ -112,7 +114,9 @@ static void reset_world(void)
     fail_attributes = fail_move = false;
     cloned = moved = last_tree = 0;
     receipt_error = ENOENT; receipt_mode = 0; receipt_checks = rootfs_opens = lock_checks = 0;
-    recovery_fixture = false; lock_held = false;
+    recovery_fixture = installed_fixture = false; lock_held = false;
+    memset(manifest_header, 0, sizeof(manifest_header));
+    for (unsigned int i = 0; i < NODES; ++i) node_mounts[i] = 1;
     memset(&last_attributes, 0, sizeof(last_attributes));
     (void)snprintf(executable_path, sizeof(executable_path),
         "/data/app/~~session/com.moli.debug-install/lib/arm64/libajiu_chroot_runtime.so");
@@ -197,6 +201,11 @@ static ssize_t namespace_readlink(const char *path, char *data, size_t size)
 static ssize_t namespace_pread(int fd, void *data, size_t size, off_t offset)
 {
     unsigned int node = descriptor(fd)->node;
+    if (node == N_MANIFEST) {
+        CHECK(installed_fixture && !offset && size == sizeof(manifest_header));
+        memcpy(data, manifest_header, size);
+        return (ssize_t)size;
+    }
     CHECK(node == N_RUNTIME || node == N_WORKER);
     ++pread_calls;
     if (fail_pread > 0 && pread_calls == (unsigned int)fail_pread) { errno = EIO; return -1; }
@@ -252,8 +261,13 @@ static long namespace_syscall(long number, ...)
                 else if (parent->node == N_LOCAL) {
                     CHECK(!strcmp(path, "ajiu-chroot-rootfs-0123456789abcdef01234567")); node = N_BASE;
                 } else {
-                    CHECK(parent->node == N_BASE && !strcmp(path, "root"));
-                    ++rootfs_opens; errno = ENOENT; va_end(args); return -1;
+                    CHECK(parent->node == N_BASE);
+                    if (!strcmp(path, "root")) {
+                        ++rootfs_opens;
+                        if (!installed_fixture) { errno = ENOENT; va_end(args); return -1; }
+                        node = N_ROOTFS;
+                    } else if (!strcmp(path, "manifest")) { CHECK(installed_fixture); node = N_MANIFEST; }
+                    else { CHECK(installed_fixture && !strcmp(path, "views")); node = N_VIEWS; }
                 }
             } else if (parent->node < N_NATIVE) {
                 bool package = parent->node == N_SESSION && !strcmp(path, "com.moli.beta-install");
@@ -278,7 +292,7 @@ static long namespace_syscall(long number, ...)
         CHECK(va_arg(args, int) == (AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW));
         CHECK(va_arg(args, unsigned int) == STATX_MNT_ID);
         struct statx *sx = va_arg(args, struct statx *);
-        memset(sx, 0, sizeof(*sx)); sx->stx_mask = STATX_MNT_ID; sx->stx_mnt_id = 1;
+        memset(sx, 0, sizeof(*sx)); sx->stx_mask = STATX_MNT_ID; sx->stx_mnt_id = node_mounts[entry->node];
         rc = 0;
     } else if (number == SYS_open_tree) {
         struct mock_fd *source = descriptor(va_arg(args, int));
@@ -571,9 +585,56 @@ static void check_removal_receipt_startup(void)
     }
 }
 
+static void check_instance_device_identity(void)
+{
+    for (unsigned int scenario = 0; scenario < 16; ++scenario) {
+        reset_world(); recovery_fixture = installed_fixture = true;
+        struct runtime r; empty_runtime(&r);
+        nodes[N_BASE].st_mode = nodes[N_VIEWS].st_mode = S_IFDIR | 0700;
+        nodes[N_MANIFEST].st_mode = S_IFREG | 0400;
+        nodes[N_MANIFEST].st_size = sizeof(manifest_header);
+        struct ajiu_launch launch = { .rootfs_dev = 17, .rootfs_ino = nodes[N_BASE].st_ino };
+        r.launch = &launch;
+        (void)snprintf(r.base_name, sizeof(r.base_name), "ajiu-chroot-rootfs-0123456789abcdef01234567");
+        uint64_t header[] = { AJIU_MANIFEST_V2, 17, nodes[N_ROOTFS].st_ino, 17, nodes[N_VIEWS].st_ino, 41 };
+        memcpy(manifest_header, header, sizeof(header));
+        if (scenario) for (unsigned int i = N_LOCAL; i < NODES; ++i) nodes[i].st_dev = 73;
+        switch (scenario) {
+        case 2: ++launch.rootfs_dev; break;
+        case 3: ++nodes[N_BASE].st_ino; break;
+        case 4: ++nodes[N_ROOTFS].st_ino; break;
+        case 5: ++nodes[N_VIEWS].st_ino; break;
+        case 6: ++manifest_header[3]; break;
+        case 7: ++nodes[N_BASE].st_dev; break;
+        case 8: ++node_mounts[N_BASE]; break;
+        case 9: ++nodes[N_ROOTFS].st_dev; break;
+        case 10: ++node_mounts[N_ROOTFS]; break;
+        case 11: ++node_mounts[N_MANIFEST]; break;
+        case 12: ++node_mounts[N_VIEWS]; break;
+        case 13: nodes[N_BASE].st_uid = 10000; break;
+        case 14: nodes[N_MANIFEST].st_mode = S_IFREG | 0600; break;
+        case 15: manifest_header[0] = AJIU_MANIFEST_V1; break;
+        default: break;
+        }
+        int rc = instance(&r, false, false);
+        CHECK(scenario < 2 ? rc == 0 : rc == -1);
+        if (scenario >= 2) {
+            const char *expected = scenario == 15 ? "legacy_readonly_instance" :
+                (scenario == 3 || scenario == 7 || scenario == 8 || scenario == 13) ? "rootfs_instance" :
+                (scenario >= 9 && scenario <= 12) ? "installed_mount_identity" : "installed_layout";
+            CHECK(!strcmp(stage, expected) && errno == (scenario == 15 ? ENOTSUP : ESTALE));
+        }
+        CHECK(!r.view_made && !r.group_made);
+        for (int n = 0; n < ANCHORS; ++n) if (r.a[n].fd >= 0) CHECK(namespace_close(r.a[n].fd) == 0);
+        if (r.instance_locked) CHECK(namespace_close(r.instance_lock) == 0);
+        CHECK(!live_fds());
+    }
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 1 || argc == 2);
+    check_instance_device_identity();
     check_removal_receipt_startup();
     check_lock_lifetime();
     check_sources();

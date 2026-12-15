@@ -1,22 +1,53 @@
 package com.aicode.feature.agent.domain.subagent
 
+import android.app.Application
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
-import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
+import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.recovery.RecoveryResumeSnapshot
+import com.aicode.feature.agent.domain.recovery.RecoveryScope
+import com.aicode.feature.agent.domain.recovery.RecoveryStage
+import com.aicode.feature.agent.domain.recovery.RecoveryStatus
+import com.aicode.feature.agent.presentation.AgentAttachment
+import com.aicode.feature.agent.presentation.SubAgentInteractionFacts
+import com.aicode.feature.agent.presentation.SubAgentInteractionRuntime
+import com.aicode.feature.agent.presentation.SubAgentInteractionStatus
+import com.aicode.feature.agent.presentation.projectSubAgentInteractionSummaries
 import io.mockk.coVerify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SubAgentInteractionJournalTest {
@@ -186,6 +217,8 @@ class SubAgentInteractionJournalTest {
         rejected { fixture.journal.record(started.copy(eventId = "not-started", type = SubAgentEventType.COMPLETED)) }
         val stored = fixture.journal.record(started)
         assertEquals("STARTED", stored.kind)
+        assertTrue(fixture.interactions.hasInstructionResolution("parent", "child", accepted.eventId))
+        assertFalse(fixture.interactions.hasInstructionResolution("parent", "peer", accepted.eventId))
         assertEquals(accepted.eventId, stored.instructionId)
         assertEquals("USER", stored.origin)
         assertNull(stored.sourceMessageId)
@@ -213,6 +246,8 @@ class SubAgentInteractionJournalTest {
         rejected { fixture.journal.record(cancelled.copy(eventId = "wrong-event-kind", type = SubAgentEventType.STOPPED)) }
         val stored = fixture.journal.record(cancelled)
         assertEquals("INSTRUCTION_CANCELLED", stored.kind)
+        assertTrue(fixture.interactions.hasInstructionResolution("parent", "child", accepted.eventId))
+        assertFalse(fixture.interactions.hasInstructionResolution("other-parent", "child", accepted.eventId))
         assertEquals(accepted.eventId, stored.instructionId)
         assertEquals("SYSTEM", stored.origin)
         assertEquals("Removed from queue", stored.content)
@@ -455,6 +490,148 @@ class SubAgentInteractionJournalTest {
     }
 
     @Test
+    fun cleanupFailureDoesNotPublishFailureWhenTheLedgerSettledTheFinalAnswer() = runTest {
+        val fixture = SubAgentJournalFixture()
+        val received = mutableListOf<SubAgentEvent>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { fixture.bus.events.collect { received += it } }
+        fixture.journal.record(event(SubAgentEventType.STARTED).copy(runId = "run", timestamp = 10))
+        fixture.messageRows["final"] = assistant("final", "stored reply", 15)
+        fixture.bus.emit(event(SubAgentEventType.FAILED, "cleanup error", "terminal-run").copy(runId = "run")) {
+            fixture.interactions.recoveryRuns += confirmedRun()
+            true
+        }
+        val entry = checkNotNull(fixture.interactions.getById("terminal-run"))
+        assertEquals("COMPLETED", entry.kind)
+        assertEquals("stored reply", entry.content)
+        assertEquals("final", entry.sourceMessageId)
+        assertEquals(NotificationOutcome.COMPLETED, fixture.notifications.peek("parent").single().outcome)
+        assertEquals(SubAgentEventType.COMPLETED, received.single().type)
+        assertEquals("final", received.single().sourceMessageId)
+        assertFalse(received.single().detail.contains("cleanup error"))
+    }
+
+    @Test
+    fun coldRecoveryCompletesOnlyTheConfirmedAnswerOnceAndRequiresParentConfirmation() = runTest {
+        val fixture = SubAgentJournalFixture()
+        fixture.journal.record(event(SubAgentEventType.MESSAGE_FROM_PARENT, "input", "instruction")
+            .copy(origin = "USER", timestamp = 5))
+        val start = fixture.journal.record(event(SubAgentEventType.STARTED, id = "start")
+            .copy(timestamp = 10, instructionId = "instruction", runId = "run"))
+        fixture.interactions.recoveryRuns += confirmedRun()
+        val full = "public result\n".repeat(100)
+        fixture.messageRows["final"] = assistant("final", full, 15).copy(reasoning = "PRIVATE")
+        fixture.messageRows["later"] = assistant("later", "unrelated result")
+
+        val completed = fixture.journal.recoverInterrupted("not the answer").single()
+        assertEquals("terminal-run", completed.id)
+        assertEquals("COMPLETED", completed.kind)
+        assertEquals("SUB", completed.origin)
+        assertEquals(start.runId, completed.runId)
+        assertEquals("final", completed.sourceMessageId)
+        assertEquals(full, completed.content)
+        assertNull(completed.instructionId)
+        assertEquals(start, fixture.interactions.getById(start.id))
+        assertTrue(fixture.notifications.peek("parent").isEmpty())
+        val pending = fixture.notifications.pendingForConfirmation("parent").single()
+        assertEquals(completed.id, pending.eventId)
+        assertEquals(NotificationOutcome.COMPLETED, pending.outcome)
+        assertEquals(full.take(SubAgentDigester.EXCERPT_MAX_CHARS), pending.resultExcerpt)
+        assertFalse(fixture.notificationDao.rows.single().payloadJson.contains("PRIVATE"))
+        assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+        assertEquals(pending, fixture.notifications.pendingForConfirmation("parent").single())
+        assertEquals(listOf(completed), fixture.interactions.getAllOnce().filter { it.kind == "COMPLETED" })
+        coVerify(exactly = 0) { fixture.messages.getMessagesBySessionOnce(any()) }
+    }
+
+    @Test
+    fun coldCompletionRequiresRealAttachmentsWhenThereIsNoBodyAndNeverInventsText() = runTest {
+        val fixture = SubAgentJournalFixture()
+        fixture.journal.record(event(SubAgentEventType.STARTED).copy(timestamp = 10, runId = "run"))
+        fixture.interactions.recoveryRuns += confirmedRun()
+        val image = AgentAttachment("image.png", "~/image.png", "/tmp/image.png", "image/png", 1024, true)
+        val answer = assistant("final", "", 15).copy(attachmentsJson = Json.encodeToString(listOf(image)))
+        for (invalid in listOf(answer.copy(attachmentsJson = "[]"), answer.copy(attachmentsJson = "["),
+            answer.copy(role = "USER"), answer.copy(isContextExcluded = true))) {
+            fixture.messageRows[answer.id] = invalid
+            assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+        }
+        fixture.messageRows[answer.id] = answer
+        val completed = fixture.journal.recoverInterrupted("not the answer").single()
+        assertEquals("COMPLETED", completed.kind)
+        assertNull(completed.sourceMessageId)
+        assertEquals("", completed.content)
+        val pending = fixture.notifications.pendingForConfirmation("parent").single()
+        assertEquals(NotificationOutcome.COMPLETED, pending.outcome)
+        assertNull(pending.resultExcerpt)
+        assertFalse(fixture.notificationDao.rows.single().payloadJson.contains(image.fileName))
+    }
+
+    @Test
+    fun coldCompletionRequiresExactStartedRunAndCurrentGenerationsEvenWhenTimestampsMatch() = runTest {
+        val start = SubAgentInteractionEntity("start", "parent", "child", "STARTED", "", 10,
+            generation = 0, parentGeneration = 0, runId = "run")
+        for (invalid in listOf(
+            start.copy(kind = "SPAWNED"), start.copy(runId = null),
+            start.copy(generation = null, parentGeneration = null, runId = null),
+            start.copy(generation = null), start.copy(parentGeneration = null),
+            start.copy(generation = 1), start.copy(parentGeneration = 1)
+        )) {
+            val fixture = SubAgentJournalFixture()
+            fixture.interactions.insertIgnore(invalid)
+            fixture.interactions.recoveryRuns += confirmedRun()
+            fixture.messageRows["final"] = assistant("final", "result", 15)
+            assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+            assertEquals(listOf(invalid), fixture.interactions.getAllOnce())
+            assertTrue(fixture.notificationDao.rows.isEmpty())
+        }
+    }
+
+    @Test
+    fun coldCompletionSkipsStaleProofMissingForeignAndSyntheticAnswers() = runTest {
+        val fixture = SubAgentJournalFixture()
+        val start = fixture.journal.record(event(SubAgentEventType.STARTED).copy(timestamp = 10, runId = "run"))
+        val run = confirmedRun()
+        val answer = assistant("final", "answer", 15)
+        fixture.messageRows[answer.id] = answer
+        for (invalid in listOf(run.copy(status = "RUNNING"), run.copy(generation = 1), run.copy(revision = run.revision + 1))) {
+            fixture.interactions.recoveryRuns += invalid
+            assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+            fixture.interactions.recoveryRuns.clear()
+        }
+        fixture.interactions.recoveryRuns += run
+        fixture.messageRows.clear()
+        assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+        for (invalid in listOf(
+            answer.copy(sessionId = "other-child"), answer.copy(role = "TOOL"),
+            answer.copy(content = " ", reasoning = "private"), answer.copy(isContextSummary = true),
+            answer.copy(isCompactionMarker = true), answer.copy(isContextExcluded = true),
+            answer.copy(isError = true), answer.copy(toolCallsJson = "[{\"id\":\"call\"}]")
+        )) {
+            fixture.messageRows[invalid.id] = invalid
+            assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+        }
+        assertEquals(listOf(start), fixture.interactions.getAllOnce())
+        assertTrue(fixture.notificationDao.rows.isEmpty())
+    }
+
+    @Test
+    fun coldCompletionDoesNotOverrideExistingFailureOrNotifyForConflictingTerminalId() = runTest {
+        for (terminal in listOf(
+            SubAgentInteractionEntity("failure", "parent", "child", "FAILED", "failed", 20, runId = "run"),
+            SubAgentInteractionEntity("terminal-run", "other-parent", "other-child", "STOPPED", "stopped", 20)
+        )) {
+            val fixture = SubAgentJournalFixture()
+            val start = fixture.journal.record(event(SubAgentEventType.STARTED).copy(timestamp = 10, runId = "run"))
+            fixture.interactions.recoveryRuns += confirmedRun()
+            fixture.messageRows["final"] = assistant("final", "result", 15)
+            fixture.interactions.insertIgnore(terminal)
+            assertTrue(fixture.journal.recoverInterrupted().isEmpty())
+            assertEquals(listOf(start, terminal), fixture.interactions.getAllOnce())
+            assertTrue(fixture.notificationDao.rows.isEmpty())
+        }
+    }
+
+    @Test
     fun coldRecoveryDoesNotInterruptCurrentCompletedOrImportedReadOnlyExecutions() = runTest {
         for (status in listOf("RUNNING", "COMPLETED")) {
             val fixture = SubAgentJournalFixture()
@@ -530,8 +707,234 @@ class SubAgentInteractionJournalTest {
         assertFalse(fixture.journal.isCurrent(stopped))
     }
 
+    private fun confirmedRun(): RecoveryRunEntity {
+        val run = recoveryRun("run", "COMPLETED")
+        val proof = RecoveryResumeSnapshot(RecoveryStage.TEXT, "", run.id, run.step, run.revision, finalMessageId = "final")
+        return run.copy(resumeSnapshotJson = Json.encodeToString(proof))
+    }
+
     private fun recoveryRun(id: String, status: String) = RecoveryRunEntity(
         id, "request", "child", 0, "old-process", status, 1, 0, 1, 1, 20,
         if (status == "RUNNING") null else 20
     )
+}
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [28], application = Application::class, manifest = Config.NONE)
+@ConscryptMode(ConscryptMode.Mode.OFF)
+@GraphicsMode(GraphicsMode.Mode.LEGACY)
+class SubAgentInstructionAbandonRoomTest {
+    private lateinit var database: AgentDatabase
+    private lateinit var notifications: AgentNotificationCenter
+    private lateinit var owner: RecoveryRepository
+    private lateinit var accepted: SubAgentInteractionEntity
+    private val interactions get() = database.subAgentInteractionDao()
+    private val scope = RecoveryScope("parent", "/work", 3)
+    private val child = ChatSessionEntity("child", "Child", 1, 1, scope.workspacePath,
+        parentId = scope.sessionId, executionGeneration = 7)
+    private val payload = RecoveryRequestPayload("card input", scope.workspacePath,
+        origin = RecoveryOrigin.CARD, subAgentInstructionId = "instruction")
+
+    @Before
+    fun setUp() = runBlocking {
+        database = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AgentDatabase::class.java)
+            .allowMainThreadQueries().build()
+        database.chatSessionDao().upsert(ChatSessionEntity(scope.sessionId, "Parent", 1, 1, scope.workspacePath,
+            executionGeneration = scope.generation))
+        database.chatSessionDao().upsert(child)
+        notifications = AgentNotificationCenter(database.agentNotificationDao())
+        owner = RecoveryRepository(database)
+        accepted = SubAgentInteractionJournal(database, notifications).record(SubAgentEvent(
+            child.id, scope.sessionId, SubAgentEventType.MESSAGE_FROM_PARENT, payload.request,
+            eventId = checkNotNull(payload.subAgentInstructionId), origin = "USER"
+        ))
+    }
+
+    @After
+    fun tearDown() {
+        if (::database.isInitialized) database.close()
+    }
+
+    private suspend fun status() = projectSubAgentInteractionSummaries(
+        SubAgentInteractionFacts(interactions.getMetadataByParentOnce(scope.sessionId), listOf(child), emptyList()),
+        SubAgentInteractionRuntime()
+    ).getValue(child.id).status
+
+    @Test
+    fun coldAbandonResolvesOnlyTheAcceptedCardOnceWithoutReplayingIt() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val reopened = RecoveryRepository(database)
+        val target = reopened.observePending(scope).first().single().pendingTarget()
+        assertEquals(SubAgentInteractionStatus.INTERRUPTED, status())
+        assertFalse(reopened.abandonPending(scope.copy(generation = 2), target, notifications))
+        assertEquals(listOf(accepted), interactions.getAllOnce())
+
+        assertTrue(reopened.abandonPending(scope, target, notifications, "Cancelled before execution"))
+        assertFalse(reopened.abandonPending(scope, target, notifications))
+        assertEquals(RecoveryStatus.ABANDONED, reopened.request(request.id)?.status)
+        val cancellation = interactions.getAllOnce().single { it.id != accepted.id }
+        assertEquals(accepted.copy(id = "instruction-cancelled:${accepted.id}", kind = "INSTRUCTION_CANCELLED",
+            origin = "SYSTEM", content = "Cancelled before execution", instructionId = accepted.id,
+            timestamp = cancellation.timestamp), cancellation)
+        assertTrue(cancellation.timestamp > accepted.timestamp)
+        assertEquals(accepted, interactions.getById(accepted.id))
+        assertEquals(SubAgentInteractionStatus.HISTORY, status())
+        assertTrue(notifications.pendingRecipientIds().isEmpty())
+        assertTrue(database.agentMessageDao().getMessagesBySessionOnce(child.id).isEmpty())
+    }
+
+    @Test
+    fun claimBeforeStartAndUnrelatedStartsDoNotMaskTheUnstartedCardInChildScope() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        checkNotNull(owner.claim(request.id, "local"))
+        val start = accepted.copy(kind = "STARTED", origin = "SYSTEM", instructionId = accepted.id)
+        interactions.insertAllIgnore(listOf(
+            start.copy(id = "foreign-parent", parentSessionId = "other-parent"),
+            start.copy(id = "peer", subSessionId = "other-child"),
+            accepted.copy(id = "same-body"), start.copy(id = "unrelated", instructionId = "same-body")
+        ))
+        val childScope = RecoveryScope(child.id, child.workspacePath, child.executionGeneration)
+        val reopened = RecoveryRepository(database)
+        val target = reopened.observePending(childScope).first().single().pendingTarget()
+        assertTrue(reopened.abandonPending(childScope, target, notifications))
+        assertEquals(accepted.id, interactions.getAllOnce().single { it.kind == "INSTRUCTION_CANCELLED" }.instructionId)
+    }
+
+    @Test
+    fun priorStartAndExistingCancellationWithOtherEventIdAreNeverCancelledAgain() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val run = checkNotNull(owner.claim(request.id, "local"))
+        val journal = SubAgentInteractionJournal(database, notifications)
+        journal.record(SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.STARTED,
+            instructionId = accepted.id, runId = run.id))
+        journal.record(SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.STARTED, runId = "later"))
+        val second = accepted.copy(id = "second")
+        interactions.insertIgnore(second)
+        val cancelled = owner.enqueue(child.id, payload.copy(subAgentInstructionId = second.id), "local")
+        journal.record(SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.INSTRUCTION_CANCELLED,
+            instructionId = second.id))
+        assertEquals(RecoveryStatus.ABANDONED, owner.request(cancelled.id)?.status)
+        val before = interactions.getAllOnce()
+        val reopened = RecoveryRepository(database)
+        val pending = reopened.observePending(scope).first().single()
+        assertEquals(request.id, pending.request.id)
+        assertTrue(reopened.abandonPending(scope, pending.pendingTarget(), notifications))
+        assertEquals(before, interactions.getAllOnce())
+    }
+
+    @Test
+    fun parentStopCommitsBeforeBroadcastAndDoesNotRecoverOrNotifyAfterRestart() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val run = checkNotNull(owner.claim(request.id, "local"))
+        val journal = SubAgentInteractionJournal(database, notifications)
+        journal.record(SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.STARTED,
+            instructionId = accepted.id, runId = run.id))
+        val stop = SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.STOPPED, origin = "PARENT")
+        assertEquals(run.id, journal.record(stop).runId)
+        assertEquals(RecoveryStatus.ABANDONED, owner.request(request.id)?.status)
+        assertFalse(owner.finish(run.id, RecoveryStatus.INTERRUPTED))
+        val later = owner.enqueue(child.id, RecoveryRequestPayload("later", child.workspacePath), "local")
+        val next = checkNotNull(owner.claim(later.id, "local"))
+        journal.record(SubAgentEvent(child.id, scope.sessionId, SubAgentEventType.STARTED, runId = next.id))
+        assertEquals(run.id, journal.record(stop).runId)
+        assertTrue(owner.isCurrent(next.id))
+        assertTrue(owner.finish(next.id, RecoveryStatus.COMPLETED))
+        repeat(2) {
+            val reopened = RecoveryRepository(database)
+            assertTrue(reopened.observePending(scope).first().isEmpty())
+            assertTrue(journal.recoverInterrupted().isEmpty())
+            assertTrue(notifications.pendingRecipientIds().isEmpty())
+        }
+        assertEquals(1, interactions.getAllOnce().count { it.kind == "STOPPED" })
+    }
+
+    @Test
+    fun legacyParentStopRetiresOnlyItsRunAndUndeliveredNotification() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val run = checkNotNull(owner.claim(request.id, "local"))
+        val stop = accepted.copy(id = "old-stop", kind = "STOPPED", origin = "PARENT", runId = run.id,
+            timestamp = System.currentTimeMillis())
+        interactions.insertIgnore(stop)
+        assertTrue(owner.finish(run.id, RecoveryStatus.INTERRUPTED))
+        val seq = notifications.enqueue(scope.sessionId, PendingNotification(
+            AgentNotificationKind.SUBAGENT, child.id, child.title, NotificationOutcome.STOPPED, eventId = stop.id))
+        val notice = owner.enqueue(scope.sessionId, RecoveryRequestPayload("notification", scope.workspacePath,
+            origin = RecoveryOrigin.NOTIFICATION, notificationSeqs = listOf(seq)), "local")
+        val later = owner.enqueue(child.id, RecoveryRequestPayload("later", child.workspacePath), "local")
+        repeat(2) {
+            val reopened = RecoveryRepository(database)
+            assertEquals(later.id, reopened.observePending(scope).first().single().request.id)
+            assertEquals(RecoveryStatus.ABANDONED, reopened.request(request.id)?.status)
+            assertEquals(RecoveryStatus.ABANDONED, reopened.request(notice.id)?.status)
+            assertTrue(notifications.pendingRecipientIds().isEmpty())
+        }
+    }
+
+    @Test
+    fun startedRunWithoutInstructionLinkStillPreventsAFalseCancellationAfterAnotherClaim() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val run = checkNotNull(owner.claim(request.id, "local"))
+        SubAgentInteractionJournal(database, notifications).record(SubAgentEvent(
+            child.id, scope.sessionId, SubAgentEventType.STARTED, runId = run.id))
+        assertTrue(owner.finish(run.id, RecoveryStatus.INTERRUPTED))
+        checkNotNull(owner.claim(request.id, "local", confirmed = true))
+        val reopened = RecoveryRepository(database)
+        val target = reopened.observePending(scope).first().single().pendingTarget()
+        assertTrue(reopened.abandonPending(scope, target, notifications))
+        assertFalse(interactions.getAllOnce().any { it.kind == "INSTRUCTION_CANCELLED" })
+    }
+
+    @Test
+    fun persistedInputOrStepProvesExecutionEvenIfTheStartEventIsMissing() = runBlocking {
+        val first = owner.enqueue(child.id, payload, "local")
+        val run = checkNotNull(owner.claim(first.id, "local"))
+        assertTrue(owner.commitInput(run.id, AgentMessageEntity(first.inputMessageId, child.id, "USER", payload.request, 10)))
+        assertTrue(owner.finish(run.id, RecoveryStatus.INTERRUPTED))
+        interactions.insertIgnore(accepted.copy(id = "second"))
+        val second = owner.enqueue(child.id, payload.copy(subAgentInstructionId = "second"), "local")
+        val next = checkNotNull(owner.claim(second.id, "local"))
+        checkNotNull(owner.beginStep(next.id))
+        val before = interactions.getAllOnce()
+        val reopened = RecoveryRepository(database)
+        val pending = reopened.observePending(scope).first()
+        assertEquals(2, pending.size)
+        pending.forEach { assertTrue(reopened.abandonPending(scope, it.pendingTarget(), notifications)) }
+        assertEquals(before, interactions.getAllOnce())
+    }
+
+    @Test
+    fun invalidAcceptanceNeverProducesCancellationEvenWhenRequestCanBeAbandoned() = runBlocking {
+        val invalid = listOf(
+            accepted.copy(origin = "PARENT"), accepted.copy(kind = "MESSAGE_FROM_SUB"),
+            accepted.copy(content = "different"), accepted.copy(parentSessionId = "another"),
+            accepted.copy(subSessionId = "peer"), accepted.copy(generation = 6), accepted.copy(parentGeneration = 2),
+            accepted.copy(generation = null), accepted.copy(parentGeneration = null)
+        ).mapIndexed { index, row -> row.copy(id = "invalid-$index") }
+        interactions.insertAllIgnore(invalid)
+        val inputs = invalid.map { payload.copy(subAgentInstructionId = it.id) } + listOf(
+            payload.copy(subAgentInstructionId = "missing"), payload.copy(origin = RecoveryOrigin.USER),
+            payload.copy(projectRoot = "/other")
+        )
+        inputs.forEach { owner.enqueue(child.id, it, "local") }
+        val before = interactions.getAllOnce()
+        val reopened = RecoveryRepository(database)
+        val pending = reopened.observePending(scope).first()
+        assertEquals(inputs.size, pending.size)
+        pending.forEach { assertTrue(reopened.abandonPending(scope, it.pendingTarget(), notifications)) }
+        assertEquals(before, interactions.getAllOnce())
+    }
+
+    @Test
+    fun failedCancellationWriteRollsBackAbandon() = runBlocking {
+        val request = owner.enqueue(child.id, payload, "local")
+        val reopened = RecoveryRepository(database)
+        val target = reopened.observePending(scope).first().single().pendingTarget()
+        database.openHelper.writableDatabase.execSQL("""
+            CREATE TRIGGER reject_cancellation BEFORE INSERT ON subagent_interactions
+            WHEN NEW.kind = 'INSTRUCTION_CANCELLED' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END
+        """.trimIndent())
+        assertTrue(runCatching { reopened.abandonPending(scope, target, notifications) }.isFailure)
+        assertEquals(RecoveryStatus.AWAITING_CONFIRMATION, reopened.request(request.id)?.status)
+        assertEquals(listOf(accepted), interactions.getAllOnce())
+    }
 }

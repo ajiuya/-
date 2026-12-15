@@ -1,7 +1,16 @@
 package com.aicode.feature.agent.domain.notification
 
+import com.aicode.feature.agent.domain.memory.ProjectMemoryResumeResolver
+import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.presentation.BACKGROUND_NOTIFICATION_PREFIX
 import com.aicode.feature.terminal.domain.TAIL_LINES
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,6 +35,42 @@ object AgentNotificationFormatter {
 
     /** [AgentNotificationKind.USER_MESSAGE] 与 [NOTICE] 相反：它就是用户本人的输入，须按用户消息对待。 */
     private const val USER_MESSAGE_NOTICE = "用户在执行期间补充的输入，请据此调整当前任务。"
+
+    internal const val MAX_BATCH_ITEMS = 128
+    private const val SNAPSHOT_METADATA_BYTES = 2 * ProjectMemoryResumeResolver.MAX_BYTES + 16_384 + 512
+    private const val MESSAGE_BUDGET = MessagePersistenceUseCase.MAX_SNAPSHOT_BYTES - SNAPSHOT_METADATA_BYTES
+
+    fun buildBoundedPayload(
+        items: List<PendingNotification>,
+        projectRoot: String,
+        request: String? = null
+    ): RecoveryRequestPayload? {
+        val first = items.firstOrNull() ?: return null
+        if (projectRoot.length >= RecoveryRepository.MAX_PAYLOAD_BYTES) return null
+        val context = AgentContext(null, null, projectRoot, null, inputMessageId = "", originalUserRequest = request)
+        fun payload(batch: List<PendingNotification>): RecoveryRequestPayload? {
+            val message = buildMessage(batch)
+            if (message.length > MESSAGE_BUDGET) return null
+            val snapshot = ModelInputSnapshot.prepare(context, message)
+            if (Json.encodeToString(snapshot).toByteArray().size > MESSAGE_BUDGET) return null
+            val result = RecoveryRequestPayload(request ?: message, projectRoot, modelRequest = message,
+                origin = RecoveryOrigin.NOTIFICATION, notificationSeqs = batch.map { it.seq })
+            return result.takeIf { Json.encodeToString(it).toByteArray().size <= RecoveryRepository.MAX_PAYLOAD_BYTES }
+        }
+        var chars = 0L
+        var count = 0
+        for (item in items) {
+            chars += item.notificationChars()
+            if (chars > MESSAGE_BUDGET) break
+            if (++count == MAX_BATCH_ITEMS) break
+        }
+        while (count > 1) {
+            payload(items.subList(0, count))?.let { return it }
+            count /= 2
+        }
+        return first.fitNotification(MESSAGE_BUDGET) { payload(listOf(it)) }
+            ?: payload(listOf(omittedNotification(first.seq)))
+    }
 
     fun buildMessage(items: List<PendingNotification>): String {
         require(items.isNotEmpty()) { "通知列表为空" }
@@ -168,7 +213,7 @@ object AgentNotificationFormatter {
 
     private fun PendingNotification.summaryText(): String = when (kind) {
         AgentNotificationKind.BACKGROUND_TASK -> when (outcome) {
-            NotificationOutcome.UNKNOWN -> "后台任务「$title」退出结果未知，需核验"
+            NotificationOutcome.UNKNOWN -> if (sourceId.isBlank()) title else "后台任务「$title」退出结果未知，需核验"
             NotificationOutcome.STOPPED -> "后台任务「$title」已被终止"
             else -> "后台任务「$title」已结束（退出码 ${exitCode ?: "未知"}）"
         }
@@ -188,7 +233,7 @@ object AgentNotificationFormatter {
     }
 
     private fun PendingNotification.singleHint(): String = when (kind) {
-        AgentNotificationKind.BACKGROUND_TASK ->
+        AgentNotificationKind.BACKGROUND_TASK -> if (sourceId.isBlank()) NOTICE else
             "已附带最后 $TAIL_LINES 行输出；可用 terminal(action=\"read\", tab_id=\"$sourceId\") 查看更多输出。"
         AgentNotificationKind.SUBAGENT -> when (outcome) {
             NotificationOutcome.STOPPED ->
@@ -211,7 +256,7 @@ object AgentNotificationFormatter {
     }
 
     private fun buildHint(items: List<PendingNotification>): String {
-        val tasks = items.filter { it.kind == AgentNotificationKind.BACKGROUND_TASK }
+        val tasks = items.filter { it.kind == AgentNotificationKind.BACKGROUND_TASK && it.sourceId.isNotBlank() }
         val subAgents = items.filter { it.kind == AgentNotificationKind.SUBAGENT }
         val messages = items.filter { it.kind == AgentNotificationKind.AGENT_MESSAGE }
         val userMessages = items.filter { it.kind == AgentNotificationKind.USER_MESSAGE }

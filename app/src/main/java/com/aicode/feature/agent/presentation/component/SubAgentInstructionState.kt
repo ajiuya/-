@@ -66,13 +66,9 @@ internal class SubAgentInstructionState(private val state: MutableState<SubAgent
                 SubAgentInstructionResult(sent = false, failure = SubAgentInstructionFailure.SEND_FAILED)
             }
             val current = state.value
+            if (current.revision != revision) return
             state.value = if (result.sent) {
-                current.copy(
-                    // Delivery acknowledges a submission revision, not equal text typed later.
-                    draft = if (current.revision == revision) "" else current.draft,
-                    sentNotice = true,
-                    failure = null,
-                )
+                current.copy(draft = "", sentNotice = true, failure = null)
             } else current.copy(failure = result.failure ?: SubAgentInstructionFailure.SEND_FAILED, sentNotice = false)
         } finally {
             state.value = state.value.copy(sending = false)

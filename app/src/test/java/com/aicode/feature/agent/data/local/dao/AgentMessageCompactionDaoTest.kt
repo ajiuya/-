@@ -43,6 +43,7 @@ class AgentMessageCompactionDaoTest {
             val expected = secondArg<Long?>()
             sessionId in sessions && (expected == null || generations[sessionId] == expected)
         }
+        coEvery { queries.pendingRecoveryAssistantIdsForCompaction(any()) } returns emptyList()
         coEvery { queries.getMessageById(any()) } answers { rows[firstArg<String>()] }
         coEvery { queries.getMessagesBySessionOnce(any()) } answers {
             rows.values.filter { it.sessionId == firstArg<String>() }.sortedWith(compareBy<AgentMessageEntity> { it.timestamp }.thenBy { it.id })
@@ -302,6 +303,24 @@ class AgentMessageCompactionDaoTest {
         coVerify(exactly = 2) { queries.getMessageById(any()) }
         coVerify(exactly = 0) { queries.getMessagesBySessionOnce(any()) }
         assertEquals(903, rows.size)
+    }
+
+    @Test
+    fun commitRechecksRecoveryAfterPreflightBeforeMarkingEvenTheFirstChunk() = runTest {
+        val earlier = (0 until 900).map { row("head-$it", it.toLong()) }
+        val declaration = row("declaration", 901).copy(role = "ASSISTANT")
+        (earlier + declaration).forEach { rows[it.id] = it }
+        val before = rows.toMap()
+        coEvery { queries.pendingRecoveryAssistantIdsForCompaction("session") } returnsMany
+            listOf(emptyList(), listOf(declaration.id))
+        assertTrue(dao.pendingRecoveryAssistantIdsForCompaction("session").isEmpty())
+
+        val failure = runCatching { commit(rows.keys.toList()) }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException)
+        assertEquals(before, rows)
+        assertEquals(1_000, inputTokens["session"])
+        assertNoWrites()
     }
 
     @Test

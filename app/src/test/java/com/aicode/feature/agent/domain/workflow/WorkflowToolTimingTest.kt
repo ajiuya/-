@@ -1313,6 +1313,26 @@ class WorkflowToolTimingTest {
     }
 
     @Test
+    fun oversizedNotificationStaysPendingRatherThanBeingJoinedAndTruncated() = runBlocking {
+        withTimeout(10_000) {
+            val tool = GatedTool("fast")
+            register(tool)
+            tool.release.complete(Unit)
+            val seq = notifications.enqueue("session", PendingNotification(
+                AgentNotificationKind.BACKGROUND_TASK, "term", "Task", NotificationOutcome.COMPLETED,
+                tailOutput = "x".repeat(MessagePersistenceUseCase.MAX_CONTENT_BYTES + 1)
+            ))
+            responses(AIResponse("", listOf(ToolCall("fast-id", tool.name, emptyMap()))), AIResponse("done"))
+            val events = mutableListOf<AgentEvent>()
+            collect(listOf(tool), events)
+            val result = events.filterIsInstance<AgentEvent.ToolCallFinished>().single()
+            assertTrue(result.notificationSeqs.isEmpty())
+            assertEquals(listOf(seq), notifications.peek("session").map { it.seq })
+            verify(exactly = 0) { injector.inject(any(), any()) }
+        }
+    }
+
+    @Test
     fun notificationJoinsFirstCompletedResultOnceAndAcksOnlyAfterItsPersistence() = runBlocking {
         withTimeout(10_000) {
             val slow = GatedTool("slow")
@@ -1551,6 +1571,27 @@ class WorkflowToolTimingTest {
     }
 
     @Test
+    fun recoveryStreamEndingWithoutFinalKeepsTheLastDraftAndCannotConfirmAnAnswer() = runBlocking {
+        withTimeout(10_000) {
+            val snapshot = startRecovery("missing-final")
+            val runId = requireNotNull(snapshot.recoveryRunId)
+            every { anyConstructed<OpenAIAdapter>().completeStream(any(), any(), any(), any()) } answers {
+                flow {
+                    emit(AIStreamChunk.TextDelta("first"))
+                    emit(AIStreamChunk.TextDelta(" tail"))
+                }
+            }
+            val events = collectRecovery(snapshot)
+            assertTrue(events.any { it is AgentEvent.Failed })
+            assertTrue(events.none { it is AgentEvent.AssistantText })
+            assertEquals("first tail", recoveryLedger.drafts.getValue(runId).text)
+            assertFalse(recovery.finish(runId, RecoveryStatus.COMPLETED))
+            assertTrue(recovery.finish(runId, RecoveryStatus.FAILED))
+            assertEquals("FAILED", recoveryLedger.requests.values.single().status)
+        }
+    }
+
+    @Test
     fun recoveryDraftThrottleKeepsCurrentRunAliveAndCommitsAllVisibleDeltas() = runBlocking {
         withTimeout(10_000) {
             val snapshot = startRecovery("draft-throttle")
@@ -1585,6 +1626,8 @@ class WorkflowToolTimingTest {
             val assistant = events.filterIsInstance<AgentEvent.AssistantText>().single()
             assertEquals(List(3) { assistant.messageId }, events.filterIsInstance<AgentEvent.AssistantDelta>().map { it.messageId })
             assertEquals("First second third", recoveryLedger.messages.getValue(assistant.messageId).content)
+            assertTrue(assistant.finalAnswer)
+            assertEquals(assistant.messageId, recovery.run(runId)?.resumeSnapshot?.finalMessageId)
             assertEquals(RecoveryStep(1, 0), assistant.recoveryStep)
             assertFalse(recoveryLedger.drafts.containsKey(runId))
             assertEquals(1, modelRequests.size)
@@ -1652,6 +1695,37 @@ class WorkflowToolTimingTest {
             assertTrue(events.none { it is AgentEvent.AssistantText || it is AgentEvent.Completed })
             assertFalse(recovery.isCurrent(runId))
             assertTrue(recoveryLedger.messages.values.none { it.role == "ASSISTANT" })
+        }
+    }
+
+    @Test
+    fun emptyTerminalAfterVisibleDeltasDoesNotEraseAnUnfinishedDraft() = runBlocking {
+        withTimeout(10_000) {
+            val snapshot = startRecovery("empty-after-delta")
+            every { anyConstructed<OpenAIAdapter>().completeStream(any(), any(), any(), any()) } returns flow {
+                emit(AIStreamChunk.TextDelta("visible"))
+                emit(AIStreamChunk.Final(AIResponse("")))
+            }
+            val events = collectRecovery(snapshot)
+            assertTrue(events.any { it is AgentEvent.Failed })
+            assertTrue(events.none { it is AgentEvent.AssistantText })
+            assertEquals("visible", recoveryLedger.drafts.getValue(requireNotNull(snapshot.recoveryRunId)).text)
+        }
+    }
+
+    @Test
+    fun locallyShortenedResponseRemainsInHistoryButDoesNotFinishTheTurn() = runBlocking {
+        withTimeout(10_000) {
+            val snapshot = startRecovery("oversized-final")
+            val runId = requireNotNull(snapshot.recoveryRunId)
+            responses(AIResponse("x".repeat(MessagePersistenceUseCase.MAX_CONTENT_BYTES + 1)))
+            val events = collectRecovery(snapshot)
+            val answer = events.filterIsInstance<AgentEvent.AssistantText>().single()
+            assertTrue(recoveryLedger.messages.getValue(answer.messageId).content.endsWith(MessagePersistenceUseCase.CONTENT_TRUNCATED_MARKER))
+            assertFalse(answer.finalAnswer)
+            assertTrue(events.any { it is AgentEvent.Failed })
+            assertTrue(recovery.finish(runId, RecoveryStatus.FAILED))
+            assertEquals("FAILED", recoveryLedger.requests.values.single().status)
         }
     }
 
@@ -1936,7 +2010,10 @@ class WorkflowToolTimingTest {
             register(approved, rejected, unasked)
             coEvery { policy.evaluate(rejected.name, any(), any(), any()) } returns
                 ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.ASK)
-            coEvery { permissions.awaitApproval(any()) } returns PermissionChoice.REJECT
+            coEvery { permissions.awaitApproval(any(), any()) } coAnswers {
+                secondArg<suspend () -> Unit>().invoke()
+                PermissionChoice.REJECT
+            }
             val calls = listOf(approved, rejected, unasked).map { ToolCall("${it.name}-id", it.name, emptyMap()) }
             responses(AIResponse("Proposed batch", calls))
 
@@ -1967,7 +2044,7 @@ class WorkflowToolTimingTest {
             assertFalse(unasked.entered.isCompleted)
             assertTrue(events.none { it is AgentEvent.ToolExecutionStarted || it is AgentEvent.Failed })
             assertEquals(1, modelRequests.size)
-            coVerify(exactly = 1) { permissions.awaitApproval(any()) }
+            coVerify(exactly = 1) { permissions.awaitApproval(any(), any()) }
             coVerify(exactly = 0) { policy.evaluate(unasked.name, any(), any(), any()) }
             assertTrue(events.last() is AgentEvent.Completed)
             assertTrue(recovery.finish(runId, RecoveryStatus.COMPLETED))
@@ -2564,9 +2641,9 @@ class WorkflowToolTimingTest {
                 requested.complete(firstArg())
                 decision.await()
             }
-            every { permissions.resolve(any(), any()) } answers {
+            every { permissions.revoke(any()) } answers {
                 resolved += firstArg<String>()
-                decision.complete(secondArg())
+                decision.complete(PermissionChoice.REJECT)
                 Unit
             }
             responses(AIResponse("host-linked CHROOT command", listOf(ToolCall("chroot-pending-$index", tool.name, emptyMap()))), AIResponse("done"))
@@ -3176,7 +3253,7 @@ class WorkflowToolTimingTest {
                 is AgentEvent.AssistantText -> {
                     recoveryPersistence.persist("session", MessageRole.ASSISTANT, event.content,
                         id = event.messageId, toolCalls = event.toolCalls, recoveryRunId = snapshot.recoveryRunId,
-                        recoveryStep = event.recoveryStep)
+                        recoveryStep = event.recoveryStep, finalAnswer = event.finalAnswer, attachments = event.attachments)
                     event.persisted?.complete(Unit)
                 }
                 is AgentEvent.ToolCallStarted -> recoveryPersistence.persist("session", MessageRole.TOOL, SessionUseCase.PENDING_TOOL_MARKER,

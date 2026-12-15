@@ -1,7 +1,5 @@
 package com.aicode.feature.agent.data.local.dao
 
-import com.aicode.feature.agent.domain.tool.toTransportString
-
 import androidx.room.Dao
 import androidx.room.Embedded
 import androidx.room.Insert
@@ -18,6 +16,8 @@ import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryResumeSnapshot
 import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryStage
@@ -25,6 +25,8 @@ import com.aicode.feature.agent.domain.recovery.RecoveryStep
 import com.aicode.feature.agent.domain.recovery.RecoveryToolCall
 import com.aicode.feature.agent.domain.session.WORKSPACE_MOVE_PENDING
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.agent.domain.tool.plan.SubmitPlanTool
+import com.aicode.feature.agent.domain.tool.toTransportString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.decodeFromString
@@ -64,14 +66,62 @@ interface AgentRecoveryDao {
         UPDATE agent_notification_outbox SET deliveredAt = :now
         WHERE sessionId = :sessionId AND seq IN (:seqs) AND deliveredAt IS NULL AND retiredAt IS NULL
           AND generation = (SELECT executionGeneration FROM chat_sessions WHERE id = :sessionId)
+          AND (:confirmedInput OR requiresConfirmation = 0)
     """)
-    suspend fun markRecoveryNotificationsDelivered(sessionId: String, seqs: List<Long>, now: Long): Int
+    suspend fun markRecoveryNotificationsDelivered(sessionId: String, seqs: List<Long>, now: Long, confirmedInput: Boolean): Int
 
     @Query("""
         UPDATE agent_notification_outbox SET retiredAt = :now
         WHERE sessionId = :sessionId AND deliveredAt IS NULL AND retiredAt IS NULL
     """)
     suspend fun retireRecoveryNotifications(sessionId: String, now: Long): Int
+
+    @Query("""
+        SELECT seq FROM agent_notification_outbox WHERE sessionId = :sessionId AND generation = :generation
+          AND deliveredAt IS NULL AND retiredAt IS NULL AND seq IN (:seqs)
+    """)
+    suspend fun pendingNotificationSeqs(sessionId: String, generation: Long, seqs: List<Long>): List<Long>
+
+    @Query("""
+        UPDATE agent_notification_outbox SET retiredAt = :now
+        WHERE deliveredAt IS NULL AND retiredAt IS NULL AND EXISTS (
+            SELECT 1
+            FROM subagent_interactions e
+            JOIN chat_sessions p ON p.id = e.parentSessionId AND p.executionGeneration = e.parentGeneration
+            JOIN chat_sessions c ON c.id = e.subSessionId AND c.parentId = p.id AND c.executionGeneration = e.generation
+            WHERE p.id = agent_notification_outbox.sessionId AND p.executionGeneration = agent_notification_outbox.generation
+              AND agent_notification_outbox.eventKey = length(p.id) || ':' || p.id || ':' || p.executionGeneration || ':' || e.id
+              AND e.kind = 'STOPPED' AND e.origin = 'PARENT' AND c.workspacePath = p.workspacePath
+              AND c.backendInstanceId IS p.backendInstanceId AND c.workspaceId IS p.workspaceId
+        )
+    """)
+    suspend fun retireParentStopNotifications(now: Long): Int
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM subagent_interactions e
+            JOIN chat_sessions c ON c.id = e.subSessionId AND c.parentId = e.parentSessionId AND c.executionGeneration = e.generation
+            JOIN chat_sessions p ON p.id = c.parentId AND p.executionGeneration = e.parentGeneration
+            JOIN agent_recovery_runs r ON r.id = e.runId AND r.sessionId = c.id AND r.generation = c.executionGeneration
+            WHERE r.id = :runId AND e.kind = 'STOPPED' AND e.origin = 'PARENT' AND c.workspacePath = p.workspacePath
+              AND c.backendInstanceId IS p.backendInstanceId AND c.workspaceId IS p.workspaceId
+              AND e.timestamp >= r.createdAt AND (r.endedAt IS NULL OR e.timestamp <= r.endedAt))
+    """)
+    suspend fun hasParentStop(runId: String): Boolean
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM subagent_interactions a
+            JOIN chat_sessions c ON c.id = a.subSessionId AND c.parentId = a.parentSessionId AND c.executionGeneration = a.generation
+            JOIN chat_sessions p ON p.id = c.parentId AND p.executionGeneration = a.parentGeneration
+            JOIN subagent_interactions x ON x.instructionId = a.id AND x.kind = 'INSTRUCTION_CANCELLED'
+              AND x.parentSessionId = p.id AND x.subSessionId = c.id AND x.generation = a.generation AND x.parentGeneration = a.parentGeneration
+            WHERE a.id = :instructionId AND a.kind = 'MESSAGE_FROM_PARENT' AND a.origin = 'USER' AND a.content = :body
+              AND c.id = :childId AND c.executionGeneration = :generation AND p.workspacePath = :path AND c.workspacePath = :path
+              AND c.backendInstanceId IS p.backendInstanceId AND c.workspaceId IS p.workspaceId
+              AND NOT EXISTS(SELECT 1 FROM subagent_interactions s WHERE s.kind = 'STARTED'
+                AND s.parentSessionId = p.id AND s.subSessionId = c.id
+                AND (s.instructionId = a.id OR s.runId IN (SELECT id FROM agent_recovery_runs WHERE requestId = :requestId))))
+    """)
+    suspend fun hasCancelledInstruction(requestId: String, childId: String, generation: Long, path: String, instructionId: String, body: String): Boolean
 
     @Transaction
     @Query("""
@@ -89,6 +139,7 @@ interface AgentRecoveryDao {
         JOIN chat_sessions root ON root.id = :scopeId AND root.executionGeneration = :scopeGeneration
         WHERE (s.id = root.id OR s.parentId = root.id)
           AND s.workspacePath = :workspacePath AND root.workspacePath = :workspacePath
+          AND s.backendInstanceId IS root.backendInstanceId AND s.workspaceId IS root.workspaceId
           AND q.status IN ('AWAITING_CONFIRMATION', 'INTERRUPTED', 'FAILED')
         ORDER BY CASE WHEN q.sessionId = :scopeId THEN 0 ELSE 1 END, q.sessionId, q.queueOrder, q.id
     """)
@@ -99,7 +150,8 @@ interface AgentRecoveryDao {
             JOIN chat_sessions root ON root.id = :scopeId AND root.executionGeneration = :scopeGeneration
             WHERE s.id = :sessionId AND s.executionGeneration = :generation
               AND (s.id = root.id OR s.parentId = root.id)
-              AND s.workspacePath = :workspacePath AND root.workspacePath = :workspacePath)
+              AND s.workspacePath = :workspacePath AND root.workspacePath = :workspacePath
+              AND s.backendInstanceId IS root.backendInstanceId AND s.workspaceId IS root.workspaceId)
     """)
     suspend fun isInRecoveryScope(scopeId: String, scopeGeneration: Long, workspacePath: String, sessionId: String, generation: Long): Boolean
 
@@ -206,7 +258,11 @@ interface AgentRecoveryDao {
     @Query("DELETE FROM agent_recovery_tools WHERE runId = :runId AND step = :step AND assistantMessageId IS NULL AND status = 'DECLARED'")
     suspend fun deleteUncommittedToolRows(runId: String, step: Int)
 
-    @Query("UPDATE chat_sessions SET autoDispatchBlockedReason = :reason, executionGeneration = executionGeneration + :generationBump WHERE id = :sessionId")
+    @Query("""
+        UPDATE chat_sessions SET autoDispatchBlockedReason = :reason, executionGeneration = executionGeneration + :generationBump,
+            goalStatus = CASE WHEN :reason = 'PLAN_REJECTED' AND goalStatus = 'ACTIVE' THEN 'PAUSED' ELSE goalStatus END
+        WHERE id = :sessionId
+    """)
     suspend fun updateSessionGate(sessionId: String, reason: String?, generationBump: Int): Int
 
     @Transaction
@@ -233,6 +289,8 @@ interface AgentRecoveryDao {
             }
             return existing
         }
+        val seqs = request.notificationSeqs()
+        if (seqs.isNotEmpty() && hasNotificationOwner(request.sessionId, session.executionGeneration, seqs)) return null
         val input = messageRow(request.inputMessageId)
         require(input == null || input.sessionId == request.sessionId && input.role == "USER") {
             "Recovery input message ID is already in use"
@@ -322,6 +380,7 @@ interface AgentRecoveryDao {
         val session = sessionGate(target.sessionId) ?: return null
         if (request.environment != environment || session.autoDispatchBlockedReason in setOf("PLAN_REJECTED", WORKSPACE_MOVE_PENDING) ||
             hasRunning(target.sessionId, target.generation)) return null
+        if (retireUnstartedInput(request, now)) return null
         val unknown = toolsForRequest(request.id)
             .filter { it.status == "UNKNOWN" || it.status == "STARTED" && it.assistantMessageId != null }
             .mapTo(mutableSetOf()) { RecoveryToolCall(it.toolCallId, it.toolName) }
@@ -356,6 +415,7 @@ interface AgentRecoveryDao {
 
     @Transaction
     suspend fun initializeRecovery(ownerFence: String, now: Long) {
+        retireParentStopNotifications(now)
         for (request in outstandingRequests()) {
             val session = sessionGate(request.sessionId)
             if (session == null || session.executionGeneration != request.generation) {
@@ -364,12 +424,21 @@ interface AgentRecoveryDao {
             }
             val active = request.activeRunId?.let { runRow(it) }
             if (active?.status == "RUNNING" && active.ownerFence == ownerFence) continue
+            if (active != null && active.requestId == request.id && active.sessionId == request.sessionId &&
+                active.generation == request.generation && active.status in listOf("RUNNING", "INTERRUPTED")) {
+                if (session.autoDispatchBlockedReason != WORKSPACE_MOVE_PENDING && settleCommittedOutcome(request, active, now)) continue
+                if (hasParentStop(active.id)) {
+                    retireRequest(request, "ABANDONED", now)
+                    continue
+                }
+            }
+            if (retireUnstartedInput(request, now)) continue
             for (run in runsForRequest(request.id)) {
                 if (run.status == "RUNNING") {
                     updateRunRow(run.copy(status = "INTERRUPTED", updatedAt = now, endedAt = now))
                 }
                 for (tool in toolsForRun(run.id)) {
-                    if (tool.status == "STARTED") updateToolRow(tool.copy(status = "UNKNOWN", updatedAt = now))
+                    if (run.status == "RUNNING" || tool.status == "STARTED") interruptTool(run, tool, now)
                 }
             }
             updateRequestRow(request.copy(
@@ -383,7 +452,8 @@ interface AgentRecoveryDao {
     @Transaction
     suspend fun beginRecoveryStep(runId: String, ownerFence: String, now: Long): RecoveryStep? {
         val run = ownedRunning(runId, ownerFence) ?: return null
-        if (run.step != run.committedStep || toolsForRequest(run.requestId).any {
+        if (run.step != run.committedStep || run.confirmedFinalMessageId() != null || run.confirmedRejectionId() != null ||
+            toolsForRequest(run.requestId).any {
             it.assistantMessageId != null && it.status != "FINISHED"
         }) return null
         val marker = RecoveryStep(run.step + 1, 0)
@@ -505,6 +575,9 @@ interface AgentRecoveryDao {
         val isResume = message.id == "resume_${run.id}" && runsForRequest(request.id).any { it.id != run.id }
         if (message.sessionId != run.sessionId || message.role != "USER" ||
             message.id != request.inputMessageId && !isResume) return false
+        val bound = request.notificationSeqs()
+        if (!isResume && bound.isNotEmpty() && notificationSeqs != bound) return false
+        if (notificationSeqs.isNotEmpty() && hasNotificationOwner(run.sessionId, run.generation, notificationSeqs, request.id)) return false
         val existing = messageRow(message.id)
         if (existing != null) {
             if (existing.sessionId != message.sessionId || existing.role != "USER") return false
@@ -514,7 +587,9 @@ interface AgentRecoveryDao {
                 continuationDraft = run.resumeSnapshot()?.takeIf { run.committedStep == 0 }?.draftText?.takeIf { it.isNotEmpty() }
             ) else message)
         }
-        if (notificationSeqs.isNotEmpty()) markRecoveryNotificationsDelivered(run.sessionId, notificationSeqs, System.currentTimeMillis())
+        if (!isResume && notificationSeqs.isNotEmpty()) {
+            acknowledgeBatch(run.sessionId, notificationSeqs, System.currentTimeMillis(), confirmedInput = notificationSeqs == bound)
+        }
         return true
     }
 
@@ -547,9 +622,11 @@ interface AgentRecoveryDao {
         ownerFence: String,
         marker: RecoveryStep,
         message: AgentMessageEntity,
-        now: Long
+        now: Long,
+        finalAnswer: Boolean = false
     ): Boolean {
         val run = ownedRunning(runId, ownerFence) ?: return false
+        if (finalAnswer && (message.toolCallsJson != null || message.isError)) return false
         if (!run.matches(marker) || marker.step <= 0 || message.sessionId != run.sessionId || message.role != "ASSISTANT") return false
         if (run.committedStep == marker.step) return messageRow(message.id) == message
         if (run.committedStep > marker.step || messageRow(message.id) != null) return false
@@ -562,7 +639,9 @@ interface AgentRecoveryDao {
         for (tool in tools) updateToolRow(tool.copy(assistantMessageId = message.id, updatedAt = now))
         updateRunRow(run.copy(
             committedStep = marker.step, updatedAt = now,
-            resumeSnapshotJson = run.resumeSnapshot()?.copy(draftText = "")?.let { Json.encodeToString(it) }
+            resumeSnapshotJson = if (finalAnswer) Json.encodeToString(RecoveryResumeSnapshot(
+                RecoveryStage.TEXT, "", run.id, marker.step, marker.revision, finalMessageId = message.id
+            )) else run.resumeSnapshot()?.copy(draftText = "")?.let { Json.encodeToString(it) }
         ))
         deleteDraftRow(runId)
         return true
@@ -621,23 +700,25 @@ interface AgentRecoveryDao {
         if (assistant.sessionId != run.sessionId || assistant.role != "ASSISTANT") return false
         if (tool.status != "STARTED" && !message.isError && tool.status != "FINISHED") return false
         if (tool.runId != runId && !message.isError) return false
+        if (notificationSeqs.isNotEmpty() && hasNotificationOwner(run.sessionId, run.generation, notificationSeqs)) return false
         val existing = messageRow(message.id)
         if (existing != null && (existing.sessionId != message.sessionId || existing.role != message.role ||
                 existing.toolCallId != message.toolCallId)) return false
         if (tool.status == "FINISHED") {
             if (existing == null || existing.content != message.content || existing.isError != message.isError) return false
-            if (notificationSeqs.isNotEmpty()) markRecoveryNotificationsDelivered(run.sessionId, notificationSeqs, now)
+            if (notificationSeqs.isNotEmpty()) acknowledgeBatch(run.sessionId, notificationSeqs, now, confirmedInput = false)
             return true
         }
         storeMessageRow(message.copy(
             timestamp = existing?.timestamp ?: message.timestamp,
+            toolArgs = message.toolArgs ?: existing?.toolArgs,
             toolActionTitle = existing?.toolActionTitle ?: message.toolActionTitle,
             toolStartedAtMs = existing?.toolStartedAtMs ?: message.toolStartedAtMs,
             toolDurationMs = existing?.toolDurationMs ?: message.toolDurationMs
         ))
         updateToolRow(tool.copy(status = "FINISHED", resultMessageId = message.id, updatedAt = now))
         deleteDraftRow(tool.runId)
-        if (notificationSeqs.isNotEmpty()) markRecoveryNotificationsDelivered(run.sessionId, notificationSeqs, now)
+        if (notificationSeqs.isNotEmpty()) acknowledgeBatch(run.sessionId, notificationSeqs, now, confirmedInput = false)
         return true
     }
 
@@ -666,24 +747,13 @@ interface AgentRecoveryDao {
         val run = ownedRunning(runId, ownerFence) ?: return false
         if (status !in listOf("AWAITING_CONFIRMATION", "INTERRUPTED", "FAILED", "COMPLETED", "ABANDONED")) return false
         val request = requestRow(run.requestId) ?: return false
+        if (holdReason == null && status in listOf("INTERRUPTED", "FAILED", "AWAITING_CONFIRMATION", "ABANDONED") &&
+            settleCommittedOutcome(request, run, now)) return true
         if (status == "COMPLETED" && (run.step != run.committedStep || toolsForRequest(request.id).any {
             it.assistantMessageId != null && it.status != "FINISHED"
         })) return false
         updateRunRow(run.copy(status = status, updatedAt = now, endedAt = now))
-        for (tool in toolsForRun(run.id)) {
-            if (tool.status == "STARTED") updateToolRow(tool.copy(status = "UNKNOWN", updatedAt = now))
-            if (tool.status != "FINISHED") {
-                val row = messageRow("tool_${tool.toolCallId}")
-                if (row != null && row.sessionId == run.sessionId && row.role == "TOOL" && row.toolCallId == tool.toolCallId) {
-                    val unknown = tool.status in listOf("STARTED", "UNKNOWN")
-                    storeMessageRow(row.copy(isError = true, content = com.aicode.feature.agent.domain.tool.ToolResult.Error(
-                        if (unknown) "Execution outcome unknown after interruption. Verify actual state before continuing."
-                        else "The tool call was not executed before interruption.",
-                        if (unknown) "RESULT_UNKNOWN" else "NOT_EXECUTED"
-                    ).toTransportString()))
-                }
-            }
-        }
+        for (tool in toolsForRun(run.id)) interruptTool(run, tool, now)
         updateRequestRow(request.copy(status = status, updatedAt = now))
         if (status == "COMPLETED" || status == "ABANDONED") {
             for (oldRun in runsForRequest(request.id)) deleteDraftRow(oldRun.id)
@@ -736,7 +806,8 @@ interface AgentRecoveryDao {
     @Transaction
     suspend fun holdRecoverySession(sessionId: String, reason: String, now: Long): Boolean {
         val session = sessionGate(sessionId) ?: return false
-        if (session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING) return false
+        if (session.autoDispatchBlockedReason == WORKSPACE_MOVE_PENDING ||
+            session.autoDispatchBlockedReason == "PLAN_REJECTED" && reason != "PLAN_REJECTED") return false
         updateSessionGate(sessionId, reason, 0)
         for (request in requestsForSession(sessionId)) {
             if (request.generation != session.executionGeneration || request.status in listOf("COMPLETED", "ABANDONED")) continue
@@ -795,6 +866,130 @@ interface AgentRecoveryDao {
     }
 }
 
+internal suspend fun AgentRecoveryDao.stopChildRequest(request: RecoveryRequestEntity, now: Long) {
+    if (request.status == "RUNNING") {
+        val run = request.activeRunId?.let { runRow(it) } ?: return
+        if (run.requestId != request.id || run.sessionId != request.sessionId ||
+            run.generation != request.generation || run.status != "RUNNING") return
+        if (settleCommittedOutcome(request, run, now)) return
+        for (tool in toolsForRun(run.id)) interruptTool(run, tool, now)
+    } else if (request.status != "QUEUED" || request.activeRunId != null) return
+    retireRequest(request, "ABANDONED", now)
+}
+
+internal suspend fun AgentRecoveryDao.retireUnstartedInput(request: RecoveryRequestEntity, now: Long): Boolean {
+    if (!request.payloadJson.contains("\"notificationSeqs\"") && !request.payloadJson.contains("\"subAgentInstructionId\"")) return false
+    val input = recoverySnapshotJson.decodeFromString<RecoveryRequestPayload>(request.payloadJson)
+    if (messageRow(request.inputMessageId) != null || runsForRequest(request.id).any {
+            it.step > 0 || it.committedStep > 0 || it.resumeSnapshot()?.let { s -> s.stage != RecoveryStage.NOT_STARTED || s.inputMessageExists } == true
+        }) return false
+    val instruction = input.subAgentInstructionId
+    val seqs = input.notificationSeqs
+    val retired = when {
+        input.origin == RecoveryOrigin.CARD && !instruction.isNullOrBlank() && !input.isAutoTrigger &&
+            input.persistUserMessage && seqs.isEmpty() && hasCancelledInstruction(request.id, request.sessionId,
+                request.generation, input.projectRoot, instruction, input.request) -> request
+        input.origin == RecoveryOrigin.NOTIFICATION && seqs.isNotEmpty() -> {
+            val live = seqs.chunked(400).flatMap { pendingNotificationSeqs(request.sessionId, request.generation, it) }.toSet()
+            if (live.size == seqs.size) return false
+            // Keep only expired ownership: surviving outbox rows get fresh, separate confirmation requests.
+            if (live.isEmpty()) request else request.copy(payloadJson = recoverySnapshotJson.encodeToString(
+                input.copy(notificationSeqs = seqs.filterNot(live::contains))))
+        }
+        else -> return false
+    }
+    retireRequest(retired, "ABANDONED", now)
+    return true
+}
+
+internal fun RecoveryRequestEntity.notificationSeqs(): List<Long> =
+    if (payloadJson.contains("\"notificationSeqs\"")) recoverySnapshotJson.decodeFromString<RecoveryRequestPayload>(payloadJson).notificationSeqs
+    else emptyList()
+
+private suspend fun AgentRecoveryDao.hasNotificationOwner(
+    sessionId: String, generation: Long, seqs: List<Long>, exceptRequest: String? = null
+): Boolean {
+    val selected = seqs.toHashSet()
+    return requestsForSession(sessionId).any {
+        it.generation == generation && it.id != exceptRequest && it.notificationSeqs().any(selected::contains)
+    }
+}
+
+private suspend fun AgentRecoveryDao.acknowledgeBatch(sessionId: String, seqs: List<Long>, now: Long, confirmedInput: Boolean) {
+    if (markRecoveryNotificationsDelivered(sessionId, seqs, now, confirmedInput) != seqs.size) {
+        throw CancellationException("Notification batch changed before persistence")
+    }
+}
+
+// A message and its ledger entry can commit before the workflow collector receives the terminal event.
+private suspend fun AgentRecoveryDao.settleCommittedOutcome(
+    request: RecoveryRequestEntity, run: RecoveryRunEntity, now: Long
+): Boolean {
+    if (run.step <= 0 || run.step != run.committedStep) return false
+    val finalId = run.confirmedFinalMessageId()
+    if (finalId != null) {
+        val answer = messageRow(finalId) ?: return false
+        if (answer.sessionId != run.sessionId || !answer.isValidFinalAnswer() || toolsForRequest(request.id).any {
+                it.assistantMessageId != null && it.status != "FINISHED"
+            }) return false
+        updateRunRow(run.copy(status = "COMPLETED", updatedAt = now, endedAt = now))
+        updateRequestRow(request.copy(status = "COMPLETED", updatedAt = now))
+        for (old in runsForRequest(request.id)) deleteDraftRow(old.id)
+        return true
+    }
+    val rejectedId = run.confirmedRejectionId()
+    val tools = toolsForRun(run.id)
+    for (tool in tools) {
+        if (tool.step != run.step || tool.revision != run.revision) continue
+        val plan = tool.toolName == SubmitPlanTool.NAME
+        if (tool.toolCallId == rejectedId) {
+            if (tool.status !in listOf("WAITING_APPROVAL", "FINISHED") && !(plan && tool.status == "STARTED")) continue
+            if (tools.any { it.toolCallId != rejectedId && it.status in listOf("STARTED", "UNKNOWN") }) continue
+        } else {
+            if (!plan || tool.status != "FINISHED") continue
+            val result = tool.resultMessageId?.let { messageRow(it) } ?: continue
+            if (!result.isError || result.sessionId != run.sessionId || result.role != "TOOL" ||
+                result.toolName != tool.toolName || result.toolCallId != tool.toolCallId) continue
+        }
+        val assistant = tool.assistantMessageId?.let { messageRow(it) } ?: continue
+        if (assistant.sessionId != run.sessionId || assistant.role != "ASSISTANT") continue
+        val calls = assistant.toolCallsJson?.let { runCatching { Json.decodeFromString<List<ToolCall>>(it) }.getOrNull() } ?: continue
+        if (calls.none { it.id == tool.toolCallId && it.name == tool.toolName }) continue
+        // Only the first plan is offered. Other plans in the batch have deferred error results.
+        if (plan && calls.firstOrNull { it.name == SubmitPlanTool.NAME }?.id != tool.toolCallId) continue
+        for (other in tools) interruptTool(run, other, now)
+        retireRequest(request, "ABANDONED", now)
+        if (plan) check(holdRecoverySession(run.sessionId, "PLAN_REJECTED", now))
+        return true
+    }
+    return false
+}
+
+private suspend fun AgentRecoveryDao.interruptTool(run: RecoveryRunEntity, tool: RecoveryToolEntity, now: Long) {
+    if (tool.status == "FINISHED" || tool.assistantMessageId == null) return
+    if (tool.status == "STARTED") updateToolRow(tool.copy(status = "UNKNOWN", updatedAt = now))
+    val row = messageRow("tool_${tool.toolCallId}") ?: return
+    if (row.sessionId != run.sessionId || row.role != "TOOL" || row.toolCallId != tool.toolCallId || row.toolName != tool.toolName) return
+    val unknown = tool.status == "STARTED" || tool.status == "UNKNOWN"
+    storeMessageRow(row.copy(isError = true, content = com.aicode.feature.agent.domain.tool.ToolResult.Error(
+        if (unknown) "Execution outcome unknown after interruption. Verify actual state before continuing."
+        else "The tool call was not executed before interruption.",
+        if (unknown) "RESULT_UNKNOWN" else "NOT_EXECUTED"
+    ).toTransportString()))
+}
+
+internal fun AgentMessageEntity.isValidFinalAnswer(): Boolean =
+    role == "ASSISTANT" && !isError && toolCallsJson == null && !isCompactionMarker && !isContextSummary && !isContextExcluded &&
+        (content.isNotBlank() || attachmentsJson != null && toUIMessage().attachments.isNotEmpty())
+
+internal fun RecoveryRunEntity.confirmedFinalMessageId(): String? = resumeSnapshot()?.takeIf {
+    step > 0 && committedStep == step && it.sourceRunId == id && it.sourceStep == step && it.sourceRevision == revision
+}?.finalMessageId?.takeIf { it.isNotBlank() }
+
+private fun RecoveryRunEntity.confirmedRejectionId(): String? = resumeSnapshot()?.takeIf {
+    step > 0 && committedStep == step && it.sourceRunId == id && it.sourceStep == step && it.sourceRevision == revision
+}?.rejectedToolCallId?.takeIf { it.isNotBlank() }
+
 private fun RecoveryRunEntity.matches(marker: RecoveryStep): Boolean = step == marker.step && revision == marker.revision
 
 private val recoverySnapshotJson = Json { ignoreUnknownKeys = true }
@@ -818,6 +1013,7 @@ internal fun RecoveryRunEntity.recoverySnapshot(
     val stage = when {
         committedTools.any { it.status in listOf("STARTED", "UNKNOWN") } -> RecoveryStage.TOOLS_UNKNOWN
         committedTools.any { it.status in listOf("DECLARED", "WAITING_APPROVAL") } -> RecoveryStage.TOOLS_NOT_EXECUTED
+        step == 0 && inherited?.stage == RecoveryStage.TOOLS_UNKNOWN -> RecoveryStage.TOOLS_UNKNOWN
         step > committedStep || draftText.isNotEmpty() -> RecoveryStage.TEXT
         committedTools.any { it.runId == id && it.step == committedStep && it.status == "FINISHED" } -> RecoveryStage.TOOLS_COMPLETED
         committedStep > 0 -> RecoveryStage.TEXT

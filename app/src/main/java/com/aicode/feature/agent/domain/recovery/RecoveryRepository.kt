@@ -1,8 +1,12 @@
 package com.aicode.feature.agent.domain.recovery
 
+import androidx.room.withTransaction
+import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.dao.AgentRecoveryDao
 import com.aicode.feature.agent.data.local.dao.RecoveryPendingRows
+import com.aicode.feature.agent.data.local.dao.confirmedFinalMessageId
 import com.aicode.feature.agent.data.local.dao.currentDraft
+import com.aicode.feature.agent.data.local.dao.notificationSeqs
 import com.aicode.feature.agent.data.local.dao.recoverySnapshot
 import com.aicode.feature.agent.data.local.dao.resumeSnapshot
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
@@ -11,7 +15,15 @@ import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
+import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.tool.plan.SubmitPlanTool
+import com.aicode.feature.agent.domain.workflow.ToolPreviewImageCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -24,10 +36,47 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
-@Singleton
-class RecoveryRepository @Inject constructor(
-    private val recoveryDao: AgentRecoveryDao
+internal suspend fun AgentDatabase.cancelUnstartedCard(
+    request: RecoveryRequestEntity, input: RecoveryRequestPayload, detail: String, now: Long
 ) {
+    val instructionId = input.subAgentInstructionId
+    if (input.origin != RecoveryOrigin.CARD || instructionId.isNullOrBlank() || input.notificationSeqs.isNotEmpty() ||
+        input.isAutoTrigger || !input.persistUserMessage) return
+    val interactions = subAgentInteractionDao()
+    val accepted = interactions.getById(instructionId) ?: return
+    val parentId = accepted.parentSessionId
+    val parentGeneration = accepted.parentGeneration ?: return
+    val recovery = agentRecoveryDao()
+    val childId = request.sessionId
+    if (accepted.kind != "MESSAGE_FROM_PARENT" || accepted.origin != "USER" || accepted.content != input.request ||
+        accepted.subSessionId != childId || accepted.generation != request.generation || parentId == childId ||
+        !recovery.isInRecoveryScope(parentId, parentGeneration, input.projectRoot, childId, request.generation) ||
+        interactions.hasInstructionResolution(parentId, childId, instructionId) || recovery.messageRow(request.inputMessageId) != null) return
+    for (run in recovery.runsForRequest(request.id)) {
+        if (run.step > 0 || run.committedStep > 0 || interactions.latestExecution(parentId, childId, run.id)?.kind == "STARTED") return
+    }
+    val cancellation = accepted.copy(
+        id = "instruction-cancelled:$instructionId", kind = "INSTRUCTION_CANCELLED", origin = "SYSTEM",
+        content = detail, timestamp = maxOf(now, accepted.timestamp + 1),
+        instructionId = instructionId, sourceMessageId = null, runId = null
+    )
+    check(interactions.insertIgnore(cancellation) != -1L) { "Subagent cancellation event id conflict" }
+}
+
+@Singleton
+class RecoveryRepository private constructor(
+    private val recoveryDao: AgentRecoveryDao,
+    private val database: AgentDatabase?
+) {
+    @Inject constructor(database: AgentDatabase) : this(database.agentRecoveryDao(), database)
+
+    internal constructor(recoveryDao: AgentRecoveryDao) : this(recoveryDao, null)
+
+    private suspend fun <T> notificationTransaction(notifications: AgentNotificationCenter, block: suspend () -> T): T {
+        notifications.initialize()
+        return if (database != null) database.withTransaction(block) else block()
+    }
+
     private val ownerFence = UUID.randomUUID().toString()
     private val initializationMutex = Mutex()
     private var initialized = false
@@ -123,13 +172,56 @@ class RecoveryRepository @Inject constructor(
             }
         }
 
+    internal suspend fun restoreToolImages(
+        request: RecoveryRequest,
+        history: List<AgentMessage>,
+        cache: ToolPreviewImageCache
+    ): List<AgentMessage> {
+        val calls = recoveryDao.toolsForRequest(request.id).filter {
+            it.toolName == "viewImage" && it.status == "FINISHED" && it.resultMessageId != null && it.assistantMessageId != null
+        }.groupBy { it.toolCallId }
+        if (calls.isEmpty()) return history
+        val declarations = history.filterIsInstance<AgentMessage.AssistantMessage>().associateBy { it.id }
+        val restored = history.toMutableList()
+        var remaining = ToolPreviewImageCache.MAX_CALL_BYTES
+        for (index in history.indices.reversed()) {
+            val message = history[index] as? AgentMessage.ToolResultMessage ?: continue
+            val call = calls[message.id]?.singleOrNull() ?: continue
+            if (message.toolName != call.toolName || message.messageId != call.resultMessageId) continue
+            val assistant = declarations[call.assistantMessageId] ?: continue
+            if (assistant.toolCalls.none { it.id == message.id && it.name == call.toolName }) continue
+            val row = recoveryDao.messageRow(message.messageId) ?: continue
+            if (row.sessionId != request.sessionId || row.toolCallId != message.id || row.toolName != call.toolName ||
+                row.role != "TOOL" || row.isError || row.isCompacted || row.isContextExcluded || row.content != message.result) continue
+            val attachments = row.toUIMessage().attachments
+            val totalBytes = attachments.sumOf { it.sizeBytes }
+            if (attachments.isEmpty() || totalBytes > remaining) continue
+            val images = cache.restore(request.sessionId, message.id, message.toolName, attachments)
+            if (images.isEmpty()) continue
+            restored[index] = message.copy(images = images)
+            remaining -= totalBytes.toInt()
+            if (remaining == 0) break
+        }
+        return restored
+    }
+
     suspend fun request(requestId: String): RecoveryRequest? = recoveryDao.requestRow(requestId)?.toModel()
 
     suspend fun notificationRequest(sessionId: String, seq: Long): RecoveryRequest? {
         val generation = recoveryDao.sessionGate(sessionId)?.executionGeneration ?: return null
         return recoveryDao.requestsForSession(sessionId).firstOrNull {
-            it.generation == generation && seq in json.decodeFromString<RecoveryRequestPayload>(it.payloadJson).notificationSeqs
+            it.generation == generation && seq in it.notificationSeqs()
         }?.toModel()
+    }
+
+    suspend fun unboundNotifications(sessionId: String, items: List<PendingNotification>): List<PendingNotification> {
+        if (items.isEmpty()) return emptyList()
+        val generation = recoveryDao.sessionGate(sessionId)?.executionGeneration ?: return emptyList()
+        val bound = mutableSetOf<Long>()
+        for (row in recoveryDao.requestsForSession(sessionId)) {
+            if (row.generation == generation) bound += row.notificationSeqs()
+        }
+        return items.filterNot { it.seq in bound }
     }
 
     fun observeNotificationInputMessageIds(sessionId: String): Flow<Map<Long, String>> =
@@ -187,6 +279,32 @@ class RecoveryRepository @Inject constructor(
     suspend fun markToolStarted(runId: String, toolCallId: String): Boolean =
         recoveryDao.markRecoveryTool(runId, ownerFence, toolCallId, true, System.currentTimeMillis())
 
+    internal suspend fun recordRejection(runId: String, callId: String, plan: Boolean) {
+        suspend fun record() {
+            val run = recoveryDao.ownedRunning(runId, ownerFence) ?: return
+            if (run.step <= 0 || run.step != run.committedStep || run.confirmedFinalMessageId() != null) return
+            val denied = recoveryDao.toolRow(run.id, callId) ?: return
+            if (denied.step != run.step || denied.revision != run.revision || denied.assistantMessageId == null) return
+            if (plan) {
+                if (denied.toolName != SubmitPlanTool.NAME || denied.status != "STARTED") return
+            } else if (denied.status != "WAITING_APPROVAL") return
+            val proof = RecoveryResumeSnapshot(RecoveryStage.TOOLS_NOT_EXECUTED, "", run.id, run.step, run.revision,
+                rejectedToolCallId = denied.toolCallId)
+            recoveryDao.updateRunRow(run.copy(resumeSnapshotJson = json.encodeToString(proof)))
+        }
+        if (database != null) database.withTransaction { record() } else record()
+    }
+
+    internal suspend fun commitCommandResult(runId: String, sessionId: String, save: suspend () -> Unit) {
+        suspend fun commit() {
+            val run = recoveryDao.ownedRunning(runId, ownerFence)
+            if (run == null || run.sessionId != sessionId || run.step != 0) throw CancellationException("Command owner changed")
+            save()
+            if (!finish(runId, RecoveryStatus.COMPLETED)) throw CancellationException("Command outcome changed")
+        }
+        if (database != null) database.withTransaction { commit() } else commit()
+    }
+
     suspend fun commitInput(runId: String, entity: AgentMessageEntity, notificationSeqs: List<Long> = emptyList()): Boolean =
         recoveryDao.commitRecoveryInput(runId, ownerFence, entity, notificationSeqs)
 
@@ -196,8 +314,8 @@ class RecoveryRepository @Inject constructor(
     suspend fun freezeInputSnapshot(runId: String, snapshotJson: String, messageId: String? = null): String? =
         recoveryDao.freezeRecoveryInputSnapshot(runId, ownerFence, snapshotJson, messageId)
 
-    suspend fun commitAssistant(runId: String, step: RecoveryStep, entity: AgentMessageEntity): Boolean =
-        recoveryDao.commitRecoveryAssistant(runId, ownerFence, step, entity, System.currentTimeMillis())
+    suspend fun commitAssistant(runId: String, step: RecoveryStep, entity: AgentMessageEntity, finalAnswer: Boolean = false): Boolean =
+        recoveryDao.commitRecoveryAssistant(runId, ownerFence, step, entity, System.currentTimeMillis(), finalAnswer)
 
     suspend fun commitToolPlaceholder(runId: String, entity: AgentMessageEntity): Boolean =
         recoveryDao.commitRecoveryToolPlaceholder(runId, ownerFence, entity)
@@ -227,8 +345,43 @@ class RecoveryRepository @Inject constructor(
     suspend fun abandonPending(requestId: String, sessionId: String): Boolean =
         recoveryDao.abandonPendingRecoveryRequest(requestId, sessionId, System.currentTimeMillis())
 
-    suspend fun abandonPending(scope: RecoveryScope, target: PendingRecoveryTarget): Boolean =
-        recoveryDao.abandonScopedRecovery(scope, target, System.currentTimeMillis())
+    suspend fun abandonPending(
+        scope: RecoveryScope,
+        target: PendingRecoveryTarget,
+        notifications: AgentNotificationCenter,
+        cancellationDetail: String = ""
+    ): Boolean = notificationTransaction(notifications) {
+        val now = System.currentTimeMillis()
+        if (!recoveryDao.abandonScopedRecovery(scope, target, now)) return@notificationTransaction false
+        val request = recoveryDao.requestRow(target.requestId) ?: return@notificationTransaction true
+        val input = json.decodeFromString<RecoveryRequestPayload>(request.payloadJson)
+        if (input.notificationSeqs.isNotEmpty()) {
+            notifications.discard(target.sessionId, input.notificationSeqs)
+            return@notificationTransaction true
+        }
+        if (input.projectRoot == scope.workspacePath) database?.cancelUnstartedCard(request, input, cancellationDetail, now)
+        true
+    }
+
+    suspend fun interject(requestId: String, sessionId: String, generation: Long, notifications: AgentNotificationCenter): Long =
+        notificationTransaction(notifications) {
+            val row = recoveryDao.requestRow(requestId) ?: return@notificationTransaction 0L
+            if (row.sessionId != sessionId || row.generation != generation || row.activeRunId != null ||
+                row.status !in setOf("QUEUED", "AWAITING_CONFIRMATION")) return@notificationTransaction 0L
+            val input = json.decodeFromString<RecoveryRequestPayload>(row.payloadJson)
+            if (input.subAgentInstructionId != null || input.notificationSeqs.isNotEmpty()) return@notificationTransaction 0L
+            val gate = recoveryDao.sessionGate(sessionId) ?: return@notificationTransaction 0L
+            if (gate.executionGeneration != generation || gate.autoDispatchBlockedReason != null &&
+                gate.autoDispatchBlockedReason !in setOf("PLAN_REJECTED", "USER_STOPPED")) return@notificationTransaction 0L
+            if (!abandon(requestId)) return@notificationTransaction 0L
+            val seq = notifications.enqueue(sessionId, PendingNotification(
+                kind = AgentNotificationKind.USER_MESSAGE, sourceId = requestId, title = "",
+                outcome = NotificationOutcome.COMPLETED, message = input.request, eventId = requestId
+            ), generation)
+            check(seq > 0) { "Notification recipient changed during handoff" }
+            if (gate.autoDispatchBlockedReason != null) check(clearExplicitHold(sessionId))
+            seq
+        }
 
     suspend fun isInScope(scope: RecoveryScope, target: PendingRecoveryTarget): Boolean =
         recoveryDao.isInRecoveryScope(scope.sessionId, scope.generation, scope.workspacePath, target.sessionId, target.generation)
@@ -250,6 +403,12 @@ class RecoveryRepository @Inject constructor(
         require(reason.isNotBlank())
         return recoveryDao.holdRecoverySession(sessionId, reason, System.currentTimeMillis())
     }
+
+    suspend fun discardUnboundNotifications(sessionId: String, notifications: AgentNotificationCenter) =
+        notificationTransaction(notifications) {
+            val unbound = unboundNotifications(sessionId, notifications.peek(sessionId))
+            if (unbound.isNotEmpty()) notifications.discard(sessionId, unbound.map { it.seq })
+        }
 
     suspend fun clearExplicitHold(sessionId: String): Boolean = recoveryDao.clearRecoveryHold(sessionId)
 

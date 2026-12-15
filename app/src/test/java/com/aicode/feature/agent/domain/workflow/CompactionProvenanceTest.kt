@@ -52,6 +52,7 @@ class CompactionProvenanceTest {
                 requests.add((secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content)
                 flowOf(AIStreamChunk.Final(AIResponse("Short handoff", stopReason = "stop")))
             }
+            coEvery { dao.pendingRecoveryAssistantIdsForCompaction("s") } returns emptyList()
             coEvery { dao.getMessagesBySessionOnce("s") } answers { entities }
             coEvery { dao.commitCompaction("s", any(), any(), any(), any(), any(), any()) } coAnswers { committedIds = secondArg(); committedRows = thirdArg() }
         }

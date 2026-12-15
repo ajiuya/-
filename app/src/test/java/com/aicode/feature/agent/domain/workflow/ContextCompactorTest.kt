@@ -2,7 +2,11 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
+import com.aicode.feature.agent.data.local.dao.RecoveryDaoFixture
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.domain.context.CompactionPhase
 import com.aicode.feature.agent.domain.context.CompactionProgress
 import com.aicode.feature.agent.domain.context.CompactionStreamState
@@ -74,6 +78,7 @@ class ContextCompactorTest {
         every { provider.completeStream(any(), any(), any(), any()) } returns complete()
         every { persistence.nextTimestamp() } returnsMany listOf(300L, 301L)
         coEvery { persistence.matchesCompactionSource(any(), any()) } returns true
+        coEvery { dao.pendingRecoveryAssistantIdsForCompaction(any()) } returns emptyList()
         compactor.streamPolicy = CompactionStreamPolicy(retryDelayMs = 0)
     }
 
@@ -378,6 +383,61 @@ class ContextCompactorTest {
         verify(exactly = 0) { provider.completeStream(any(), any(), any(), any()) }
     }
 
+    @Test fun automaticCompactionSummarizesOnlyThePrefixBeforeAPartiallyReplayedToolRound() = runTest {
+        prepare()
+        val old = AgentMessage.UserMessage(id = "old", content = "旧".repeat(4_000))
+        val declaration = AgentMessage.AssistantMessage(id = "declaration", content = "",
+            toolCalls = listOf(ToolCall("done", "readFile", emptyMap())))
+        val done = AgentMessage.ToolResultMessage(id = "done", toolName = "readFile", result = "completed")
+        val later = AgentMessage.UserMessage(id = "later", content = "后".repeat(3_000))
+        val goal = AgentMessage.UserMessage(id = "goal", content = "next task")
+        val original = listOf(old, declaration, done, later, goal)
+        val rows = listOf(
+            AgentMessageEntity(old.id, "session", "USER", old.content, 1),
+            AgentMessageEntity(declaration.id, "session", "ASSISTANT", "", 2,
+                toolCallsJson = """[{"id":"done","name":"readFile","arguments":{}},{"id":"waiting","name":"readFile","arguments":{}}]"""),
+            AgentMessageEntity(done.messageId, "session", "TOOL", done.result, 3, toolCallId = done.id, toolName = done.toolName),
+            AgentMessageEntity(later.id, "session", "USER", later.content, 4),
+            AgentMessageEntity(goal.id, "session", "USER", goal.content, 5)
+        )
+        coEvery { dao.getMessagesBySessionOnce("session") } returns rows
+        coEvery { dao.pendingRecoveryAssistantIdsForCompaction("session") } returns listOf(declaration.id)
+        val requests = mutableListOf<List<AgentMessage>>()
+        every { provider.completeStream(any(), capture(requests), any(), "none") } returns complete()
+
+        val result = compactor.compactIfNeeded(original, provider, sessionId = "session", currentInputTokens = 15_000)
+
+        assertTrue(result.compacted)
+        CompactionSummaryFixture.assertComplete(CompactionText.units(listOf(old)), requests.map(::material))
+        assertEquals(original.drop(1), result.messages.drop(2))
+        coVerify(exactly = 1) { dao.commitCompaction("session", listOf(old.id), any(), any(),
+            match { it.keys == setOf(old.id) }, any(), rows) }
+    }
+
+    @Test fun forcedCompactionWithoutAPrefixBeforeAPendingDeclarationDoesNotDispatchOrSave() = runTest {
+        prepare()
+        val original = listOf(
+            AgentMessage.AssistantMessage(id = "declaration", content = "", toolCalls = listOf(ToolCall("done", "readFile", emptyMap()))),
+            AgentMessage.ToolResultMessage(id = "done", toolName = "readFile", result = "completed"),
+            AgentMessage.UserMessage(id = "goal", content = "next task")
+        )
+        coEvery { dao.pendingRecoveryAssistantIdsForCompaction("session") } returns listOf("declaration")
+        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(
+            AgentMessageEntity("declaration", "session", "ASSISTANT", "", 1),
+            AgentMessageEntity("tool_done", "session", "TOOL", "completed", 2),
+            AgentMessageEntity("goal", "session", "USER", "next task", 3)
+        )
+
+        val result = compactor.compactIfNeeded(original, provider, sessionId = "session", force = true)
+
+        assertFalse(result.compacted)
+        assertSame(original, result.messages)
+        assertFalse(compactor.isSessionCompacting("session"))
+        verify(exactly = 0) { provider.completeStream(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { persistence.invalidateHistory(any()) }
+    }
+
     @Test fun commitUsesHeadIdsFlagsAndTriggerTimestamps() = runTest {
         prepare(); persistedHistory()
         val result = compactor.compactIfNeeded(history(), provider, sessionId = "session", force = true)
@@ -613,6 +673,34 @@ class ContextCompactorTest {
         assertTrue(events.progress().none { it.phase == CompactionPhase.CANCELLED })
         assertTrue(events.none { it is AgentEvent.CompactionFailed })
         assertTrue(events.last() is AgentEvent.CompactionFinished)
+        assertRestored()
+    }
+
+    @Test fun cancellationDuringCommandCommitDoesNotReopenTheCommittedSummary() = runTest {
+        prepare(); persistedHistory()
+        val ledger = RecoveryDaoFixture()
+        val repository = RecoveryRepository(ledger.dao)
+        val request = repository.enqueue("session", RecoveryRequestPayload("/compress", "/work"), "local")
+        val run = checkNotNull(repository.claim(request.id, "local"))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { dao.commitCompaction(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            entered.complete(Unit)
+            release.await()
+        }
+        val job = async(CommandCompaction("session", run.id, repository)) {
+            compactor.compactIfNeeded(history(), provider, sessionId = "session", force = true)
+        }
+        entered.await()
+        assertTrue(repository.isCurrent(run.id))
+        job.cancel()
+        release.complete(Unit)
+        job.join()
+        assertTrue(job.isCancelled)
+        val restarted = RecoveryRepository(ledger.dao)
+        restarted.initialize()
+        assertEquals(RecoveryStatus.COMPLETED, restarted.request(request.id)?.status)
+        assertFalse(repository.finish(run.id, RecoveryStatus.INTERRUPTED))
         assertRestored()
     }
 

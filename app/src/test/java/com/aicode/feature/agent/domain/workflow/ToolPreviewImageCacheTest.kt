@@ -1,6 +1,15 @@
 package com.aicode.feature.agent.domain.workflow
 
+import com.aicode.feature.agent.data.local.dao.RecoveryDaoFixture
+import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.domain.model.AgentImage
+import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.recovery.RecoveryRepository
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.tool.ToolCall
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,6 +45,52 @@ class ToolPreviewImageCacheTest {
         assertTrue(ToolPreviewImageCache.contains(root, attachment.localPath))
         assertArrayEquals(Base64.getDecoder().decode(source.base64Data), File(attachment.localPath).readBytes())
         assertEquals(1, root.listFiles()!!.size)
+    }
+
+    @Test
+    fun recoveryUsesOnlyOriginalBytesFromTheSameSessionAndCall() {
+        val cache = ToolPreviewImageCache(root)
+        val expected = image()
+        val saved = cache.store("session", "call", "viewImage", listOf(expected))
+        val restored = cache.restore("session", "call", "viewImage", saved).single()
+        assertEquals(expected.base64Data, restored.base64Data)
+        assertTrue(restored.path.isEmpty())
+        assertTrue(cache.restore("other", "call", "viewImage", saved).isEmpty())
+        assertTrue(cache.restore("session", "next", "viewImage", saved).isEmpty())
+        assertTrue(cache.restore("session", "call", "browser", saved).isEmpty())
+        File(saved.single().localPath).writeBytes(Base64.getDecoder().decode(image(marker = 1).base64Data))
+        assertTrue(cache.restore("session", "call", "viewImage", saved).isEmpty())
+    }
+
+    @Test
+    fun onlyThePairedResultOfTheRecoveredRequestReceivesTheSavedImage() = runTest {
+        val cache = ToolPreviewImageCache(root)
+        val fixture = RecoveryDaoFixture()
+        val repo = RecoveryRepository(fixture.dao)
+        val request = repo.enqueue("session", RecoveryRequestPayload("review", "/project"), "local")
+        val run = checkNotNull(repo.claim(request.id, "local"))
+        val marker = checkNotNull(repo.beginStep(run.id))
+        val call = ToolCall("picture", "viewImage", emptyMap())
+        val declared = AgentMessageEntity("declaring", "session", "ASSISTANT", "", 1,
+            toolCallsJson = Json.encodeToString(listOf(call)))
+        assertTrue(repo.commitAssistant(run.id, marker, declared))
+        assertTrue(fixture.dao.markRecoveryTool(run.id, run.ownerFence, call.id, true, 2))
+        val saved = cache.store("session", call.id, call.name, listOf(image()))
+        val result = AgentMessageEntity("tool_picture", "session", "TOOL", "loaded", 3,
+            toolCallId = call.id, toolName = call.name, attachmentsJson = Json.encodeToString(saved))
+        assertTrue(repo.commitToolResult(run.id, result))
+        val assistant = AgentMessage.AssistantMessage(id = declared.id, content = "", toolCalls = listOf(call))
+        val tool = AgentMessage.ToolResultMessage(call.id, call.name, result.content)
+        val history = listOf(assistant, tool)
+        val restored = repo.restoreToolImages(request, history, cache).last() as AgentMessage.ToolResultMessage
+        assertEquals(image().base64Data, restored.images.single().base64Data)
+        assertTrue(tool.images.isEmpty())
+        val unrelated = repo.enqueue("session", RecoveryRequestPayload("later", "/project"), "local")
+        assertEquals(history, repo.restoreToolImages(unrelated, history, cache))
+        val unpaired = listOf(assistant.copy(id = "other"), tool)
+        assertEquals(unpaired, repo.restoreToolImages(request, unpaired, cache))
+        fixture.messages[result.id] = result.copy(toolName = "browser")
+        assertEquals(history, repo.restoreToolImages(request, history, cache))
     }
 
     @Test

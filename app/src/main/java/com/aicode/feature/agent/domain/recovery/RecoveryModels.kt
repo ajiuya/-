@@ -25,7 +25,9 @@ data class RecoveryResumeSnapshot(
     val sourceRunId: String,
     val sourceStep: Int = 0,
     val sourceRevision: Long = 0,
-    val inputMessageExists: Boolean = false
+    val inputMessageExists: Boolean = false,
+    val finalMessageId: String? = null,
+    val rejectedToolCallId: String? = null
 )
 
 @Serializable

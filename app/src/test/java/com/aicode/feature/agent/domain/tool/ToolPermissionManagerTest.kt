@@ -267,6 +267,26 @@ class ToolPermissionManagerTest {
     }
 
     @Test
+    fun onlyTheWinningUserDecisionRecordsAnExplicitRejection() = runTest {
+        val recorded = mutableListOf<String>()
+        for (source in listOf("revoke", "disable", "user", "approved")) {
+            val request = request(source, "s1").copy(toolName = "Root")
+            val pending = async { manager.awaitApproval(request) { recorded.add(source) } }
+            runCurrent()
+            when (source) {
+                "revoke" -> manager.revoke(request.id)
+                "disable" -> manager.rejectForTool("Root")
+                "user" -> manager.resolve(request.id, PermissionChoice.REJECT)
+                "approved" -> manager.resolve(request.id, PermissionChoice.ONCE)
+            }
+            manager.resolve(request.id, PermissionChoice.REJECT)
+            manager.revoke(request.id)
+            assertEquals(if (source == "approved") PermissionChoice.ONCE else PermissionChoice.REJECT, pending.await())
+        }
+        assertEquals(listOf("user"), recorded)
+    }
+
+    @Test
     fun disablingRootRejectsOnlyPendingHostRootRequests() = runTest {
         val rootRequest = request("root-id", "s1").copy(toolName = "Root")
         val otherRequest = request("bash-id", "s2")

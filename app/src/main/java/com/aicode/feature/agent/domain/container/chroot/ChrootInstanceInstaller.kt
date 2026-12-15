@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.container.chroot
 import android.content.Context
 import android.net.Uri
 import android.os.Process as AndroidProcess
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
@@ -69,7 +70,9 @@ import javax.inject.Singleton
 
 private const val MAX_PRIVATE_ROOTFS_IMAGE_BYTES = 1024L * 1024 * 1024
 
-internal class ChrootRemovalBusyException : IOException("CHROOT instance is still in use; retry removal when its tasks have stopped")
+internal class ChrootRemovalBusyException(
+    val diagnostic: ChrootRemovalDiagnostic = ChrootRemovalDiagnostic.native("recovery_busy", 16, 5, "cleanup_unknown")
+) : IOException("CHROOT instance is still in use; retry removal when its tasks have stopped")
 
 internal fun openChrootRootfsSource(
     value: String,
@@ -414,7 +417,9 @@ class ChrootInstanceInstaller internal constructor(
     ): LocalRuntimeRemoval = withContext(dispatcher) {
         validateInstance(instance)
         require(expectedRoot.enabled && expectedRoot.authorityId.isNotBlank() && expectedRoot.generation >= 0)
+        FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=${ChrootRemovalPhase.INSTALLER_LOCK.name};event=BEGIN")
         transactionMutex.withLock {
+            FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=${ChrootRemovalPhase.INSTALLER_LOCK.name};event=END")
             checkCurrent()
             ensureCurrent(expectedRoot)
             requireRecoverySession(expectedRoot, expectedSession)
@@ -429,9 +434,10 @@ class ChrootInstanceInstaller internal constructor(
                         exchange.result.stage == "recovery_busy" && exchange.result.error == 16 &&
                         exchange.result.cleanup == "cleanup_unknown" && exchange.result.path == rootPath(instance.id) &&
                         exchange.result.device == instance.device && exchange.result.inode == instance.inode ->
-                        throw ChrootRemovalBusyException()
-                    else -> throw IOException("Native recovery removal did not provide verified identity-bound evidence; " +
-                        "stage=${exchange.result.stage}; errno=${exchange.result.error}; exit=${exchange.exit}")
+                        throw ChrootRemovalBusyException(ChrootRemovalDiagnostic.native(exchange.result.stage,
+                            exchange.result.error, exchange.exit, exchange.result.cleanup))
+                    else -> throw ChrootRemovalException(ChrootRemovalDiagnostic.native(exchange.result.stage,
+                        exchange.result.error, exchange.exit, exchange.result.cleanup))
                 }
             }
         }
@@ -489,8 +495,14 @@ class ChrootInstanceInstaller internal constructor(
             val sent = runCatching { tx.sender.get()?.await() }
             val code = exited?.await() ?: throw IOException("Installer was not started")
             val output = stdout?.await() ?: throw IOException("Installer output is unavailable")
-            stderr?.await() ?: throw IOException("Installer error output is unavailable")
-            return Exchange(code, nativeResult(output), sent.getOrNull(), sent.exceptionOrNull())
+            val errors = stderr?.await() ?: throw IOException("Installer error output is unavailable")
+            val result = try {
+                nativeResult(output)
+            } catch (failure: Exception) {
+                if (intent.remove) throw ChrootRemovalException(ChrootRemovalDiagnostic.protocol(code, output.size, errors.size))
+                throw failure
+            }
+            return Exchange(code, result, sent.getOrNull(), sent.exceptionOrNull())
         }
         try {
             authority.accessSnapshot()

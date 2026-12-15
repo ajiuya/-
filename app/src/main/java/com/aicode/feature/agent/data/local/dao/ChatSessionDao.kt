@@ -5,8 +5,21 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.aicode.feature.agent.data.local.entity.AgentNotificationEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import kotlinx.coroutines.flow.Flow
+
+private const val PENDING_RECOVERY_ANCESTORS = """
+    WITH RECURSIVE recovery_ancestors(id) AS (
+        SELECT s.parentId FROM chat_sessions s WHERE s.parentId IS NOT NULL AND EXISTS (
+            SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = s.id AND q.generation = s.executionGeneration
+                AND q.status NOT IN ('COMPLETED', 'ABANDONED')
+        )
+        UNION
+        SELECT s.parentId FROM chat_sessions s JOIN recovery_ancestors a ON s.id = a.id WHERE s.parentId IS NOT NULL
+    )
+"""
 
 @Dao
 interface ChatSessionDao {
@@ -25,9 +38,9 @@ interface ChatSessionDao {
     @Query("SELECT * FROM chat_sessions WHERE workspacePath = :workspacePath AND backendInstanceId IS NULL AND workspaceId IS NULL AND parentId IS NULL ORDER BY isPinned DESC, updatedAt DESC")
     suspend fun getRootSessionsByWorkspaceOnce(workspacePath: String): List<ChatSessionEntity>
 
-    @Query("""
+    @Query(PENDING_RECOVERY_ANCESTORS + """
         SELECT * FROM chat_sessions WHERE workspacePath = :workspacePath AND backendInstanceId IS NULL AND workspaceId IS NULL AND parentId IS NULL
-          AND autoDispatchBlockedReason IS NULL
+          AND autoDispatchBlockedReason IS NULL AND id NOT IN (SELECT id FROM recovery_ancestors)
           AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = chat_sessions.id)
           AND NOT EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = chat_sessions.id
               AND q.generation = chat_sessions.executionGeneration AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
@@ -51,9 +64,9 @@ interface ChatSessionDao {
     @Query("SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId AND parentId IS NULL ORDER BY isPinned DESC, updatedAt DESC")
     suspend fun getRootSessionsByWorkspaceRefOnce(backendInstanceId: String, workspaceId: String): List<ChatSessionEntity>
 
-    @Query("""
+    @Query(PENDING_RECOVERY_ANCESTORS + """
         SELECT * FROM chat_sessions WHERE backendInstanceId = :backendInstanceId AND workspaceId = :workspaceId AND parentId IS NULL
-          AND autoDispatchBlockedReason IS NULL
+          AND autoDispatchBlockedReason IS NULL AND id NOT IN (SELECT id FROM recovery_ancestors)
           AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE sessionId = chat_sessions.id)
           AND NOT EXISTS (SELECT 1 FROM agent_recovery_requests q WHERE q.sessionId = chat_sessions.id
               AND q.generation = chat_sessions.executionGeneration AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
@@ -101,6 +114,57 @@ interface ChatSessionDao {
               AND n.generation = chat_sessions.executionGeneration AND n.deliveredAt IS NULL AND n.retiredAt IS NULL)
     """)
     suspend fun associateLegacySession(id: String, originalPath: String, generation: Long, backendInstanceId: String, workspaceId: String): Int
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM agent_recovery_requests WHERE sessionId = :id
+                AND (generation > :generation OR (generation != :generation AND status NOT IN ('COMPLETED', 'ABANDONED'))))
+            OR EXISTS(SELECT 1 FROM agent_recovery_runs WHERE sessionId = :id
+                AND (generation > :generation OR status = 'RUNNING'))
+            OR EXISTS(SELECT 1 FROM agent_notification_outbox WHERE sessionId = :id
+                AND (generation > :generation OR (generation != :generation AND deliveredAt IS NULL AND retiredAt IS NULL)))
+    """)
+    suspend fun hasLegacyAssociationConflict(id: String, generation: Long): Boolean
+
+    @Query("SELECT * FROM agent_recovery_requests WHERE sessionId = :id AND generation = :generation AND status NOT IN ('COMPLETED', 'ABANDONED')")
+    suspend fun legacyPendingRequests(id: String, generation: Long): List<RecoveryRequestEntity>
+
+    @Query("""
+        UPDATE agent_recovery_runs SET generation = generation + 1
+        WHERE sessionId = :id AND generation = :generation AND requestId = :requestId
+          AND status IN ('AWAITING_CONFIRMATION', 'INTERRUPTED', 'FAILED') AND endedAt IS NOT NULL
+    """)
+    suspend fun advanceLegacyRecoveryRuns(id: String, generation: Long, requestId: String): Int
+
+    @Query("""
+        UPDATE agent_recovery_requests SET generation = generation + 1
+        WHERE sessionId = :id AND generation = :generation AND id = :requestId AND environment = :environment
+          AND status IN ('AWAITING_CONFIRMATION', 'INTERRUPTED', 'FAILED')
+    """)
+    suspend fun advanceLegacyRecoveryRequest(id: String, generation: Long, requestId: String, environment: String): Int
+
+    @Query("""
+        UPDATE subagent_interactions SET generation = generation + 1, parentGeneration = parentGeneration + 1
+        WHERE id = :id AND subSessionId = :child AND parentSessionId = :parent AND generation = :childGeneration
+          AND parentGeneration = :parentGeneration AND kind = 'MESSAGE_FROM_PARENT' AND origin = 'USER'
+          AND NOT EXISTS (SELECT 1 FROM subagent_interactions
+              WHERE parentSessionId = :parent AND subSessionId = :child AND instructionId = :id AND kind = 'INSTRUCTION_CANCELLED')
+    """)
+    suspend fun advanceLegacyInstruction(id: String, child: String, parent: String, childGeneration: Long, parentGeneration: Long): Int
+
+    @Query("""
+        SELECT * FROM agent_notification_outbox
+        WHERE seq = :seq AND sessionId = :id AND generation = :generation AND retiredAt IS NULL
+          AND length(CAST(eventKey AS BLOB)) <= 16384 AND length(CAST(payloadJson AS BLOB)) <= 786432
+          AND (requiresConfirmation = 1 OR deliveredAt IS NOT NULL)
+    """)
+    suspend fun legacyRecoveryNotification(id: String, generation: Long, seq: Long): AgentNotificationEntity?
+
+    @Query("""
+        UPDATE agent_notification_outbox SET generation = generation + 1, eventKey = :nextKey
+        WHERE seq = :seq AND sessionId = :id AND generation = :generation AND eventKey = :oldKey
+          AND retiredAt IS NULL AND (requiresConfirmation = 1 OR deliveredAt IS NOT NULL)
+    """)
+    suspend fun advanceLegacyRecoveryNotification(id: String, generation: Long, seq: Long, oldKey: String, nextKey: String): Int
 
     /** 指定父会话的全部子会话（子代理），按最近更新降序。 */
     @Query("SELECT * FROM chat_sessions WHERE parentId = :parentId ORDER BY updatedAt DESC")
@@ -203,6 +267,9 @@ interface ChatSessionDao {
               AND q.status NOT IN ('COMPLETED', 'ABANDONED'))
     """)
     suspend fun hasPendingRecovery(id: String): Boolean
+
+    @Query(PENDING_RECOVERY_ANCESTORS + "SELECT EXISTS(SELECT 1 FROM recovery_ancestors WHERE id = :id)")
+    suspend fun hasPendingRecoveryDescendant(id: String): Boolean
 
     /** 单个会话的实时流（根会话与子会话通用）。 */
     @Query("SELECT * FROM chat_sessions WHERE id = :id")

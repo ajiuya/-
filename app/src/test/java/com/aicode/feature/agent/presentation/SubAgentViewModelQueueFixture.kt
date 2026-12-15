@@ -24,6 +24,9 @@ import com.aicode.feature.agent.domain.memory.ProjectProgressTerminalTracker
 import com.aicode.feature.agent.domain.mention.FileMentionRepository
 import com.aicode.feature.agent.domain.model.SpeedTier
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
+import com.aicode.feature.agent.domain.notification.AgentNotificationKind
+import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequest
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
@@ -204,6 +207,11 @@ internal class SubAgentViewModelQueueFixture(
             every { recoveryRepository.observePending(any<RecoveryScope>()) } returns flowOf(emptyList())
             every { recoveryRepository.observeNotificationInputMessageIds(any()) } returns flowOf(emptyMap())
             coEvery { recoveryRepository.initialize() } returns Unit
+            coEvery { recoveryRepository.unboundNotifications(any(), any()) } answers {
+                val sessionId = firstArg<String>()
+                val bound = payloads.filterKeys { requests[it]?.sessionId == sessionId }.values.flatMap { it.notificationSeqs }
+                secondArg<List<PendingNotification>>().filterNot { it.seq in bound }
+            }
             coEvery { recoveryRepository.enqueue(any(), any(), any(), any(), any()) } answers {
                 val sessionId = firstArg<String>()
                 val payload = secondArg<RecoveryRequestPayload>()
@@ -288,7 +296,25 @@ internal class SubAgentViewModelQueueFixture(
                 }
             }
             coEvery { recoveryRepository.holdSession(any(), any()) } returns true
-            coEvery { recoveryRepository.updateQueued(any(), any()) } returns true
+            coEvery { recoveryRepository.updateQueued(any(), any()) } answers {
+                val id = firstArg<String>()
+                if (requests[id]?.status != RecoveryStatus.QUEUED) false else {
+                    payloads[id] = secondArg()
+                    true
+                }
+            }
+            coEvery { recoveryRepository.interject(any(), any(), any(), any()) } coAnswers {
+                val id = firstArg<String>()
+                val request = requests.getValue(id)
+                val input = payloads.getValue(id)
+                if (request.sessionId != secondArg<String>() || request.generation != thirdArg<Long>() ||
+                    request.status != RecoveryStatus.QUEUED || input.subAgentInstructionId != null) return@coAnswers 0L
+                requests[id] = request.copy(status = RecoveryStatus.ABANDONED)
+                arg<AgentNotificationCenter>(3).enqueue(request.sessionId, PendingNotification(
+                    AgentNotificationKind.USER_MESSAGE, id, "", NotificationOutcome.COMPLETED,
+                    message = input.request, eventId = id
+                ), request.generation)
+            }
             coEvery { recoveryRepository.reorderQueued(any(), any()) } returns true
             coEvery { recoveryRepository.abandon(any()) } returns true
         }

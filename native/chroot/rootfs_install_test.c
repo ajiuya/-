@@ -17,6 +17,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
@@ -30,6 +32,7 @@ struct test_node {
     gid_t gid;
     uint64_t mount_id;
     nlink_t link_override;
+    mode_t type_override;
     bool proc_ref;
     int ref_error;
     struct stat ref, next_ref;
@@ -45,7 +48,9 @@ struct test_seam {
     size_t count, root_open_calls, openat2_calls, statx_calls, unlink_calls, rejected_calls;
     uid_t uid, euid;
     gid_t gid, egid;
-    bool replace_payload_on_named_stat;
+    bool replace_payload_on_named_stat, replace_ipc_on_named_stat;
+    size_t ipc_path_opens;
+    bool ipc_io_attempt;
     bool named_mount_changed;
     dev_t named_dev; ino_t named_ino;
     uint64_t named_mount, named_fd_mounts[1024];
@@ -64,6 +69,14 @@ struct test_seam {
     int64_t clock_origin, scan_clock_step;
     size_t proc_padding, padding_left, padding_emitted, stat_faults, directory_faults;
     DIR *padding_stream;
+    int virtual_directory, virtual_backing;
+    size_t virtual_count, virtual_name_length, virtual_scans, virtual_removed;
+    size_t virtual_fd_index[1024];
+    DIR *virtual_stream;
+    size_t virtual_offset;
+    unsigned int virtual_foreign_scan;
+    bool replace_scan_parent;
+    size_t parent_scans;
 };
 static struct test_seam seam;
 static int checks;
@@ -76,6 +89,7 @@ static ssize_t synthetic_read(int fd, void *bytes, size_t size);
 static int synthetic_poll(struct pollfd *fds, nfds_t count, int timeout);
 static int synthetic_open(const char *path, int flags, ...);
 static int synthetic_openat(int parent, const char *name, int flags, ...);
+static int synthetic_close(int fd);
 static int synthetic_fstat(int fd, struct stat *st);
 static int synthetic_fstatat(int fd, const char *path, struct stat *st, int flags);
 static long synthetic_syscall(long number, ...);
@@ -101,6 +115,7 @@ static gid_t synthetic_getegid(void) { return seam.egid; }
 #define main rootfs_install_production_main_not_called
 #define open synthetic_open
 #define openat synthetic_openat
+#define close synthetic_close
 #define fstat synthetic_fstat
 #define fstatat synthetic_fstatat
 #define syscall synthetic_syscall
@@ -126,6 +141,7 @@ static gid_t synthetic_getegid(void) { return seam.egid; }
 #undef main
 #undef open
 #undef openat
+#undef close
 #undef fstat
 #undef fstatat
 #undef syscall
@@ -207,6 +223,50 @@ static int remember(const struct stat *st)
     return 0;
 }
 
+static bool virtual_index(const char *name, size_t *index)
+{
+    if (!seam.virtual_count || strlen(name) != seam.virtual_name_length || name[0] != 'v') return false;
+    size_t value = 0;
+    for (size_t i = 1; i <= 8; ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+        value = value * 10 + (size_t)(name[i] - '0');
+    }
+    for (size_t i = 9; i < seam.virtual_name_length; ++i) if (name[i] != 'x') return false;
+    if (value >= seam.virtual_count) return false;
+    *index = value;
+    return true;
+}
+
+static void virtual_stat(size_t index, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    struct stat backing;
+    if (fstat(seam.virtual_backing, &backing) == 0) st->st_dev = backing.st_dev;
+    st->st_ino = (ino_t)(UINT64_C(0x4000000000000000) + index);
+    st->st_mode = S_IFREG | 0600;
+    st->st_nlink = 1;
+}
+
+static int virtual_open(size_t index)
+{
+    int fd = fcntl(seam.virtual_backing, F_DUPFD_CLOEXEC, 3);
+    if (fd >= 0) {
+        if ((size_t)fd >= sizeof(seam.virtual_fd_index) / sizeof(*seam.virtual_fd_index)) {
+            close(fd); errno = EMFILE; return -1;
+        }
+        seam.virtual_fd_index[fd] = index + 1;
+        seam.named_fd_mounts[fd] = 0;
+    }
+    return fd;
+}
+
+static int synthetic_close(int fd)
+{
+    if (fd >= 0 && (size_t)fd < sizeof(seam.virtual_fd_index) / sizeof(*seam.virtual_fd_index))
+        seam.virtual_fd_index[fd] = 0;
+    return close(fd);
+}
+
 static int synthetic_open(const char *path, int flags, ...)
 {
     if (strcmp(path, "/") || flags != DIR_FLAGS || seam.root < 0) {
@@ -236,6 +296,9 @@ static int synthetic_openat(int parent, const char *name, int flags, ...)
     mode_t mode = 0;
     if (flags & O_CREAT) { va_list args; va_start(args, flags); mode = (mode_t)va_arg(args, int); va_end(args); }
     struct test_node *parent_node = node_fd(parent);
+    size_t virtual_id;
+    if (seam.virtual_count && parent_node == node_fd(seam.virtual_directory) && virtual_index(name, &virtual_id))
+        return virtual_open(virtual_id);
     if (parent_node && parent_node->mount_id == PROC_MOUNT && !(flags & O_NOFOLLOW)) {
         struct stat link;
         if (fstatat(parent, name, &link, AT_SYMLINK_NOFOLLOW) < 0) return -1;
@@ -263,6 +326,11 @@ static int synthetic_openat(int parent, const char *name, int flags, ...)
         struct stat st;
         if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) < 0 || remember(&st) < 0) return -1;
     }
+    struct stat ipc;
+    if (fstatat(parent, name, &ipc, AT_SYMLINK_NOFOLLOW) == 0 && (S_ISFIFO(ipc.st_mode) || S_ISSOCK(ipc.st_mode))) {
+        if (!(flags & O_PATH)) { seam.ipc_io_attempt = true; errno = EPERM; return -1; }
+        ++seam.ipc_path_opens;
+    }
     int fd = openat(parent, name, flags, mode);
     if (fd >= 0 && (flags & O_CREAT) && !strcmp(name, REMOVE_RECEIPT)) {
         struct stat st;
@@ -274,10 +342,15 @@ static int synthetic_openat(int parent, const char *name, int flags, ...)
 
 static int synthetic_fstat(int fd, struct stat *st)
 {
+    if (fd >= 0 && (size_t)fd < sizeof(seam.virtual_fd_index) / sizeof(*seam.virtual_fd_index) && seam.virtual_fd_index[fd]) {
+        virtual_stat(seam.virtual_fd_index[fd] - 1, st);
+        return 0;
+    }
     if (fstat(fd, st) < 0) return -1;
     struct test_node *node = node_for(st);
     if (!node) { ++seam.rejected_calls; errno = EPERM; return -1; }
     st->st_uid = node->uid; st->st_gid = node->gid;
+    if (node->type_override) st->st_mode = (st->st_mode & ~S_IFMT) | node->type_override;
     if (node->link_override) st->st_nlink = node->link_override;
     return 0;
 }
@@ -285,6 +358,12 @@ static int synthetic_fstat(int fd, struct stat *st)
 static int synthetic_fstatat(int fd, const char *path, struct stat *st, int flags)
 {
     if (!node_fd(fd)) { ++seam.rejected_calls; errno = EPERM; return -1; }
+    size_t virtual_id;
+    if (seam.virtual_count && node_fd(fd) == node_fd(seam.virtual_directory) && virtual_index(path, &virtual_id)) {
+        if (flags != AT_SYMLINK_NOFOLLOW) { ++seam.rejected_calls; errno = EINVAL; return -1; }
+        virtual_stat(virtual_id, st);
+        return 0;
+    }
     if (seam.replace_payload_on_named_stat && !strcmp(path, "payload")) {
         seam.replace_payload_on_named_stat = false;
         if (renameat(fd, "payload", fd, "saved-payload") < 0) return -1;
@@ -294,6 +373,12 @@ static int synthetic_fstatat(int fd, const char *path, struct stat *st, int flag
         int rc = write(replacement, "race-foreign", 12) == 12 && fstat(replacement, &created) == 0 && remember(&created) == 0 ? 0 : -1;
         close(replacement);
         if (rc < 0) return -1;
+    }
+    if (seam.replace_ipc_on_named_stat && !strcmp(path, "runtime.pipe")) {
+        seam.replace_ipc_on_named_stat = false;
+        if (renameat(fd, path, fd, "saved.pipe") < 0 || mkfifoat(fd, path, 0600) < 0) return -1;
+        struct stat replacement;
+        if (fstatat(fd, path, &replacement, AT_SYMLINK_NOFOLLOW) < 0 || remember(&replacement) < 0) return -1;
     }
     if (!flags && node_fd(fd)->mount_id == PROC_MOUNT) {
         struct stat link;
@@ -311,6 +396,7 @@ static int synthetic_fstatat(int fd, const char *path, struct stat *st, int flag
     struct test_node *node = node_for(st);
     if (!node) { ++seam.rejected_calls; errno = EPERM; return -1; }
     st->st_uid = node->uid; st->st_gid = node->gid;
+    if (node->type_override) st->st_mode = (st->st_mode & ~S_IFMT) | node->type_override;
     if (node->link_override) st->st_nlink = node->link_override;
     return 0;
 }
@@ -373,6 +459,23 @@ static int synthetic_openat2(int fd, const char *path, const struct open_how *ho
         return result;
     }
     const uint64_t allowed = O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    size_t virtual_id;
+    if (seam.virtual_count && node_fd(fd) == node_fd(seam.rootfs_root) &&
+        !strncmp(path, "etc/", 4) && virtual_index(path + 4, &virtual_id)) {
+        if (size != sizeof(*how) || how->resolve != resolve || how->mode ||
+            how->flags != (O_PATH | O_CLOEXEC | O_NOFOLLOW)) {
+            ++seam.rejected_calls; errno = EINVAL; return -1;
+        }
+        return virtual_open(virtual_id);
+    }
+    if (seam.replace_scan_parent && seam.parent_scans >= 2 && node_fd(fd) == node_fd(seam.rootfs_root) &&
+        !strcmp(path, "etc") && (how->flags & O_DIRECTORY)) {
+        seam.replace_scan_parent = false;
+        if (renameat(fd, "etc", fd, "saved-etc") < 0 || mkdirat(fd, "etc", 0755) < 0 ||
+            linkat(fd, "saved-etc/payload", fd, "etc/payload", 0) < 0) return -1;
+        struct stat replacement;
+        if (fstatat(fd, "etc", &replacement, AT_SYMLINK_NOFOLLOW) < 0 || remember(&replacement) < 0) return -1;
+    }
     if (!node_fd(fd) || !path || strlen(path) > 4096 || !safe_path(path) || size != sizeof(*how) ||
         how->resolve != resolve || (how->flags & ~allowed) || how->mode) {
         ++seam.rejected_calls; errno = EINVAL; return -1;
@@ -387,6 +490,11 @@ static int synthetic_openat2(int fd, const char *path, const struct open_how *ho
     char *save;
     for (char *part = strtok_r(copy, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
         bool last = !save || !*save;
+        struct stat ipc;
+        if (last && fstatat(current, part, &ipc, AT_SYMLINK_NOFOLLOW) == 0 && (S_ISFIFO(ipc.st_mode) || S_ISSOCK(ipc.st_mode))) {
+            if (!(how->flags & O_PATH)) { seam.ipc_io_attempt = true; close(current); errno = EPERM; return -1; }
+            ++seam.ipc_path_opens;
+        }
         int next = openat(current, part, last ? (int)how->flags : DIR_FLAGS);
         remember_named_open(current, part, next);
         int saved = errno;
@@ -427,6 +535,9 @@ static long synthetic_syscall(long number, ...)
         } else {
             memset(sx, 0, sizeof(*sx));
             sx->stx_mask = STATX_MNT_ID; sx->stx_mnt_id = node->mount_id;
+            if (fd >= 0 && (size_t)fd < sizeof(seam.virtual_fd_index) / sizeof(*seam.virtual_fd_index) &&
+                seam.virtual_fd_index[fd] && seam.virtual_foreign_scan == seam.virtual_scans &&
+                seam.virtual_fd_index[fd] == seam.virtual_count) sx->stx_mnt_id = CURRENT_MOUNT + 1;
             if (fd >= 0 && (size_t)fd < sizeof(seam.named_fd_mounts) / sizeof(*seam.named_fd_mounts) && seam.named_fd_mounts[fd]) {
                 sx->stx_mnt_id = seam.named_fd_mounts[fd]; ++seam.named_mount_reads;
             }
@@ -443,6 +554,17 @@ static int synthetic_unlinkat(int fd, const char *path, int flags)
     if (fstat(fd, &parent) < 0 || !S_ISDIR(parent.st_mode) || !node_for(&parent) ||
         !safe_path(path) || strchr(path, '/') || (flags != 0 && flags != AT_REMOVEDIR)) {
         ++seam.rejected_calls; errno = EPERM; return -1;
+    }
+    size_t virtual_id;
+    if (seam.virtual_count && node_fd(fd) == node_fd(seam.virtual_directory) && virtual_index(path, &virtual_id)) {
+        if (flags || virtual_id + seam.virtual_removed + 1 != seam.virtual_count) {
+            seam.unsafe_unlink = true; errno = ESTALE; return -1;
+        }
+        ++seam.virtual_removed; ++seam.unlink_calls;
+        struct stat receipt;
+        if (fstatat(seam.base, REMOVE_RECEIPT, &receipt, AT_SYMLINK_NOFOLLOW) < 0 ||
+            !seam.receipt_syncs || !seam.base_syncs) seam.unsafe_unlink = true;
+        return 0;
     }
     ++seam.unlink_calls;
     if (seam.enforce_receipt && strcmp(path, REMOVE_RECEIPT) && strncmp(path, PREFIX, strlen(PREFIX))) {
@@ -534,8 +656,14 @@ static int synthetic_flock(int fd, int operation)
 static DIR *synthetic_fdopendir(int fd)
 {
     bool pad = seam.proc_padding && node_fd(fd) == node_fd(seam.proc);
+    bool virtual_files = seam.virtual_count && node_fd(fd) == node_fd(seam.virtual_directory);
+    if (seam.replace_scan_parent && seam.virtual_directory >= 0 && node_fd(fd) == node_fd(seam.virtual_directory))
+        ++seam.parent_scans;
     DIR *dir = fdopendir(fd);
     if (dir && pad) { seam.padding_stream = dir; seam.padding_left = seam.proc_padding; }
+    if (dir && virtual_files) {
+        seam.virtual_stream = dir; seam.virtual_offset = 0; ++seam.virtual_scans;
+    }
     return dir;
 }
 
@@ -550,7 +678,18 @@ static struct dirent *synthetic_readdir(DIR *dir)
     if (node && node->directory_error) {
         ++seam.directory_faults; errno = node->directory_error; return NULL;
     }
-    return readdir(dir);
+    struct dirent *real = readdir(dir);
+    if (real) return real;
+    if (dir == seam.virtual_stream && seam.virtual_offset < seam.virtual_count) {
+        static struct dirent entry;
+        memset(&entry, 0, sizeof(entry));
+        int n = snprintf(entry.d_name, sizeof(entry.d_name), "v%08zu", seam.virtual_offset++);
+        if (n != 9 || seam.virtual_name_length > 255) { errno = EINVAL; return NULL; }
+        memset(entry.d_name + 9, 'x', seam.virtual_name_length - 9);
+        entry.d_name[seam.virtual_name_length] = 0;
+        return &entry;
+    }
+    return NULL;
 }
 
 static ssize_t synthetic_pread(int fd, void *bytes, size_t size, off_t offset)
@@ -591,7 +730,7 @@ struct fixture {
     char temp[4096];
     int sandbox, data, local, base, root, views, proc_process, proc_thread, churn_process, proc_self;
     struct stat base_stat, root_stat, views_stat, entries[2];
-    uint64_t header[6], records[2][5];
+    uint64_t header[6], records[2][5], installed_device;
     struct install loaded;
 };
 
@@ -647,6 +786,7 @@ static int fixture_open(struct fixture *f)
         f->churn_process = f->proc_self = -1;
     f->loaded = (struct install){ .local = -1, .base = -1, .root = -1, .views = -1, .manifest = -1, .receipt = -1 };
     memset(&seam, 0, sizeof(seam)); seam.root = seam.proc = seam.boot = seam.base = seam.local = -1;
+    seam.virtual_directory = seam.virtual_backing = -1;
     seam.rootfs_root = seam.views = -1;
     const char *temp_parent = getenv("TMPDIR");
     if (!temp_parent || !*temp_parent) temp_parent = "/tmp";
@@ -673,6 +813,7 @@ static int fixture_open(struct fixture *f)
     int rc = fstat(etc, &f->entries[0]) < 0 || make_file(etc, "payload", "owned fixture payload", &f->entries[1]) < 0 ? -1 : 0;
     close(etc);
     if (rc < 0) return -1;
+    f->installed_device = f->base_stat.st_dev;
     f->header[0] = UINT64_C(0x414a494d00000001);
     f->header[1] = f->root_stat.st_dev; f->header[2] = f->root_stat.st_ino;
     f->header[3] = f->views_stat.st_dev; f->header[4] = f->views_stat.st_ino; f->header[5] = OLD_MOUNT;
@@ -1038,11 +1179,15 @@ static int test_mutable_remove_v2(void)
         if (run_mutable_case((enum mutable_case)scenario) < 0) return -1;
     const char *test_name = "v2_mutable_budget"; int result = 0;
     struct mutable_tree tree = {0}; struct stat st = { .st_mode = S_IFREG | 0600 };
-    tree.count = MAX_ENTRIES; CHECK(mutable_remember(&tree, "bounded", &st, CURRENT_MOUNT) == -1 && errno == EOVERFLOW);
-    tree.count = 0; tree.names = MAX_NAMES;
-    CHECK(mutable_remember(&tree, "bounded", &st, CURRENT_MOUNT) == -1 && errno == EOVERFLOW);
+    tree.count = MUTABLE_MAX_ENTRIES;
+    CHECK(mutable_remember(&tree, "bounded", &st, CURRENT_MOUNT, SIZE_MAX) == -1 && errno == EOVERFLOW);
+    CHECK(!strcmp(stage, "scan_entry_limit"));
+    tree.count = 0; tree.names = MUTABLE_MAX_NAMES;
+    CHECK(mutable_remember(&tree, "bounded", &st, CURRENT_MOUNT, SIZE_MAX) == -1 && errno == EOVERFLOW);
+    CHECK(!strcmp(stage, "scan_name_limit"));
     struct install install = {0}; tree.names = 0;
-    CHECK(mutable_scan(&install, &tree, -1, "", MUTABLE_MAX_DEPTH + 1) == -1 && errno == EOVERFLOW);
+    CHECK(mutable_scan(&install, &tree, -1, "", MUTABLE_MAX_DEPTH + 1, SIZE_MAX) == -1 && errno == EOVERFLOW);
+    CHECK(!strcmp(stage, "scan_depth_limit"));
 done:
     return result;
 }
@@ -1084,7 +1229,8 @@ struct cli_result {
     int status;
     struct { size_t unlinks, rejected, receipt_syncs, base_syncs, local_syncs, boot_opens, boot_mount_rejections;
         size_t process_scans, reference_checks, lock_calls, padding_emitted, stat_faults, directory_faults, process_stat_reads;
-        int64_t deadline_ms; bool unsafe; } calls;
+        size_t virtual_scans, virtual_removed, ipc_path_opens;
+        int64_t deadline_ms; bool unsafe, ipc_io_attempt; } calls;
 };
 
 static int proc_mark(int fd)
@@ -1227,7 +1373,7 @@ static int recovery_cli(struct fixture *f, const char *operation, bool wrong_ide
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(99);
         close(output[1]);
         char dev[32], ino[32];
-        (void)snprintf(dev, sizeof(dev), "%ju", (uintmax_t)f->base_stat.st_dev);
+        (void)snprintf(dev, sizeof(dev), "%ju", (uintmax_t)f->installed_device);
         (void)snprintf(ino, sizeof(ino), "%ju", (uintmax_t)f->base_stat.st_ino + (wrong_identity ? 1U : 0U));
         char *args[] = { "installer-fixture", (char *)operation, f->loaded.name + strlen(PREFIX), dev, ino, NULL };
         seam.clock_origin = monotonic_ms(); seam.fixed_clock = true;
@@ -1243,6 +1389,8 @@ static int recovery_cli(struct fixture *f, const char *operation, bool wrong_ide
         out->calls.stat_faults = seam.stat_faults; out->calls.directory_faults = seam.directory_faults;
         struct test_node *process = node_fd(f->proc_process);
         out->calls.process_stat_reads = process ? process->stat_reads : 0;
+        out->calls.virtual_scans = seam.virtual_scans; out->calls.virtual_removed = seam.virtual_removed;
+        out->calls.ipc_path_opens = seam.ipc_path_opens; out->calls.ipc_io_attempt = seam.ipc_io_attempt;
         out->calls.deadline_ms = deadline - seam.clock_origin;
         out->calls.unsafe = seam.unsafe_unlink || seam.unsafe_lock;
         if (write_all(report[1], &out->calls, sizeof(out->calls)) < 0 || fflush(stdout) != 0) _exit(98);
@@ -1268,6 +1416,175 @@ static int recovery_cli(struct fixture *f, const char *operation, bool wrong_ide
     struct stat st;
     if (!error && fstatat(f->base, REMOVE_RECEIPT, &st, AT_SYMLINK_NOFOLLOW) == 0 && remember(&st) < 0) error = errno;
     return error ? (errno = error, -1) : 0;
+}
+
+static int test_guest_ipc_nodes(void)
+{
+    enum { FIFO_REMOVE, SOCKET_IDLE_REJECTED, FIFO_BUSY, SOCKET_BOUND_REJECTED, FIFO_MOUNT, SOCKET_MOUNT,
+        CHARACTER_DEVICE, BLOCK_DEVICE, FIFO_REPLACED, IPC_CASES };
+    for (unsigned int scenario = 0; scenario < IPC_CASES; ++scenario) {
+        const char *test_name = "guest_ipc_nodes";
+        struct fixture f; struct cli_result out = {0};
+        int result = 0, etc = -1, ipc_socket = -1;
+        struct stat ipc;
+        CHECK(fixture_open(&f) == 0); f.header[0] = AJIU_MANIFEST_V2;
+        CHECK(manifest_write(&f) == 0 && recovery_boot(&f, false) == 0);
+        etc = openat(f.root, "etc", DIR_FLAGS); CHECK(etc >= 0);
+        bool socket_node = scenario == SOCKET_IDLE_REJECTED || scenario == SOCKET_BOUND_REJECTED || scenario == SOCKET_MOUNT;
+        const char *name = socket_node ? "runtime.sock" : scenario == CHARACTER_DEVICE || scenario == BLOCK_DEVICE ? "runtime.node" : "runtime.pipe";
+        if (socket_node) {
+            ipc_socket = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); CHECK(ipc_socket >= 0);
+            struct sockaddr_un address = { .sun_family = AF_UNIX };
+            int n = snprintf(address.sun_path, sizeof(address.sun_path), "/proc/self/fd/%d/%s", etc, name);
+            CHECK(n > 0 && (size_t)n < sizeof(address.sun_path));
+            CHECK(bind(ipc_socket, (struct sockaddr *)&address, sizeof(address)) == 0);
+            if (scenario != SOCKET_BOUND_REJECTED) { CHECK(close(ipc_socket) == 0); ipc_socket = -1; }
+            CHECK(fstatat(etc, name, &ipc, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(ipc.st_mode));
+            CHECK(remember(&ipc) == 0);
+        } else if (scenario == CHARACTER_DEVICE || scenario == BLOCK_DEVICE) {
+            CHECK(make_file(etc, name, "", &ipc) == 0);
+            node_for(&ipc)->type_override = scenario == CHARACTER_DEVICE ? S_IFCHR : S_IFBLK;
+        } else {
+            CHECK(mkfifoat(etc, name, 0600) == 0);
+            CHECK(fstatat(etc, name, &ipc, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ipc.st_mode));
+            CHECK(remember(&ipc) == 0);
+        }
+        if (scenario == FIFO_BUSY) {
+            int fds = openat(f.proc_thread, "fd", DIR_FLAGS); CHECK(fds >= 0);
+            int assigned = proc_set_reference(fds, "0", &ipc); CHECK(close(fds) == 0 && assigned == 0);
+        }
+        if (scenario == FIFO_MOUNT || scenario == SOCKET_MOUNT) node_for(&ipc)->mount_id = CURRENT_MOUNT + 1;
+        if (scenario == FIFO_REPLACED) seam.replace_ipc_on_named_stat = true;
+        seam.enforce_receipt = true;
+        CHECK(recovery_cli(&f, "--recover-remove", false, &out) == 0);
+        CHECK(!out.calls.unsafe && !out.calls.rejected && !out.calls.ipc_io_attempt);
+        if (scenario == FIFO_REMOVE) {
+            if (out.status) fprintf(stderr, "IPC scenario %u: %s", scenario, out.json);
+            CHECK(out.status == 0 && strstr(out.json, "\"cleanup_state\":\"removed\""));
+            CHECK(out.calls.process_scans == 2 && out.calls.ipc_path_opens >= 3 && out.calls.unlinks == 8 && out.calls.local_syncs == 1);
+            CHECK(faccessat(f.local, f.loaded.name, F_OK, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+        } else {
+            CHECK(out.status == 5 && strstr(out.json, "cleanup_unknown") && !out.calls.local_syncs);
+            CHECK(faccessat(etc, name, F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+            CHECK(faccessat(f.base, REMOVE_RECEIPT, F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+            if (scenario == FIFO_BUSY) {
+                CHECK(!out.calls.unlinks && strstr(out.json, "\"stage\":\"recovery_busy\"") && strstr(out.json, "\"errno\":16,"));
+            } else if (scenario == FIFO_MOUNT || scenario == SOCKET_MOUNT) {
+                CHECK(!out.calls.unlinks && strstr(out.json, "\"stage\":\"scan_mount_boundary\"") && strstr(out.json, "\"errno\":18,"));
+            } else if (scenario == CHARACTER_DEVICE || scenario == BLOCK_DEVICE || socket_node) {
+                CHECK(!out.calls.unlinks && !out.calls.process_scans && strstr(out.json, "\"stage\":\"scan_node_type\"") && strstr(out.json, "\"errno\":18,"));
+            } else {
+                struct stat replacement, original;
+                CHECK(strstr(out.json, "\"errno\":116,"));
+                CHECK(fstatat(etc, name, &replacement, AT_SYMLINK_NOFOLLOW) == 0 && !same_object(&replacement, &ipc));
+                CHECK(fstatat(etc, "saved.pipe", &original, AT_SYMLINK_NOFOLLOW) == 0 && same_object(&original, &ipc));
+            }
+        }
+    done:
+        if (ipc_socket >= 0) close(ipc_socket);
+        if (etc >= 0) close(etc);
+        if (fixture_close(&f) < 0) { fprintf(stderr, "IPC fixture cleanup failed errno=%d\n", errno); result = -1; }
+        if (result) { fprintf(stderr, "IPC scenario failed: %u\n", scenario); return -1; }
+    }
+    puts("Guest IPC nodes: real FIFO entries use O_PATH metadata and controlled unlink; FIFO references, replacement, foreign mounts, real idle/bound Unix sockets and synthetic character/block devices are rejected.");
+    return 0;
+}
+
+static int test_large_guest_tree(void)
+{
+    enum { LARGE_OK, LARGE_NAMES, LARGE_BUSY_TAIL, LARGE_MOUNT_TAIL, LARGE_SECOND_MOUNT_TAIL,
+        LARGE_ENTRY_LIMIT, LARGE_NAME_LIMIT, LARGE_PARENT_REPLACED, LARGE_CASES };
+    for (unsigned int scenario = 0; scenario < LARGE_CASES; ++scenario) {
+        const char *test_name = "large_guest_tree";
+        struct fixture f; struct cli_result out = {0};
+        int result = 0;
+        CHECK(fixture_open(&f) == 0); f.header[0] = AJIU_MANIFEST_V2;
+        CHECK(manifest_write(&f) == 0 && recovery_boot(&f, false) == 0);
+        seam.virtual_directory = openat(f.root, "etc", DIR_FLAGS);
+        seam.virtual_backing = openat(seam.virtual_directory, "payload", O_PATH | O_CLOEXEC);
+        CHECK(seam.virtual_directory >= 0 && seam.virtual_backing >= 0);
+        seam.virtual_count = MAX_ENTRIES + 1U;
+        seam.virtual_name_length = scenario == LARGE_NAMES || scenario == LARGE_NAME_LIMIT ? 255 : 9;
+        if (scenario == LARGE_ENTRY_LIMIT) seam.virtual_count = MUTABLE_MAX_ENTRIES + 1U;
+        if (scenario == LARGE_NAME_LIMIT) seam.virtual_count = (size_t)(MUTABLE_MAX_NAMES / 260) + 1;
+        if (scenario == LARGE_BUSY_TAIL) {
+            struct stat tail; virtual_stat(seam.virtual_count - 1, &tail);
+            CHECK(proc_set_reference(f.proc_thread, "cwd", &tail) == 0);
+        }
+        if (scenario == LARGE_MOUNT_TAIL) seam.virtual_foreign_scan = 1;
+        if (scenario == LARGE_SECOND_MOUNT_TAIL) seam.virtual_foreign_scan = 2;
+        if (scenario == LARGE_PARENT_REPLACED) { seam.replace_scan_parent = true; seam.virtual_count = 0; }
+        seam.enforce_receipt = true;
+        CHECK(recovery_cli(&f, "--recover-remove", false, &out) == 0);
+        if (out.status && scenario < LARGE_BUSY_TAIL) fprintf(stderr, "Large guest scenario %u: %s", scenario, out.json);
+        CHECK(!out.calls.unsafe && !out.calls.rejected);
+        if (scenario < LARGE_BUSY_TAIL) {
+            CHECK(out.status == 0 && strstr(out.json, "\"passed\":true") && strstr(out.json, "\"cleanup_state\":\"removed\""));
+            CHECK(out.calls.virtual_scans == 2 && out.calls.virtual_removed == seam.virtual_count);
+            CHECK(out.calls.unlinks == seam.virtual_count + 7 && out.calls.process_scans == 2 && out.calls.local_syncs == 1);
+            CHECK(faccessat(f.local, f.loaded.name, F_OK, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+        } else {
+            CHECK(out.status == 5 && strstr(out.json, "\"passed\":false") && strstr(out.json, "cleanup_unknown"));
+            CHECK(!out.calls.unlinks && !out.calls.virtual_removed && !out.calls.local_syncs);
+            CHECK(entry_present(&f) && faccessat(f.base, REMOVE_RECEIPT, F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+            if (scenario == LARGE_BUSY_TAIL) {
+                CHECK(out.calls.virtual_scans == 1 && strstr(out.json, "\"stage\":\"recovery_busy\"") && strstr(out.json, "\"errno\":16,"));
+            } else if (scenario == LARGE_MOUNT_TAIL || scenario == LARGE_SECOND_MOUNT_TAIL) {
+                CHECK(out.calls.virtual_scans == (scenario == LARGE_MOUNT_TAIL ? 1U : 2U));
+                CHECK(strstr(out.json, "\"errno\":18,"));
+            } else if (scenario == LARGE_ENTRY_LIMIT || scenario == LARGE_NAME_LIMIT) {
+                CHECK(out.calls.virtual_scans == 1 && strstr(out.json, "\"errno\":75,"));
+                CHECK(strstr(out.json, scenario == LARGE_ENTRY_LIMIT ? "\"stage\":\"scan_entry_limit\"" : "\"stage\":\"scan_name_limit\""));
+            } else {
+                struct stat original, replacement;
+                CHECK(strstr(out.json, "\"errno\":116,"));
+                CHECK(fstatat(f.root, "etc/payload", &replacement, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    fstatat(f.root, "saved-etc/payload", &original, AT_SYMLINK_NOFOLLOW) == 0);
+                CHECK(same_object(&original, &replacement) && same_object(&original, &f.entries[1]));
+                CHECK(fstatat(f.root, "etc", &replacement, AT_SYMLINK_NOFOLLOW) == 0 && !same_object(&replacement, &f.entries[0]));
+            }
+        }
+    done:
+        if (seam.virtual_directory >= 0) close(seam.virtual_directory);
+        if (seam.virtual_backing >= 0) close(seam.virtual_backing);
+        seam.virtual_directory = seam.virtual_backing = -1;
+        if (fixture_close(&f) < 0) { fprintf(stderr, "Large tree fixture cleanup failed errno=%d\n", errno); result = -1; }
+        if (result) { fprintf(stderr, "Large guest scenario failed: %u\n", scenario); return -1; }
+    }
+    puts("Large guest tree: 65537 unique synthetic leaves and >16MiB paths removed through production main; late process references, mounts, new budgets and same-inode child under replaced parent still refuse before unlink. No real large guest or performance proof.");
+    return 0;
+}
+
+static int test_mutable_budget_boundaries(void)
+{
+    const char *test_name = "mutable_budget_boundaries";
+    int result = 0;
+    struct mutable_tree tree = {0};
+    struct stat st = { .st_dev = 1, .st_ino = 2, .st_mode = S_IFREG | 0600 };
+    CHECK(MAX_ENTRIES == 65536U && MAX_NAMES == UINT64_C(16) * 1024 * 1024);
+    CHECK(MUTABLE_MAX_ENTRIES > MAX_ENTRIES && MUTABLE_MAX_NAMES > MAX_NAMES);
+    CHECK(sizeof(struct mutable_entry) < sizeof(struct stat));
+    tree.capacity = MUTABLE_MAX_ENTRIES;
+    tree.entries = calloc(tree.capacity, sizeof(*tree.entries));
+    CHECK(tree.entries);
+    tree.count = MUTABLE_MAX_ENTRIES - 1;
+    CHECK(mutable_remember(&tree, "last", &st, CURRENT_MOUNT, SIZE_MAX) == 0 && tree.count == MUTABLE_MAX_ENTRIES);
+    CHECK(mutable_remember(&tree, "over", &st, CURRENT_MOUNT, SIZE_MAX) == -1 && errno == EOVERFLOW);
+    CHECK(!strcmp(stage, "scan_entry_limit"));
+    free(tree.entries[MUTABLE_MAX_ENTRIES - 1].path); tree.entries[MUTABLE_MAX_ENTRIES - 1].path = NULL;
+    tree.count = 0; tree.names = MUTABLE_MAX_NAMES - sizeof("last");
+    CHECK(mutable_remember(&tree, "last", &st, CURRENT_MOUNT, SIZE_MAX) == 0 && tree.names == MUTABLE_MAX_NAMES);
+    CHECK(mutable_remember(&tree, "over", &st, CURRENT_MOUNT, SIZE_MAX) == -1 && errno == EOVERFLOW);
+    CHECK(!strcmp(stage, "scan_name_limit"));
+    free(tree.entries[0].path); tree.entries[0].path = NULL;
+    tree.count = 0; tree.names = 0;
+ done:
+    if (tree.entries) {
+        free(tree.entries[MUTABLE_MAX_ENTRIES - 1].path);
+        free(tree.entries[0].path);
+    }
+    free(tree.entries);
+    return result;
 }
 
 static int test_removal_scan_budget(void)
@@ -1765,6 +2082,7 @@ static int test_recovery_first_phase_rejection(void)
         CHECK(out.status == 5 && !out.calls.unlinks && entry_present(&f));
         if (scenario == 8) {
             char error[32]; CHECK(snprintf(error, sizeof(error), "\"errno\":%d", EOVERFLOW) > 0 && strstr(out.json, error));
+            CHECK(strstr(out.json, "\"stage\":\"recovery_view_limit\""));
         }
         if (scenario == 6 || scenario == 7)
             CHECK(faccessat(f.base, REMOVE_RECEIPT, F_OK, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
@@ -1886,10 +2204,82 @@ static int test_incomplete_install_rollback(void)
     return result;
 }
 
+static int test_device_renumbering(void)
+{
+    for (unsigned int version = 1; version <= 2; ++version) {
+        for (unsigned int scenario = 0; scenario < 20; ++scenario) {
+            const char *test_name = "device_renumbering";
+            struct fixture f; struct cli_result out = {0};
+            int result = 0, receipt_fd = -1;
+            CHECK(fixture_open(&f) == 0);
+            f.installed_device += 4096;
+            f.header[0] = version == 1 ? AJIU_MANIFEST_V1 : AJIU_MANIFEST_V2;
+            f.header[1] = f.header[3] = f.installed_device;
+            for (size_t i = 0; i < 2; ++i) f.records[i][2] = f.installed_device;
+            if (scenario == 12) ++f.header[1];
+            if (scenario == 13) ++f.records[1][2];
+            CHECK(manifest_write(&f) == 0 && recovery_boot(&f, true) == 0);
+            if (scenario >= 2 && scenario <= 11) {
+                struct stat manifest;
+                CHECK(fstatat(f.base, "manifest", &manifest, AT_SYMLINK_NOFOLLOW) == 0);
+                uint64_t receipt_device = f.installed_device + (scenario == 3 ? 2048 : 0);
+                struct removal_receipt receipt = { .magic = REMOVE_MAGIC, .identity = {
+                    receipt_device, f.base_stat.st_ino, receipt_device, f.root_stat.st_ino,
+                    receipt_device, f.views_stat.st_ino, receipt_device, manifest.st_ino } };
+                memcpy(receipt.instance, f.loaded.name + strlen(PREFIX), sizeof(receipt.instance));
+                memcpy(receipt.boot_id, "11111111-1111-4111-8111-111111111111", sizeof(receipt.boot_id));
+                if (scenario >= 4 && scenario <= 7) ++receipt.identity[(scenario - 4) * 2];
+                if (scenario >= 8 && scenario <= 11) ++receipt.identity[(scenario - 8) * 2 + 1];
+                receipt_fd = openat(f.base, REMOVE_RECEIPT, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                CHECK(receipt_fd >= 0 && fchmod(receipt_fd, 0600) == 0);
+                CHECK(write_all(receipt_fd, &receipt, sizeof(receipt)) == 0 && fsync(receipt_fd) == 0 && fsync(f.base) == 0);
+                struct stat st;
+                CHECK(fstat(receipt_fd, &st) == 0 && remember(&st) == 0);
+                CHECK(close(receipt_fd) == 0); receipt_fd = -1;
+            }
+            if (scenario == 15) node_for(&f.root_stat)->mount_id = CURRENT_MOUNT + 1;
+            if (scenario == 16) node_for(&f.base_stat)->uid = 10000;
+            if (scenario == 17) CHECK(proc_set_reference(f.proc_thread, "cwd", &f.root_stat) == 0);
+            if (scenario == 18) CHECK(fchmodat(f.base, "manifest", 0600, 0) == 0);
+            if (scenario == 19) node_for(&f.views_stat)->mount_id = CURRENT_MOUNT + 1;
+            seam.enforce_receipt = true;
+            CHECK(recovery_cli(&f, scenario == 0 ? "--remove" : "--recover-remove", scenario == 14, &out) == 0);
+            CHECK(!out.calls.unsafe);
+            if (scenario < 4) {
+                char expected[128];
+                CHECK(out.status == 0 && strstr(out.json, "\"passed\":true") && strstr(out.json, "\"cleanup_state\":\"removed\""));
+                CHECK(snprintf(expected, sizeof(expected), "\"device\":%ju,\"inode\":%ju", (uintmax_t)f.installed_device,
+                    (uintmax_t)f.base_stat.st_ino) > 0 && strstr(out.json, expected));
+                CHECK(faccessat(f.local, f.loaded.name, F_OK, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+                CHECK(out.calls.unlinks == 7 && out.calls.local_syncs == 1);
+            } else {
+                CHECK(out.status == 5 && strstr(out.json, "\"passed\":false") && strstr(out.json, "cleanup_unknown"));
+                CHECK(!out.calls.unlinks && !out.calls.local_syncs && !out.calls.rejected && entry_present(&f));
+                const char *expected_stage = scenario < 12 ? "recovery_receipt" :
+                    scenario == 12 ? "existing_manifest_header" : scenario == 13 ? "existing_manifest_records" :
+                    scenario == 15 || scenario == 19 ? "existing_anchors" : scenario == 17 ? "recovery_busy" :
+                    scenario == 18 ? "existing_manifest" : "existing_instance";
+                char stage_json[128];
+                CHECK(snprintf(stage_json, sizeof(stage_json), "\"stage\":\"%s\"", expected_stage) > 0);
+                CHECK(strstr(out.json, stage_json));
+                CHECK(strstr(out.json, scenario == 13 ? "\"errno\":71," :
+                    scenario == 17 ? "\"errno\":16," : "\"errno\":116,"));
+            }
+        done:
+            if (receipt_fd >= 0) close(receipt_fd);
+            if (fixture_close(&f) < 0) { fprintf(stderr, "Device identity fixture cleanup failed errno=%d\n", errno); result = -1; }
+            if (result < 0) { fprintf(stderr, "Device identity scenario version=%u case=%u\n", version, scenario); return result; }
+        }
+    }
+    puts("Device renumbering: v1/v2 removal and retained receipts keep installation identity; mixed devices, changed inodes, mounts, owners, records and active references remain rejected.");
+    return 0;
+}
+
 static int test_recover_remove(void)
 {
     for (int i = 0; i < REC_CASES; ++i) if (test_recovery_case((enum recovery_case)i) < 0) return -1;
-    if (test_recovery_first_phase_rejection() < 0 || test_legacy_receipt_same_boot() < 0 ||
+    if (test_guest_ipc_nodes() < 0 || test_large_guest_tree() < 0 || test_mutable_budget_boundaries() < 0 ||
+        test_device_renumbering() < 0 || test_recovery_first_phase_rejection() < 0 || test_legacy_receipt_same_boot() < 0 ||
         test_recovery_live_process() < 0 || test_incomplete_install_rollback() < 0 ||
         test_boot_source() < 0 || test_partial_internal_retry() < 0 || test_removal_scan_budget() < 0 ||
         test_removal_proc_churn() < 0 || test_removal_proc_guards() < 0 || test_removal_stat_guards() < 0 ||
@@ -1902,7 +2292,9 @@ int main(int argc, char **argv)
 {
     if (argc == 2) {
         int rc;
-        if (!strcmp(argv[1], "removalScanBudget")) rc = test_removal_scan_budget();
+        if (!strcmp(argv[1], "guestIpcNodes")) rc = test_guest_ipc_nodes();
+        else if (!strcmp(argv[1], "largeGuestTree")) rc = test_large_guest_tree() || test_mutable_budget_boundaries();
+        else if (!strcmp(argv[1], "removalScanBudget")) rc = test_removal_scan_budget();
         else if (!strcmp(argv[1], "removalProcChurn")) rc = test_removal_proc_churn();
         else if (!strcmp(argv[1], "removalProcessFinish")) rc = test_removal_process_finish();
         else if (!strcmp(argv[1], "removalProcGuards")) rc = test_removal_proc_guards() || test_removal_stat_guards();

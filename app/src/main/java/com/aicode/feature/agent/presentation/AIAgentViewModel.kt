@@ -104,6 +104,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -231,7 +232,8 @@ class AIAgentViewModel @Inject constructor(
     }
     private data class RestoredSelection(val workspace: WorkspaceSelection, val sessionId: String)
 
-    private val restoredSelection = if (savedStateHandle.get<String>(SAVED_PROCESS) == AIEditorApp.processInstanceId) {
+    private var coldSelectionPending = savedStateHandle.get<String>(SAVED_PROCESS) != AIEditorApp.processInstanceId
+    private var pendingRestoredSelection = if (!coldSelectionPending) {
         val path = savedStateHandle.get<String>(SAVED_WORKSPACE)
         val id = savedStateHandle.get<String>(SAVED_SESSION)
         if (!path.isNullOrBlank() && !id.isNullOrBlank()) {
@@ -241,7 +243,6 @@ class AIAgentViewModel @Inject constructor(
             RestoredSelection(WorkspaceSelection(path, savedStateHandle[SAVED_SELECTION], ref), id)
         } else null
     } else null
-    private var pendingRestoredSelection = restoredSelection
     private val _workspaceSelection = MutableStateFlow(WorkspaceSelection("", null))
     private val _sessionLoadRetry = MutableStateFlow(0L)
     private val _sessionSelectionLoading = MutableStateFlow(false)
@@ -583,15 +584,21 @@ class AIAgentViewModel @Inject constructor(
             })
         }
     }
+    private fun hasActiveRequest(id: String) = id in agentRunManager.activeRequestSessions.value ||
+        id in agentRunManager.savingQueueSessions.value || id in agentRunManager.stoppingSessions.value ||
+        agentRunManager.isSessionRunning(id)
+
     private val recoveryPreparation = combine(
-        agentRunManager.recoveryBusySessions, agentRunManager.consumedRecoveryTargets
-    ) { preparing, _ -> preparing }
+        agentRunManager.recoveryBusySessions, agentRunManager.consumedRecoveryTargets,
+        agentRunManager.activeRequestSessions, agentRunManager.stoppingSessions, agentRunManager.savingQueueSessions
+    ) { preparing, _, _, _, _ -> preparing }
     internal val recoveryBubble: StateFlow<RecoveryBubbleUi> = combine(
         scopedRecovery, recoveryPreparation, agentRunManager.agentStates,
         agentRunManager.compactingSessions, agentRunManager.runningCommandSessions
     ) { snapshot, preparing, states, compacting, commands ->
         val runningSessions = snapshot.items.map { it.target.sessionId }.filterTo(mutableSetOf()) { sid ->
-            sid in compacting || sid in commands || states[sid] == AgentUIState.Loading || states[sid] == AgentUIState.Streaming
+            hasActiveRequest(sid) || sid in compacting || sid in commands ||
+                states[sid] == AgentUIState.Loading || states[sid] == AgentUIState.Streaming
         }
         // Read the committed invalidations here: another combine input may arrive before their flow emission.
         val consumed = agentRunManager.consumedRecoveryTargets.value
@@ -611,6 +618,7 @@ class AIAgentViewModel @Inject constructor(
     fun setWorkspace(path: String, selectionId: String? = null, workspaceRef: WorkspaceRef? = null) {
         val selection = WorkspaceSelection(path, selectionId, workspaceRef)
         if (_workspaceSelection.value == selection) return
+        if (_workspaceSelection.value.path.isNotBlank()) coldSelectionPending = false
         dismissFileMention()
         managedSelectionRequest++
         selectionLoadedWorkspace.value = null
@@ -1511,8 +1519,16 @@ class AIAgentViewModel @Inject constructor(
 
     suspend fun sendSubAgentInstruction(parentId: String, childId: String, text: String): SubAgentInstructionResult {
         if (_currentSessionId.value != parentId) return SubAgentInstructionResult(false, SubAgentInstructionFailure.NOT_OWNED)
-        return subAgentInstructionGateway.send(parentId, childId, text) { id, body, workspace, instructionId ->
-            agentRunManager.enqueueAgentRequest(request = body, projectRoot = workspace, targetSessionId = id, subAgentInstructionId = instructionId)
+        val revision = sessionSelectionRevision
+        return subAgentInstructionGateway.send(
+            parentId, childId, text, context.getString(R.string.subagent_interaction_instruction_cancelled)
+        ) { id, body, workspace, instructionId, onAcceptance ->
+            if (revision != sessionSelectionRevision || workspace != _currentWorkspace.value) {
+                onAcceptance(null)
+            } else agentRunManager.enqueueAgentRequest(
+                request = body, projectRoot = workspace, targetSessionId = id,
+                subAgentInstructionId = instructionId, onAcceptance = onAcceptance
+            )
         }
     }
 
@@ -1524,10 +1540,8 @@ class AIAgentViewModel @Inject constructor(
     }
 
     fun stopOwnedSubAgent(parentId: String, childId: String) {
-        viewModelScope.launch {
-            val child = sessionUseCase.getSessionById(childId) ?: return@launch
-            if (_currentSessionId.value == parentId && child.parentId == parentId) stopAgentSession(childId)
-        }
+        if (_currentSessionId.value != parentId) return
+        agentRunManager.stopOwnedSubAgent(parentId, childId) { _currentSessionId.value == parentId }
     }
 
     val preparingToolArguments: StateFlow<Pair<String?, List<PreparingToolPreviewSnapshot>>> = _currentSessionId
@@ -1707,9 +1721,10 @@ class AIAgentViewModel @Inject constructor(
                     fun selectionUnchanged() = _workspaceSelection.value == selection &&
                         sessionSelectionRevision == revisionBeforeLoad && _currentSessionId.value == selectedBeforeLoad
                     val restored = pendingRestoredSelection?.takeIf { it.workspace == selection }
-                    val savedId = sessionSelectionStore.load(selection.storageKey)?.let { id ->
-                        sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }?.id
+                    val saved = sessionSelectionStore.load(selection.storageKey)?.let { id ->
+                        sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }
                     }
+                    val savedId = saved?.id
                     val alreadySelected = selectedBeforeLoad?.let { id ->
                         sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }?.id
                     }
@@ -1718,7 +1733,11 @@ class AIAgentViewModel @Inject constructor(
                     }
                     val recent = recentWorkspaceSession(selection)
                     val mode = generalSettingsRepository.startupSessionMode()
+                    val restorePending = coldSelectionPending && mode == StartupSessionMode.NEW_SESSION &&
+                        alreadySelected == null && restoredId == null && saved != null && selectionUnchanged() &&
+                        !agentRunManager.isSessionRunning(saved.id) && hasPendingRecovery(saved, selection)
                     currentCoroutineContext().ensureActive()
+                    coldSelectionPending = false
                     pendingRestoredSelection = null
                     if (!selectionUnchanged()) {
                         if (_workspaceSelection.value == selection) selectionLoadedWorkspace.value = path
@@ -1728,7 +1747,7 @@ class AIAgentViewModel @Inject constructor(
                         alreadySelected != null -> alreadySelected
                         savedId != null && agentRunManager.isSessionRunning(savedId) -> savedId
                         restoredId != null -> restoredId
-                        mode == StartupSessionMode.RECENT_SESSION && savedId != null -> savedId
+                        savedId != null && (restorePending || mode == StartupSessionMode.RECENT_SESSION) -> savedId
                         recent == null -> createAndUpsertSession(path, selection)
                         mode == StartupSessionMode.RECENT_SESSION -> recent.id
                         sessionUseCase.isSessionEmpty(recent.id) -> recent.id
@@ -1736,12 +1755,12 @@ class AIAgentViewModel @Inject constructor(
                             ?: if (selectionUnchanged()) createAndUpsertSession(path, selection) else null
                     }
                     currentCoroutineContext().ensureActive()
-                    if (selectionUnchanged()) updateSelectedSession(targetId)
+                    if (selectionUnchanged() && targetId != selectedBeforeLoad) updateSelectedSession(targetId)
                     if (_workspaceSelection.value != selection) return@collectLatest
                     selectionLoadedWorkspace.value = path
 
                     val keepId = _currentSessionId.value
-                    if (restoredId == null && recent != null && keepId != null && sessionSelectionRevision == revisionBeforeLoad + 1) {
+                    if (!restorePending && restoredId == null && recent != null && keepId != null && sessionSelectionRevision == revisionBeforeLoad + 1) {
                         val selectedRevision = sessionSelectionRevision
                         launch(Dispatchers.IO) {
                             if (_workspaceSelection.value == selection && _currentSessionId.value == keepId &&
@@ -1811,20 +1830,38 @@ class AIAgentViewModel @Inject constructor(
         }
     }
 
+    private suspend fun hasPendingRecovery(saved: ChatSessionEntity, selection: WorkspaceSelection): Boolean {
+        fun matches(session: ChatSessionEntity, generation: Long) = session.executionGeneration == generation &&
+            session.workspacePath == selection.path && sessionMatchesWorkspace(session, selection.path, selection.ref, allowLegacy = false)
+        if (saved.workspaceRef != selection.ref || saved.workspacePath != selection.path || !agentRunManager.awaitReady()) return false
+        val scope = RecoveryScope(saved.id, selection.path, saved.executionGeneration)
+        val pending = recoveryRepository.observePending(scope).firstOrNull().orEmpty()
+        val found = pending.any { item ->
+            val request = item.request
+            if (request.sessionId == saved.id) request.generation == scope.generation
+            else chatSessionDao.getById(request.sessionId)?.let { child ->
+                child.parentId == saved.id && matches(child, request.generation)
+            } == true
+        }
+        if (!found) return false
+        val current = chatSessionDao.getById(saved.id) ?: return false
+        return current.parentId == saved.parentId && matches(current, scope.generation)
+    }
+
     internal fun continueRecovery(snapshot: RecoveryBubbleUi, unknownToolsVerified: Boolean = false) {
         val scope = snapshot.scope ?: return
         if (snapshot.busy || scope.sessionId != _currentSessionId.value || scope.workspacePath != _currentWorkspace.value) return
         val session = currentSessionState.value?.takeIf { it.id == scope.sessionId } ?: return
         if (session.hasInvalidWorkspaceIdentity) { mutableWorkflowProblem.value = R.string.chat_workspace_identity_invalid; return }
         if (session.workspaceRef == null) { requestLegacySessionAssociation(); return }
-        agentRunManager.continueRecovery(scope, snapshot.continueTargets, unknownToolsVerified)
+        agentRunManager.continueRecovery(scope, snapshot.continueTargets.filterNot { hasActiveRequest(it.sessionId) }, unknownToolsVerified)
     }
 
     internal fun abandonRecovery(snapshot: RecoveryBubbleUi) {
         val scope = snapshot.scope ?: return
         if (snapshot.busy || scope.sessionId != _currentSessionId.value || scope.workspacePath != _currentWorkspace.value) return
         val targets = snapshot.batch.map { it.target }.filterNot { target ->
-            agentRunManager.isSessionRunning(target.sessionId) ||
+            hasActiveRequest(target.sessionId) ||
                 target.sessionId in agentRunManager.runningCommandSessions.value ||
                 target.sessionId in agentRunManager.compactingSessions.value ||
                 target.sessionId in agentRunManager.recoveryBusySessions.value

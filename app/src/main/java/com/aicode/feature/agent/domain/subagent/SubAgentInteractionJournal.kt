@@ -4,14 +4,22 @@ import androidx.room.withTransaction
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.SubAgentInteractionDao
+import com.aicode.feature.agent.data.local.dao.confirmedFinalMessageId
+import com.aicode.feature.agent.data.local.dao.isValidFinalAnswer
+import com.aicode.feature.agent.data.local.dao.retireUnstartedInput
+import com.aicode.feature.agent.data.local.dao.stopChildRequest
 import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
 import com.aicode.feature.agent.domain.notification.AgentMessageAction
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.NotificationOutcome
 import com.aicode.feature.agent.domain.notification.PendingNotification
+import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
+import com.aicode.feature.agent.domain.recovery.cancelUnstartedCard
+import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -40,20 +48,93 @@ class SubAgentInteractionJournal private constructor(
     suspend fun record(
         event: SubAgentEvent,
         finish: (suspend () -> Boolean)? = null
-    ): SubAgentInteractionEntity {
+    ): SubAgentInteractionEntity = requireNotNull(record(event, finish, onlyNew = false))
+
+    internal suspend fun recordParentStopOnce(event: SubAgentEvent): SubAgentInteractionEntity? {
+        require(event.stoppedByParent)
+        return record(event, null, onlyNew = true)
+    }
+
+    private suspend fun record(event: SubAgentEvent, finish: (suspend () -> Boolean)?, onlyNew: Boolean): SubAgentInteractionEntity? {
         notifications.initialize()
         return transaction {
             val existing = interactionDao.getById(event.eventId)
             if (existing != null) {
+                if (onlyNew) return@transaction null
                 val entry = existingFor(event, existing)
                 enqueueNotification(entry, runMessageIds = event.runMessageIds)
                 return@transaction entry
             }
             if (finish != null && !finish()) throw CancellationException("Subagent run no longer owned")
-            val entry = recordEntry(event)
+            val terminal = when {
+                event.stoppedByParent && database != null -> stopChild(event, database) ?: return@transaction null
+                finish != null -> settledTerminal(event)
+                else -> event
+            }
+            val entry = recordEntry(terminal)
+            if (terminal.type == SubAgentEventType.INSTRUCTION_CANCELLED && database != null) {
+                val dao = database.agentRecoveryDao()
+                for (request in dao.requestsForSession(entry.subSessionId)) {
+                    if (request.generation == entry.generation && request.status !in listOf("COMPLETED", "ABANDONED") &&
+                        request.payloadJson.contains(checkNotNull(entry.instructionId))) {
+                        dao.retireUnstartedInput(request, System.currentTimeMillis())
+                    }
+                }
+            }
             enqueueNotification(entry, runMessageIds = event.runMessageIds)
             entry
         }
+    }
+
+    private suspend fun stopChild(event: SubAgentEvent, db: AgentDatabase): SubAgentEvent? {
+        val child = chatSessionDao.getById(event.subSessionId) ?: return event
+        val parent = chatSessionDao.getById(event.parentSessionId) ?: return event
+        if (child.parentId != parent.id || child.workspacePath != parent.workspacePath ||
+            child.hasInvalidWorkspaceIdentity || parent.hasInvalidWorkspaceIdentity || child.workspaceRef != parent.workspaceRef ||
+            event.generation != null && event.generation != child.executionGeneration ||
+            event.parentGeneration != null && event.parentGeneration != parent.executionGeneration) {
+            throw CancellationException("Subagent stop target changed")
+        }
+        val dao = db.agentRecoveryDao()
+        val target = event.stopTarget
+        val runId = event.runId ?: if (target == null) interactionDao.latestExecution(parent.id, child.id, null)?.runId else target.runId
+        val requestId = target?.requestId ?: runId?.let { dao.runRow(it)?.requestId } ?: return event
+        val request = dao.requestRow(requestId) ?: return event
+        if (request.sessionId != child.id || request.generation != child.executionGeneration ||
+            runId != null && request.activeRunId != runId) throw CancellationException("Subagent request changed")
+        if (request.status in listOf("COMPLETED", "ABANDONED")) return null
+        if (request.status !in listOf("QUEUED", "RUNNING")) return if (runId == null && target != null) event else null
+        val bound = event.copy(runId = request.activeRunId, generation = child.executionGeneration,
+            parentGeneration = parent.executionGeneration)
+        val now = System.currentTimeMillis()
+        dao.stopChildRequest(request, now)
+        if (dao.requestRow(request.id)?.status == "COMPLETED") return settledTerminal(bound)
+        if (request.payloadJson.contains("\"subAgentInstructionId\"")) {
+            db.cancelUnstartedCard(request, Json.decodeFromString<RecoveryRequestPayload>(request.payloadJson), event.detail, now)
+        }
+        return bound
+    }
+
+    private suspend fun settledTerminal(event: SubAgentEvent): SubAgentEvent {
+        if (event.runId == null || event.type != SubAgentEventType.FAILED && event.type != SubAgentEventType.STOPPED) return event
+        val run = interactionDao.recoveryRunsForChild(event.subSessionId).find { it.id == event.runId } ?: return event
+        if (run.status != "COMPLETED" || event.generation != null && event.generation != run.generation) return event
+        val start = interactionDao.latestExecution(event.parentSessionId, event.subSessionId, run.id) ?: return event
+        val parent = chatSessionDao.getById(event.parentSessionId) ?: return event
+        if (event.parentGeneration != null && event.parentGeneration != parent.executionGeneration ||
+            chatSessionDao.getById(event.subSessionId)?.executionGeneration != run.generation) return event
+        val source = confirmedAnswer(start, run, parent.executionGeneration) ?: return event
+        return event.copy(type = SubAgentEventType.COMPLETED, detail = "", origin = null,
+            sourceMessageId = source.takeIf { it.isAssistantBody() }?.id)
+    }
+
+    private suspend fun confirmedAnswer(
+        start: SubAgentInteractionEntity, run: RecoveryRunEntity, parentGeneration: Long
+    ): AgentMessageEntity? {
+        if (start.kind != SubAgentEventType.STARTED.name || start.runId != run.id || start.subSessionId != run.sessionId ||
+            start.generation != run.generation || start.parentGeneration != parentGeneration) return null
+        val source = agentMessageDao.getMessageById(run.confirmedFinalMessageId() ?: return null) ?: return null
+        return source.takeIf { it.sessionId == run.sessionId && it.isValidFinalAnswer() }
     }
 
     suspend fun isCurrent(entry: SubAgentInteractionEntity): Boolean {
@@ -112,7 +193,8 @@ class SubAgentInteractionJournal private constructor(
             source
         }
         val start = if (event.type in setOf(SubAgentEventType.COMPLETED, SubAgentEventType.FAILED,
-                SubAgentEventType.STOPPED, SubAgentEventType.INTERRUPTED)) {
+                SubAgentEventType.STOPPED, SubAgentEventType.INTERRUPTED) &&
+            !(event.stoppedByParent && event.stopTarget != null && event.runId == null)) {
             interactionDao.latestExecution(parent.id, child.id, event.runId)
         } else null
         val entry = SubAgentInteractionEntity(
@@ -151,7 +233,8 @@ class SubAgentInteractionJournal private constructor(
                 val parent = chatSessionDao.getById(start.parentSessionId) ?: continue
                 val child = chatSessionDao.getById(start.subSessionId) ?: continue
                 if (child.parentId != parent.id) continue
-                if (start.generation != null && start.generation != child.executionGeneration) continue
+                if (start.generation != null && start.generation != child.executionGeneration ||
+                    start.parentGeneration != null && start.parentGeneration != parent.executionGeneration) continue
                 val runs = interactionDao.recoveryRunsForChild(child.id)
                 val run = if (start.runId != null) runs.find { it.id == start.runId } else runs.firstOrNull {
                     it.generation == child.executionGeneration &&
@@ -160,8 +243,25 @@ class SubAgentInteractionJournal private constructor(
                 }
                 // 没有执行代际的旧导入日志只读；恢复账本才能证明它属于待恢复执行。
                 if (start.generation == null && run == null) continue
-                if (run != null && (run.generation != child.executionGeneration ||
-                        run.status == "RUNNING" || run.status == "COMPLETED")) continue
+                if (run != null && (run.generation != child.executionGeneration || run.status in listOf("RUNNING", "ABANDONED"))) continue
+                if (run?.status == "COMPLETED") {
+                    val source = confirmedAnswer(start, run, parent.executionGeneration) ?: continue
+                    val body = source.takeIf { it.isAssistantBody() }
+                    val completed = start.copy(
+                        id = "terminal-${run.id}",
+                        kind = SubAgentEventType.COMPLETED.name,
+                        content = body?.content.orEmpty(),
+                        timestamp = maxOf(run.endedAt ?: run.updatedAt, start.timestamp + 1),
+                        origin = SubAgentEventType.COMPLETED.defaultOrigin(),
+                        sourceMessageId = body?.id,
+                        instructionId = null
+                    )
+                    if (interactionDao.insertIgnore(completed) != -1L) {
+                        recovered += completed
+                        enqueueNotification(completed, requiresConfirmation = true)
+                    }
+                    continue
+                }
                 val interrupted = start.copy(
                     id = "interrupted:${start.id}",
                     kind = SubAgentEventType.INTERRUPTED.name,
@@ -193,6 +293,7 @@ class SubAgentInteractionJournal private constructor(
         if (parent.executionGeneration != parentGeneration) return
         if (child != null && child.executionGeneration != childGeneration) return
         val kind = SubAgentEventType.valueOf(entry.kind)
+        if (kind == SubAgentEventType.STOPPED && entry.origin == "PARENT") return
         val item: PendingNotification
         val recipient: String
         val generation: Long
@@ -258,7 +359,7 @@ class SubAgentInteractionJournal private constructor(
     private fun existingFor(event: SubAgentEvent, entry: SubAgentInteractionEntity): SubAgentInteractionEntity {
         require(entry.parentSessionId == event.parentSessionId &&
             entry.subSessionId == event.subSessionId && entry.kind == event.type.name &&
-            entry.instructionId == event.instructionId &&
+            entry.instructionId == event.instructionId && (!event.stoppedByParent || entry.origin == "PARENT") &&
             (event.generation == null || entry.generation == event.generation) &&
             (event.parentGeneration == null || entry.parentGeneration == event.parentGeneration) &&
             (event.runId == null || entry.runId == event.runId)) {

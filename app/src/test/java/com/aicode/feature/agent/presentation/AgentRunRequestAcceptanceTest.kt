@@ -41,6 +41,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.resetMain
@@ -249,6 +250,7 @@ class AgentRunRequestAcceptanceTest {
     @Test
     fun rejectedQueuedEnqueueReportsNullOnceAndKeepsTheQueueEmpty() = runTest(dispatcher, timeout = 15.seconds) {
         val current = startCurrent()
+        val runningState = manager.agentStates.value[PARENT]
         rejectEnqueue = true
         val receipt = Receipt()
         enqueue("rejected", receipt)
@@ -259,6 +261,7 @@ class AgentRunRequestAcceptanceTest {
         assertEquals(listOf("current"), executions)
         assertEquals(1, ledger.requests.size)
         assertTrue(current.job.isActive)
+        assertEquals(runningState, manager.agentStates.value[PARENT])
     }
 
     @Test
@@ -447,6 +450,16 @@ class AgentRunRequestAcceptanceTest {
         assertEquals(listOf<String?>(null), receipt.values)
         assertTrue(queue().isEmpty())
         assertEquals(listOf("current"), executions)
+    }
+
+    @Test
+    fun directCancellationAfterEnqueueCommitLeavesAVisibleRequestWithoutBlockingTheNextTurn() = runTest(dispatcher, timeout = 15.seconds) {
+        assertCancelledCommittedEnqueueRemainsRecoverable(current = null)
+    }
+
+    @Test
+    fun busyQueueCancellationAfterEnqueueCommitLeavesAVisibleRequestWithoutBlockingTheNextTurn() = runTest(dispatcher, timeout = 15.seconds) {
+        assertCancelledCommittedEnqueueRemainsRecoverable(current = startCurrent())
     }
 
     @Test
@@ -1079,6 +1092,49 @@ class AgentRunRequestAcceptanceTest {
         }
     }
 
+    private suspend fun TestScope.assertCancelledCommittedEnqueueRemainsRecoverable(current: Turn?) {
+        val gate = Gate().also { afterEnqueue = it }
+        val receipt = Receipt()
+        val input = "cancel after commit"
+        if (current == null) execute(input, receipt) else enqueue(input, receipt)
+        val submission = gate.entered.await()
+        val committed = request(input)
+        assertEquals("QUEUED", committed.status)
+        assertTrue(receipt.values.isEmpty())
+        assertTrue(queue().isEmpty())
+
+        submission.cancelAndJoin()
+        gate.release.complete(Unit)
+        runCurrent()
+        assertEquals(listOf<String?>(null), receipt.values)
+        assertEquals("AWAITING_CONFIRMATION", ledger.requests.getValue(committed.id).status)
+        assertTrue(queue().isEmpty())
+        if (current != null) {
+            assertTrue(current.job.isActive)
+            finish(current)
+            runCurrent()
+        }
+        assertNull(fixture.jobs[PARENT])
+        assertEquals(listOfNotNull(current?.request), executions)
+        ledger.refreshPendingScopeRows()
+        val bubble = fixture.viewModel.recoveryBubble.first { it.scope?.sessionId == PARENT }
+        assertEquals(listOf(committed.id), bubble.continueTargets.map { it.requestId })
+        assertNull(bubble.items.single().target.activeRunId)
+
+        val next = Receipt()
+        enqueue("next input", next)
+        assertEquals(PARENT, next.first.await())
+        val turn = starts.receive()
+        assertEquals("next input", turn.request)
+        finish(turn)
+        runCurrent()
+        assertEquals(listOfNotNull(current?.request, "next input"), executions)
+        assertEquals("COMPLETED", request("next input").status)
+        assertEquals("AWAITING_CONFIRMATION", ledger.requests.getValue(committed.id).status)
+        assertTrue(ledger.runs.values.none { it.requestId == committed.id })
+        assertEquals(listOf<String?>(null), receipt.values)
+    }
+
     private fun enqueue(request: String, receipt: Receipt) {
         manager.enqueueAgentRequest(request, projectRoot = WORKSPACE, targetSessionId = PARENT, onAcceptance = receipt.callback)
     }
@@ -1154,11 +1210,11 @@ class AgentRunRequestAcceptanceTest {
     }
 
     private class Gate {
-        val entered = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Job>()
         val release = CompletableDeferred<Unit>()
 
         suspend fun awaitRelease() {
-            entered.complete(Unit)
+            entered.complete(requireNotNull(currentCoroutineContext()[Job]))
             release.await()
         }
     }

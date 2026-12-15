@@ -42,6 +42,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -422,45 +423,76 @@ internal class ChrootRuntimeFacade internal constructor(
         profile: ContainerProfile,
         expectedRoot: RootAccessState
     ): LocalRuntimeRemoval = withContext(Dispatchers.IO) {
-        val instance = profile.chrootInstance ?: throw IOException("CHROOT instance is missing")
-        require(profile.isChroot && !profile.isBuiltin)
-        if (recovery.canRepairInterruptedWrite.value) repairJournalFromUser(profile, expectedRoot)
-        if (!busyInstances.add(instance.id)) throw IOException("CHROOT instance operation is already in progress")
-        changed()
+        var phase = ChrootRemovalPhase.JOURNAL_CHECK
+        fun beginPhase(next: ChrootRemovalPhase) {
+            phase = next
+            FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=${phase.name};event=BEGIN")
+        }
+        fun endPhase(completed: ChrootRemovalPhase = phase) {
+            FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=${completed.name};event=END")
+        }
         try {
-            if (journalRepairBusy.get() || !recovery.isHealthy.value || !installer.isHealthy.value) {
-                throw IOException("CHROOT journal requires repair before recovery removal")
-            }
-            val snapshot = settings.captureProfileSnapshot()
-            if (snapshot.profiles.singleOrNull { it.id == profile.id } != profile) {
-                throw CancellationException("CHROOT recovery removal profile changed")
-            }
-            val session = sessionFactory.ensureFromUser(expectedRoot)
-            // UNKNOWN stays recorded. Native removal verifies that this instance has no
-            // remaining users before deleting it during the current boot.
-            authority.withLock {
-                invalidateIssuances { it.instanceId == instance.id }
-                bindings.values.toList().filter { it.request.sources.profile.chrootInstance?.id == instance.id }.forEach(::revokeBinding)
-            }
-            withTimeoutOrNull(ChrootRuntimeTimeouts.CLEANUP_AWAIT_TIMEOUT_MS) { manager.stopAndAwaitInstance(instance.id) }
-                ?: throw IOException("CHROOT launches have not settled for recovery removal")
-            if (manager.instanceState(instance.id).activeLaunches != 0) throw IOException("CHROOT instance is still active")
-            settings.checkProfileSnapshot(snapshot)
-            sessionFactory.checkSession(session)
-            installer.recoverAndRemoveFromUser(instance, expectedRoot, expectedSession = session, checkCurrent = {
+            beginPhase(phase)
+            val instance = profile.chrootInstance ?: throw IOException("CHROOT instance is missing")
+            require(profile.isChroot && !profile.isBuiltin)
+            if (recovery.canRepairInterruptedWrite.value) repairJournalFromUser(profile, expectedRoot)
+            if (!busyInstances.add(instance.id)) throw IOException("CHROOT instance operation is already in progress")
+            changed()
+            try {
+                if (journalRepairBusy.get() || !recovery.isHealthy.value || !installer.isHealthy.value) {
+                    throw IOException("CHROOT journal requires repair before recovery removal")
+                }
+                endPhase()
+                beginPhase(ChrootRemovalPhase.REVIEW)
+                val snapshot = settings.captureProfileSnapshot()
+                if (snapshot.profiles.singleOrNull { it.id == profile.id } != profile) {
+                    throw CancellationException("CHROOT recovery removal profile changed")
+                }
+                endPhase()
+                beginPhase(ChrootRemovalPhase.ROOT_SESSION)
+                val session = sessionFactory.ensureFromUser(expectedRoot)
+                endPhase()
+                // UNKNOWN stays recorded. Native removal verifies that this instance has no
+                // remaining users before deleting it during the current boot.
+                beginPhase(ChrootRemovalPhase.STOP_TASKS)
+                authority.withLock {
+                    invalidateIssuances { it.instanceId == instance.id }
+                    bindings.values.toList().filter { it.request.sources.profile.chrootInstance?.id == instance.id }.forEach(::revokeBinding)
+                }
+                withTimeoutOrNull(ChrootRuntimeTimeouts.CLEANUP_AWAIT_TIMEOUT_MS) { manager.stopAndAwaitInstance(instance.id) }
+                    ?: throw ChrootRemovalException(ChrootRemovalDiagnostic.check(phase, ChrootRemovalFailureReason.TIMEOUT))
+                if (manager.instanceState(instance.id).activeLaunches != 0) throw IOException("CHROOT instance is still active")
+                endPhase()
+                beginPhase(ChrootRemovalPhase.REVIEW)
                 settings.checkProfileSnapshot(snapshot)
                 sessionFactory.checkSession(session)
-                if (authority.accessState.value != expectedRoot) throw CancellationException("Root authority changed before recovery removal")
-            }) {
-                sessionFactory.checkSession(session)
-                settings.publishChrootInstance(snapshot, profile, null) {
+                endPhase()
+                beginPhase(ChrootRemovalPhase.NATIVE_REMOVE)
+                installer.recoverAndRemoveFromUser(instance, expectedRoot, expectedSession = session, checkCurrent = {
+                    settings.checkProfileSnapshot(snapshot)
                     sessionFactory.checkSession(session)
-                    if (authority.accessState.value != expectedRoot) throw CancellationException("Root authority changed before removal publication")
-                }
+                    if (authority.accessState.value != expectedRoot) throw CancellationException("Root authority changed before recovery removal")
+                }) {
+                    beginPhase(ChrootRemovalPhase.PUBLISH_INSTANCE)
+                    sessionFactory.checkSession(session)
+                    settings.publishChrootInstance(snapshot, profile, null) {
+                        sessionFactory.checkSession(session)
+                        if (authority.accessState.value != expectedRoot) throw CancellationException("Root authority changed before removal publication")
+                    }
+                    endPhase()
+                }.also { endPhase(ChrootRemovalPhase.NATIVE_REMOVE) }
+            } finally {
+                busyInstances.remove(instance.id)
+                changed()
             }
-        } finally {
-            busyInstances.remove(instance.id)
-            changed()
+        } catch (failure: CancellationException) {
+            if (failure is TimeoutCancellationException && currentCoroutineContext()[Job]?.isActive == true) {
+                throw ChrootRemovalException(ChrootRemovalDiagnostic.check(phase, ChrootRemovalFailureReason.TIMEOUT), failure)
+            }
+            throw failure
+        } catch (failure: Exception) {
+            if (failure is ChrootRemovalException || failure is ChrootRemovalBusyException) throw failure
+            throw ChrootRemovalException(ChrootRemovalDiagnostic.fromFailure(phase, failure), failure)
         }
     }
 

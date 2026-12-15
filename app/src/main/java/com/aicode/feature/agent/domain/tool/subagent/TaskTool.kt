@@ -541,6 +541,7 @@ class TaskTool @Inject constructor(
         if (subSessionId.isNullOrBlank()) {
             return ToolResult.Error("参数无效：id 不能为空", "INVALID_ARGS")
         }
+        val target = eventBus.stopTarget(subSessionId)
         val sub = sessionUseCase.getSessionById(subSessionId)
             ?: return ToolResult.Error("子会话不存在：$subSessionId", "SESSION_NOT_FOUND")
         if (sub.parentId != context.sessionId) {
@@ -553,7 +554,7 @@ class TaskTool @Inject constructor(
                 parentSessionId = context.sessionId!!,
                 type = SubAgentEventType.STOPPED,
                 detail = "Stopped by parent via task(action=\"stop\")",
-                origin = "PARENT"
+                origin = "PARENT", generation = sub.executionGeneration, stopTarget = target
             )
         )
         return ToolResult.Success(

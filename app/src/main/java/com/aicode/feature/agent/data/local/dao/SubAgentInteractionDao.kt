@@ -20,6 +20,13 @@ interface SubAgentInteractionDao {
     suspend fun getById(id: String): SubAgentInteractionEntity?
 
     @Query("""
+        SELECT EXISTS(SELECT 1 FROM subagent_interactions
+            WHERE parentSessionId = :parentId AND subSessionId = :childId
+              AND instructionId = :instructionId AND kind IN ('STARTED', 'INSTRUCTION_CANCELLED'))
+    """)
+    suspend fun hasInstructionResolution(parentId: String, childId: String, instructionId: String): Boolean
+
+    @Query("""
         SELECT id, parentSessionId, subSessionId, kind, timestamp, origin, sourceMessageId, title, model, instructionId, agentName,
                substr(content, 1, 240) AS preview
         FROM subagent_interactions WHERE parentSessionId = :parentId

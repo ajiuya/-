@@ -2,9 +2,13 @@ package com.aicode.feature.settings.presentation
 
 import androidx.lifecycle.ViewModel
 import com.aicode.R
+import com.aicode.core.util.FileLogger
 import androidx.lifecycle.viewModelScope
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalBusyException
+import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalDiagnostic
+import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalException
+import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalPhase
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeRemoval
@@ -85,7 +89,8 @@ internal data class ChrootSettingsUiState(
     val workingAction: ChrootInstanceAction? = null,
     val error: Int? = null,
     val addition: ContainerProfileAdditionUiState? = null,
-    val info: Int? = null
+    val info: Int? = null,
+    val errorDiagnostic: String? = null
 )
 
 @HiltViewModel
@@ -192,7 +197,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
     }
 
     fun requestInstanceAction(profileId: String, action: ChrootInstanceAction) {
-        runAction(profileId, null) {
+        runAction(profileId, null, reportRemovalFailure = action.removesProfile) {
             val snapshot = containers.captureProfileSnapshot()
             val profile = snapshot.profiles.firstOrNull { it.id == profileId && it.isChroot }
                 ?: error("CHROOT profile is no longer available")
@@ -219,7 +224,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
     }
 
     // Both result dialogs use the existing settings dismissal callback.
-    fun clearError() = _uiState.update { it.copy(error = null, info = null) }
+    fun clearError() = _uiState.update { it.copy(error = null, info = null, errorDiagnostic = null) }
 
     fun confirm() {
         val confirmation = _uiState.value.confirmation ?: return
@@ -227,11 +232,19 @@ internal class ChrootSettingsViewModel @Inject constructor(
         _uiState.update { it.copy(confirmation = null) }
         if (confirmation !is ChrootConfirmation.Instance) return
         runAction(confirmation.profile.id, confirmation.action) {
+            if (confirmation.action.removesProfile) {
+                FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.ROOT_STATE.name};event=BEGIN")
+            }
             require(rootSettings.snapshot() == confirmation.rootState) { "Root authority changed; review a new summary" }
+            if (confirmation.action.removesProfile) {
+                FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.ROOT_STATE.name};event=END")
+            }
             containers.checkProfileSnapshot(confirmation.snapshot)
             val profile = confirmation.profile
             if (confirmation.action.removesProfile) {
+                FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.PROFILE_SNAPSHOT.name};event=BEGIN")
                 val current = containers.captureProfileSnapshot()
+                FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.PROFILE_SNAPSHOT.name};event=END")
                 containers.checkProfileSnapshot(confirmation.snapshot)
                 if (current.chrootRemovalFallback(profile) != confirmation.snapshot.chrootRemovalFallback(profile)) {
                     throw CancellationException("CHROOT removal fallback changed after review")
@@ -266,9 +279,18 @@ internal class ChrootSettingsViewModel @Inject constructor(
 
     private suspend fun finishRemoval(confirmation: ChrootConfirmation.Instance) {
         currentCoroutineContext().ensureActive()
-        containers.finishChrootRemoval(confirmation.snapshot, confirmation.profile, confirmation.importCopy) { mode ->
-            modeSettings.setExecutionMode(mode)
-            modeHolder.setMode(mode)
+        try {
+            FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.FINISH_CONFIGURATION.name};event=BEGIN")
+            containers.finishChrootRemoval(confirmation.snapshot, confirmation.profile, confirmation.importCopy) { mode ->
+                modeSettings.setExecutionMode(mode)
+                modeHolder.setMode(mode)
+            }
+            FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.FINISH_CONFIGURATION.name};event=END")
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            throw ChrootRemovalException(ChrootRemovalDiagnostic.fromFailure(
+                ChrootRemovalPhase.FINISH_CONFIGURATION, failure), failure)
         }
     }
 
@@ -280,17 +302,24 @@ internal class ChrootSettingsViewModel @Inject constructor(
         action: ChrootInstanceAction?,
         onFailure: ((Int) -> Unit)? = null,
         onCancelled: (() -> Unit)? = null,
+        reportRemovalFailure: Boolean = action?.removesProfile == true,
         block: suspend () -> Unit
     ): Job? {
         if (_uiState.value.workingProfileId != null) return null
-        _uiState.update { it.copy(workingProfileId = profileId, workingAction = action, error = null, info = null) }
+        _uiState.update { it.copy(workingProfileId = profileId, workingAction = action, error = null, info = null, errorDiagnostic = null) }
         return viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            fun fail(reason: Int) {
-                if (onFailure != null) onFailure(reason) else _uiState.update { it.copy(error = reason) }
+            fun fail(reason: Int, diagnostic: String? = null) {
+                if (onFailure != null) onFailure(reason) else _uiState.update { it.copy(error = reason, errorDiagnostic = diagnostic) }
             }
             try {
+                if (reportRemovalFailure) {
+                    FileLogger.i("ChrootInstance", "action=${action?.name ?: "REVIEW"};phase=${ChrootRemovalPhase.REVIEW.name};event=BEGIN")
+                }
                 currentCoroutineContext().ensureActive()
                 block()
+                if (reportRemovalFailure) {
+                    FileLogger.i("ChrootInstance", "action=${action?.name ?: "REVIEW"};phase=${ChrootRemovalPhase.REVIEW.name};event=END")
+                }
             } catch (failure: CancellationException) {
                 if (currentCoroutineContext()[Job]?.isActive != true) {
                     onCancelled?.invoke()
@@ -298,12 +327,17 @@ internal class ChrootSettingsViewModel @Inject constructor(
                 }
                 fail(R.string.container_chroot_summary_stale)
             } catch (failure: Exception) {
+                val diagnostic = if (reportRemovalFailure) {
+                    ChrootRemovalDiagnostic.fromFailure(ChrootRemovalPhase.REVIEW, failure).summary().also {
+                        FileLogger.w("ChrootInstance", "action=${action?.name ?: "REVIEW"};$it")
+                    }
+                } else null
                 fail(when (failure) {
                     is AddRootDisabled -> R.string.container_chroot_root_disabled
                     is UnpublishedInstall -> R.string.container_chroot_status_unpublished
                     is ChrootRemovalBusyException -> R.string.container_chroot_removal_busy
                     else -> R.string.container_chroot_operation_failed
-                })
+                }, diagnostic)
             } finally {
                 _uiState.update { state -> state.copy(
                     workingProfileId = null,

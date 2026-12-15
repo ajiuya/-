@@ -418,6 +418,7 @@
     <string name="chat_context_usage_estimated">Estimated input budget usage: %1$d%%</string>
     <string name="agent_input_budget_exceeded">Context exceeds the model input budget. Shorten the input or reduce tool definitions.</string>
     <string name="agent_output_budget_insufficient">The remaining output budget cannot fit the selected thinking budget and response. Shorten the context or choose another model or thinking level, then retry.</string>
+    <string name="agent_response_storage_truncated">The response was too long to save in full. Review the saved text before deciding whether to continue.</string>
 
     <!-- Settings menu titles -->
     <string name="settings_title">Settings</string>
@@ -2795,6 +2796,7 @@
     <string name="container_chroot_error_title">CHROOT operation did not complete</string>
     <string name="container_chroot_operation_failed">Validation of the current source, Root permission, instance identity, runtime records, processes, or mounts failed. Review the state before retrying. The configuration is kept until deletion is confirmed complete.</string>
     <string name="container_chroot_error_message">%1$s\nReview the state in Edit and check Repair runtime records or Remove abnormal instance.</string>
+    <string name="container_chroot_error_diagnostic">Diagnostic information (long-press to copy)</string>
     <string name="container_chroot_owner_agent">AI session</string>
     <string name="container_chroot_owner_terminal">Terminal</string>
     <string name="container_chroot_owner_git">Git operation</string>
@@ -2925,8 +2927,8 @@
     <string name="chat_workspace_identity_invalid">This session has an invalid execution environment reference. Its history is read-only; it cannot run or be associated with another environment.</string>
     <string name="chat_legacy_associate">Associate environment</string>
     <string name="chat_legacy_unassociated">This legacy session has no execution environment association. Confirm an association before running.</string>
-    <string name="chat_legacy_association_confirm">Associate this legacy session and its children with the execution environment of the current workspace “%1$s”? This only saves ownership. It does not send messages or resume previous tasks. Stop all related sessions first.</string>
-    <string name="chat_legacy_association_failed">The environment could not be associated. The workspace may have changed or related sessions may still be running. Confirm the association again.</string>
+    <string name="chat_legacy_association_confirm">Associate this legacy session and its children with the execution environment of the current workspace “%1$s”? Stop related runs first. Pending tasks verified against this environment still require separate confirmation. Linking does not send messages or restore approvals.</string>
+    <string name="chat_legacy_association_failed">Could not link the environment. Switch back to the original environment and check for active runs, paused dispatch, or pending tasks whose origin cannot be verified.</string>
     <string name="plugin_session_create">New session</string>
     <string name="plugin_session_manage">Manage external session</string>
     <string name="plugin_session_rename">Rename session</string>

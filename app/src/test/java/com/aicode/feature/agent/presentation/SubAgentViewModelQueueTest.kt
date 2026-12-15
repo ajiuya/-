@@ -2,6 +2,7 @@ package com.aicode.feature.agent.presentation
 
 import android.app.Application
 import android.content.Context
+import androidx.compose.runtime.mutableStateOf
 import androidx.test.core.app.ApplicationProvider
 import com.aicode.feature.agent.data.local.dao.SubAgentInteractionMetadata
 import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
@@ -13,6 +14,8 @@ import com.aicode.feature.agent.domain.subagent.SubAgentEventType
 import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
+import com.aicode.feature.agent.presentation.component.SubAgentInstructionState
+import com.aicode.feature.agent.presentation.component.SubAgentInstructionUiState
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import io.mockk.Runs
 import io.mockk.coEvery
@@ -153,6 +156,42 @@ class SubAgentViewModelQueueTest {
 
         assertEquals(listOf(accepted), vm.queuedRequests.value)
         assertTrue(fixture.notifications.peek(CHILD).isEmpty())
+        verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun cardDraftWaitsForManagerAndSurvivesRejectedPersistence() = runTest(dispatcher) {
+        val vm = fixture.viewModel
+        fixture.jobs[CHILD] = Job()
+        vm.selectSession(PARENT)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) } coAnswers {
+            entered.complete(Unit)
+            release.await()
+            throw IllegalStateException("storage unavailable")
+        }
+        val draft = "  retain this instruction  "
+        val state = SubAgentInstructionState(mutableStateOf(SubAgentInstructionUiState(draft)))
+        val delivery = launch { state.send { vm.sendSubAgentInstruction(PARENT, CHILD, it) } }
+        try {
+            entered.await()
+            assertTrue(state.value.sending)
+            assertFalse(state.value.sentNotice)
+            assertEquals(draft, state.value.draft)
+        } finally {
+            release.complete(Unit)
+            delivery.join()
+        }
+        assertFalse(state.value.sending)
+        assertFalse(state.value.sentNotice)
+        assertEquals(SubAgentInstructionFailure.SEND_FAILED, state.value.failure)
+        assertEquals(draft, state.value.draft)
+        assertTrue(fixture.manager.queuedRequests.value[CHILD].isNullOrEmpty())
+        coVerify(exactly = 1) { fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+        coVerify(exactly = 1) { fixture.journal.record(match {
+            it.type == SubAgentEventType.INSTRUCTION_CANCELLED && it.subSessionId == CHILD && it.detail.isNotBlank()
+        }) }
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
     }
 

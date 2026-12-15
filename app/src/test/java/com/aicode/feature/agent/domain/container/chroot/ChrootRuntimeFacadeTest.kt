@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
@@ -19,11 +20,15 @@ import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
 import com.aicode.feature.settings.data.repository.RootAccessSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import io.mockk.Runs
 import io.mockk.every
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.mockkStatic
+import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
@@ -33,11 +38,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -1498,6 +1505,180 @@ class ChrootRuntimeFacadeTest {
             coVerify(exactly = 1) { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) }
             coVerify(exactly = 0) { fixture.settings.publishChrootInstance(any(), any(), any(), any()) }
             verify(exactly = 0) { fixture.factory.start(any()) }
+        }
+    }
+
+    @Test fun recoveryRemovalLogsNormalPhaseOrderAndOnlyPublishesForRemovedResult() = runTest {
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            for (result in LocalRuntimeRemoval.entries) {
+                events.clear()
+                fixture().use { fixture ->
+                    val root = fixture.authority.accessSnapshot()
+                    coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } coAnswers {
+                        arg<() -> Unit>(3).invoke()
+                        if (result == LocalRuntimeRemoval.REMOVED) arg<suspend () -> Unit>(4).invoke()
+                        result
+                    }
+                    assertEquals(result, fixture.facade.recoverAndRemoveInstanceFromUser(profile, root))
+                    val expected = mutableListOf(
+                        "action=RECOVER_REMOVE;phase=JOURNAL_CHECK;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=JOURNAL_CHECK;event=END",
+                        "action=RECOVER_REMOVE;phase=REVIEW;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=REVIEW;event=END",
+                        "action=RECOVER_REMOVE;phase=ROOT_SESSION;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=ROOT_SESSION;event=END",
+                        "action=RECOVER_REMOVE;phase=STOP_TASKS;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=STOP_TASKS;event=END",
+                        "action=RECOVER_REMOVE;phase=REVIEW;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=REVIEW;event=END",
+                        "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=BEGIN"
+                    )
+                    if (result == LocalRuntimeRemoval.REMOVED) expected += listOf(
+                        "action=RECOVER_REMOVE;phase=PUBLISH_INSTANCE;event=BEGIN",
+                        "action=RECOVER_REMOVE;phase=PUBLISH_INSTANCE;event=END"
+                    )
+                    expected += "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=END"
+                    assertEquals(expected, events)
+                    assertFalse(fixture.facade.state(profile).busy)
+                    coVerify(exactly = if (result == LocalRuntimeRemoval.REMOVED) 1 else 0) {
+                        fixture.settings.publishChrootInstance(fixture.snapshot, profile, null, any())
+                    }
+                }
+            }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test fun suspendedNativeRemovalLogsBeginWithoutEndAndCallerCancellationReleasesBusy() = runTest {
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.i(any(), any()) } just Runs
+            fixture().use { fixture ->
+                val root = fixture.authority.accessSnapshot()
+                val entered = CompletableDeferred<Unit>()
+                coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } coAnswers {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                }
+                val removing = async(Dispatchers.IO) { fixture.facade.recoverAndRemoveInstanceFromUser(profile, root) }
+                try {
+                    awaitIo { entered.await() }
+                    assertTrue(fixture.facade.state(profile).busy)
+                    verify(exactly = 1) { FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=BEGIN") }
+                    verify(exactly = 0) { FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=END") }
+                    coVerify(exactly = 0) { fixture.settings.publishChrootInstance(any(), any(), any(), any()) }
+                } finally {
+                    removing.cancelAndJoin()
+                }
+                assertTrue(runCatching { removing.await() }.exceptionOrNull() is CancellationException)
+                assertFalse(fixture.facade.state(profile).busy)
+                assertEquals(listOf(profile), fixture.storedProfiles.value)
+                verify(exactly = 0) { FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=END") }
+                coVerify(exactly = 0) { fixture.settings.publishChrootInstance(any(), any(), any(), any()) }
+            }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test fun publicationCallbackCannotMarkNativeRemovalCompleteBeforeInstallerReturns() = runTest {
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.i(any(), any()) } just Runs
+            fixture().use { fixture ->
+                val root = fixture.authority.accessSnapshot()
+                coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } coAnswers {
+                    arg<suspend () -> Unit>(4).invoke()
+                    throw IOException("credential=private")
+                }
+                val failure = runCatching { fixture.facade.recoverAndRemoveInstanceFromUser(profile, root) }.exceptionOrNull()
+                assertTrue(failure is ChrootRemovalException)
+                assertEquals("phase=PUBLISH_INSTANCE;reason=CHECK_FAILED", (failure as ChrootRemovalException).diagnostic.summary())
+                verify(exactly = 1) { FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=PUBLISH_INSTANCE;event=END") }
+                verify(exactly = 0) { FileLogger.i("ChrootInstance", "action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=END") }
+                assertFalse(fixture.facade.state(profile).busy)
+            }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test fun recoveryRemovalDiagnosticsDistinguishRootDispatchAndPublicationWithoutLeakingExceptionText() = runTest {
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            for (failedPhase in listOf(ChrootRemovalPhase.ROOT_SESSION, ChrootRemovalPhase.NATIVE_REMOVE,
+                ChrootRemovalPhase.PUBLISH_INSTANCE)) {
+                events.clear()
+                fixture().use { fixture ->
+                    val root = fixture.authority.accessSnapshot()
+                    if (failedPhase == ChrootRemovalPhase.ROOT_SESSION) {
+                        coEvery { fixture.runtimeFactory.ensureFromUser(any()) } throws IOException("credential=private")
+                    } else {
+                        coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } coAnswers {
+                            if (failedPhase == ChrootRemovalPhase.NATIVE_REMOVE) throw IOException("credential=private")
+                            arg<suspend () -> Unit>(4).invoke()
+                            LocalRuntimeRemoval.REMOVED
+                        }
+                        coEvery { fixture.settings.publishChrootInstance(any(), any(), any(), any()) } throws IOException("credential=private")
+                    }
+                    val failure = runCatching { fixture.facade.recoverAndRemoveInstanceFromUser(profile, root) }.exceptionOrNull()
+                    assertTrue(failure is ChrootRemovalException)
+                    assertEquals("phase=${failedPhase.name};reason=CHECK_FAILED", (failure as ChrootRemovalException).diagnostic.summary())
+                    assertFalse(failure.message.orEmpty().contains("private"))
+                    assertTrue(events.contains("action=RECOVER_REMOVE;phase=${failedPhase.name};event=BEGIN"))
+                    assertFalse(events.contains("action=RECOVER_REMOVE;phase=${failedPhase.name};event=END"))
+                    assertFalse(events.contains("action=RECOVER_REMOVE;phase=NATIVE_REMOVE;event=END"))
+                    assertTrue(events.all { it.matches(Regex("action=RECOVER_REMOVE;phase=[A-Z_]+;event=(BEGIN|END)")) })
+                    assertEquals(listOf(profile), fixture.storedProfiles.value)
+                    assertFalse(fixture.facade.state(profile).busy)
+                    verify(exactly = 0) { fixture.factory.start(any()) }
+                }
+            }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test fun recoveryRemovalInternalTimeoutIsDiagnosticButCallerTimeoutRemainsCancellation() = runTest {
+        for (callerTimeout in listOf(false, true)) {
+            fixture().use { fixture ->
+                val root = fixture.authority.accessSnapshot()
+                coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } coAnswers {
+                    if (callerTimeout) awaitCancellation() else withTimeout(20) { awaitCancellation() }
+                }
+                val failure = runCatching {
+                    if (callerTimeout) withTimeout(200) { fixture.facade.recoverAndRemoveInstanceFromUser(profile, root) }
+                    else fixture.facade.recoverAndRemoveInstanceFromUser(profile, root)
+                }.exceptionOrNull()
+                if (callerTimeout) assertTrue(failure is TimeoutCancellationException)
+                else {
+                    assertTrue(failure is ChrootRemovalException)
+                    assertEquals("phase=NATIVE_REMOVE;reason=TIMEOUT", (failure as ChrootRemovalException).diagnostic.summary())
+                }
+                assertEquals(listOf(profile), fixture.storedProfiles.value)
+                assertFalse(fixture.facade.state(profile).busy)
+                coVerify(exactly = 0) { fixture.settings.publishChrootInstance(any(), any(), any(), any()) }
+            }
+        }
+    }
+
+    @Test fun recoveryRemovalPreservesTypedNativeEvidenceAcrossFacade() = runTest {
+        fixture().use { fixture ->
+            val root = fixture.authority.accessSnapshot()
+            val diagnostic = ChrootRemovalDiagnostic.native("recovery_proc_task_references", 13, 5, "cleanup_unknown")
+            coEvery { fixture.installer.recoverAndRemoveFromUser(instance, root, any(), any(), any()) } throws
+                ChrootRemovalException(diagnostic, IOException("credential=private"))
+            val failure = runCatching { fixture.facade.recoverAndRemoveInstanceFromUser(profile, root) }.exceptionOrNull()
+            assertTrue(failure is ChrootRemovalException)
+            assertSame(diagnostic, (failure as ChrootRemovalException).diagnostic)
+            assertEquals(listOf(profile), fixture.storedProfiles.value)
+            coVerify(exactly = 0) { fixture.settings.publishChrootInstance(any(), any(), any(), any()) }
         }
     }
 

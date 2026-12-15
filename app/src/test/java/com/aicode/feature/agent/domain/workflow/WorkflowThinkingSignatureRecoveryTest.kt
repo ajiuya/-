@@ -242,6 +242,7 @@ class WorkflowThinkingSignatureRecoveryTest {
             coEvery { recovery.saveDraft(any(), any(), any(), any()) } returns true
             coEvery { recovery.markToolWaitingApproval(any(), any()) } returns true
             coEvery { recovery.markToolStarted(any(), any()) } returns true
+            coEvery { recovery.unboundNotifications("session", emptyList()) } returns emptyList()
             coEvery { policy.evaluate(any(), any(), any(), any()) } returns
                 ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.ALLOW)
             every { outputStore.process(any(), any(), any()) } answers { thirdArg<ToolResult>() }
