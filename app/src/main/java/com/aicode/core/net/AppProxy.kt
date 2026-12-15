@@ -38,6 +38,10 @@ object AppProxy {
     @Volatile
     private var appContext: Context? = null
 
+    // 临时监听地址和认证仅在内核运行期间有效，不能写入手动代理配置。
+    @Volatile
+    internal var embedded: LoopbackProxy? = null
+
     /** 提供商级代理注册表（DI 注入后注册）：按目标 host 分派 provider 专属代理。 */
     @Volatile
     private var providerRegistry: ProviderProxyRegistry? = null
@@ -68,14 +72,13 @@ object AppProxy {
         val username: String, val password: String
     )
 
-    /** 按目标 host+路径分派：provider 级代理优先（路径前缀最具体者胜），否则全局代理；不可用返回 null。 */
-    private fun selectProxy(host: String, path: String?): SelectedProxy? {
+    private fun selectProxy(host: String, path: String?, cfg: ProxyConfig): Proxy {
         providerRegistry?.findByUrl(host, path)?.takeIf { it.valid }?.let { e ->
-            return SelectedProxy(e.type, e.host, e.port, e.username, e.password)
+            return proxyOf(SelectedProxy(e.type, e.host, e.port, e.username, e.password))
         }
-        val cfg = config()
-        if (!cfg.enabled || !cfg.valid) return null
-        return SelectedProxy(cfg.type, cfg.host, cfg.port, cfg.username, cfg.password)
+        embedded?.let { return it.http }
+        if (!cfg.enabled || !cfg.valid) return Proxy.NO_PROXY
+        return proxyOf(SelectedProxy(cfg.type, cfg.host, cfg.port, cfg.username, cfg.password))
     }
 
     private fun proxyOf(sel: SelectedProxy): Proxy {
@@ -96,8 +99,7 @@ object AppProxy {
             val cfg = config()
             val host = uri.host ?: return listOf(Proxy.NO_PROXY)
             if (isNoProxy(host, uri.port, cfg.noProxy)) return listOf(Proxy.NO_PROXY)
-            val sel = selectProxy(host, uri.path) ?: return listOf(Proxy.NO_PROXY)
-            return listOf(proxyOf(sel))
+            return listOf(selectProxy(host, uri.path, cfg))
         }
 
         override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
@@ -106,15 +108,22 @@ object AppProxy {
     /** 供 OkHttpClient 构建时挂载：代理返回 407 时应答 Basic 认证，按目标 host 分派凭据（provider 优先）。 */
     val okHttpAuthenticator: Authenticator = object : Authenticator {
         override fun authenticate(route: Route?, response: okhttp3.Response): okhttp3.Request? {
-            if (response.code != 407) return null
+            if (response.code != 407 || route?.proxy?.type() != Proxy.Type.HTTP) return null
+            embedded?.let { local ->
+                if (route.proxy == local.http) return local.authenticator.authenticate(route, response)
+            }
+            val endpoint = route.proxy.address() as? InetSocketAddress ?: return null
             val url = response.request.url
-            providerRegistry?.findByUrl(url.host, url.encodedPath)?.takeIf { it.username.isNotBlank() }?.let { e ->
+            providerRegistry?.findByUrl(url.host, url.encodedPath)?.takeIf {
+                it.username.isNotBlank() && it.port == endpoint.port && it.host.equals(endpoint.hostString, true)
+            }?.let { e ->
                 return response.request.newBuilder()
                     .header("Proxy-Authorization", Credentials.basic(e.username, e.password))
                     .build()
             }
             val cfg = config()
-            if (!cfg.enabled || cfg.username.isBlank()) return null
+            if (!cfg.enabled || cfg.username.isBlank() || cfg.port != endpoint.port ||
+                !cfg.host.equals(endpoint.hostString, true)) return null
             return response.request.newBuilder()
                 .header("Proxy-Authorization", Credentials.basic(cfg.username, cfg.password))
                 .build()
@@ -156,8 +165,14 @@ object AppProxy {
                 }
                 if (requestorType != RequestorType.PROXY) return null
                 if (protocol != "http" && protocol != "https") return null
+                embedded?.let { local ->
+                    if (requestingHost == LoopbackProxy.HOST && requestingPort == local.httpPort) {
+                        return PasswordAuthentication(local.username, local.password.toCharArray())
+                    }
+                }
                 val cfg = config()
-                if (!cfg.enabled || cfg.username.isBlank()) return null
+                if (!cfg.enabled || cfg.username.isBlank() || cfg.port != requestingPort ||
+                    !cfg.host.equals(requestingHost, true)) return null
                 return PasswordAuthentication(cfg.username, cfg.password.toCharArray())
             }
         }
@@ -165,8 +180,9 @@ object AppProxy {
     /** 容器内进程的代理环境变量；未启用或配置不完整时返回空 map（直连）。 */
     fun proxyEnv(context: Context): Map<String, String> {
         val cfg = ProxySettingsRepository.readConfig(context)
-        if (!cfg.enabled || !cfg.valid) return emptyMap()
         val noProxy = cfg.noProxy.ifBlank { DEFAULT_NO_PROXY }
+        embedded?.let { return it.environment(noProxy) }
+        if (!cfg.enabled || !cfg.valid) return emptyMap()
         return when (cfg.type) {
             ProxyType.HTTP -> {
                 val proxyUrl = "http://${authority(cfg)}"
@@ -297,7 +313,7 @@ object AppProxy {
     /** 探针 URL：固定使用谷歌搜索引擎域名的连通性端点（返回 204，国内可直连），
      *  测试代理是否真正转发流量。不用第三方 IP 查询服务：避免隐私外发（出口 IP
      *  不出本机），且 204 响应不依赖探测服务的文本格式。 */
-    private const val PROBE_URL = "https://www.google.com/generate_204"
+    internal const val PROBE_URL = "https://www.google.com/generate_204"
     private const val TEST_TIMEOUT_SECONDS = 8L
 
     /**

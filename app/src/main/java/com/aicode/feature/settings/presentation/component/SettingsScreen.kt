@@ -101,6 +101,7 @@ import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.settings.presentation.ContainerProfileAddition
 import com.aicode.feature.settings.presentation.ChrootSettingsViewModel
 import com.aicode.feature.settings.presentation.ShizukuViewModel
+import com.aicode.feature.settings.presentation.XrayViewModel
 import com.aicode.feature.settings.presentation.SkillImportState
 import com.aicode.feature.settings.presentation.SkillUiEntry
 import com.aicode.feature.agent.domain.skill.SkillImportError
@@ -1326,6 +1327,7 @@ fun SettingsScreen(
                     onClearAdditionResult = chrootViewModel::clearAdditionResult
                 )
                 SettingsSection.Proxy -> ProxySection(
+                    xrayViewModel = androidx.hilt.navigation.compose.hiltViewModel<XrayViewModel>(),
                     config = proxyConfig,
                     testState = proxyTestState,
                     onTestProxy = viewModel::testProxy,
