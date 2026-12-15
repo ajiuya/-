@@ -2508,6 +2508,40 @@
     <string name="proxy_password">密码（可选）</string>
     <string name="proxy_no_proxy">不走代理的地址</string>
     <string name="proxy_no_proxy_hint">逗号分隔；支持通配符 *、host:port、CIDR 网段</string>
+    <string name="proxy_manual_title">手动代理</string>
+    <string name="proxy_manual_paused">手动代理已暂停</string>
+    <string name="proxy_manual_retained">原配置已保留，停止 Xray 后自动恢复。下方绕过规则仍然生效。</string>
+
+    <string name="proxy_xray_title">内置 Xray</string>
+    <string name="proxy_xray_empty">尚未添加节点</string>
+    <string name="proxy_xray_format">一次导入一条 VLESS、VMess 或 Trojan 链接。</string>
+    <string name="proxy_xray_add">添加节点</string>
+    <string name="proxy_xray_link">粘贴节点分享链接</string>
+    <string name="proxy_xray_storage_hint">节点仅在本机加密保存，不参与备份。</string>
+    <string name="proxy_xray_unreadable">无法读取已保存的节点</string>
+    <string name="proxy_xray_recover">请替换节点，或删除后重新添加。</string>
+    <string name="proxy_xray_replace">替换节点</string>
+    <string name="proxy_xray_replace_hint">保存成功后才会替换原节点。</string>
+    <string name="proxy_xray_delete_title">删除已保存的节点？</string>
+    <string name="proxy_xray_delete_message">删除后需重新导入链接才能使用。手动代理配置不受影响。</string>
+    <string name="proxy_xray_stopped">已停止 · 启动后会暂停手动代理</string>
+    <string name="proxy_xray_running">运行中</string>
+    <string name="proxy_xray_start">启动</string>
+    <string name="proxy_xray_stop">停止</string>
+    <string name="proxy_xray_ports">HTTP：127.0.0.1:%1$d\nSOCKS5：127.0.0.1:%2$d</string>
+    <string name="proxy_xray_routing">本应用和新开的本地终端自动使用临时认证，无需填写。请重开已有终端。</string>
+    <string name="proxy_xray_test">测试延迟</string>
+    <string name="proxy_xray_latency">HTTPS 延迟：%1$d 毫秒</string>
+    <string name="proxy_xray_test_hint">测量经节点新建 HTTPS 请求的耗时，不代表带宽。10 秒超时。</string>
+    <string name="proxy_xray_test_stopped_hint">测试时临时启动，测完即停，不影响应用流量。测量的是 HTTPS 请求耗时（10 秒超时），不代表带宽。</string>
+    <string name="proxy_xray_error_invalid_link">节点链接无效。请检查是否完整，一次只粘贴一条。</string>
+    <string name="proxy_xray_error_unsupported">暂不支持此配置。可导入 VLESS（TCP + REALITY + Vision）、VMess（Base64，TCP 或 WS）或 Trojan（TLS，TCP 或 WS）。</string>
+    <string name="proxy_xray_error_storage">无法读写本机加密节点，请重试或重新导入。</string>
+    <string name="proxy_xray_error_core">Xray 内核不可用，请检查应用安装是否完整。</string>
+    <string name="proxy_xray_error_start">Xray 启动失败，请检查节点配置后重试。</string>
+    <string name="proxy_xray_error_stop">Xray 停止失败，请重试。</string>
+    <string name="proxy_xray_error_timeout">延迟测试超时（10 秒），请检查网络和节点后重试。</string>
+    <string name="proxy_xray_error_probe">经节点发送的 HTTPS 测试请求失败，请检查网络和节点是否可用。</string>
 
     <!-- 供应商编辑：代理（可选） -->
     <string name="provider_proxy_section">代理（可选）</string>

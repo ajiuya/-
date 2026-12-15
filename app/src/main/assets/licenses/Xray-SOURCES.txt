@@ -1,0 +1,12 @@
+libXray v26.11.9 (MIT) and Xray-core v26.11.9 (MPL-2.0)
+
+The unmodified libXray.aar is from the XTLS Android release:
+https://github.com/XTLS/libXray/releases/tag/v26.11.9
+https://github.com/XTLS/libXray/releases/download/v26.11.9/libxray-android.zip
+ZIP SHA-256: 1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48
+AAR SHA-256: 4ddb0608ffee6e642ab9cda056c37df0b420a6b1e2be7292de33a1a3f3ca7a9a
+
+Corresponding source and build instructions are available from:
+https://github.com/XTLS/libXray (tag v26.11.9, 5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3)
+https://github.com/XTLS/Xray-core (tag v26.11.9, 676eaf66f8f05d4d558ee7a74b4736623d3feeb9)
+See libXray-MIT.txt and Xray-core-MPL-2.0.txt in this directory.

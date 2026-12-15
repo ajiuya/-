@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.R
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
@@ -46,6 +47,7 @@ import com.aicode.core.ui.AppTextField
 import com.aicode.feature.settings.data.repository.ProxyConfig
 import com.aicode.feature.settings.domain.model.ProxyType
 import com.aicode.feature.settings.presentation.SettingsViewModel.ProxyTestUiState
+import com.aicode.feature.settings.presentation.XrayViewModel
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
 import compose.icons.feathericons.Eye
@@ -54,13 +56,7 @@ import compose.icons.feathericons.EyeOff
 /** 默认测试目标：返回 204 的连通性端点，不依赖响应体格式。 */
 private const val DEFAULT_TEST_URL = "https://www.google.com"
 
-/**
- * 全局 HTTP 代理设置页：开关/类型/服务器/认证/NO_PROXY 合并在一张卡片，
- * 连通性测试独立一张卡片（含自定义测试 URL）。
- *
- * 所有字段即时写入持久化，不设保存按钮——代理链路（App 请求与容器内命令）每次
- * 读取最新配置，新连接立即生效，无需重启。
- */
+/** 全局与供应商共用手动代理表单，只有全局设置传入 [xrayViewModel]。 */
 @Composable
 internal fun ProxySection(
     modifier: Modifier = Modifier,
@@ -74,9 +70,10 @@ internal fun ProxySection(
     onSetUsername: (String) -> Unit,
     onSetPassword: (String) -> Unit,
     onSetNoProxy: (String) -> Unit,
-    showNoProxy: Boolean = true
+    showNoProxy: Boolean = true,
+    xrayViewModel: XrayViewModel? = null
 ) {
-    var showTypeSheet by remember { mutableStateOf(false) }
+    var testUrl by remember(config.valid) { mutableStateOf(DEFAULT_TEST_URL) }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -86,7 +83,30 @@ internal fun ProxySection(
             .padding(bottom = Spacing.xl),
         verticalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
-        // ── 代理设置（开关/类型/服务器/认证/NO_PROXY 合并一张卡片） ──
+        if (xrayViewModel != null) {
+            val state by xrayViewModel.state.collectAsStateWithLifecycle()
+            XrayProxyCard(
+                state = state,
+                onSave = xrayViewModel::save,
+                onDelete = xrayViewModel::delete,
+                onStart = xrayViewModel::start,
+                onStop = xrayViewModel::stop,
+                onTestLatency = xrayViewModel::testLatency
+            )
+            if (state.running) {
+                SettingsGroup {
+                    SettingsRow(
+                        title = stringResource(R.string.proxy_manual_paused),
+                        subtitle = stringResource(R.string.proxy_manual_retained)
+                    )
+                    if (showNoProxy) NoProxyField(config.noProxy, onSetNoProxy)
+                }
+                return@Column
+            }
+            SettingsGroupHeader(text = stringResource(R.string.proxy_manual_title))
+        }
+
+        var showTypeSheet by remember { mutableStateOf(false) }
         SettingsGroup {
             SettingsRow(
                 icon = null,
@@ -169,23 +189,7 @@ internal fun ProxySection(
                 )
             }
 
-            if (showNoProxy) {
-                Column(modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg)) {
-                    AppTextField(
-                        value = config.noProxy,
-                        onValueChange = onSetNoProxy,
-                        label = stringResource(R.string.proxy_no_proxy),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text(
-                        text = stringResource(R.string.proxy_no_proxy_hint),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.semanticColors.subtleText,
-                        modifier = Modifier.padding(top = Spacing.sm)
-                    )
-                }
-            }
+            if (showNoProxy) NoProxyField(config.noProxy, onSetNoProxy)
         }
 
         if (showTypeSheet) {
@@ -201,7 +205,6 @@ internal fun ProxySection(
             SettingsGroupHeader(text = stringResource(R.string.proxy_test_title))
             SettingsGroup {
                 Column(modifier = Modifier.padding(Spacing.lg)) {
-                    var testUrl by remember { mutableStateOf(DEFAULT_TEST_URL) }
                     AppTextField(
                         value = testUrl,
                         onValueChange = { testUrl = it },
@@ -244,6 +247,25 @@ internal fun ProxySection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NoProxyField(value: String, onValueChange: (String) -> Unit) {
+    Column(modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg)) {
+        AppTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = stringResource(R.string.proxy_no_proxy),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = stringResource(R.string.proxy_no_proxy_hint),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.semanticColors.subtleText,
+            modifier = Modifier.padding(top = Spacing.sm)
+        )
     }
 }
 

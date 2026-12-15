@@ -30,6 +30,7 @@ data class PluginHttpRequest(val url: okhttp3.HttpUrl, val method: String, val h
 @Singleton
 class PluginHttpService @Inject constructor(client: OkHttpClient) {
     private val plain = OkHttpClient.Builder().connectionPool(client.connectionPool).dispatcher(client.dispatcher)
+        .proxySelector(client.proxySelector).proxyAuthenticator(client.proxyAuthenticator)
         .connectTimeout(30, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).build()
 

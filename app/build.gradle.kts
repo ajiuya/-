@@ -249,6 +249,7 @@ android {
             // proot 全套是外部预编译产物，不得被构建流程后处理：当前 NDK 的 strip 认不出它们而
             // 自行跳过，显式声明避开 AGP/NDK 升版后 strip 真的生效而改动字节。
             keepDebugSymbols += setOf(
+                "**/libgojni.so",
                 "**/libproot.so",
                 "**/libproot-loader.so",
                 "**/libproot-loader32.so",
@@ -333,6 +334,8 @@ gradle.projectsEvaluated {
 }
 
 dependencies {
+    implementation(files("libs/libXray-v26.11.9.aar"))
+
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2026.01.01")
     implementation(composeBom)
