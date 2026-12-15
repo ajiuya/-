@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -188,9 +189,24 @@ internal fun ChrootSettingsDialogs(
             onDismissRequest = onClearError,
             title = { Text(stringResource(R.string.container_chroot_error_title)) },
             text = {
-                val reason = stringResource(error)
-                Text(if (error == R.string.container_chroot_status_unpublished) reason
-                    else stringResource(R.string.container_chroot_error_message, reason))
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                ) {
+                    val reason = stringResource(error)
+                    Text(if (error == R.string.container_chroot_status_unpublished) reason
+                        else stringResource(R.string.container_chroot_error_message, reason))
+                    uiState.errorDiagnostic?.takeIf { it.isNotBlank() }?.let { diagnostic ->
+                        Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                            Text(stringResource(R.string.container_chroot_error_diagnostic),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            SelectionContainer {
+                                Text(diagnostic, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = { TextButton(onClick = onClearError) { Text(stringResource(R.string.common_confirm)) } }
         )

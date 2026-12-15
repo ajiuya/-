@@ -1,13 +1,13 @@
 [
   {
     "name": "libajiu_chroot_runtime.so",
-    "bytes": 948216,
-    "sha256": "dc398bb5e63529eb469e00f0bfa1c1a3d4159093eeba27fc1a84346c8d5a1a9f"
+    "bytes": 971856,
+    "sha256": "28cbe284ca937bf8e83440aa95c2eca8a6566d00a96d28b132a9b05e77837969"
   },
   {
     "name": "libajiu_chroot_installer.so",
-    "bytes": 744728,
-    "sha256": "a014714c8b3a74cda703653f1e993a238db98f4f251631b98af6d0249715e25f"
+    "bytes": 767960,
+    "sha256": "1bbcca2071589f3416ba88aacf7c45536e6962962d085291c72f7b1474956a4f"
   },
   {
     "name": "libajiu_file_worker.so",

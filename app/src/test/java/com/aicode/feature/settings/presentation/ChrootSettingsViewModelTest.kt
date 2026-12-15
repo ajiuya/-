@@ -2,11 +2,14 @@ package com.aicode.feature.settings.presentation
 
 import androidx.lifecycle.ViewModelStore
 import com.aicode.R
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalBusyException
+import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalDiagnostic
+import com.aicode.feature.agent.domain.container.chroot.ChrootRemovalException
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeMount
@@ -29,11 +32,14 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -507,6 +513,237 @@ class ChrootSettingsViewModelTest {
         }
         coVerify(exactly = 0) { runtime.removeInstanceFromUser(any(), any()) }
         coVerify(exactly = 0) { containers.deleteCustomProfile(any()) }
+    }
+
+    @Test
+    fun suspendedRemovalReviewLogsBeginBeforeRootSnapshotWithoutShowingActualRemoval() {
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            coEvery { roots.snapshot() } coAnswers { awaitCancellation() }
+            viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+            settle()
+            assertEquals(listOf("action=REVIEW;phase=REVIEW;event=BEGIN"), events)
+            assertEquals(profile.id, viewModel.uiState.value.workingProfileId)
+            assertNull(viewModel.uiState.value.workingAction)
+            assertNull(viewModel.uiState.value.confirmation)
+            noLifecycleCalls()
+            store.clear()
+            settle()
+            assertNull(viewModel.uiState.value.workingProfileId)
+            assertNull(viewModel.uiState.value.error)
+            assertEquals(listOf("action=REVIEW;phase=REVIEW;event=BEGIN"), events)
+            noLifecycleCalls()
+        } finally {
+            store.clear()
+            settle()
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun confirmedRecoveryRootSnapshotWaitLogsOnlyBeginAndNeverDispatchesAfterCancellation() {
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.RECOVER_REMOVE)
+        settle()
+        assertNotNull(viewModel.uiState.value.confirmation)
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            coEvery { roots.snapshot() } coAnswers { awaitCancellation() }
+            viewModel.confirm()
+            settle()
+            val expected = listOf("action=RECOVER_REMOVE;phase=REVIEW;event=BEGIN",
+                "action=RECOVER_REMOVE;phase=ROOT_STATE;event=BEGIN")
+            assertEquals(expected, events)
+            assertEquals(ChrootInstanceAction.RECOVER_REMOVE, viewModel.uiState.value.workingAction)
+            noLifecycleCalls()
+            store.clear()
+            settle()
+            assertNull(viewModel.uiState.value.workingProfileId)
+            assertNull(viewModel.uiState.value.workingAction)
+            assertNull(viewModel.uiState.value.error)
+            assertEquals(expected, events)
+            noLifecycleCalls()
+        } finally {
+            store.clear()
+            settle()
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun confirmedRemovalProfileSnapshotWaitDoesNotLogEndOrDispatchRemoval() {
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+        settle()
+        assertNotNull(viewModel.uiState.value.confirmation)
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            coEvery { containers.captureProfileSnapshot() } coAnswers { awaitCancellation() }
+            viewModel.confirm()
+            settle()
+            assertEquals(listOf(
+                "action=REMOVE;phase=REVIEW;event=BEGIN",
+                "action=REMOVE;phase=ROOT_STATE;event=BEGIN",
+                "action=REMOVE;phase=ROOT_STATE;event=END",
+                "action=REMOVE;phase=PROFILE_SNAPSHOT;event=BEGIN"
+            ), events)
+            assertEquals(ChrootInstanceAction.REMOVE, viewModel.uiState.value.workingAction)
+            noLifecycleCalls()
+        } finally {
+            store.clear()
+            settle()
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun successfulRemovalActionsLogReviewSnapshotsAndFinalizationInOrder() {
+        coEvery { runtime.removeInstanceFromUser(profile, root.value) } returns Unit
+        coEvery { runtime.recoverAndRemoveInstanceFromUser(profile, root.value) } returns LocalRuntimeRemoval.REMOVED
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            for (action in listOf(ChrootInstanceAction.REMOVE, ChrootInstanceAction.RECOVER_REMOVE)) {
+                events.clear()
+                viewModel.requestInstanceAction(profile.id, action)
+                settle()
+                assertNotNull(viewModel.uiState.value.confirmation)
+                viewModel.confirm()
+                settle()
+                assertEquals(listOf(
+                    "action=REVIEW;phase=REVIEW;event=BEGIN",
+                    "action=REVIEW;phase=REVIEW;event=END",
+                    "action=${action.name};phase=REVIEW;event=BEGIN",
+                    "action=${action.name};phase=ROOT_STATE;event=BEGIN",
+                    "action=${action.name};phase=ROOT_STATE;event=END",
+                    "action=${action.name};phase=PROFILE_SNAPSHOT;event=BEGIN",
+                    "action=${action.name};phase=PROFILE_SNAPSHOT;event=END",
+                    "action=${action.name};phase=FINISH_CONFIGURATION;event=BEGIN",
+                    "action=${action.name};phase=FINISH_CONFIGURATION;event=END",
+                    "action=${action.name};phase=REVIEW;event=END"
+                ), events)
+                assertNull(viewModel.uiState.value.error)
+                assertNull(viewModel.uiState.value.workingProfileId)
+            }
+            coVerify(exactly = 1) { runtime.removeInstanceFromUser(profile, root.value) }
+            coVerify(exactly = 1) { runtime.recoverAndRemoveInstanceFromUser(profile, root.value) }
+            coVerify(exactly = 2) { containers.finishChrootRemoval(snapshot, profile, null, any()) }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun creationStopAndJournalRepairDoNotEmitRemovalPhaseEvents() {
+        runtimeState = runtimeState.copy(journalRepairAvailable = true)
+        coEvery { runtime.stopInstance(instance) } returns LocalRuntimeCleanup.VERIFIED
+        coEvery { runtime.repairJournalFromUser(profile, root.value) } returns Unit
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.i(any(), any()) } just Runs
+            for (action in listOf(ChrootInstanceAction.STOP, ChrootInstanceAction.REPAIR_JOURNAL)) {
+                viewModel.requestInstanceAction(profile.id, action)
+                settle()
+                assertNotNull(viewModel.uiState.value.confirmation)
+                viewModel.confirm()
+                settle()
+                assertNull(viewModel.uiState.value.error)
+            }
+            val uninstalled = profile.copy(chrootInstance = null)
+            snapshot = snapshot(uninstalled)
+            runtimeState = runtimeState.copy(instance = null)
+            coEvery { runtime.createInstanceFromUser(uninstalled, root.value) } returns instance
+            viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.CREATE)
+            settle()
+            assertNotNull(viewModel.uiState.value.confirmation)
+            viewModel.confirm()
+            settle()
+            assertNull(viewModel.uiState.value.error)
+            coVerify(exactly = 1) { runtime.createInstanceFromUser(uninstalled, root.value) }
+            verify(exactly = 0) { FileLogger.i("ChrootInstance", any()) }
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun recoveryFailureDisplaysAndLogsOnlySafeEvidenceAndClearsItOnDismissal() {
+        val diagnostic = ChrootRemovalDiagnostic.native("recovery_proc_task_references", 13, 5, "cleanup_unknown")
+        runtimeState = runtimeState.copy(recoveryRequired = true)
+        coEvery { runtime.recoverAndRemoveInstanceFromUser(any(), any()) } throws
+            ChrootRemovalException(diagnostic, IOException("credential=not-for-ui"))
+        mockkObject(FileLogger)
+        try {
+            val events = mutableListOf<String>()
+            val warnings = mutableListOf<String>()
+            every { FileLogger.i("ChrootInstance", capture(events)) } just Runs
+            every { FileLogger.w(any(), capture(warnings), any()) } answers { assertNull(thirdArg<Throwable?>()) }
+            viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.RECOVER_REMOVE)
+            settle()
+            viewModel.confirm()
+            settle()
+            assertEquals(R.string.container_chroot_operation_failed, viewModel.uiState.value.error)
+            assertEquals(diagnostic.summary(), viewModel.uiState.value.errorDiagnostic)
+            assertFalse(viewModel.uiState.value.errorDiagnostic.orEmpty().contains("not-for-ui"))
+            verify(exactly = 1) { FileLogger.w("ChrootInstance", "action=RECOVER_REMOVE;${diagnostic.summary()}", null) }
+            coVerify(exactly = 0) { containers.finishChrootRemoval(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { containers.deleteCustomProfile(any()) }
+            viewModel.clearError()
+            assertNull(viewModel.uiState.value.errorDiagnostic)
+            coEvery { runtime.recoverAndRemoveInstanceFromUser(any(), any()) } throws IOException("credential=not-for-ui")
+            viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.RECOVER_REMOVE)
+            settle()
+            viewModel.confirm()
+            settle()
+            assertEquals("phase=REVIEW;reason=CHECK_FAILED", viewModel.uiState.value.errorDiagnostic)
+            assertTrue(events.all { it.matches(Regex("action=(REVIEW|RECOVER_REMOVE);phase=[A-Z_]+;event=(BEGIN|END)")) })
+            assertFalse(events.contains("action=RECOVER_REMOVE;phase=REVIEW;event=END"))
+            assertEquals(listOf("action=RECOVER_REMOVE;${diagnostic.summary()}",
+                "action=RECOVER_REMOVE;phase=REVIEW;reason=CHECK_FAILED"), warnings)
+        } finally {
+            unmockkObject(FileLogger)
+        }
+    }
+
+    @Test
+    fun removalReviewFailureHasDiagnosticWithoutDispatchingOrShowingRemovalProgress() {
+        runtimeState = runtimeState.copy(rootEnabled = false)
+        viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+        settle()
+        assertEquals(R.string.container_chroot_operation_failed, viewModel.uiState.value.error)
+        assertEquals("phase=REVIEW;reason=CHECK_FAILED", viewModel.uiState.value.errorDiagnostic)
+        assertNull(viewModel.uiState.value.confirmation)
+        assertNull(viewModel.uiState.value.workingAction)
+        noLifecycleCalls()
+    }
+
+    @Test
+    fun profileFinalizationFailureIsDistinguishedFromNativeRemovalFailure() {
+        coEvery { runtime.removeInstanceFromUser(any(), any()) } returns Unit
+        coEvery { containers.finishChrootRemoval(any(), any(), any(), any()) } throws IOException("credential=not-for-ui")
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.i(any(), any()) } just Runs
+            every { FileLogger.w(any(), any(), any()) } just Runs
+            viewModel.requestInstanceAction(profile.id, ChrootInstanceAction.REMOVE)
+            settle()
+            viewModel.confirm()
+            settle()
+            assertEquals("phase=FINISH_CONFIGURATION;reason=CHECK_FAILED", viewModel.uiState.value.errorDiagnostic)
+            assertNull(viewModel.uiState.value.info)
+            verify(exactly = 1) { FileLogger.i("ChrootInstance", "action=REMOVE;phase=FINISH_CONFIGURATION;event=BEGIN") }
+            verify(exactly = 0) { FileLogger.i("ChrootInstance", "action=REMOVE;phase=FINISH_CONFIGURATION;event=END") }
+            verify(exactly = 0) { FileLogger.i("ChrootInstance", "action=REMOVE;phase=REVIEW;event=END") }
+            verify(exactly = 1) { FileLogger.w("ChrootInstance", "action=REMOVE;phase=FINISH_CONFIGURATION;reason=CHECK_FAILED", null) }
+            coVerify(exactly = 0) { containers.deleteCustomProfile(any()) }
+        } finally {
+            unmockkObject(FileLogger)
+        }
     }
 
     @Test

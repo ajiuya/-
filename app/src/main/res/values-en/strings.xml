@@ -2796,6 +2796,7 @@
     <string name="container_chroot_error_title">CHROOT operation did not complete</string>
     <string name="container_chroot_operation_failed">Validation of the current source, Root permission, instance identity, runtime records, processes, or mounts failed. Review the state before retrying. The configuration is kept until deletion is confirmed complete.</string>
     <string name="container_chroot_error_message">%1$s\nReview the state in Edit and check Repair runtime records or Remove abnormal instance.</string>
+    <string name="container_chroot_error_diagnostic">Diagnostic information (long-press to copy)</string>
     <string name="container_chroot_owner_agent">AI session</string>
     <string name="container_chroot_owner_terminal">Terminal</string>
     <string name="container_chroot_owner_git">Git operation</string>

@@ -63,7 +63,7 @@ struct install {
     int local, base, root, views, manifest, receipt;
     char name[sizeof(PREFIX) + 24];
     struct stat base_stat, root_stat, views_stat;
-    uint64_t mount_id;
+    uint64_t mount_id, installed_device;
     bool base_created, root_created, views_created, base_known, root_known, views_known, validate, mutable_tree;
     bool recover_remove, recovery_ready, removal_locked;
     struct removal_receipt receipt_data;
@@ -418,10 +418,13 @@ static int rollback(struct install *s)
 }
 
 #define MUTABLE_MAX_DEPTH 128U
+/* Installed guests grow beyond archive limits through package managers and development tools. */
+#define MUTABLE_MAX_ENTRIES (1024U * 1024U)
+#define MUTABLE_MAX_NAMES (UINT64_C(64) * 1024 * 1024)
 
-struct mutable_entry { char *path; struct stat st; uint64_t mount_id; };
-struct mutable_tree { struct mutable_entry *entries; size_t count, capacity; uint64_t names; };
 struct proc_identity { dev_t dev; ino_t ino; mode_t type; };
+struct mutable_entry { char *path; struct proc_identity identity; uint64_t mount_id; size_t parent; };
+struct mutable_tree { struct mutable_entry *entries; size_t count, capacity; uint64_t names; };
 
 static int proc_identity_compare(const void *left, const void *right)
 {
@@ -432,11 +435,19 @@ static int proc_identity_compare(const void *left, const void *right)
     return 0;
 }
 
-static bool proc_identity_contains(const struct install *s, const struct stat *target)
+static struct proc_identity proc_identity_of(const struct stat *st)
 {
-    struct proc_identity key = { .dev = target->st_dev, .ino = target->st_ino,
-        .type = target->st_mode & S_IFMT };
-    return s->proc_target_count && bsearch(&key, s->proc_targets, s->proc_target_count,
+    return (struct proc_identity){ .dev = st->st_dev, .ino = st->st_ino, .type = st->st_mode & S_IFMT };
+}
+
+static bool proc_identity_matches(const struct proc_identity *expected, const struct stat *st)
+{
+    return expected->dev == st->st_dev && expected->ino == st->st_ino && expected->type == (st->st_mode & S_IFMT);
+}
+
+static bool proc_identity_contains(const struct install *s, const struct proc_identity *target)
+{
+    return s->proc_target_count && bsearch(target, s->proc_targets, s->proc_target_count,
         sizeof(*s->proc_targets), proc_identity_compare) != NULL;
 }
 
@@ -451,7 +462,7 @@ static int mutable_parent_current(struct install *s)
     bool valid = fstat(s->local, &held) == 0 && fstat(fresh, &named) == 0 && same_object(&held, &named) &&
         S_ISDIR(named.st_mode) && (named.st_uid == 0 || named.st_uid == 1000) && !(named.st_mode & 0002) &&
         (!(named.st_mode & 0020) || named.st_gid == 0 || named.st_gid == 1000) &&
-        mount_identity(fresh, &id) == 0 && id == s->mount_id;
+        named.st_dev == s->base_stat.st_dev && mount_identity(fresh, &id) == 0 && id == s->mount_id;
     close(fresh);
     if (!valid) { errno = ESTALE; return -1; }
     return 0;
@@ -484,20 +495,20 @@ static int installed_anchors_current(struct install *s, bool empty_views)
         mutable_named_current(s, s->base, "manifest", s->manifest, NULL) < 0 ||
         instance_current(s) < 0 || (empty_views && views_empty(s) < 0) ||
         fstat(s->views, &views) < 0 || views.st_uid != 0 || views.st_gid != 0 ||
-        (views.st_mode & 07777) != 0700 ||
+        views.st_dev != s->base_stat.st_dev || (views.st_mode & 07777) != 0700 ||
         fstat(s->base, &base) < 0 || !same_object(&base, &s->base_stat) ||
         base.st_uid != 0 || base.st_gid != 0 || (base.st_mode & 07777) != 0700 ||
         fstat(s->root, &root) < 0 || !same_object(&root, &s->root_stat) ||
-        root.st_uid != 0 || root.st_gid != 0 || (root.st_mode & 07777) != 0755 ||
+        root.st_uid != 0 || root.st_gid != 0 || root.st_dev != base.st_dev || (root.st_mode & 07777) != 0755 ||
         mount_identity(s->root, &id) < 0 || id != s->mount_id ||
         fstat(s->manifest, &held) < 0 || fstatat(s->base, "manifest", &named, AT_SYMLINK_NOFOLLOW) < 0 ||
         !same_object(&held, &named) || !S_ISREG(held.st_mode) || held.st_nlink != 1 ||
-        held.st_uid != 0 || held.st_gid != 0 || (held.st_mode & 07777) != 0400 ||
+        held.st_uid != 0 || held.st_gid != 0 || held.st_dev != base.st_dev || (held.st_mode & 07777) != 0400 ||
         mount_identity(s->manifest, &id) < 0 || id != s->mount_id) { errno = ESTALE; return -1; }
     uint64_t header[AJIU_MANIFEST_HEADER_WORDS];
     if (pread(s->manifest, header, sizeof(header), 0) != (ssize_t)sizeof(header) ||
-        header[0] != (s->mutable_tree ? AJIU_MANIFEST_V2 : AJIU_MANIFEST_V1) || header[1] != (uint64_t)s->root_stat.st_dev ||
-        header[2] != (uint64_t)s->root_stat.st_ino || header[3] != (uint64_t)s->views_stat.st_dev ||
+        header[0] != (s->mutable_tree ? AJIU_MANIFEST_V2 : AJIU_MANIFEST_V1) || header[1] != s->installed_device ||
+        header[2] != (uint64_t)s->root_stat.st_ino || header[3] != s->installed_device ||
         header[4] != (uint64_t)s->views_stat.st_ino || !header[5]) { errno = ESTALE; return -1; }
     return 0;
 }
@@ -508,27 +519,34 @@ static int mutable_anchors_current(struct install *s)
         (s->recover_remove ? recovery_gate(s) < 0 : receipt_absent(s->base) < 0) ? -1 : 0;
 }
 
-static int mutable_remember(struct mutable_tree *tree, const char *path, const struct stat *st, uint64_t mount_id)
+static int mutable_remember(struct mutable_tree *tree, const char *path, const struct stat *st,
+                            uint64_t mount_id, size_t parent)
 {
     size_t length = strlen(path);
-    if (tree->count == MAX_ENTRIES || tree->names + length + 1 > MAX_NAMES) { errno = EOVERFLOW; return -1; }
+    if (tree->count >= MUTABLE_MAX_ENTRIES) { stage = "scan_entry_limit"; errno = EOVERFLOW; return -1; }
+    if (tree->names > MUTABLE_MAX_NAMES || length + 1 > MUTABLE_MAX_NAMES - tree->names) {
+        stage = "scan_name_limit"; errno = EOVERFLOW; return -1;
+    }
     if (tree->count == tree->capacity) {
         size_t capacity = tree->capacity ? tree->capacity * 2 : 64;
-        if (capacity > MAX_ENTRIES) capacity = MAX_ENTRIES;
+        if (capacity > MUTABLE_MAX_ENTRIES) capacity = MUTABLE_MAX_ENTRIES;
         struct mutable_entry *entries = realloc(tree->entries, capacity * sizeof(*entries));
         if (!entries) return -1;
         tree->entries = entries; tree->capacity = capacity;
     }
     char *copy = strdup(path);
     if (!copy) return -1;
-    tree->entries[tree->count++] = (struct mutable_entry){ .path = copy, .st = *st, .mount_id = mount_id };
+    tree->entries[tree->count++] = (struct mutable_entry){ .path = copy, .identity = proc_identity_of(st),
+        .mount_id = mount_id, .parent = parent };
     tree->names += length + 1;
     return 0;
 }
 
-static int mutable_scan(struct install *s, struct mutable_tree *tree, int parent, const char *prefix, unsigned int depth)
+static int mutable_scan(struct install *s, struct mutable_tree *tree, int parent, const char *prefix,
+                        unsigned int depth, size_t parent_index)
 {
-    if (depth > MUTABLE_MAX_DEPTH || time_remaining() < 0) { if (depth > MUTABLE_MAX_DEPTH) errno = EOVERFLOW; return -1; }
+    if (depth > MUTABLE_MAX_DEPTH) { stage = "scan_depth_limit"; errno = EOVERFLOW; return -1; }
+    if (time_remaining() < 0) return -1;
     int copy = openat(parent, ".", DIR_FLAGS);
     if (copy < 0) return -1;
     DIR *directory = fdopendir(copy);
@@ -548,18 +566,21 @@ static int mutable_scan(struct install *s, struct mutable_tree *tree, int parent
         struct stat st; uint64_t id;
         if (fd < 0) { error = errno; break; }
         if (fstat(fd, &st) < 0 || mount_identity(fd, &id) < 0) { error = errno; close(fd); break; }
-        if (id != s->mount_id || st.st_dev != s->root_stat.st_dev ||
-            (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))) {
-            close(fd); error = EXDEV; break;
+        if (id != s->mount_id || st.st_dev != s->root_stat.st_dev) {
+            stage = "scan_mount_boundary"; close(fd); error = EXDEV; break;
         }
-        if (mutable_remember(tree, path, &st, id) < 0) { error = errno; close(fd); break; }
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+            stage = "scan_node_type"; close(fd); error = EXDEV; break;
+        }
+        size_t index = tree->count;
+        if (mutable_remember(tree, path, &st, id, parent_index) < 0) { error = errno; close(fd); break; }
         close(fd);
         if (S_ISDIR(st.st_mode)) {
             int child = at_root(s->root, path, DIR_FLAGS);
             struct stat opened;
             if (child < 0) { error = errno; break; }
             if (fstat(child, &opened) < 0 || !same_object(&opened, &st)) error = ESTALE;
-            else if (mutable_scan(s, tree, child, path, depth + 1) < 0) error = errno;
+            else if (mutable_scan(s, tree, child, path, depth + 1, index) < 0) error = errno;
             close(child);
             if (error) break;
         }
@@ -579,7 +600,7 @@ static int recovery_targets_prepare(struct install *s)
     int error = 0;
     if (installed_anchors_current(s, false) < 0 || recovery_gate(s) < 0 ||
         fstat(s->manifest, &manifest) < 0 || fstat(s->receipt, &receipt) < 0 ||
-        mutable_scan(s, &tree, s->root, "", 0) < 0) error = errno;
+        mutable_scan(s, &tree, s->root, "", 0, SIZE_MAX) < 0) error = errno;
     size_t capacity = tree.count + 5 + MAX_RECOVERY_VIEWS;
     struct proc_identity *targets = NULL;
     size_t count = 0;
@@ -592,9 +613,7 @@ static int recovery_targets_prepare(struct install *s)
         for (size_t i = 0; i < sizeof(fixed) / sizeof(*fixed); ++i)
             targets[count++] = (struct proc_identity){ .dev = fixed[i]->st_dev, .ino = fixed[i]->st_ino,
                 .type = fixed[i]->st_mode & S_IFMT };
-        for (size_t i = 0; i < tree.count; ++i)
-            targets[count++] = (struct proc_identity){ .dev = tree.entries[i].st.st_dev,
-                .ino = tree.entries[i].st.st_ino, .type = tree.entries[i].st.st_mode & S_IFMT };
+        for (size_t i = 0; i < tree.count; ++i) targets[count++] = tree.entries[i].identity;
         int fd = openat(s->views, ".", DIR_FLAGS), saved = errno;
         DIR *directory = fd < 0 ? NULL : fdopendir(fd);
         if (!directory) { error = fd < 0 ? saved : errno; if (fd >= 0) close(fd); }
@@ -603,7 +622,7 @@ static int recovery_targets_prepare(struct install *s)
             errno = 0; struct dirent *entry = readdir(directory);
             if (!entry) { error = errno; break; }
             if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-            if (count == capacity) { error = EOVERFLOW; break; }
+            if (count == capacity) { stage = "recovery_view_limit"; error = EOVERFLOW; break; }
             if (!nonce_valid(entry->d_name)) { error = EPROTO; break; }
             struct stat view;
             if (recovery_view(s, entry->d_name, NULL, &view) < 0) { error = errno; break; }
@@ -629,26 +648,15 @@ static int recovery_targets_prepare(struct install *s)
     return 0;
 }
 
-static const struct stat *mutable_parent_identity(const struct install *s, const struct mutable_tree *tree, const char *path)
-{
-    const char *slash = strrchr(path, '/');
-    if (!slash) return &s->root_stat;
-    size_t length = (size_t)(slash - path);
-    for (size_t i = 0; i < tree->count; ++i)
-        if (strlen(tree->entries[i].path) == length && !memcmp(tree->entries[i].path, path, length))
-            return &tree->entries[i].st;
-    return NULL;
-}
-
 static int remove_mutable_tree(struct install *s)
 {
     struct mutable_tree tree = {0};
     int error = 0;
     /* Pre-scan rejects submounts and exhausted budgets before the first unlink. The manifest is
      * historical provenance only: v2 never compares guest entries to their original package inode. */
-    if (mutable_anchors_current(s) < 0 || mutable_scan(s, &tree, s->root, "", 0) < 0) error = errno;
+    if (mutable_anchors_current(s) < 0 || mutable_scan(s, &tree, s->root, "", 0, SIZE_MAX) < 0) error = errno;
     for (size_t i = 0; s->recover_remove && !error && i < tree.count; ++i) {
-        if (!proc_identity_contains(s, &tree.entries[i].st)) error = ESTALE;
+        if (!proc_identity_contains(s, &tree.entries[i].identity)) error = ESTALE;
     }
     for (size_t i = tree.count; !error && i > 0; --i) {
         if (time_remaining() < 0 || mutable_anchors_current(s) < 0) { error = errno; break; }
@@ -656,17 +664,19 @@ static int remove_mutable_tree(struct install *s)
         const char *leaf;
         int parent = parent_open(s, entry->path, &leaf);
         if (parent < 0) { error = errno; break; }
-        const struct stat *expected_parent = mutable_parent_identity(s, &tree, entry->path);
+        struct proc_identity root_identity = proc_identity_of(&s->root_stat);
+        const struct proc_identity *expected_parent = entry->parent == SIZE_MAX ?
+            &root_identity : &tree.entries[entry->parent].identity;
         struct stat pst, current, named;
         uint64_t parent_mount, id;
         int fd = -1;
-        if (!expected_parent || fstat(parent, &pst) < 0 || !same_object(&pst, expected_parent) ||
+        if (fstat(parent, &pst) < 0 || !proc_identity_matches(expected_parent, &pst) ||
             mount_identity(parent, &parent_mount) < 0 || parent_mount != s->mount_id) error = ESTALE;
         if (!error) fd = openat(parent, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (!error && (fd < 0 || fstat(fd, &current) < 0 || !same_object(&current, &entry->st) ||
+        if (!error && (fd < 0 || fstat(fd, &current) < 0 || !proc_identity_matches(&entry->identity, &current) ||
             mount_identity(fd, &id) < 0 || id != entry->mount_id || id != s->mount_id ||
-            fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) < 0 || !same_object(&named, &entry->st))) error = ESTALE;
-        if (!error && unlinkat(parent, leaf, S_ISDIR(entry->st.st_mode) ? AT_REMOVEDIR : 0) < 0) error = errno;
+            fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) < 0 || !proc_identity_matches(&entry->identity, &named))) error = ESTALE;
+        if (!error && unlinkat(parent, leaf, S_ISDIR(entry->identity.type) ? AT_REMOVEDIR : 0) < 0) error = errno;
         if (fd >= 0) close(fd);
         close(parent);
     }
@@ -800,39 +810,46 @@ static int load_existing(struct install *s, uint64_t device, uint64_t inode)
     s->base = openat(s->local, s->name, DIR_FLAGS);
     if (s->base < 0 || fstat(s->base, &s->base_stat) < 0 || s->base_stat.st_uid != 0 ||
         s->base_stat.st_gid != 0 || (s->base_stat.st_mode & 07777) != 0700 ||
-        (uint64_t)s->base_stat.st_dev != device || (uint64_t)s->base_stat.st_ino != inode ||
+        (uint64_t)s->base_stat.st_ino != inode ||
         mount_identity(s->base, &s->mount_id) < 0) { errno = ESTALE; return -1; }
     s->base_created = s->base_known = true;
     stage = "removal_receipt";
     if (!s->recover_remove && receipt_absent(s->base) < 0) return -1;
-    stage = "existing_instance";
+    stage = "existing_root";
     s->root = openat(s->base, "root", DIR_FLAGS);
     if (s->root < 0 || fstat(s->root, &s->root_stat) < 0 || s->root_stat.st_uid != 0 ||
         (s->root_stat.st_mode & 07777) != 0755) { errno = ESTALE; return -1; }
     s->root_created = s->root_known = true;
+    stage = "existing_manifest";
     s->manifest = openat(s->base, "manifest", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     struct stat st;
     if (s->manifest < 0 || fstat(s->manifest, &st) < 0 || !S_ISREG(st.st_mode) ||
         st.st_uid != 0 || st.st_gid != 0 || st.st_nlink != 1 || (st.st_mode & 07777) != 0400 ||
         st.st_size < (off_t)(6 * sizeof(uint64_t)) ||
         st.st_size > (off_t)(MAX_NAMES + MAX_ENTRIES * 5 * sizeof(uint64_t) + 6 * sizeof(uint64_t))) { errno = ESTALE; return -1; }
+    stage = "existing_views";
     s->views = openat(s->base, "views", DIR_FLAGS);
     if (s->views < 0 || fstat(s->views, &s->views_stat) < 0) return -1;
     s->views_created = s->views_known = true;
+    stage = "existing_manifest_header";
     uint64_t header[6];
     if (read(s->manifest, header, sizeof(header)) != (ssize_t)sizeof(header) ||
-        (header[0] != AJIU_MANIFEST_V1 && header[0] != AJIU_MANIFEST_V2) || header[1] != (uint64_t)s->root_stat.st_dev ||
-        header[2] != (uint64_t)s->root_stat.st_ino || header[3] != (uint64_t)s->views_stat.st_dev ||
-        header[4] != (uint64_t)s->views_stat.st_ino || !header[5] || (!s->recover_remove && views_empty(s) < 0)) {
+        (header[0] != AJIU_MANIFEST_V1 && header[0] != AJIU_MANIFEST_V2) || header[1] != device ||
+        header[2] != (uint64_t)s->root_stat.st_ino || header[3] != device ||
+        header[4] != (uint64_t)s->views_stat.st_ino || !header[5] ||
+        s->root_stat.st_dev != s->base_stat.st_dev || s->views_stat.st_dev != s->base_stat.st_dev ||
+        st.st_dev != s->base_stat.st_dev || (!s->recover_remove && views_empty(s) < 0)) {
         errno = ESTALE; return -1;
     }
+    s->installed_device = device;
+    stage = "existing_manifest_records";
     for (;;) {
         if (time_remaining() < 0) return -1;
         uint64_t h[5];
         ssize_t n = read(s->manifest, h, sizeof(h));
         if (n == 0) break;
         if (n != (ssize_t)sizeof(h) || h[0] < 1 || h[0] > 4 || h[1] == 0 || h[1] > 4096 ||
-            h[4] != header[5] || h[2] != (uint64_t)s->root_stat.st_dev ||
+            h[4] != header[5] || h[2] != s->installed_device ||
             s->count == MAX_ENTRIES || s->names + h[1] + 1 > MAX_NAMES) {
             errno = EPROTO; return -1;
         }
@@ -851,9 +868,11 @@ static int load_existing(struct install *s, uint64_t device, uint64_t inode)
         s->names += h[1] + 1;
         e->kind = (unsigned char)h[0];
         e->created = true;
-        // Mount IDs are transient; every unlink is checked against this invocation's protected mount.
-        e->dev = (dev_t)h[2]; e->ino = (ino_t)h[3]; e->mount_id = s->mount_id;
+        /* Device and mount numbers can change across boots; every unlink still checks this
+         * invocation's protected filesystem and the original recorded inode. */
+        e->dev = s->root_stat.st_dev; e->ino = (ino_t)h[3]; e->mount_id = s->mount_id;
     }
+    stage = "existing_anchors";
     if (instance_current(s) < 0) return -1;
     s->mutable_tree = header[0] == AJIU_MANIFEST_V2;
     return s->recover_remove ? installed_anchors_current(s, false) : 0;
@@ -1035,7 +1054,7 @@ static int recovery_views(struct install *s, bool remove)
         errno = 0; struct dirent *entry = readdir(dir);
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (count == MAX_RECOVERY_VIEWS) { error = EOVERFLOW; break; }
+        if (count == MAX_RECOVERY_VIEWS) { stage = "recovery_view_limit"; error = EOVERFLOW; break; }
         if (!nonce_valid(entry->d_name)) { error = EPROTO; break; }
         if (recovery_view(s, entry->d_name, NULL, &entries[count].st) < 0) { error = errno; break; }
         memcpy(entries[count++].name, entry->d_name, 25);
@@ -1046,7 +1065,8 @@ static int recovery_views(struct install *s, bool remove)
         struct stat current;
         if (installed_anchors_current(s, false) < 0 || recovery_gate(s) < 0 ||
             recovery_view(s, entries[i].name, &entries[i].st, &current) < 0) { error = errno; break; }
-        if (!proc_identity_contains(s, &current)) { error = ESTALE; break; }
+        struct proc_identity identity = proc_identity_of(&current);
+        if (!proc_identity_contains(s, &identity)) { error = ESTALE; break; }
         if (unlinkat(s->views, entries[i].name, AT_REMOVEDIR) < 0) error = errno;
     }
     free(entries);
@@ -1114,9 +1134,10 @@ static int proc_magic_target(struct install *s, int parent, const char *name)
     if (fstatat(parent, name, &target, 0) < 0 || fstatat(parent, name, &after, AT_SYMLINK_NOFOLLOW) < 0 ||
         fstatat(parent, name, &target_after, 0) < 0) return -1;
     if (!same_object(&before, &after) || !same_object(&target, &target_after)) { errno = EBUSY; return -1; }
+    struct proc_identity identity = proc_identity_of(&target);
     if ((S_ISDIR(target.st_mode) && (same_object(&target, &s->base_stat) ||
         same_object(&target, &s->root_stat) || same_object(&target, &s->views_stat))) ||
-        proc_identity_contains(s, &target)) { errno = EBUSY; return -1; }
+        proc_identity_contains(s, &identity)) { errno = EBUSY; return -1; }
     return 0;
 }
 
@@ -1425,6 +1446,11 @@ static int recover_remove(struct install *s)
         pread(s->receipt, &s->receipt_data, sizeof(s->receipt_data), 0) != (ssize_t)sizeof(s->receipt_data) ||
         !boot_id_valid(s->receipt_data.boot_id)) { errno = ESTALE; return -1; }
     memcpy(expected.boot_id, s->receipt_data.boot_id, sizeof(expected.boot_id));
+    /* A retained receipt may come from a different boot than either installation or this
+     * retry. Its four device fields must agree; all recorded inode identities stay exact. */
+    uint64_t receipt_device = s->receipt_data.identity[0];
+    if (!receipt_device) { errno = ESTALE; return -1; }
+    for (size_t i = 0; i < 8; i += 2) expected.identity[i] = receipt_device;
     if (memcmp(&expected, &s->receipt_data, sizeof(expected)) || receipt_current(s) < 0 ||
         base_contents(s, 15U) < 0 || installed_anchors_current(s, false) < 0) { errno = ESTALE; return -1; }
     /* Re-sync also makes a valid receipt left by an interrupted first call durable. */
@@ -1512,7 +1538,8 @@ int main(int argc, char **argv)
     }
     printf("{\"passed\":%s,\"stage\":\"%s\",\"errno\":%d,\"entries\":%u,\"file_bytes\":%" PRIu64 ","
            "\"cleanup_state\":\"%s\",\"device\":%ju,\"inode\":%ju,\"created_directory\":", rc == 0 ? "true" : "false", stage,
-           rc == 0 ? 0 : saved, s.count, s.bytes, cleanup, (uintmax_t)s.base_stat.st_dev, (uintmax_t)s.base_stat.st_ino);
+           rc == 0 ? 0 : saved, s.count, s.bytes, cleanup,
+           (uintmax_t)(s.installed_device ? s.installed_device : (uint64_t)s.base_stat.st_dev), (uintmax_t)s.base_stat.st_ino);
     if (s.base_created) printf("\"/data/local/%s\"}\n", s.name); else puts("null}");
     if (s.entries) for (uint32_t i = 0; i < s.count; ++i) free(s.entries[i].path);
     free(s.entries); free(s.index); free(s.proc_targets);

@@ -1163,6 +1163,93 @@ class ChrootInstanceInstallerTest {
     }
 
     @Test
+    fun nativeRecoveryFailureRetainsSafeEvidenceWithoutPublishingRemoval() = runTest {
+        for (stage in listOf("recovery_receipt", "existing_manifest_header", "recovery_proc_task_references", "private_credential_marker")) {
+            val process = FakeProcess({ native(passed = false, cleanup = "cleanup_unknown", stage = stage, errno = 13) }, exit = 5)
+            fixture(process, startRecoveryBound = { _, _, _, _ -> process }).use { f ->
+                val publications = AtomicInteger()
+                val failure = fails {
+                    f.installer.recoverAndRemoveFromUser(instance, f.root, ChrootRuntimeSession("diagnostic", f.root)) {
+                        publications.incrementAndGet()
+                    }
+                }
+                assertTrue(failure is ChrootRemovalException)
+                val diagnostic = (failure as ChrootRemovalException).diagnostic
+                assertEquals(if (stage == "private_credential_marker") "UNKNOWN" else stage, diagnostic.nativeStage)
+                assertEquals(13, diagnostic.errno)
+                assertEquals(5, diagnostic.exit)
+                assertEquals("CLEANUP_UNKNOWN", diagnostic.cleanup)
+                assertFalse(diagnostic.summary().contains("private"))
+                assertEquals(0, publications.get())
+                assertEquals(setOf(id), f.installer.removalPending.value)
+                assertRecoveryIntent(f.journal)
+            }
+        }
+    }
+
+    @Test
+    fun malformedNativeRemovalOutputReportsProtocolFailureWithoutExposingOutput() = runTest {
+        val process = FakeProcess({ "credential=private" }, exit = 5)
+        fixture(process, startRecoveryBound = { _, _, _, _ -> process }).use { f ->
+            val failure = fails {
+                f.installer.recoverAndRemoveFromUser(instance, f.root, ChrootRuntimeSession("protocol", f.root))
+            }
+            assertTrue(failure is ChrootRemovalException)
+            assertEquals("phase=NATIVE_REMOVE;reason=NATIVE_PROTOCOL;exit=5;cleanup=CLEANUP_UNKNOWN;stdoutBytes=${"credential=private".toByteArray().size};stderrBytes=0",
+                (failure as ChrootRemovalException).diagnostic.summary())
+            assertFalse(failure.message.orEmpty().contains("private"))
+            assertNull(failure.cause)
+            assertEquals(setOf(id), f.installer.removalPending.value)
+        }
+    }
+
+    @Test
+    fun helperExitWithNoNativeResultRetainsStatusWithoutPublishingOrExposingStderr() = runTest {
+        val stderr = "credential=private".toByteArray()
+        for (exit in listOf(0, 126, 127, -1, -9, -15, -35, -64)) {
+            val process = FakeProcess({ "" }, exit = exit, error = stderr)
+            fixture(process, startRecoveryBound = { _, _, _, _ -> process }).use { f ->
+                val publications = AtomicInteger()
+                val failure = fails {
+                    f.installer.recoverAndRemoveFromUser(instance, f.root, ChrootRuntimeSession("signal", f.root)) {
+                        publications.incrementAndGet()
+                    }
+                }
+                assertTrue(failure is ChrootRemovalException)
+                val diagnostic = (failure as ChrootRemovalException).diagnostic
+                assertEquals(exit, diagnostic.exit)
+                assertEquals(0, diagnostic.stdoutBytes)
+                assertEquals(stderr.size, diagnostic.stderrBytes)
+                assertEquals("CLEANUP_UNKNOWN", diagnostic.cleanup)
+                assertFalse(diagnostic.summary().contains("private"))
+                assertNull(failure.cause)
+                assertEquals(0, publications.get())
+                assertEquals(setOf(id), f.installer.removalPending.value)
+                assertRecoveryIntent(f.journal)
+            }
+        }
+    }
+
+    @Test
+    fun signalExitNeverAcceptsRemovedPayloadAsVerifiedCleanup() = runTest {
+        val process = FakeProcess({ native(cleanup = "removed") }, exit = -35)
+        fixture(process, startRecoveryBound = { _, _, _, _ -> process }).use { f ->
+            val publications = AtomicInteger()
+            val failure = fails {
+                f.installer.recoverAndRemoveFromUser(instance, f.root, ChrootRuntimeSession("signal-payload", f.root)) {
+                    publications.incrementAndGet()
+                }
+            }
+            assertTrue(failure is ChrootRemovalException)
+            assertEquals(-35, (failure as ChrootRemovalException).diagnostic.exit)
+            assertEquals(ChrootRemovalFailureReason.NATIVE_RESULT, failure.diagnostic.reason)
+            assertEquals(0, publications.get())
+            assertEquals(setOf(id), f.installer.removalPending.value)
+            assertRecoveryIntent(f.journal)
+        }
+    }
+
+    @Test
     fun recoveryInspectionCanOutliveTheInstallationBudgetBeforeVerifiedRemoval() = runTest {
         val process = FakeProcess({ native(cleanup = "removed") }, finishOnClose = false)
         fixture(process, timeout = 100, recoveryTimeout = 3000,

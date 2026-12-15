@@ -536,6 +536,52 @@ class ChrootSettingsUiTest {
     }
 
     @Test(timeout = 30_000)
+    fun operationErrorShowsSafeDiagnosticWithoutChangingReasonOrConfirmation() {
+        val diagnostic = "phase=NATIVE_REMOVE;nativeStage=recovery_receipt;errno=116;exit=5;cleanup=CLEANUP_UNKNOWN"
+        val uiState = ChrootSettingsUiState(error = R.string.container_chroot_operation_failed,
+            errorDiagnostic = diagnostic)
+        var dismissals = 0
+        var confirmations = 0
+        var cancellations = 0
+        render(content = {
+            ChrootSettingsDialogs(uiState, { confirmations++ }, { cancellations++ }, { dismissals++ })
+        }) {
+            val reason = text(R.string.container_chroot_operation_failed)
+            assertTrue(allText().contains(text(R.string.container_chroot_error_title)))
+            assertTrue(allText().contains(view.context.getString(R.string.container_chroot_error_message, reason)))
+            assertTrue(allText().contains(text(R.string.container_chroot_error_diagnostic)))
+            assertTrue(allText().contains(diagnostic))
+            assertTrue(textEnabled(R.string.common_confirm))
+            assertEquals(1, nodes().count { it.config.contains(SemanticsActions.OnClick) })
+            clickText(text(R.string.common_confirm))
+            assertEquals(1, dismissals)
+            assertEquals(0, confirmations)
+            assertEquals(0, cancellations)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun operationErrorWithoutDiagnosticKeepsExistingMessageAndConfirmation() {
+        var uiState by mutableStateOf(ChrootSettingsUiState(error = R.string.container_chroot_operation_failed))
+        var dismissals = 0
+        render(content = { ChrootSettingsDialogs(uiState, {}, {}, { dismissals++ }) }) {
+            val reason = text(R.string.container_chroot_operation_failed)
+            val message = view.context.getString(R.string.container_chroot_error_message, reason)
+            for (diagnostic in listOf(null, "", " \n")) {
+                uiState = uiState.copy(errorDiagnostic = diagnostic)
+                pump()
+                assertEquals(setOf(text(R.string.container_chroot_error_title), message, text(R.string.common_confirm)),
+                    nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }.toSet())
+                assertTrue(!allText().contains(text(R.string.container_chroot_error_diagnostic)))
+                assertTrue(textEnabled(R.string.common_confirm))
+                assertEquals(1, nodes().count { it.config.contains(SemanticsActions.OnClick) })
+            }
+            clickText(text(R.string.common_confirm))
+            assertEquals(1, dismissals)
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun activeRemovalOccupancyShowsRetryGuidanceWithoutClaimingRemoval() {
         val uiState = ChrootSettingsUiState(error = R.string.container_chroot_removal_busy)
         render(content = { ChrootSettingsDialogs(uiState, {}, {}, {}) }) {

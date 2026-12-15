@@ -903,7 +903,8 @@ static int instance(struct runtime *r, bool view, bool cleanup)
     if (snapshot(&r->a[LOCAL]) < 0 || anchored(&r->a[BASE], r->a[LOCAL].fd, r->base_name, DF) < 0) return -1;
     const struct stat *b = &r->a[BASE].st;
     NEED("rootfs_instance", b->st_uid == 0 && b->st_gid == 0 && (b->st_mode & 07777) == 0700 &&
-        (uint64_t)b->st_dev == r->launch->rootfs_dev && (uint64_t)b->st_ino == r->launch->rootfs_ino);
+        (uint64_t)b->st_ino == r->launch->rootfs_ino && b->st_dev == r->a[LOCAL].st.st_dev &&
+        r->a[BASE].mount_id == r->a[LOCAL].mount_id);
     if (instance_lock(r, cleanup) < 0) return -1;
     if (anchored(&r->a[ROOT], r->a[BASE].fd, "root", DF) < 0 ||
         anchored(&r->a[MANIFEST], r->a[BASE].fd, "manifest", O_RDONLY) < 0 ||
@@ -919,8 +920,10 @@ static int instance(struct runtime *r, bool view, bool cleanup)
     stage = "installed_layout";
     if (pread(r->a[MANIFEST].fd, header, sizeof(header), 0) != (ssize_t)sizeof(header)) { errno = ESTALE; return -1; }
     if (guest_manifest_version(header[0]) < 0) return -1;
-    NEED("installed_layout", header[1] == (uint64_t)root->st_dev && header[2] == (uint64_t)root->st_ino &&
-        header[3] == (uint64_t)views->st_dev && header[4] == (uint64_t)views->st_ino && header[5]);
+    /* Android may renumber /data's device after reboot. Bind the recorded device to the launch,
+     * while the pinned anchors above must still share the current protected mount and inodes. */
+    NEED("installed_layout", header[1] == r->launch->rootfs_dev && header[2] == (uint64_t)root->st_ino &&
+        header[3] == header[1] && header[4] == (uint64_t)views->st_ino && header[5]);
     if (view) {
         if (anchored(&r->a[VIEW], r->a[VIEWS].fd, r->launch->launch_id, DF) < 0) return -1;
         const struct stat *v = &r->a[VIEW].st;

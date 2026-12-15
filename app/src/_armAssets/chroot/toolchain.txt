@@ -1,3 +1,8 @@
+libajiu_chroot_runtime.so / libajiu_chroot_installer.so:
+gcc-14 (Ubuntu 14.3.0-14ubuntu1.1) 14.3.0
+GNU libc (Ubuntu GLIBC 2.43-2ubuntu2.8) 2.43
+
+libajiu_file_worker.so / libajiu_chroot_broker.so:
 gcc-14 (Debian 14.2.0-19) 14.2.0
 Copyright (C) 2024 Free Software Foundation, Inc.
 This is free software; see the source for copying conditions.  There is NO
