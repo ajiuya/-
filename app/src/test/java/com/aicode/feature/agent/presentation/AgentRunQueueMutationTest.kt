@@ -20,11 +20,16 @@ import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Compa
 import com.aicode.feature.agent.presentation.component.RewindOption
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
+import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.just
+import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.spyk
 import io.mockk.unmockkObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -133,8 +138,17 @@ class AgentRunQueueMutationTest {
             }
         }
         val repository = RecoveryRepository(gatedDao)
+        val ref = WorkspaceRef.nativeLocal("test", WORKSPACE)
+        val selection = WorkspaceRepository.Selection(Workspace("Queue", WORKSPACE, ref = ref))
+        val workspaces = mockk<WorkspaceRepository>()
+        every { workspaces.selection } returns MutableStateFlow(selection)
+        every { workspaces.currentWorkspaceRef() } returns ref
+        every { workspaces.currentWorkspacePath() } returns WORKSPACE
+        every { workspaces.browserWorkspaceToken } returns MutableStateFlow(null)
         fixture = SubAgentViewModelQueueFixture(ApplicationProvider.getApplicationContext<Context>(), recovery = repository,
+            dependencyOverrides = { original -> spyk(original).also { every { it.workspaceRepository } returns workspaces } },
             configureBeforeStart = {
+                sessionRows.replaceAll { _, row -> row.copy(backendInstanceId = ref.backendInstanceId, workspaceId = ref.workspaceId) }
                 sessionRows[OTHER] = sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other")
                 sessionRows.values.forEach(ledger::putSession)
                 fun currentSession(id: String) = ledger.sessions[id]?.let { gate ->
@@ -143,6 +157,8 @@ class AgentRunQueueMutationTest {
                 }
                 coEvery { chatSessions.getById(any()) } coAnswers { currentSession(firstArg()) }
                 coEvery { sessions.getSessionById(any()) } coAnswers { currentSession(firstArg()) }
+                coEvery { sessions.getSessionById(any(), ref) } coAnswers { currentSession(firstArg()) }
+                coEvery { sessions.getMostRecentSessionOfWorkspace(ref) } coAnswers { currentSession(PARENT) }
                 coEvery { sessions.initColdStartCleanup() } coAnswers { repository.initialize() }
                 coEvery { sessions.deleteSession(any()) } coAnswers {
                     val id = firstArg<String>()
@@ -160,7 +176,7 @@ class AgentRunQueueMutationTest {
                 for (event in turn.events) emit(event)
             }
         }
-        fixture.viewModel.setWorkspace(WORKSPACE)
+        fixture.viewModel.setWorkspace(WORKSPACE, selection.id, ref)
         dispatcher.scheduler.runCurrent()
         fixture.viewModel.selectSession(PARENT)
         dispatcher.scheduler.runCurrent()
@@ -375,6 +391,7 @@ class AgentRunQueueMutationTest {
         assertQueue(PARENT, "next", "appended")
         val pending = fixture.notifications.peek(PARENT).single()
         assertEquals(AgentNotificationKind.USER_MESSAGE, pending.kind)
+        assertEquals(fixture.projectIdentity.profileId, pending.localProfileId)
         assertEquals(id, pending.eventId)
         assertEquals("interject me", pending.message)
         assertEquals("ABANDONED", ledger.requests.getValue(id).status)

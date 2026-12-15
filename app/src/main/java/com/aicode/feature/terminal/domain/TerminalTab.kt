@@ -67,7 +67,8 @@ data class TabFinishedEvent(
     val historyId: String? = null,
     val historyError: String? = null,
     val exitKnown: Boolean = true,
-    val executionGeneration: Long? = null
+    val executionGeneration: Long? = null,
+    val localProfileId: String? = null
 ) {
     internal val deliveryId: String = java.util.UUID.randomUUID().toString()
 }

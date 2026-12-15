@@ -24,6 +24,7 @@ import com.aicode.feature.agent.domain.container.ContainerInitState
 import com.aicode.feature.agent.domain.container.ContainerOsDetector
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentityResolver
 import com.aicode.feature.agent.domain.mention.FileMentionRepository
 import com.aicode.feature.agent.domain.mention.FileMentionState
@@ -44,6 +45,9 @@ import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionSelectionStore
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
+import com.aicode.feature.agent.domain.session.chatKey
+import com.aicode.feature.agent.domain.session.isStoredChildOf
 import com.aicode.feature.agent.presentation.runtime.AssistantStream
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
@@ -166,7 +170,7 @@ internal fun sessionMatchesWorkspace(
     allowLegacy: Boolean = true
 ): Boolean = if (session.hasInvalidWorkspaceIdentity) false else when {
     ref == null -> session.workspacePath == path && session.workspaceRef == null
-    session.workspaceRef == ref -> true
+    session.belongsToChatWorkspace(ref) -> ref.backendKind != WorkspaceRef.BackendKind.NATIVE_LOCAL || session.workspacePath == path
     else -> allowLegacy && ref.backendKind != WorkspaceRef.BackendKind.PLUGIN && session.workspacePath == path && session.workspaceRef == null
 }
 
@@ -228,7 +232,7 @@ class AIAgentViewModel @Inject constructor(
     val recovering: StateFlow<Boolean> = agentRunManager.recovering
 
     private data class WorkspaceSelection(val path: String, val id: String?, val ref: WorkspaceRef? = null) {
-        val storageKey: String get() = ref?.let { "workspace-ref:${it.stableKey}" } ?: path
+        val storageKey: String get() = ref?.let { "workspace-ref:${it.chatKey}" } ?: path
     }
     private data class RestoredSelection(val workspace: WorkspaceSelection, val sessionId: String)
 
@@ -676,8 +680,7 @@ class AIAgentViewModel @Inject constructor(
         val legacy = if (rootsOnly) chatSessionDao.getRootSessionsByWorkspace(selection.path)
             else chatSessionDao.getAllSessionsByWorkspace(selection.path)
         val ref = selection.ref ?: return legacy
-        val bound = if (rootsOnly) sessionUseCase.getSessionsOfWorkspace(ref)
-            else chatSessionDao.getAllSessionsByWorkspaceRef(ref.backendInstanceId, ref.workspaceId)
+        val bound = sessionUseCase.getSessionsOfWorkspace(ref, rootsOnly)
         if (ref.backendKind == WorkspaceRef.BackendKind.PLUGIN) return bound
         return combine(bound, legacy) { exact, old ->
             (exact + old.filter { it.backendInstanceId == null && it.workspaceId == null }).distinctBy { it.id }
@@ -689,8 +692,10 @@ class AIAgentViewModel @Inject constructor(
         .flatMapLatest { selection ->
             if (selection.path.isBlank()) flowOf(emptyMap())
             else workspaceSessionRows(selection, rootsOnly = false).map { list ->
-                list.filter { it.parentId != null }
-                    .groupBy({ it.parentId!! }, { it.toDomain() })
+                val parents = list.associateBy { it.id }
+                list.filter { child ->
+                    parents[child.parentId]?.let(child::isStoredChildOf) == true
+                }.groupBy({ it.parentId!! }, { it.toDomain() })
             }
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -1534,8 +1539,13 @@ class AIAgentViewModel @Inject constructor(
 
     fun openSubAgentSession(parentId: String, childId: String) {
         viewModelScope.launch {
+            val selected = _workspaceSelection.value
+            val parent = sessionUseCase.getSessionById(parentId) ?: return@launch
             val child = sessionUseCase.getSessionById(childId) ?: return@launch
-            if (_currentSessionId.value == parentId && child.parentId == parentId) updateSelectedSession(childId)
+            if (_currentSessionId.value == parentId && _workspaceSelection.value == selected &&
+                sessionMatchesWorkspace(parent, selected.path, selected.ref) && child.isStoredChildOf(parent)) {
+                updateSelectedSession(childId)
+            }
         }
     }
 
@@ -1721,7 +1731,11 @@ class AIAgentViewModel @Inject constructor(
                     fun selectionUnchanged() = _workspaceSelection.value == selection &&
                         sessionSelectionRevision == revisionBeforeLoad && _currentSessionId.value == selectedBeforeLoad
                     val restored = pendingRestoredSelection?.takeIf { it.workspace == selection }
-                    val saved = sessionSelectionStore.load(selection.storageKey)?.let { id ->
+                    val savedSelection = sessionSelectionStore.load(selection.storageKey)
+                        ?: selection.ref?.takeIf { it.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL }?.let {
+                            sessionSelectionStore.load("workspace-ref:${it.stableKey}")
+                        }
+                    val saved = savedSelection?.let { id ->
                         sessionUseCase.getSessionById(id)?.takeIf { sessionMatchesWorkspace(it, path, selection.ref) }
                     }
                     val savedId = saved?.id
@@ -1784,13 +1798,13 @@ class AIAgentViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            combine(_currentWorkspace, _currentSessionId, agentRunManager.resolvedSessions, selectionLoadedWorkspace) { workspace, selected, resolved, loaded ->
-                workspace to resolved[workspace].takeIf { selected == null && loaded == workspace }
-            }.distinctUntilChanged().collect { (workspace, resolved) ->
-                if (resolved != null && _currentWorkspace.value == workspace && _currentSessionId.value == null) {
+            combine(_workspaceSelection, _currentSessionId, agentRunManager.resolvedSessions, selectionLoadedWorkspace) { selection, selected, resolved, loaded ->
+                selection to resolved[selection.ref?.chatKey ?: selection.path].takeIf { selected == null && loaded == selection.path }
+            }.distinctUntilChanged().collect { (selection, resolved) ->
+                if (resolved != null && _workspaceSelection.value == selection && _currentSessionId.value == null) {
                     val revision = sessionSelectionRevision
                     val session = sessionUseCase.getSessionById(resolved)
-                    if (session != null && sessionMatchesWorkspace(session, workspace, _workspaceSelection.value.ref, allowLegacy = false) && _currentWorkspace.value == workspace &&
+                    if (session != null && sessionMatchesWorkspace(session, selection.path, selection.ref, allowLegacy = false) && _workspaceSelection.value == selection &&
                         sessionSelectionRevision == revision && _currentSessionId.value == null) updateSelectedSession(resolved)
                 }
             }
@@ -1832,12 +1846,17 @@ class AIAgentViewModel @Inject constructor(
 
     private suspend fun hasPendingRecovery(saved: ChatSessionEntity, selection: WorkspaceSelection): Boolean {
         fun matches(session: ChatSessionEntity, generation: Long) = session.executionGeneration == generation &&
-            session.workspacePath == selection.path && sessionMatchesWorkspace(session, selection.path, selection.ref, allowLegacy = false)
-        if (saved.workspaceRef != selection.ref || saved.workspacePath != selection.path || !agentRunManager.awaitReady()) return false
+            session.workspacePath == selection.path && session.workspaceRef == saved.workspaceRef && !session.hasInvalidWorkspaceIdentity
+        if (!sessionMatchesWorkspace(saved, selection.path, selection.ref, allowLegacy = false) ||
+            saved.workspacePath != selection.path || !agentRunManager.awaitReady()) return false
+        val localEnvironment = selection.ref?.profileId?.let { profile ->
+            recoveryCodec.encodeToString(ProjectMemoryIdentity("local_proot", projectRoot = selection.path, profileId = profile))
+        }
         val scope = RecoveryScope(saved.id, selection.path, saved.executionGeneration)
         val pending = recoveryRepository.observePending(scope).firstOrNull().orEmpty()
         val found = pending.any { item ->
             val request = item.request
+            if (localEnvironment != null && request.environment != localEnvironment) return@any false
             if (request.sessionId == saved.id) request.generation == scope.generation
             else chatSessionDao.getById(request.sessionId)?.let { child ->
                 child.parentId == saved.id && matches(child, request.generation)

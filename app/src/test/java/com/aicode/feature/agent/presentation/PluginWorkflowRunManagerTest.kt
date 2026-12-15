@@ -18,6 +18,7 @@ import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.permission.SessionPermissionGrantRepository
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
@@ -252,6 +253,12 @@ class PluginWorkflowRunManagerTest {
                     every { injected.agentWorkflow } returns DelegatingAgentWorkflow(original.agentWorkflow, workflows)
                 }
             }, configureBeforeStart = {
+                val actual = ProjectMemoryIdentity("local_proot", projectRoot = selected.path, profileId = profile.id)
+                coEvery { projectIdentityResolver.capture(any(), any(), any()) } coAnswers {
+                    check(firstArg<String>() == actual.projectRoot)
+                    check(secondArg<ProjectMemoryIdentity?>()?.let { it == actual } != false)
+                    ProjectMemoryCapture(actual) {}
+                }
                 coEvery { executionFactory.freeze(any(), any(), any()) } coAnswers {
                     firstArg<ProjectMemoryCapture?>()?.assertCurrent()
                     execution(secondArg(), thirdArg())
@@ -270,6 +277,37 @@ class PluginWorkflowRunManagerTest {
         if (::database.isInitialized) database.close()
         unmockkObject(TaskKeepaliveController)
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun localChatContinuesInSelectedProfileWithStoredHistoryAndFreshWorkflowState() = runTest(dispatcher, timeout = 20.seconds) {
+        val original = WorkspaceRef.nativeLocal("chroot", root)
+        val previous = ProjectMemoryIdentity("local_proot", projectRoot = root, profileId = "chroot")
+        val current = previous.copy(profileId = requireNotNull(ref.profileId))
+        every { fixture.projectJournal.sessionIdentity(ROOT) } returns previous
+        val chat = bound(ROOT).copy(backendInstanceId = original.backendInstanceId)
+        database.chatSessionDao().upsert(chat)
+        database.agentMessageDao().insert(AgentMessageEntity(
+            "old-input", ROOT, "USER", "previous conversation", 1
+        ))
+        peerScript = { args ->
+            assertFalse(args["workflowState"] == JsonPrimitive("old-state"))
+            emit(event(args, 0, "assistant.delta") { put("text", "continued") })
+            emit(event(args, 1, "completed") { put("workflowState", "new-state") })
+        }
+        runRequest()
+        val request = database.agentRecoveryDao().requestsForSession(ROOT).single()
+        assertEquals("COMPLETED", request.status)
+        assertEquals(current, Json.decodeFromString<ProjectMemoryIdentity>(request.environment))
+        assertEquals(ref, invocations.single().workspaceRef)
+        assertEquals(original, database.chatSessionDao().getById(ROOT)?.workspaceRef)
+        assertEquals(JsonPrimitive("new-state").toString(), database.chatSessionDao().getById(ROOT)?.workflowState)
+        val messages = database.agentMessageDao().getAllOnce()
+        assertEquals(setOf(ROOT), messages.map { it.sessionId }.toSet())
+        assertEquals(setOf("previous conversation", "request", "continued"), messages.map { it.content }.toSet())
+        verify { fixture.projectJournal.rememberSessionIdentity(ROOT, current) }
+        assertTrue(manager.setSessionWorkflow(ROOT, null))
+        assertNull(database.chatSessionDao().getById(ROOT)?.workflowId)
     }
 
     @Test
@@ -516,11 +554,23 @@ class PluginWorkflowRunManagerTest {
     }
 
     @Test
+    fun sameLocalDirectoryInAnotherProfileIsNotAMoveTarget() = runTest(dispatcher, timeout = 20.seconds) {
+        assertTrue(manager.awaitReady())
+        val original = database.chatSessionDao().getById(ROOT)
+        val target = WorkspaceRef.nativeLocal("different-profile", root)
+        expectFailure(SessionManagementFailure.INVALID_TARGET) {
+            manager.moveSessionsForManagement(setOf(ROOT), root, target) {}
+        }
+        assertEquals(original, database.chatSessionDao().getById(ROOT))
+        verify(exactly = 0) { rootCommands.revokeSessionPermits(any()); shizukuCommands.revokeSessionPermits(any()) }
+    }
+
+    @Test
     fun samePathDifferentRefMoveKeepsTreeHeldUntilUnknownRuntimeCleanupIsRetried() = runTest(dispatcher, timeout = 20.seconds) {
         assertTrue(manager.awaitReady())
         val original = listOf(bound(ROOT), bound("child", ROOT), bound("grandchild", "child"))
         database.chatSessionDao().upsertAll(original)
-        val target = WorkspaceRef.nativeLocal("different-profile", root)
+        val target = WorkspaceRef.nativeSsh("host.invalid", 22, "user", root)
         val terminals = fixture.dependencies.terminalSessionProvider
         val journal = fixture.dependencies.projectMemoryJournal
         val managerTerminals = AgentRunManager::class.java.getDeclaredField("terminalSessionProvider").run {
@@ -570,7 +620,7 @@ class PluginWorkflowRunManagerTest {
     @Test
     fun exactRefMoveRejectsApprovalAndRecoveryWhileLegacyThreeArgumentMoveStillWorks() = runTest(dispatcher, timeout = 20.seconds) {
         assertTrue(manager.awaitReady())
-        val target = WorkspaceRef.nativeLocal("different-profile", root)
+        val target = WorkspaceRef.nativeSsh("host.invalid", 22, "user", root)
         val approval = launch { fixture.plans.awaitApproval(PendingPlanApproval("plan", ROOT, "Review", "Plan")) }
         runCurrent()
         expectFailure(SessionManagementFailure.BUSY) { manager.moveSessionsForManagement(setOf(ROOT), root, target) {} }
@@ -674,10 +724,12 @@ class PluginWorkflowRunManagerTest {
     @Test
     fun slashAndLocalCommandsRejectLegacyHalfAndForeignRefsBeforeWritingMessagesOrGoals() = runTest(dispatcher, timeout = 20.seconds) {
         assertTrue(manager.awaitReady())
-        val foreign = WorkspaceRef.nativeLocal("foreign-profile", root)
+        val foreign = WorkspaceRef.nativeSsh("host", 22, "user", root)
+        val other = WorkspaceRef.nativeLocal("foreign-profile", "$root/other")
         val original = listOf(
             bound("legacy").copy(backendInstanceId = null, workspaceId = null),
             bound("half").copy(workspaceId = null),
+            bound("other").copy(backendInstanceId = other.backendInstanceId, workspaceId = other.workspaceId),
             bound("foreign").copy(backendInstanceId = foreign.backendInstanceId, workspaceId = foreign.workspaceId)
         ).map { it.copy(goal = "keep goal", goalStatus = "PAUSED") }
         database.chatSessionDao().upsertAll(original)
@@ -700,7 +752,7 @@ class PluginWorkflowRunManagerTest {
             assertFalse(manager.isSessionRunning(row.id))
             assertFalse(row.id in manager.runningCommandSessions.value)
         }
-        assertEquals(listOf<String?>(null, null, null), accepted)
+        assertEquals(List<String?>(original.size) { null }, accepted)
         assertTrue(database.agentMessageDao().getAllOnce().isEmpty())
         verify(exactly = 0) { handler.execute(any(), any()) }
         coVerify(exactly = 0) { gateway.captureContext(any(), any(), any(), any()) }

@@ -73,8 +73,7 @@ class FileMentionViewModelTest {
         Dispatchers.setMain(dispatcher)
         fixture = SubAgentViewModelQueueFixture(ApplicationProvider.getApplicationContext<Context>()) {
             fileMentionRepository = FileMentionRepository(DelegatingCommandEngine(executionModeHolder, local, remote))
-            every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>()) } returns flowOf(emptyList())
-            every { chatSessions.getAllSessionsByWorkspaceRef(any(), any()) } returns flowOf(emptyList())
+            every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>(), any()) } returns flowOf(emptyList())
             coEvery { sessions.getMostRecentSessionOfWorkspace(any<WorkspaceRef>()) } returns sessionRows.getValue(PARENT)
         }
     }

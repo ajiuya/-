@@ -214,6 +214,28 @@ class RecoveryNotificationCoordinatorTest {
     }
 
     @Test
+    fun sharedLocalChatRestoresEachNoticeInItsOriginatingProfileEvenAfterSwitchingAgain() = runTest {
+        val tree = movedTree(WorkspaceRef.nativeLocal("proot", "/workspace"))
+        val current = ProjectMemoryIdentity("local_proot", projectRoot = "/workspace", profileId = "chroot")
+        every { journal.sessionIdentity("parent") } returns current
+        val profiles = listOf(null, "proot", "chroot")
+        val seqs = profiles.mapIndexed { index, profile ->
+            tree.notifications.enqueue("parent", PendingNotification(AgentNotificationKind.BACKGROUND_TASK, "tab-$index", "Task",
+                NotificationOutcome.COMPLETED, eventId = "task-$index", localProfileId = profile))
+        }
+        restart(tree)
+        every { journal.sessionIdentity("parent") } returns current.copy(profileId = "proot")
+        restart(tree)
+        assertEquals(3, ledger.requests.size)
+        seqs.forEachIndexed { index, seq ->
+            val card = requireNotNull(recovery.request("notification-recovery-$seq"))
+            assertEquals(Json.encodeToString(current.copy(profileId = profiles[index] ?: "proot")), card.environment)
+            assertEquals(RecoveryStatus.AWAITING_CONFIRMATION, card.status)
+        }
+        assertTrue(ledger.runs.isEmpty())
+    }
+
+    @Test
     fun unsupportedSourceStaysPendingUntilMatchingRecipientJournalOnLaterColdStart() = runTest {
         val tree = movedTree(WorkspaceRef.nativeSsh("server", 22, "user", "/workspace"))
         val seq = tree.notifications.enqueue("parent", PendingNotification(AgentNotificationKind.BACKGROUND_TASK, "tab", "Task",

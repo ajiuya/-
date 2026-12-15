@@ -44,6 +44,15 @@ interface AgentRecoveryDao {
     @Query("SELECT * FROM agent_recovery_runs WHERE id = :runId")
     suspend fun runRow(runId: String): RecoveryRunEntity?
 
+    @Query("""
+        SELECT q.environment FROM agent_recovery_runs r
+        JOIN agent_recovery_requests q ON q.id = r.requestId AND q.sessionId = r.sessionId AND q.generation = r.generation
+        WHERE r.sessionId = :sourceId AND r.generation = :generation
+          AND (r.id = :runId OR (:runId IS NULL AND r.status = 'RUNNING'))
+        LIMIT 1
+    """)
+    suspend fun notificationEnvironment(sourceId: String, generation: Long, runId: String?): String?
+
     @Query("SELECT * FROM agent_recovery_runs WHERE requestId = :requestId ORDER BY createdAt, id")
     suspend fun runsForRequest(requestId: String): List<RecoveryRunEntity>
 

@@ -299,6 +299,12 @@ class CheckpointManagerSessionIsolationTest {
         override suspend fun getCheckpointBySessionAndMessage(sessionId: String, messageId: String): CheckpointEntity? =
             checkpoints.firstOrNull { it.sessionId == sessionId && it.userMessageId == messageId }
 
+        override suspend fun restoreEnvironments(sessionId: String, messageId: String): List<String> {
+            val target = getCheckpointBySessionAndMessage(sessionId, messageId) ?: return emptyList()
+            return if (checkpoints.any { cp -> cp.sessionId == sessionId && cp.createdAt >= target.createdAt &&
+                    snapshots.any { it.checkpointId == cp.id } }) listOf("") else emptyList()
+        }
+
         override suspend fun getCheckpointById(checkpointId: String): CheckpointEntity? =
             checkpoints.firstOrNull { it.id == checkpointId }
 

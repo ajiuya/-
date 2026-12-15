@@ -65,21 +65,28 @@ class RecoveryNotificationCoordinator @Inject constructor(
             false
         }
         if (unclaimed.isEmpty() || session.hasInvalidWorkspaceIdentity) return
-        val savedEnvironment = try {
-            projectJournal.sessionIdentity(recipient)?.let {
+        val saved = try {
+            projectJournal.sessionIdentity(recipient)?.also {
                 if (!session.matchesIdentity(it)) return
-                Json.encodeToString(it)
             }
         } catch (_: IllegalArgumentException) {
             com.aicode.core.util.FileLogger.w("RecoveryNotifications", "Invalid notification environment; leaving it pending")
             return
         }
         val request = context.getString(R.string.session_recovery_notification_request)
+        val localProfile = session.workspaceRef?.profileId
         for (item in unclaimed) {
-            val environment = savedEnvironment ?: when (item.kind) {
-                AgentNotificationKind.USER_MESSAGE -> interjectionEnvironment(session, item)
-                AgentNotificationKind.AGENT_MESSAGE, AgentNotificationKind.SUBAGENT -> interactionEnvironment(session, item)
-                AgentNotificationKind.BACKGROUND_TASK -> null
+            if (localProfile == null && item.localProfileId != null) continue
+            val environment = when {
+                saved != null && localProfile == null -> Json.encodeToString(saved)
+                item.kind == AgentNotificationKind.USER_MESSAGE -> interjectionEnvironment(session, item)
+                saved != null -> {
+                    val origin = saved.copy(profileId = item.localProfileId ?: requireNotNull(localProfile))
+                    if (runCatching { ProjectMemoryIdentityResolver.normalize(origin) }.getOrNull() != origin) continue
+                    Json.encodeToString(origin)
+                }
+                item.kind == AgentNotificationKind.BACKGROUND_TASK -> null
+                else -> interactionEnvironment(session, item)
             } ?: continue
             val id = "notification-recovery-${item.seq}"
             val payload = AgentNotificationFormatter.buildBoundedPayload(listOf(item), session.workspacePath, request)
@@ -108,7 +115,9 @@ class RecoveryNotificationCoordinator @Inject constructor(
             row.eventKey != "${session.id.length}:${session.id}:${session.executionGeneration}:${item.eventId}") return null
         return try {
             if (Json.decodeFromString<PendingNotification>(row.payloadJson) != item.copy(seq = 0)) return null
-            val identity = ref.identityFor(session.workspacePath) ?: return null
+            val original = ref.identityFor(session.workspacePath) ?: return null
+            val identity = original.copy(profileId = item.localProfileId ?: original.profileId)
+            if (ProjectMemoryIdentityResolver.normalize(identity) != identity) return null
             projectJournal.sessionIdentity(source.id)?.let { if (it != identity) return null }
             Json.encodeToString(identity)
         } catch (_: IllegalArgumentException) {
@@ -161,7 +170,10 @@ class RecoveryNotificationCoordinator @Inject constructor(
         val normalized = ProjectMemoryIdentityResolver.normalize(saved)
         if (normalized.projectRoot != workspacePath) return false
         val ref = workspaceRef ?: return true
-        return ref.identityFor(workspacePath) == normalized
+        val original = ref.identityFor(workspacePath) ?: return false
+        return if (ref.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL) {
+            original.copy(profileId = normalized.profileId) == normalized
+        } else original == normalized
     }
 
     private suspend fun interjectionEnvironment(session: ChatSessionEntity, item: PendingNotification): String? {

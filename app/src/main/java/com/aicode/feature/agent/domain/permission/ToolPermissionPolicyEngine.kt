@@ -316,9 +316,16 @@ class ToolPermissionPolicyEngine @Inject constructor(
     private suspend fun capturePermissionSource(
         toolName: String, execution: WorkspaceExecutionContext?, delegated: Boolean
     ): CapturedPermissionSource {
-        // Explicit host channels are independent of the currently selected guest/workspace.
         if (toolName == ROOT_TOOL || toolName == SHIZUKU_TOOL) {
-            return CapturedPermissionSource(PermissionSource(PermissionNamespace.HOST), {})
+            val local = workspaceRepository?.selection?.value?.takeIf {
+                it.workspace?.ref?.backendKind == WorkspaceRef.BackendKind.NATIVE_LOCAL
+            }
+            val source = PermissionSource(PermissionNamespace.HOST, workspaceSelectionId = local?.id)
+            return CapturedPermissionSource(source, {
+                if (local != null && workspaceRepository?.selection?.value !== local) {
+                    throw CancellationException("Host permission source changed")
+                }
+            })
         }
         execution?.checkCurrent()
         val revision = modeHolder?.modeSelectionRevision

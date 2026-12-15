@@ -84,6 +84,27 @@ class SessionManagementModelsTest {
         assertFalse(message.toString().contains("private snapshot"))
     }
 
+    @Test fun localProfilesShareOneBucketButChildrenMustStillBelongToTheirStoredParentSource() {
+        val first = WorkspaceRef.nativeLocal("proot", local.path)
+        val second = WorkspaceRef.nativeLocal("chroot", local.path)
+        val active = local.copy(ref = second)
+        val parent = session("parent").copy(backendInstanceId = first.backendInstanceId, workspaceId = first.workspaceId)
+        val other = session("other").copy(backendInstanceId = second.backendInstanceId, workspaceId = second.workspaceId, isPinned = true)
+        val child = parent.copy(id = "child", parentId = parent.id)
+        val foreign = child.copy(id = "foreign", backendInstanceId = second.backendInstanceId)
+        val wrongPath = parent.copy(id = "wrong", workspacePath = "/other")
+        val rows = listOf(parent, other, child, foreign, wrongPath)
+        val buckets = buildWorkspaceBuckets(listOf(local.copy(ref = first), active), active, rows, root)
+        val shared = buckets.single { it.isAvailable }
+        assertEquals(active, shared.workspace)
+        assertTrue(shared.isCurrent && shared.canOpen && sameManagedTarget(parent, active))
+        assertEquals(listOf(other, parent), shared.sessions)
+        assertEquals(setOf(parent.id, child.id), sessionTreeIds(setOf(parent.id), rows))
+        assertEquals(setOf(foreign.id), protectedSessionTreeIds(setOf(foreign.id), rows))
+        assertEquals(listOf(wrongPath), buckets.single { !it.isAvailable }.sessions)
+        assertFalse(buckets.single { !it.isAvailable }.canOpen)
+    }
+
     @Test fun samePathAndNameAcrossBackendReferencesCreateDistinctBuckets() {
         val firstRef = WorkspaceRef.plugin("test.first", "backend", "workspace")
         val secondRef = WorkspaceRef.plugin("test.second", "backend", "workspace")

@@ -32,11 +32,13 @@ import com.aicode.feature.agent.domain.recovery.RecoveryScope
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.domain.recovery.RecoveryToolCall
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.session.belongsToChatWorkspace
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
+import com.aicode.feature.terminal.domain.TabFinishedEvent
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
@@ -301,6 +303,73 @@ class RecoveryViewModelTest {
         assertTrue(fixture.jobs.isEmpty())
         assertFalse(vm.recovering.value)
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun explicitInputAfterProfileSwitchLeavesOlderRecoveryBoundToItsOriginalContainer() = runTest(dispatcher, timeout = 20.seconds) {
+        val pending = requireNotNull(repository.request(seedPending("old-request").id))
+        val oldBubble = snapshot(pending.id)
+        val newRef = WorkspaceRef.nativeLocal("new-profile", WORKSPACE)
+        val current = fixture.projectIdentity.copy(profileId = "new-profile")
+        every { fixture.projectJournal.sessionIdentity(PARENT) } returns fixture.projectIdentity
+        coEvery { fixture.projectIdentityResolver.capture(any(), any(), any()) } coAnswers {
+            check(secondArg<ProjectMemoryIdentity?>()?.let { it == current } != false)
+            ProjectMemoryCapture(current) {}
+        }
+        workspaceSelection.value = WorkspaceRepository.Selection(Workspace("Recovery", WORKSPACE, ref = newRef))
+        vm.setWorkspace(WORKSPACE, workspaceSelection.value.id, newRef)
+        runCurrent()
+        assertEquals(PARENT, vm.currentSessionId.value)
+        vm.continueRecovery(oldBubble)
+        runCurrent()
+        vm.recovering.first { !it }
+        assertTrue(backendCalls.isEmpty())
+        vm.enqueueAgentRequest("Start a new task", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        val turn = backendRuns.receive()
+        assertEquals(current, turn.context.projectMemoryIdentity)
+        assertTrue(turn.context.requireFreshFileRead)
+        complete(turn)
+        assertEquals(pending, repository.request(pending.id))
+        assertEquals(1, backendCalls.size)
+        assertEquals(associatedWorkspaceRef, fixture.sessionRows.getValue(PARENT).workspaceRef)
+    }
+
+    @Test
+    fun newLocalInputDoesNotRestartAnotherProfilesActiveGoal() = runTest(dispatcher, timeout = 15.seconds) {
+        activateGoal()
+        every { fixture.projectJournal.sessionIdentity(PARENT) } returns fixture.projectIdentity.copy(profileId = "old-profile")
+        vm.enqueueAgentRequest("New task", projectRoot = WORKSPACE, targetSessionId = PARENT)
+        val request = backendRuns.receive()
+        assertEquals(fixture.projectIdentity, request.context.projectMemoryIdentity)
+        assertEquals(GoalStatus.PAUSED, request.context.goalStatus)
+        assertTrue(request.context.requireFreshFileRead)
+        complete(request)
+        assertEquals(1, backendCalls.size)
+        assertTrue(vm.queuedRequests.value.isEmpty())
+    }
+
+    @Test
+    fun sharedChatOnlyDispatchesNotificationsFromTheActiveProfile() = runTest(dispatcher, timeout = 20.seconds) {
+        val original = WorkspaceRef.nativeLocal("old-profile", WORKSPACE)
+        putSession(associatedSession(fixture.sessionRows.getValue(PARENT), original))
+        every { fixture.projectJournal.sessionIdentity(PARENT) } returns fixture.projectIdentity
+        val previous = fixture.notifications.enqueue(PARENT, PendingNotification(AgentNotificationKind.BACKGROUND_TASK,
+            "old", "Old tab", NotificationOutcome.COMPLETED, localProfileId = original.profileId))
+        val late = TabFinishedEvent("late", "Late tab", "old command", 0, PARENT, localProfileId = original.profileId)
+        fixture.terminalEvents.emit(late)
+        fixture.terminalEvents.emit(late.copy(localProfileId = null))
+        runCurrent()
+        assertTrue(backendCalls.isEmpty())
+        assertEquals(listOf(previous), fixture.notifications.peek(PARENT).map { it.seq })
+        fixture.terminalEvents.emit(TabFinishedEvent("current", "Current tab", "current command", 0, PARENT,
+            localProfileId = associatedWorkspaceRef.profileId))
+        val run = backendRuns.receive()
+        assertTrue(run.request.contains("current command"))
+        assertFalse(run.request.contains("Old tab") || run.request.contains("old command"))
+        assertEquals(fixture.projectIdentity, run.context.projectMemoryIdentity)
+        complete(run)
+        assertFalse(previous in ledger.deliveredNotificationSeqs)
+        assertEquals(1, backendCalls.size)
     }
 
     @Test
@@ -2016,7 +2085,7 @@ class RecoveryViewModelTest {
                 sessionRows.keys.toList().forEach { id -> sessionRows[id] = associatedSession(sessionRows.getValue(id)) }
                 sessionRows[OTHER] = associatedSession(sessionRows.getValue(PARENT).copy(id = OTHER, title = "Other"))
                 fun rows(ref: WorkspaceRef, rootsOnly: Boolean = false): List<ChatSessionEntity> = sessionRows.values
-                    .filter { it.workspaceRef == ref && (!rootsOnly || it.parentId == null) }
+                    .filter { it.belongsToChatWorkspace(ref) && (!rootsOnly || it.parentId == null) }
                     .sortedWith(compareByDescending<ChatSessionEntity> { it.isPinned }.thenByDescending { it.updatedAt })
                 every { chatSessions.getRootSessionsByWorkspace(any<String>()) } answers {
                     val path = firstArg<String>()
@@ -2034,16 +2103,13 @@ class RecoveryViewModelTest {
                     val ref = WorkspaceRef(firstArg(), secondArg())
                     flow { emit(rows(ref, rootsOnly = true)) }
                 }
-                every { chatSessions.getAllSessionsByWorkspaceRef(any(), any()) } answers {
-                    val ref = WorkspaceRef(firstArg(), secondArg())
-                    flow { emit(rows(ref)) }
-                }
-                every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>()) } answers {
+                every { sessions.getSessionsOfWorkspace(any<WorkspaceRef>(), any()) } answers {
                     val ref = firstArg<WorkspaceRef>()
-                    flow { emit(rows(ref, rootsOnly = true)) }
+                    val rootsOnly = secondArg<Boolean>()
+                    flow { emit(rows(ref, rootsOnly)) }
                 }
                 coEvery { sessions.getSessionById(any(), any<WorkspaceRef>()) } coAnswers {
-                    sessionRows[firstArg<String>()]?.takeIf { it.workspaceRef == secondArg<WorkspaceRef>() }
+                    sessionRows[firstArg<String>()]?.takeIf { it.belongsToChatWorkspace(secondArg()) }
                 }
                 coEvery { sessions.getFirstSessionOfWorkspace(any<WorkspaceRef>()) } coAnswers {
                     rows(firstArg(), rootsOnly = true).firstOrNull()

@@ -51,8 +51,12 @@ data class PendingNotification(
     val resultExcerpt: String? = null,
     val changedFiles: List<String> = emptyList(),
     val seq: Long = 0,
-    @Required val eventId: String = UUID.randomUUID().toString()
-)
+    @Required val eventId: String = UUID.randomUUID().toString(),
+    val localProfileId: String? = null
+) {
+    // 共享聊天之前落盘的通知只可能来自会话创建时的容器。
+    fun matchesProfile(active: String?, original: String?): Boolean = (localProfileId ?: original) == active
+}
 
 @Singleton
 class AgentNotificationCenter private constructor(

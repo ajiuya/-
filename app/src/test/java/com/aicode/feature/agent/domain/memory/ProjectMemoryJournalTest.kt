@@ -40,6 +40,28 @@ class ProjectMemoryJournalTest {
         assertThrows(IllegalArgumentException::class.java) { journal.registerProject(local.copy(profileId = ""), "Invalid") }
     }
 
+    @Test fun sharedChatKeepsEachLocalProjectBindingAndItsLastExecutionIdentityAcrossRestarts() {
+        val proot = ProjectMemoryIdentity("local_proot", projectRoot = temporary.root.path, profileId = "proot")
+        val chroot = proot.copy(profileId = "chroot")
+        val first = journal().registerProject(proot, "One")
+        val second = journal().registerProject(chroot, "Two")
+        journal().bindSessionProject("chat", proot, first.id)
+        assertFalse(journal().hasSessionProjectBinding("chat", chroot))
+        journal().bindSessionProject("chat", chroot, second.id)
+        assertEquals(proot, journal().sessionIdentity("chat"))
+        journal().rememberSessionIdentity("chat", chroot)
+        assertEquals(chroot, journal().sessionIdentity("chat"))
+        assertEquals(first, journal().sessionProject("chat", proot))
+        assertEquals(second, journal().sessionProject("chat", chroot))
+        journal().bindSessionProject("chat", chroot, null)
+        journal().rememberSessionIdentity("chat", proot)
+        assertEquals(first, journal().sessionProject("chat", proot))
+        assertEquals("explicit_null", journal().associations("chat", chroot).sessionBindingState)
+        assertThrows(IllegalStateException::class.java) { journal().bindSessionProject("chat", chroot, first.id) }
+        assertThrows(IllegalStateException::class.java) { journal().rememberSessionIdentity("chat", proot.copy(projectRoot = "/other")) }
+        assertThrows(IllegalStateException::class.java) { journal().rememberSessionIdentity("chat", identity(proot.projectRoot)) }
+    }
+
     @Test fun registrationDefaultsEnabledAndAliasesDistinguishOmissionFromClear() {
         val journal = journal()
         val first = project(journal)

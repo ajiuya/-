@@ -435,9 +435,9 @@
     <string name="settings_startup_session_new">新开会话</string>
     <string name="settings_startup_session_new_desc">复用尚未发送过消息的空会话，否则新建</string>
     <string name="settings_startup_session_recent">打开最近会话</string>
-    <string name="settings_startup_session_recent_desc">直接进入最近更新的会话</string>
+    <string name="settings_startup_session_recent_desc">优先打开当前工作区上次选中的会话，本地容器共享这项选择</string>
     <string name="settings_delete_external_workspace_sessions">删除外部工作区聊天记录</string>
-    <string name="settings_delete_external_workspace_sessions_desc">移除外部本地工作区时，一并删除该工作区的聊天记录</string>
+    <string name="settings_delete_external_workspace_sessions_desc">移除外部本地工作区时，一并删除各个本地容器在该工作区共享的聊天记录</string>
     <string name="settings_general_network">网络</string>
     <string name="settings_first_byte_timeout">首字节超时</string>
     <string name="settings_first_byte_timeout_desc">等待首个响应块的最长时间</string>
@@ -1250,6 +1250,7 @@
 
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">检查点与撤销</string>
+    <string name="checkpoint_container_mismatch">回退范围包含其他容器的文件快照。请切回对应容器、选择更近的检查点，或仅恢复对话。</string>
     <string name="checkpoint_target_prompt">目标消息：%1$s</string>
     <string name="checkpoint_snapshot_too_large">文件 %2$s 超过检查点的 %1$d MiB 上限，未执行修改。</string>
     <string name="checkpoint_restore_code_and_conversation">恢复代码与对话</string>

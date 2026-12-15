@@ -24,6 +24,7 @@ import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -163,6 +164,20 @@ class HostFileWritePermissionPolicyTest {
         assertNull(label, result.rootGeneration)
         assertNull(label, result.rootAuthorityId)
         assertNull(label, result.shizukuIdentity)
+    }
+
+    @Test fun sharedChatCannotReuseHostGrantsAfterChangingLocalContainers() = runTest {
+        val fixture = Fixture()
+        val path = "/root/workspace/project"
+        for (tool in listOf("Root", "Shizuku")) {
+            val issued = mutableSetOf<String>()
+            for (profile in listOf("proot", "chroot", "proot")) {
+                val workspace = Workspace("project", path, ref = WorkspaceRef.nativeLocal(profile, path))
+                fixture.workspaceSelections.value = WorkspaceRepository.Selection(workspace)
+                val result = fixture.engine.evaluate(tool, commandArgs("touch /system/example"), SESSION)
+                assertTrue(issued.add(assertHostSessionAsk(result, tool)))
+            }
+        }
     }
 
     @Test fun readWritePolicyRegression_hostChannelSystemReadsAllowWithTrueAuthority() = runTest {

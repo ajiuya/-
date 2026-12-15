@@ -299,6 +299,33 @@ class SessionManagementViewModelTest {
         return first to second
     }
 
+    @Test fun localHistoryCanBeSearchedAndOpenedUsingTheCurrentProfileWithoutMovingIt() {
+        val old = WorkspaceRef.nativeLocal("proot", local.path)
+        val selected = local.copy(ref = WorkspaceRef.nativeLocal("chroot", local.path))
+        val other = target.copy(ref = WorkspaceRef.nativeLocal("chroot", target.path))
+        sessions.value = listOf(root, child).map { it.copy(backendInstanceId = old.backendInstanceId, workspaceId = old.workspaceId) }
+        workspaces.value = listOf(selected, other)
+        current.value = selected
+        settle()
+        assertTrue(vm.canMutateTree(setOf(root.id)))
+        assertEquals(listOf(other), vm.moveTargets(setOf(root.id)).map { it.workspace })
+        coEvery { dao.searchAllWorkspaces(any(), any()) } returns listOf(hit())
+        vm.setFilter(SessionScopeFilter.CURRENT)
+        vm.setQuery("match"); debounce()
+        assertEquals(old, vm.state.value.hits.single().workspaceRef)
+        assertEquals(selected.managementWorkspaceKey, vm.state.value.hits.single().bucketKey)
+        vm.requestOpen(root.id); settle()
+        val opened = events.filterIsInstance<SessionManagementEvent.Open>().single()
+        assertEquals(selected, opened.workspace)
+        opened.validate()
+        coVerify(exactly = 0) { runtime.moveSessionsForManagement(any(), any(), any(), any()) }
+        vm.setFilter(SessionScopeFilter.OFFLINE); debounce()
+        assertTrue(vm.state.value.hits.isEmpty())
+        coEvery { useCase.getSessionById(root.id) } returns sessions.value.first().copy(backendInstanceId = selected.ref!!.backendInstanceId)
+        vm.requestOpen(root.id); settle()
+        assertEquals(1, events.filterIsInstance<SessionManagementEvent.Open>().size)
+    }
+
     @Test fun samePathTwoBackendBucketsNeverMergeTheirSessionsOrChildren() {
         val (first, second) = pluginWorkspaces()
         val buckets = vm.state.value.buckets

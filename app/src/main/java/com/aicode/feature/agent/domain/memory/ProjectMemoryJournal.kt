@@ -24,6 +24,8 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -36,12 +38,25 @@ private data class ProjectJournalHistory(
     val archives: List<ProjectMemoryEntry> = emptyList()
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 private data class SessionProjectBinding(
     val identity: ProjectMemoryIdentity,
     val hasProjectBinding: Boolean = false,
-    val projectId: String? = null
-)
+    val projectId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val otherLocalProjects: Map<String, String?> = emptyMap()
+) {
+    // 主身份只跟随实际执行；切换本地配置时保留各自的项目选择（含显式不绑定）。
+    fun forIdentity(target: ProjectMemoryIdentity): SessionProjectBinding {
+        if (target == identity) return this
+        check(identity.mode == "local_proot" && identity.copy(profileId = target.profileId) == target) {
+            "Session memory environment mismatch"
+        }
+        val other = otherLocalProjects.toMutableMap()
+        if (hasProjectBinding) other[identity.profileId] = projectId
+        return SessionProjectBinding(target, target.profileId in other, other.remove(target.profileId), other)
+    }
+}
 
 @Serializable
 private data class WorkspaceProjectBinding(val identity: ProjectMemoryIdentity, val projectId: String? = null)
@@ -246,16 +261,20 @@ class ProjectMemoryJournal(
 
     fun rememberSessionIdentity(sessionId: String, identity: ProjectMemoryIdentity) = locked {
         val normalized = ProjectMemoryIdentityResolver.normalize(identity)
-        if (sessionBinding(sessionId, normalized) == null) writeSessionBinding(sessionId, SessionProjectBinding(normalized))
+        val previous = sessionBinding(sessionId)
+        if (previous?.identity != normalized) {
+            writeSessionBinding(sessionId, previous?.forIdentity(normalized) ?: SessionProjectBinding(normalized))
+        }
     }
 
     fun sessionIdentity(sessionId: String): ProjectMemoryIdentity? = locked { sessionBinding(sessionId)?.identity }
 
     fun bindSessionProject(sessionId: String, identity: ProjectMemoryIdentity, projectId: String?) = locked {
         val normalized = ProjectMemoryIdentityResolver.normalize(identity)
-        val previous = sessionBinding(sessionId, normalized)
+        val previous = sessionBinding(sessionId)
+        val selected = previous?.forIdentity(normalized) ?: SessionProjectBinding(normalized)
         if (projectId != null) boundProject(normalized, projectId)
-        val binding = SessionProjectBinding(normalized, true, projectId)
+        val binding = selected.copy(hasProjectBinding = true, projectId = projectId).forIdentity(previous?.identity ?: normalized)
         if (previous != binding) writeSessionBinding(sessionId, binding)
     }
 
@@ -477,12 +496,20 @@ class ProjectMemoryJournal(
 
     private fun sessionBinding(sessionId: String, expected: ProjectMemoryIdentity? = null): SessionProjectBinding? {
         val text = readJson(sessionName(sessionId), MAX_METADATA_BYTES) ?: return null
-        return json.decodeFromString<SessionProjectBinding>(text).also {
-            check(ProjectMemoryIdentityResolver.normalize(it.identity) == it.identity && (!it.hasProjectBinding || it.projectId == null || UUID_PATTERN.matches(it.projectId)))
-            check(it.hasProjectBinding || it.projectId == null) { "Invalid session binding" }
-            check(expected == null || expected == it.identity) { "Session memory environment mismatch" }
-            it.projectId?.let { id -> boundProject(it.identity, id) }
+        val saved = json.decodeFromString<SessionProjectBinding>(text)
+        check(ProjectMemoryIdentityResolver.normalize(saved.identity) == saved.identity)
+        check(saved.hasProjectBinding || saved.projectId == null) { "Invalid session binding" }
+        check(saved.otherLocalProjects.all { (profile, project) ->
+            saved.identity.mode == "local_proot" && profile != saved.identity.profileId &&
+                profile.isNotBlank() && profile.length <= 256 && profile.none(Char::isISOControl) &&
+                (project == null || UUID_PATTERN.matches(project))
+        })
+        val selected = if (expected == null) saved else saved.forIdentity(expected)
+        selected.projectId?.let { id ->
+            check(UUID_PATTERN.matches(id))
+            boundProject(selected.identity, id)
         }
+        return selected
     }
 
     private fun workspaceBinding(identity: ProjectMemoryIdentity): WorkspaceProjectBinding? {
