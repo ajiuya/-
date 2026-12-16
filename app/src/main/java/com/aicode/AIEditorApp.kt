@@ -142,7 +142,15 @@ class AIEditorApp : Application(), Configuration.Provider {
             getProcessNameCompat(context).endsWith(":crash")
     }
 
+    internal var isXrayProbeProcess = false
+        private set
+
     override fun attachBaseContext(base: android.content.Context) {
+        isXrayProbeProcess = getProcessNameCompat(base) == "${base.packageName}:xray_probe"
+        if (isXrayProbeProcess) {
+            super.attachBaseContext(base)
+            return
+        }
         // 最早入口：在任何 Hilt 注入/业务初始化之前就绪日志与崩溃落盘。
         // 启动早期（如 Hilt 注入链实例化 @Singleton 工具）的崩溃若发生在 FileLogger 初始化之前
         // 会不留任何痕迹，故把日志与全局崩溃处理器提到 attachBaseContext 最前。
@@ -288,6 +296,7 @@ class AIEditorApp : Application(), Configuration.Provider {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
+        if (isXrayProbeProcess) return
         if (isCrashProcess(this)) {
             // 崩溃错误页运行在独立 :crash 进程中。
             // 坚决不执行 super.onCreate()（避免触发 Hilt 的 @Inject 字段注入与隐式业务类加载），
@@ -469,7 +478,7 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (isCrashProcess(this)) return
+        if (isXrayProbeProcess || isCrashProcess(this)) return
         val clearAll = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         if (!clearAll && level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
@@ -482,7 +491,7 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Suppress("DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        if (isCrashProcess(this)) return
+        if (isXrayProbeProcess || isCrashProcess(this)) return
         ThumbnailCache.trim(clearAll = true)
         com.aicode.feature.agent.presentation.component.LatexCache.trim(clearAll = true)
         SponsorImageLoader.trimActive(clearAll = true)

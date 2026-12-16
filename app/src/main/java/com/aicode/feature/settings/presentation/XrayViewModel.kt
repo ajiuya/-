@@ -1,17 +1,30 @@
 package com.aicode.feature.settings.presentation
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.domain.XrayProxyManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 
 @HiltViewModel
-internal class XrayViewModel @Inject constructor(private val manager: XrayProxyManager) : ViewModel() {
+internal class XrayViewModel @Inject constructor(
+    private val manager: XrayProxyManager,
+    manual: ProxySettingsRepository
+) : ViewModel() {
     val state = manager.state
+    val manualActive = manual.config.map { it.enabled && it.valid }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, manual.config.value.run { enabled && valid })
 
-    fun save(link: String) = manager.save(link)
-    fun delete() = manager.delete()
+    fun add(links: String) = manager.add(links)
+    fun replace(id: String, link: String) = manager.replace(id, link)
+    fun delete(id: String?) = manager.delete(id)
+    fun select(id: String) = manager.select(id)
     fun start() = manager.start()
     fun stop() = manager.stop()
     fun testLatency() = manager.testLatency()
+    fun testAll() = manager.testAll()
 }

@@ -87,8 +87,10 @@ internal fun ProxySection(
             val state by xrayViewModel.state.collectAsStateWithLifecycle()
             XrayProxyCard(
                 state = state,
-                onSave = xrayViewModel::save,
+                onAdd = xrayViewModel::add,
+                onReplace = xrayViewModel::replace,
                 onDelete = xrayViewModel::delete,
+                onSelect = xrayViewModel::select,
                 onStart = xrayViewModel::start,
                 onStop = xrayViewModel::stop,
                 onTestLatency = xrayViewModel::testLatency

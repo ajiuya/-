@@ -124,6 +124,7 @@ import com.aicode.feature.settings.presentation.FetchState
 import com.aicode.feature.settings.presentation.UpdateCheckUiState
 import com.aicode.feature.settings.presentation.component.githubReleaseUrl
 import com.aicode.feature.settings.presentation.component.SettingsScreen
+import com.aicode.feature.settings.presentation.component.SettingsShortcut
 import com.aicode.feature.settings.presentation.component.UpdateCheckDialog
 import com.aicode.feature.settings.presentation.component.decodeBackgroundBitmap
 import com.aicode.feature.settings.presentation.component.openUrl
@@ -951,7 +952,10 @@ fun AppNavigation(
                                     onNavigateToTerminal = { openWorkbench(WorkbenchPaneKind.TERMINAL) },
                                     onNavigateToGit = { openWorkbench(WorkbenchPaneKind.GIT) },
                                     onNavigateToBrowser = { openWorkbench(WorkbenchPaneKind.BROWSER) },
-                                    onOpenMcp = { navController.navigate("mcp") },
+                                    onOpenMcp = { navController.navigate(SettingsShortcut.Mcp.route) },
+                                    onOpenProxySettings = {
+                                        navController.navigate(SettingsShortcut.Proxy.route) { launchSingleTop = true }
+                                    },
                                     onOpenProjectTools = { projectToolsOpen = true },
                                     onInteractionInProgressChanged = { owner, active ->
                                         chatInteractionOwners = if (active) chatInteractionOwners + owner
@@ -1057,17 +1061,21 @@ fun AppNavigation(
                     }
                 )
             }
-            composable("mcp") {
-                SettingsScreen(
-                    viewModel = settingsViewModel,
-                    currentSessionId = currentSessionId,
-                    onOpenManagedSession = openManagedSession,
-                    onManagedSessionsChanged = agentViewModel::onManagedSessionsChanged,
-                    onNavigateBack = { navController.popBackStack() },
-                    onStopAllAndCloseTerminal = { agentViewModel.stopAllAndCloseTerminal() },
-                    onShowStarPrompt = starPromptCoordinator::showManual,
-                    openMcpOnEntry = true
-                )
+            SettingsShortcut.entries.forEach { shortcut ->
+                composable(shortcut.route) { entry ->
+                    SettingsScreen(
+                        viewModel = settingsViewModel,
+                        currentSessionId = currentSessionId,
+                        onOpenManagedSession = openManagedSession,
+                        onManagedSessionsChanged = agentViewModel::onManagedSessionsChanged,
+                        onNavigateBack = {
+                            if (navController.currentBackStackEntry === entry) navController.popBackStack()
+                        },
+                        onStopAllAndCloseTerminal = { agentViewModel.stopAllAndCloseTerminal() },
+                        onShowStarPrompt = starPromptCoordinator::showManual,
+                        shortcut = shortcut
+                    )
+                }
             }
             composable("terminal") { entry ->
                 val terminalViewModel: TerminalViewModel = hiltViewModel()

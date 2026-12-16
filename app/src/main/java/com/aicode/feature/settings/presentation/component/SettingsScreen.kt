@@ -194,6 +194,14 @@ internal enum class SettingsSection(@param:StringRes val titleRes: Int) {
     About(R.string.settings_about)
 }
 
+enum class SettingsShortcut(val route: String, internal val section: SettingsSection) {
+    Mcp("mcp", SettingsSection.Mcp),
+    Proxy("proxy", SettingsSection.Proxy)
+}
+
+internal fun SettingsSection.menuParent(shortcut: SettingsShortcut?, expanded: Boolean): SettingsSection? =
+    SettingsSection.Menu.takeUnless { expanded || this == SettingsSection.Menu || this == shortcut?.section }
+
 /**
  * 分区层级：0 首页菜单，1 一级分区，2 分区里再翻一层的详情 / 编辑页，3 详情页之上的编辑页。
  *
@@ -250,7 +258,7 @@ fun SettingsScreen(
     onboardingStep: OnboardingStep? = null,
     onOnboardingModelAdded: (() -> Unit)? = null,
     onOnboardingDismissFetchDialog: (() -> Unit)? = null,
-    openMcpOnEntry: Boolean = false,
+    shortcut: SettingsShortcut? = null,
     currentSessionId: String? = null,
     onOpenManagedSession: (Workspace, String) -> Unit = { _, _ -> },
     onManagedSessionsChanged: (Set<String>) -> Unit = {}
@@ -355,7 +363,7 @@ fun SettingsScreen(
     }
 
 
-    var section by remember(openMcpOnEntry) { mutableStateOf(if (openMcpOnEntry) SettingsSection.Mcp else SettingsSection.Menu) }
+    var section by remember(shortcut) { mutableStateOf(shortcut?.section ?: SettingsSection.Menu) }
     var logReturnSection by remember { mutableStateOf(SettingsSection.Menu) }
     var logEntryFilter by remember { mutableStateOf<String?>(null) }
     var logEntryPending by remember { mutableStateOf(false) }
@@ -485,7 +493,7 @@ fun SettingsScreen(
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showResetTokenStats by remember { mutableStateOf(false) }
 
-    val pluginPageCache = if (openMcpOnEntry) null else rememberPluginPageWarmCache()
+    val pluginPageCache = if (shortcut != null) null else rememberPluginPageWarmCache()
     CompositionLocalProvider(LocalPluginPageWarmCache provides pluginPageCache) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val expanded = maxWidth >= SettingsTwoPaneMinWidth
@@ -494,8 +502,6 @@ fun SettingsScreen(
     // 大屏左菜单常驻，一级分区页没有「上一层」——回菜单只会得到一个空占位。
     // 返回键与顶栏返回箭头共用这一份判定，不再各写一套（之前两处不一致，镜像下载页返回会直接跳回菜单）。
     val parentSection: SettingsSection? = when (section) {
-        SettingsSection.Menu -> null
-        SettingsSection.Mcp -> if (openMcpOnEntry) null else if (expanded) null else SettingsSection.Menu
         SettingsSection.ProviderEditor -> SettingsSection.Providers
         SettingsSection.Log -> logReturnSection.takeUnless { expanded && it == SettingsSection.Menu }
         SettingsSection.SkillDetail -> SettingsSection.Skills
@@ -506,7 +512,7 @@ fun SettingsScreen(
         SettingsSection.SubAgentDetail -> SettingsSection.SubAgents
         SettingsSection.SubAgentEditor -> subAgentEditorReturn
         SettingsSection.ContainerDownloads -> SettingsSection.Container
-        else -> if (expanded) null else SettingsSection.Menu
+        else -> section.menuParent(shortcut, expanded)
     }
 
     // 有上一层时系统返回键先回上一层；没有则交还给上层导航。
