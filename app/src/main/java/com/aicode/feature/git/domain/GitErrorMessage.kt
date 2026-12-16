@@ -1,5 +1,8 @@
 package com.aicode.feature.git.domain
 
+import androidx.annotation.StringRes
+import com.aicode.R
+
 /**
  * 把 git 命令的原始失败输出匹配成用户友好的中文提示。
  *
@@ -11,6 +14,42 @@ package com.aicode.feature.git.domain
  * 「本地改动会被覆盖」，文件写入失败要先于鉴权失败，后者会误吃掉前者的 `Permission denied`）。
  */
 object GitErrorMessage {
+
+    private val proxyAuthFailure = Regex(
+        """\b(?:http(?:/\d(?:\.\d)?| code)?|response(?: code)?|returned error)[: ]+407\b|\b407 from proxy\b|""" +
+            """\bproxy authentication (?:required|failed)|\buser was rejected by (?:the )?socks5\b|""" +
+            """\bsocks5[: ]+(?:authentication failed|user (?:was )?rejected|no acceptable authentication)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val proxyTunnelFailure = Regex(
+        """\b(?:could not|couldn't|failed to) (?:resolve|connect to) (?:the )?proxy\b|""" +
+            """\b(?:connect tunnel failed|from proxy after connect|proxy connect(?:ion)? (?:aborted|failed|refused|timed out))\b|""" +
+            """\bsocks5[: ]+(?:connect|connection|proxy|server|handshake|greeting|reply|request)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val tlsFailure = Regex(
+        """\b(?:certificate (?:verify|verification) failed|(?:ssl|tls):? (?:certificate|handshake|connect error))\b|""" +
+            """\b(?:gnutls_handshake|ssl_connect)(?=[:( ]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val sensitiveOutput = Regex(
+        """://|@[^\s@/:]+:|(?:authorization|username|password|token|cookie)\s*[:=]|\bbearer\s+\S+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    @StringRes
+    fun networkFailureResource(raw: String): Int? = when {
+        proxyAuthFailure.containsMatchIn(raw) -> R.string.git_proxy_auth_failed
+        proxyTunnelFailure.containsMatchIn(raw) -> R.string.git_proxy_tunnel_failed
+        tlsFailure.containsMatchIn(raw) -> R.string.git_tls_failed
+        else -> null
+    }
+
+    fun friendlyForAction(raw: String, remote: Boolean, fallback: String): String {
+        val hint = friendly(raw)
+        if (hint != raw) return hint
+        return if (remote || sensitiveOutput.containsMatchIn(raw)) fallback else raw
+    }
 
     /**
      * @param raw git 原始 stdout+stderr 文本（即 [GitCommandFailureException.output]）。
@@ -167,6 +206,9 @@ object GitErrorMessage {
             return "远程仓库不存在或无访问权限"
 
         // ---- 网络 ----
+        // TLS / 证书
+        if (tlsFailure.containsMatchIn(raw))
+            return "安全连接建立失败（服务器证书校验或 TLS 握手失败）"
         if (raw.contains("Could not resolve host"))
             return "无法解析远程主机地址，请检查网络或代理"
         if (raw.contains("Failed to connect") || raw.contains("Connection timed out") ||
@@ -177,10 +219,6 @@ object GitErrorMessage {
             return "与远程仓库的连接中断"
         if (raw.contains("unable to access"))
             return "无法访问远程仓库，请检查网络或代理"
-        // TLS / 证书
-        if (raw.contains("server certificate verification failed") || raw.contains("gnutls_handshake") ||
-            raw.contains("SSL certificate problem"))
-            return "安全连接建立失败（服务器证书校验或 TLS 握手失败）"
 
         // ---- 初始化 / 克隆 ----
         // 克隆目录非空

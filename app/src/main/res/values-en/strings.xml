@@ -1697,6 +1697,9 @@
     <string name="git_toast_load_more_failed">Failed to load more: %1$s</string>
     <string name="git_toast_action_success">%1$s successful</string>
     <string name="git_toast_action_failed">%1$s failed: %2$s</string>
+    <string name="git_proxy_auth_failed">Proxy authentication failed. Check the proxy settings or restart the built-in Xray node.</string>
+    <string name="git_proxy_tunnel_failed">Could not connect through the proxy. Check the proxy status and node availability.</string>
+    <string name="git_tls_failed">TLS handshake or certificate verification failed for the remote repository. Check the system clock, certificates and proxy.</string>
     <string name="git_toast_checkout_success">Switched to %1$s</string>
     <string name="git_toast_checkout_failed">Switch failed: %1$s</string>
     <string name="git_toast_not_repo">This directory is not a Git repository</string>
@@ -2542,6 +2545,9 @@
     <string name="proxy_xray_error_start">Could not start Xray. Check the node configuration and try again.</string>
     <string name="proxy_xray_error_stop">Could not stop Xray. Try again.</string>
     <string name="proxy_xray_error_timeout">The latency test timed out after 10 seconds. Check the network and node, then retry.</string>
+    <string name="proxy_xray_error_listener">Local proxy ports are not ready. Restart the node.</string>
+    <string name="proxy_xray_error_tls">TLS handshake or certificate verification failed during the test. Check the system clock and node settings.</string>
+    <string name="proxy_xray_error_response">The test endpoint did not return HTTP 204. Check the node and network.</string>
     <string name="proxy_xray_error_probe">The HTTPS test request through this node failed. Check the network and node availability.</string>
 
     <!-- Provider editor: proxy (optional) -->

@@ -295,7 +295,9 @@ object AgentModule {
                 } else {
                     request.newBuilder().header("User-Agent", userAgent).build()
                 }
-                chain.proceed(finalRequest)
+                com.aicode.core.net.AppProxy.withRequestUrl(finalRequest.url) {
+                    chain.proceed(finalRequest)
+                }
             }
             .build()
     }

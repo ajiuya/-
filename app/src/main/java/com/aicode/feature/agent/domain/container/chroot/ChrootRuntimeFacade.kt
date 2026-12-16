@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.core.net.AppProxy
 import com.aicode.core.util.BoundedLineReader
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LINE_TRUNCATED_NOTE
@@ -25,6 +26,7 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
+import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootAuthorityCoordinator
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
@@ -867,6 +869,9 @@ internal class ChrootRuntimeFacade internal constructor(
         if (root != authority.accessState.value || !root.enabled) throw CancellationException("CHROOT Root authority changed")
         val captured = captureSources(profile, workspacePath)
         val appSources = captured.copy(
+            proxyEnvironment = if (owner.kind == RuntimeOwnerKind.GIT) {
+                Collections.unmodifiableMap(AppProxy.forLocalGit(captured.proxyEnvironment))
+            } else captured.proxyEnvironment,
             profile = captured.profile.copy(
                 env = Collections.unmodifiableMap(captured.profile.env.toMap()),
                 extraBindings = Collections.unmodifiableList(captured.profile.extraBindings.toList()),

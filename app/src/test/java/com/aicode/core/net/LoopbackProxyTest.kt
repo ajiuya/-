@@ -2,20 +2,34 @@ package com.aicode.core.net
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aicode.feature.settings.data.remote.measureXrayLatency
 import com.aicode.feature.settings.data.repository.ProviderProxyEntry
 import com.aicode.feature.settings.data.repository.ProviderProxyRegistry
 import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.domain.model.ProxyType
 import io.mockk.every
 import io.mockk.mockk
+import java.io.DataInputStream
+import java.net.Authenticator
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ProtocolException
 import java.net.Proxy
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.runBlocking
 import okhttp3.Credentials
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +45,9 @@ class LoopbackProxyTest {
     private val previousContext = contextField.get(AppProxy)
     private val previousRegistry = registryField.get(AppProxy)
     private val previousProxy = AppProxy.embedded
+    private val previousSelector = java.net.ProxySelector.getDefault()
+    // Android 编译桩只公开 setDefault，测试运行的 JDK 17 还提供读取原值的 API。
+    private val previousAuthenticator = Authenticator::class.java.getMethod("getDefault").invoke(null) as Authenticator?
     private val context = mockk<Context>()
     private val proxy = LoopbackProxy.allocate()
     private val endpoint = URI("https://node.example.test/v1/models")
@@ -44,13 +61,16 @@ class LoopbackProxyTest {
         every { prefs.getString("host", any()) } returns "127.0.0.1"
         every { prefs.getInt("port", 0) } returns 7890
         every { prefs.getString("no_proxy", any()) } returns "localhost,127.0.0.1,*.direct.test"
-        contextField.set(AppProxy, context)
+        every { context.applicationContext } returns context
+        AppProxy.applyGlobal(context)
         registryField.set(AppProxy, null)
         AppProxy.embedded = proxy
     }
 
     @After
     fun restore() {
+        Authenticator.setDefault(previousAuthenticator)
+        java.net.ProxySelector.setDefault(previousSelector)
         AppProxy.embedded = previousProxy
         contextField.set(AppProxy, previousContext)
         registryField.set(AppProxy, previousRegistry)
@@ -58,7 +78,11 @@ class LoopbackProxyTest {
 
     @Test
     fun temporaryProxyRespectsBypassAndProviderAndLeavesManualConfigurationUntouched() {
-        assertEquals(proxy.http, AppProxy.selector.select(endpoint).single())
+        assertEquals(Proxy.Type.SOCKS, AppProxy.selector.select(endpoint).single().type())
+        assertEquals(proxy.socks, AppProxy.selector.select(endpoint).single())
+        assertEquals(proxy.socks, AppProxy.selector.select(URI("wss://node.example.test/v1/")).single())
+        assertEquals(proxy.http, AppProxy.selector.select(URI("http://node.example.test/")).single())
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("http://127.0.0.1:18913/v1")).single())
         assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("https://localhost/")).single())
         assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("https://api.direct.test/")).single())
         val registry = mockk<ProviderProxyRegistry>()
@@ -71,10 +95,21 @@ class LoopbackProxyTest {
         assertEquals(Proxy.Type.SOCKS, provider.type())
         assertEquals(7891, (provider.address() as InetSocketAddress).port)
         val other = endpoint.resolve("/elsewhere")
-        assertEquals(proxy.http, AppProxy.selector.select(other).single())
+        assertEquals(proxy.socks, AppProxy.selector.select(other).single())
         AppProxy.embedded = null
         assertEquals(7890, (AppProxy.selector.select(other).single().address() as InetSocketAddress).port)
         assertEquals("http://127.0.0.1:7890", AppProxy.proxyEnv(context)["HTTP_PROXY"])
+    }
+
+    @Test
+    fun embeddedRoutingBypassesLocalGatewaysAndRespectsImplicitHttpsPorts() {
+        val prefs = context.getSharedPreferences(ProxySettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
+        every { prefs.getString("no_proxy", any()) } returns "node.example.test:443"
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(endpoint).single())
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("http://127.0.0.1:18913/")).single())
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("https://[::1]:18913/")).single())
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("https://localhost:18913/")).single())
+        assertEquals(proxy.socks, AppProxy.selector.select(URI("https://node.example.test:8443/")).single())
     }
 
     @Test
@@ -93,6 +128,206 @@ class LoopbackProxyTest {
         assertEquals("localhost,127.0.0.1,*.direct.test", env["NO_PROXY"])
         assertEquals(env["NO_PROXY"], env["no_proxy"])
         assertFalse(proxy.toString().contains(proxy.password))
+    }
+
+    @Test
+    fun gitHttpsUsesTheCapturedSocksEndpointWithoutChangingTerminalsOrManualProxies() {
+        val terminal = AppProxy.proxyEnv(context)
+        AppProxy.embedded = null
+        val git = AppProxy.forLocalGit(terminal)
+        assertTrue(git["HTTPS_PROXY"] == terminal["ALL_PROXY"] && git["https_proxy"] == terminal["ALL_PROXY"])
+        assertTrue(git["HTTP_PROXY"] == terminal["HTTP_PROXY"] && terminal["HTTPS_PROXY"] == terminal["HTTP_PROXY"])
+        assertEquals(terminal["NO_PROXY"], git["NO_PROXY"])
+        assertEquals(terminal["no_proxy"], git["no_proxy"])
+        val manual = AppProxy.proxyEnv(context)
+        assertEquals(manual, AppProxy.forLocalGit(manual))
+        val socksOnly = mapOf("ALL_PROXY" to "socks5h://127.0.0.1:7891")
+        assertEquals(socksOnly, AppProxy.forLocalGit(socksOnly))
+        val mixed = manual + socksOnly
+        assertEquals(mixed, AppProxy.forLocalGit(mixed))
+        val custom = terminal + ("https_proxy" to "http://127.0.0.1:7891")
+        assertTrue(custom == AppProxy.forLocalGit(custom))
+    }
+
+    @Test(timeout = 5000)
+    fun readinessRequiresBothListenersAndSocksPasswordNegotiation() = runBlocking {
+        val loopback = InetAddress.getByName(LoopbackProxy.HOST)
+        ServerSocket(proxy.httpPort, 1, loopback).use {
+            try {
+                proxy.awaitReady(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80))
+                throw AssertionError("The SOCKS listener is not ready")
+            } catch (_: SocketTimeoutException) { }
+        }
+        ServerSocket(proxy.httpPort, 1, loopback).use {
+            ServerSocket(proxy.socksPort, 1, loopback).use { server ->
+                val reply = CompletableFuture.runAsync {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 1000
+                        val hello = ByteArray(3)
+                        DataInputStream(socket.getInputStream()).readFully(hello)
+                        assertTrue(hello.contentEquals(byteArrayOf(5, 1, 2)))
+                        socket.getOutputStream().write(byteArrayOf(5, 2))
+                        assertEquals(-1, socket.getInputStream().read())
+                    }
+                }
+                proxy.awaitReady(System.nanoTime() + TimeUnit.SECONDS.toNanos(2))
+                reply.get(2, TimeUnit.SECONDS)
+            }
+        }
+        Unit
+    }
+
+    @Test
+    fun socksAuthenticationIsLimitedToTheActivePortOrTheSynchronousProbe() {
+        fun auth(port: Int, host: String = LoopbackProxy.HOST) = Authenticator.requestPasswordAuthentication(
+            host, InetAddress.getByName(LoopbackProxy.HOST), port, "SOCKS5", "", null
+        )
+        assertTrue(auth(proxy.socksPort)?.password?.concatToString() == proxy.password)
+        assertNull(auth(proxy.httpPort))
+        assertNull(auth(proxy.socksPort, "other.example.test"))
+        AppProxy.embedded = null
+        assertNull(auth(proxy.socksPort))
+        try {
+            AppProxy.withProbeAuthentication(proxy) {
+                assertTrue(auth(proxy.socksPort)?.password?.concatToString() == proxy.password)
+                assertNull(auth(proxy.httpPort))
+                val nested = LoopbackProxy.allocate()
+                AppProxy.withProbeAuthentication(nested) {
+                    assertTrue(auth(nested.socksPort)?.password?.concatToString() == nested.password)
+                }
+                assertTrue(auth(proxy.socksPort)?.password?.concatToString() == proxy.password)
+                assertNull(AppProxy.embedded)
+                assertEquals(7890, (AppProxy.selector.select(endpoint).single().address() as InetSocketAddress).port)
+                throw java.io.EOFException()
+            }
+        } catch (_: java.io.EOFException) { }
+        assertNull(auth(proxy.socksPort))
+    }
+
+    @Test(timeout = 15000)
+    fun okHttpSendsTheUnresolvedDomainToSocksAndVerifiesTlsOnTheSameSocket() {
+        withSocksServer(endpoint, "204 No Content") { builder ->
+            val client = builder.proxySelector(AppProxy.selector)
+                .callTimeout(5, TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
+            client.newCall(Request.Builder().url(endpoint.toString()).build()).execute().use {
+                assertEquals(204, it.code)
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun newConnectionUsesTheProviderPathAfterUrlRewriteAndCannotReuseItAcrossOrigins() {
+        val registry = mockk<ProviderProxyRegistry>()
+        every { registry.findByUrl(any(), any()) } returns null
+        every { registry.findByUrl(endpoint.host, endpoint.path) } returns ProviderProxyEntry(
+            "provider", ProxyType.SOCKS5, LoopbackProxy.HOST, proxy.socksPort, "", "", basePath = "/v1"
+        )
+        AppProxy.registerProviderProxyRegistry(registry)
+        val other = LoopbackProxy.allocate()
+        AppProxy.embedded = other
+        val target = Request.Builder().url(endpoint.toString()).build()
+        val origin = endpoint.resolve("/")
+        AppProxy.withRequestUrl(target.url) {
+            assertEquals(proxy.socks, AppProxy.selector.select(origin).single())
+            assertEquals(other.socks, AppProxy.selector.select(URI("https://other.example.test/")).single())
+            assertEquals(other.socks, AppProxy.selector.select(URI("https://${endpoint.host}:9443/")).single())
+            assertEquals(other.socks, AppProxy.selector.select(origin.resolve("/another")).single())
+        }
+        assertEquals(other.socks, AppProxy.selector.select(origin).single())
+        AppProxy.embedded = proxy
+        every { registry.findByUrl(endpoint.host, "/") } returns ProviderProxyEntry(
+            "fallback", ProxyType.HTTP, LoopbackProxy.HOST, other.httpPort, "", ""
+        )
+        withSocksServer(endpoint, "204 No Content") { builder ->
+            val client = builder.proxySelector(AppProxy.selector)
+                .callTimeout(5, TimeUnit.SECONDS).retryOnConnectionFailure(false)
+                .addInterceptor { it.proceed(target) }
+                .addInterceptor { chain -> AppProxy.withRequestUrl(chain.request().url) { chain.proceed(chain.request()) } }
+                .build()
+            client.newCall(Request.Builder().url("https://other.example.test/").build()).execute().use {
+                assertEquals(204, it.code)
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun temporaryLatencyProbeAuthenticatesAndAcceptsOnlyTheFirst204() {
+        AppProxy.embedded = null
+        val target = URI(AppProxy.PROBE_URL)
+        withSocksServer(target, "204 No Content") { builder ->
+            assertTrue(runBlocking { measureXrayLatency(proxy, 4000, builder) } >= 1L)
+        }
+        withSocksServer(target, "503 Unavailable\r\nRetry-After: 0\r\nContent-Length: 0") { builder ->
+            try {
+                runBlocking { measureXrayLatency(proxy, 4000, builder) }
+                throw AssertionError("503 must not count as a successful probe")
+            } catch (_: ProtocolException) { }
+        }
+        assertNull(AppProxy.embedded)
+    }
+
+    private fun withSocksServer(target: URI, status: String, exchange: (OkHttpClient.Builder) -> Unit) {
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(target.host).build()
+        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        ServerSocket(proxy.socksPort, 1, InetAddress.getByName(LoopbackProxy.HOST)).use { listener ->
+            val handled = CompletableFuture.runAsync {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 4000
+                    val input = DataInputStream(socket.getInputStream())
+                    val output = socket.getOutputStream()
+                    fun field() = ByteArray(input.readUnsignedByte()).also { input.readFully(it) }
+                    assertEquals(5, input.readUnsignedByte())
+                    assertTrue(2.toByte() in field())
+                    output.write(byteArrayOf(5, 2))
+                    assertEquals(1, input.readUnsignedByte())
+                    assertTrue(field().decodeToString() == proxy.username)
+                    assertTrue(field().decodeToString() == proxy.password)
+                    output.write(byteArrayOf(1, 0))
+                    assertEquals(0x05010003, input.readInt())
+                    assertEquals(target.host, field().decodeToString())
+                    assertEquals(443, input.readUnsignedShort())
+                    output.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 80))
+                    (serverTls.sslSocketFactory().createSocket(socket, target.host, 443, true) as SSLSocket).use { tls ->
+                        tls.useClientMode = false
+                        val lines = tls.inputStream.bufferedReader()
+                        assertEquals("GET ${target.path} HTTP/1.1", lines.readLine())
+                        while (true) {
+                            val header = requireNotNull(lines.readLine())
+                            if (header.isEmpty()) break
+                            assertFalse(header.startsWith("Proxy-Authorization:", ignoreCase = true))
+                        }
+                        tls.outputStream.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".encodeToByteArray())
+                    }
+                }
+            }
+            exchange(OkHttpClient.Builder().sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager))
+            handled.get(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun connectChallengeUsesTheProviderOfTheCurrentPathOnTheExactPort() {
+        val registry = mockk<ProviderProxyRegistry>()
+        every { registry.findByUrl(any(), any()) } returns null
+        every { registry.findByUrl(endpoint.host, endpoint.path) } returns ProviderProxyEntry(
+            "provider", ProxyType.HTTP, LoopbackProxy.HOST, 7891, "fixture", "synthetic", basePath = "/v1"
+        )
+        AppProxy.registerProviderProxyRegistry(registry)
+        val target = Request.Builder().url(endpoint.toString()).build()
+        val connect = Request.Builder().url(endpoint.resolve("/").toString()).build()
+        val challenge = Response.Builder().request(connect).message("Proxy Authentication Required")
+            .protocol(Protocol.HTTP_1_1).code(407).build()
+        val route = mockk<Route>()
+        every { route.proxy } returns Proxy(Proxy.Type.HTTP, InetSocketAddress(LoopbackProxy.HOST, 7891))
+        AppProxy.withRequestUrl(target.url) {
+            val answer = AppProxy.okHttpAuthenticator.authenticate(route, challenge)
+            assertTrue(answer?.header("Proxy-Authorization") == Credentials.basic("fixture", "synthetic"))
+            every { route.proxy } returns Proxy(Proxy.Type.HTTP, InetSocketAddress(LoopbackProxy.HOST, 7892))
+            assertNull(AppProxy.okHttpAuthenticator.authenticate(route, challenge))
+        }
+        every { route.proxy } returns Proxy(Proxy.Type.HTTP, InetSocketAddress(LoopbackProxy.HOST, 7891))
+        assertNull(AppProxy.okHttpAuthenticator.authenticate(route, challenge))
     }
 
     @Test

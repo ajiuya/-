@@ -3,19 +3,32 @@ package com.aicode.feature.settings.domain
 import android.content.Context
 import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
+import com.aicode.core.net.isConnectionReset
 import com.aicode.feature.settings.data.remote.XrayCore
 import com.aicode.feature.settings.data.remote.measureXrayLatency
 import com.aicode.feature.settings.data.repository.XrayNodeStore
 import com.aicode.feature.settings.domain.model.XrayNode
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.cert.CertificateException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -23,7 +36,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 
-internal enum class XrayError { INVALID_LINK, UNSUPPORTED, STORAGE, CORE, START, STOP, TIMEOUT, PROBE }
+internal enum class XrayError { INVALID_LINK, UNSUPPORTED, STORAGE, CORE, START, STOP, LISTENER, TIMEOUT, TLS, RESPONSE, PROBE }
 
 internal data class XrayState(
     val name: String? = null,
@@ -43,7 +56,7 @@ internal class XrayProxyManager(
     private val core: XrayCore,
     private val scope: CoroutineScope,
     private val publish: (LoopbackProxy?) -> Unit,
-    private val measure: (LoopbackProxy) -> Long
+    private val measure: suspend (LoopbackProxy, Long) -> Long
 ) {
     @Inject constructor(
         @ApplicationContext context: Context,
@@ -57,7 +70,7 @@ internal class XrayProxyManager(
             if (proxy == null) TaskKeepaliveController.release(context, OWNER)
             else TaskKeepaliveController.acquire(context, OWNER, cpu = false, network = true)
         },
-        ::measureXrayLatency
+        { proxy, timeoutMs -> measureXrayLatency(proxy, timeoutMs) }
     ) {
         scope.launch {
             TaskKeepaliveController.states.collect { snapshot ->
@@ -120,14 +133,20 @@ internal class XrayProxyManager(
 
     fun testLatency() = submit(testing = true) {
         if (!status.value.saved) return@submit
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         val running = active
-        val proxy = running ?: startCore() ?: return@submit
+        val proxy = running ?: startCore(deadline) ?: return@submit
         try {
-            status.value = status.value.copy(latencyMs = measure(proxy))
+            val latency = probe(proxy, deadline)
+            status.value = status.value.copy(latencyMs = latency)
         } catch (e: CancellationException) {
             throw e
         } catch (_: InterruptedIOException) {
             fail(XrayError.TIMEOUT)
+        } catch (_: SSLException) {
+            fail(XrayError.TLS)
+        } catch (_: ProtocolException) {
+            fail(XrayError.RESPONSE)
         } catch (_: Exception) {
             fail(XrayError.PROBE)
         } finally {
@@ -136,10 +155,53 @@ internal class XrayProxyManager(
         }
     }
 
-    private fun startCore(): LoopbackProxy? {
+    private suspend fun probe(proxy: LoopbackProxy, deadline: Long): Long {
+        var retries = 0
+        while (true) {
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remaining <= 0) throw SocketTimeoutException()
+            try {
+                currentCoroutineContext().ensureActive()
+                val latency = measure(proxy, remaining)
+                currentCoroutineContext().ensureActive()
+                if (deadline - System.nanoTime() <= 0) throw SocketTimeoutException()
+                return latency
+            } catch (e: IOException) {
+                if (retries == 2 || !e.isTransientProbeFailure()) throw e
+                val pause = 200L shl retries++
+                if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(pause)) throw e
+                delay(pause)
+            }
+        }
+    }
+
+    private fun IOException.isTransientProbeFailure(): Boolean {
+        val causes = generateSequence<Throwable>(this) { it.cause }.take(6)
+        val permanent = causes.any {
+            it is InterruptedIOException || it is ProtocolException ||
+                it is CertificateException || it is SSLPeerUnverifiedException
+        }
+        return !permanent && causes.any {
+            it is ConnectException || it is IOException && it.isConnectionReset() ||
+                it is SocketException && it.message.equals("SOCKS: Connection refused", ignoreCase = true)
+        }
+    }
+
+    private suspend fun startCore(deadline: Long? = null): LoopbackProxy? {
         val node = store.read()
         return try {
-            LoopbackProxy.allocate().also { core.start(node, it) }
+            val proxy = LoopbackProxy.allocate()
+            core.start(node, proxy)
+            val readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            proxy.awaitReady(if (deadline == null) readyBy else minOf(readyBy, deadline))
+            proxy
+        } catch (e: CancellationException) {
+            closeCore()
+            throw e
+        } catch (_: SocketTimeoutException) {
+            fail(XrayError.LISTENER)
+            closeCore()
+            null
         } catch (_: LinkageError) {
             fail(XrayError.CORE)
             null
@@ -176,7 +238,7 @@ internal class XrayProxyManager(
         status.value = status.value.copy(error = error, latencyMs = null)
     }
 
-    private fun submit(testing: Boolean = false, action: () -> Unit) {
+    private fun submit(testing: Boolean = false, action: suspend () -> Unit) {
         if (!mutex.tryLock()) return
         status.value = status.value.copy(busy = true, testing = testing, error = null, latencyMs = null)
         scope.launch {
@@ -186,10 +248,10 @@ internal class XrayProxyManager(
                 throw e
             } catch (_: Exception) {
                 fail(XrayError.STORAGE)
-            } finally {
-                status.value = status.value.copy(busy = false, testing = false)
-                mutex.unlock()
             }
+        }.invokeOnCompletion {
+            status.value = status.value.copy(busy = false, testing = false)
+            mutex.unlock()
         }
     }
 

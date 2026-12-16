@@ -3,8 +3,9 @@ package com.aicode.feature.settings.data.remote
 import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
 import com.aicode.feature.settings.domain.model.XrayNode
-import java.io.IOException
+import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
@@ -70,20 +71,39 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
     }
 }
 
-internal fun measureXrayLatency(proxy: LoopbackProxy): Long {
-    val client = OkHttpClient.Builder()
-        .proxy(proxy.http)
-        .proxyAuthenticator(proxy.authenticator)
-        .callTimeout(10, TimeUnit.SECONDS)
+internal suspend fun measureXrayLatency(
+    proxy: LoopbackProxy,
+    timeoutMs: Long,
+    builder: OkHttpClient.Builder = OkHttpClient.Builder()
+): Long {
+    val client = builder
+        .proxy(proxy.socks)
+        .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
         .followRedirects(false)
         .retryOnConnectionFailure(false)
+        // 在 OkHttp 对 503 + Retry-After: 0 自动发起后续请求前检查原始响应。
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code != 204) {
+                response.close()
+                throw ProtocolException()
+            }
+            response
+        }
         .build()
     val call = client.newCall(Request.Builder().url(AppProxy.PROBE_URL).build())
     val start = System.nanoTime()
     return try {
-        call.execute().use { response ->
-            if (response.code != 204) throw IOException()
-            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start).coerceAtLeast(1)
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching {
+                AppProxy.withProbeAuthentication(proxy) {
+                    call.execute().use {
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start).coerceAtLeast(1)
+                    }
+                }
+            })
         }
     } finally {
         client.connectionPool.evictAll()

@@ -2,13 +2,13 @@ package com.aicode.core.net
 
 import android.content.Context
 import com.aicode.feature.settings.data.repository.DEFAULT_NO_PROXY
-import com.aicode.feature.settings.data.repository.ProviderProxyEntry
 import com.aicode.feature.settings.data.repository.ProviderProxyRegistry
 import com.aicode.feature.settings.data.repository.ProxyConfig
 import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.domain.model.ProxyType
 import okhttp3.Authenticator
 import okhttp3.Credentials
+import okhttp3.HttpUrl
 import okhttp3.Route
 import java.io.IOException
 import java.net.Authenticator.RequestorType
@@ -42,6 +42,38 @@ object AppProxy {
     @Volatile
     internal var embedded: LoopbackProxy? = null
 
+    // 同步 execute 的 SOCKS 握手在调用线程回调；临时测速不能发布全局路由或凭据。
+    private val probeProxy = ThreadLocal<LoopbackProxy>()
+
+    internal fun <T> withProbeAuthentication(proxy: LoopbackProxy, block: () -> T): T {
+        val previous = probeProxy.get()
+        probeProxy.set(proxy)
+        return try {
+            block()
+        } finally {
+            if (previous == null) probeProxy.remove() else probeProxy.set(previous)
+        }
+    }
+
+    // OkHttp 的 Address 和 CONNECT 只含源站根路径；补回应用拦截器看到的同源路径。
+    private val requestUrl = ThreadLocal<HttpUrl>()
+
+    internal fun <T> withRequestUrl(url: HttpUrl, block: () -> T): T {
+        val previous = requestUrl.get()
+        requestUrl.set(url)
+        return try {
+            block()
+        } finally {
+            if (previous == null) requestUrl.remove() else requestUrl.set(previous)
+        }
+    }
+
+    private fun providerPath(host: String, port: Int, scheme: String?, path: String?): String? {
+        val url = requestUrl.get() ?: return path
+        if (path != "/" || !url.host.equals(host, true) || url.port != port || !url.scheme.equals(scheme, true)) return path
+        return url.toUri().path
+    }
+
     /** 提供商级代理注册表（DI 注入后注册）：按目标 host 分派 provider 专属代理。 */
     @Volatile
     private var providerRegistry: ProviderProxyRegistry? = null
@@ -72,11 +104,13 @@ object AppProxy {
         val username: String, val password: String
     )
 
-    private fun selectProxy(host: String, path: String?, cfg: ProxyConfig): Proxy {
+    private fun selectProxy(host: String, path: String?, scheme: String?, cfg: ProxyConfig): Proxy {
         providerRegistry?.findByUrl(host, path)?.takeIf { it.valid }?.let { e ->
             return proxyOf(SelectedProxy(e.type, e.host, e.port, e.username, e.password))
         }
-        embedded?.let { return it.http }
+        embedded?.let {
+            return if (scheme.equals("https", true) || scheme.equals("wss", true)) it.socks else it.http
+        }
         if (!cfg.enabled || !cfg.valid) return Proxy.NO_PROXY
         return proxyOf(SelectedProxy(cfg.type, cfg.host, cfg.port, cfg.username, cfg.password))
     }
@@ -97,9 +131,18 @@ object AppProxy {
     val selector: ProxySelector = object : ProxySelector() {
         override fun select(uri: URI): List<Proxy> {
             val cfg = config()
-            val host = uri.host ?: return listOf(Proxy.NO_PROXY)
-            if (isNoProxy(host, uri.port, cfg.noProxy)) return listOf(Proxy.NO_PROXY)
-            return listOf(selectProxy(host, uri.path, cfg))
+            val host = uri.host?.removeSurrounding("[", "]") ?: return listOf(Proxy.NO_PROXY)
+            val port = if (uri.port != -1) uri.port else when (uri.scheme?.lowercase()) {
+                "https", "wss" -> 443
+                "http", "ws" -> 80
+                else -> -1
+            }
+            if (embedded != null && (host == LoopbackProxy.HOST || host.equals("localhost", true) || host == "::1")) {
+                return listOf(Proxy.NO_PROXY)
+            }
+            if (isNoProxy(host, port, cfg.noProxy)) return listOf(Proxy.NO_PROXY)
+            val path = providerPath(host, port, uri.scheme, uri.path)
+            return listOf(selectProxy(host, path, uri.scheme, cfg))
         }
 
         override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
@@ -114,15 +157,17 @@ object AppProxy {
             }
             val endpoint = route.proxy.address() as? InetSocketAddress ?: return null
             val url = response.request.url
-            providerRegistry?.findByUrl(url.host, url.encodedPath)?.takeIf {
-                it.username.isNotBlank() && it.port == endpoint.port && it.host.equals(endpoint.hostString, true)
+            val path = providerPath(url.host, url.port, url.scheme, url.toUri().path)
+            providerRegistry?.findByUrl(url.host, path)?.takeIf {
+                it.type == ProxyType.HTTP && it.username.isNotBlank() && it.port == endpoint.port &&
+                    it.host.equals(endpoint.hostString, true)
             }?.let { e ->
                 return response.request.newBuilder()
                     .header("Proxy-Authorization", Credentials.basic(e.username, e.password))
                     .build()
             }
             val cfg = config()
-            if (!cfg.enabled || cfg.username.isBlank() || cfg.port != endpoint.port ||
+            if (!cfg.enabled || cfg.type != ProxyType.HTTP || cfg.username.isBlank() || cfg.port != endpoint.port ||
                 !cfg.host.equals(endpoint.hostString, true)) return null
             return response.request.newBuilder()
                 .header("Proxy-Authorization", Credentials.basic(cfg.username, cfg.password))
@@ -137,7 +182,7 @@ object AppProxy {
      *  系统属性，SOCKS5 用户名/密码认证只走本回调，且调用的是不带 RequestorType 的
      *  六参 requestPasswordAuthentication 重载（getRequestorType() 为 null），因此
      *  SOCKS5 分支不能检查 requestorType，也不能依赖全局开关（testProxy 开关关着也要能测）。
-     *  此刻可从 [getRequestingHost] 拿到“当前连接的代理服务器地址”，据此按 host 匹配
+     *  此刻可从 [getRequestingHost] 拿到“当前连接的代理服务器地址”，据此按 host 和端口匹配
      *  provider/全局配置返回对应凭据；返回 null 时 Android 兑底用 user.name+空密码，
      *  对强制认证的代理必然失败。
      *  HTTP：仅应答全局配置（项目内 HttpURLConnection 已无调用者，保留防御）。
@@ -150,13 +195,15 @@ object AppProxy {
                     val proxyHost = getRequestingHost()
                         ?: getRequestingSite()?.hostAddress
                         ?: return null
-                    providerRegistry?.findByProxyHost(proxyHost)?.let { e ->
-                        if (e.username.isNotBlank()) {
-                            return PasswordAuthentication(e.username, e.password.toCharArray())
-                        }
+                    val local = probeProxy.get() ?: embedded
+                    if (local != null && proxyHost == LoopbackProxy.HOST && requestingPort == local.socksPort) {
+                        return PasswordAuthentication(local.username, local.password.toCharArray())
+                    }
+                    providerRegistry?.findByProxyHost(proxyHost, requestingPort)?.let { e ->
+                        return PasswordAuthentication(e.username, e.password.toCharArray())
                     }
                     val cfg = config()
-                    if (cfg.type == ProxyType.SOCKS5 && cfg.username.isNotBlank() &&
+                    if (cfg.type == ProxyType.SOCKS5 && cfg.username.isNotBlank() && cfg.port == requestingPort &&
                         cfg.host.equals(proxyHost, ignoreCase = true)
                     ) {
                         return PasswordAuthentication(cfg.username, cfg.password.toCharArray())
@@ -171,7 +218,7 @@ object AppProxy {
                     }
                 }
                 val cfg = config()
-                if (!cfg.enabled || cfg.username.isBlank() || cfg.port != requestingPort ||
+                if (!cfg.enabled || cfg.type != ProxyType.HTTP || cfg.username.isBlank() || cfg.port != requestingPort ||
                     !cfg.host.equals(requestingHost, true)) return null
                 return PasswordAuthentication(cfg.username, cfg.password.toCharArray())
             }
@@ -204,6 +251,18 @@ object AppProxy {
                 )
             }
         }
+    }
+
+    // libcurl 优先读取 https_proxy，单设 ALL_PROXY 仍会走需要 407 质询的 HTTP CONNECT。
+    internal fun forLocalGit(environment: Map<String, String>): Map<String, String> {
+        val socks = environment["ALL_PROXY"] ?: return environment
+        val http = environment["HTTP_PROXY"] ?: return environment
+        if (socks != environment["all_proxy"] || http != environment["http_proxy"] ||
+            http != environment["HTTPS_PROXY"] || http != environment["https_proxy"] ||
+            !socks.startsWith("socks5h://local:") || !socks.substringBeforeLast(':').endsWith("@${LoopbackProxy.HOST}") ||
+            http.substringBeforeLast(':') != socks.substringBeforeLast(':').replaceFirst("socks5h://", "http://")
+        ) return environment
+        return environment + mapOf("HTTPS_PROXY" to socks, "https_proxy" to socks)
     }
 
     /** 代理 URL 的 host:port 部分；有用户名时拼 userinfo（百分号编码）。 */

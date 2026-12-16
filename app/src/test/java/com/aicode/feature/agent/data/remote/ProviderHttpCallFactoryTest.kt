@@ -61,13 +61,14 @@ class ProviderHttpCallFactoryTest {
     fun protocolResetAffectsOnlyTheSameOriginForFiveMinutesWithoutReplayingThePost() {
         val origin = server()
         val otherPort = server()
-        val endpoint = origin.url("/v1/model")
+        // MockWebServer.url 会反向解析监听地址，解析不到时与下方的 IP 变成同一来源。
+        val endpoint = origin.url("/v1/model").newBuilder().host("localhost").build()
         assertExchange(origin, endpoint, Protocol.HTTP_2)
         assertStreamReset(origin, endpoint, ErrorCode.PROTOCOL_ERROR)
         assertEquals(2, origin.requestCount)
 
-        assertExchange(origin, origin.url("/v1/stream"), Protocol.HTTP_1_1)
-        assertExchange(otherPort, otherPort.url("/v1/model"), Protocol.HTTP_2)
+        assertExchange(origin, endpoint.newBuilder().encodedPath("/v1/stream").build(), Protocol.HTTP_1_1)
+        assertExchange(otherPort, endpoint.newBuilder().port(otherPort.port).build(), Protocol.HTTP_2)
         assertExchange(origin, endpoint.newBuilder().host("127.0.0.1").build(), Protocol.HTTP_2)
         now += TimeUnit.MINUTES.toNanos(5) - 1L
         assertExchange(origin, endpoint, Protocol.HTTP_1_1)

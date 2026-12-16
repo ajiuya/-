@@ -233,6 +233,9 @@ private fun xrayErrorResource(error: XrayError): Int = when (error) {
     XrayError.CORE -> R.string.proxy_xray_error_core
     XrayError.START -> R.string.proxy_xray_error_start
     XrayError.STOP -> R.string.proxy_xray_error_stop
+    XrayError.LISTENER -> R.string.proxy_xray_error_listener
+    XrayError.TLS -> R.string.proxy_xray_error_tls
+    XrayError.RESPONSE -> R.string.proxy_xray_error_response
     XrayError.TIMEOUT -> R.string.proxy_xray_error_timeout
     XrayError.PROBE -> R.string.proxy_xray_error_probe
 }
