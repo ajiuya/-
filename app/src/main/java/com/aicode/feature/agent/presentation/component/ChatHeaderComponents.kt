@@ -79,7 +79,7 @@ internal data class SessionWorkflowMenuState(
     val canSelect: Boolean get() = associated && !busy && !invalidIdentity
 }
 
-private enum class ChatHeaderMenuPage { ACTIONS, WORKFLOWS, SPEED_TIERS }
+private enum class ChatHeaderMenuPage { ACTIONS, WORKFLOWS, SPEED_TIERS, PROXY }
 
 @Composable
 internal fun ChatHeader(
@@ -101,6 +101,7 @@ internal fun ChatHeader(
     chosenSpeedTier: SpeedTier = SpeedTier.STANDARD,
     onSpeedTierChange: (SpeedTier) -> Unit = {},
     providerConfig: AIProviderConfig? = null,
+    proxyMenu: @Composable () -> ProxyMenuModel? = { null },
     onOpenMcp: () -> Unit = {},
     onOpenProjectTools: () -> Unit = {},
     sessionId: String? = null,
@@ -191,7 +192,14 @@ internal fun ChatHeader(
                         onDismissRequest = { menuPage = null },
                         shape = RoundedCornerShape(Radius.mdLarge)
                     ) {
-                        if (menuPage == ChatHeaderMenuPage.SPEED_TIERS) {
+                        val proxy = proxyMenu()
+                        if (menuPage == ChatHeaderMenuPage.PROXY && proxy != null) {
+                            ProxyMenu(
+                                model = proxy,
+                                onBack = { menuPage = ChatHeaderMenuPage.ACTIONS },
+                                onDismiss = { menuPage = null }
+                            )
+                        } else if (menuPage == ChatHeaderMenuPage.SPEED_TIERS) {
                             SpeedTierMenu(
                                 chosenSpeedTier = chosenSpeedTier,
                                 onSpeedTierChange = {
@@ -256,6 +264,9 @@ internal fun ChatHeader(
                                 chosenSpeedTier = chosenSpeedTier,
                                 onClick = { menuPage = ChatHeaderMenuPage.SPEED_TIERS }
                             )
+                            if (proxy != null) {
+                                ProxyMenuEntry(proxy) { menuPage = ChatHeaderMenuPage.PROXY }
+                            }
                             ChatHeaderMenuItem(
                                 icon = FeatherIcons.Server,
                                 label = stringResource(R.string.speed_tier_open_mcp),

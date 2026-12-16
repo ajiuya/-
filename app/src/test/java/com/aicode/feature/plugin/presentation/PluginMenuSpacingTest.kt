@@ -2,6 +2,7 @@ package com.aicode.feature.plugin.presentation
 
 import android.app.Application
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -32,11 +33,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -49,6 +54,7 @@ import com.aicode.feature.agent.presentation.ChatSearchState
 import com.aicode.feature.agent.presentation.FileBrowseState
 import com.aicode.feature.agent.presentation.component.ChatDrawerContent
 import com.aicode.feature.agent.presentation.component.ChatHeader
+import com.aicode.feature.agent.presentation.component.ProxyMenuModel
 import com.aicode.feature.agent.presentation.component.SessionWorkflowMenuState
 import com.aicode.feature.plugin.data.PluginRecord
 import com.aicode.feature.plugin.domain.InstalledPlugin
@@ -66,6 +72,13 @@ import com.aicode.feature.plugin.runtime.PluginActions
 import com.aicode.feature.plugin.runtime.PluginHostGateway
 import com.aicode.feature.plugin.runtime.PluginHostException
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
+import com.aicode.feature.settings.domain.XrayError
+import com.aicode.feature.settings.domain.XrayLatency
+import com.aicode.feature.settings.domain.XrayNodeOption
+import com.aicode.feature.settings.domain.XrayState
+import com.aicode.feature.settings.presentation.component.SettingsSection
+import com.aicode.feature.settings.presentation.component.SettingsShortcut
+import com.aicode.feature.settings.presentation.component.menuParent
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -84,6 +97,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -156,6 +170,308 @@ class PluginMenuSpacingTest {
         clickText(label(R.string.speed_tier_standard))
         assertEquals(listOf(SpeedTier.STANDARD), selected)
         assertTrue(popupViews().isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyAddsSeventh48dpRowAndReusesRoundedPopupWithLiveTitles(): Unit = render {
+        val name = "North station ".repeat(24).trimEnd()
+        val fixture = ProxyFixture(XrayState(nodes = listOf(XrayNodeOption("north", name, "1 · $name")), selectedId = "north"))
+        val popup = openHeader(fixture)
+        val labels = listOf(label(R.string.chat_new_session), label(R.string.chat_open_git), label(R.string.chat_open_terminal),
+            label(R.string.plugin_project_tools), speedEntry(), label(R.string.proxy_title), label(R.string.speed_tier_open_mcp))
+        val rows = labels.map { clickable(text(it)) }
+        assertEquals(7, rows.distinctBy { it.id }.size)
+        rows.forEach { assertEquals(48, it.size.height) }
+        rows.zipWithNext().forEach { (before, after) -> assertEquals(before.bounds().bottom, after.bounds().top, 0.5f) }
+        assertEquals(listOf(label(R.string.proxy_title)), tag("proxy-menu-entry").texts())
+        assertFalse(tag("proxy-menu-entry").config[SemanticsProperties.Selected])
+        assertFalse(hasText(name))
+        assertPopupRadius(popup, 12f)
+
+        fixture.manualActive = true
+        settle()
+        assertEquals(listOf(label(R.string.proxy_manual_title)), tag("proxy-menu-entry").texts())
+        assertTrue(tag("proxy-menu-entry").config[SemanticsProperties.Selected])
+        fixture.manualActive = false
+        fixture.state = fixture.state.copy(running = true)
+        settle()
+        assertEquals(listOf(name), tag("proxy-menu-entry").texts())
+        assertTrue(tag("proxy-menu-entry").config[SemanticsProperties.Selected])
+        assertEquals(48, tag("proxy-menu-entry").size.height)
+        assertSingleLineEllipsis(name)
+        click(tag("proxy-menu-entry"))
+        assertSame(popup, popupViews().single())
+        assertPopupRadius(popup, 12f)
+        assertFalse(hasText(speedEntry()))
+        assertEquals(listOf(name), tag("proxy-menu-back").texts())
+        assertEquals(listOf("1 · $name"), tag("proxy-menu-node-north").texts())
+        assertEquals(220, tag("proxy-menu-back").size.width)
+        assertEquals(48, tag("proxy-menu-nodes").size.height)
+        assertEquals(48, tag("proxy-menu-node-north").size.height)
+        assertSingleLineEllipsis(name)
+        assertSingleLineEllipsis("1 · $name")
+        clickDescription(label(R.string.common_back))
+        assertSame(popup, popupViews().single())
+        assertEquals(listOf(name), tag("proxy-menu-entry").texts())
+        assertTrue(fixture.actions.isEmpty())
+        clickText(label(R.string.speed_tier_open_mcp))
+        assertEquals(listOf("mcp"), fixture.actions)
+        assertTrue(popupViews().isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyPreselectsByIdTogglesOnceAndFollowsConfirmedRunningNode(): Unit = render {
+        val options = listOf(XrayNodeOption("a", "West", "1 · West"), XrayNodeOption("b", "West", "2 · West"),
+            XrayNodeOption("c", "East"))
+        val fixture = ProxyFixture(XrayState(nodes = options, selectedId = "a"))
+        val popup = openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        assertEquals(listOf(label(R.string.proxy_title)), tag("proxy-menu-back").texts())
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "proxy-menu-manual" })
+        assertFalse(hasText(label(R.string.proxy_manual_title)))
+        val toggle = nodes().single { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
+        assertEquals(tag("proxy-menu-xray").id, toggle.id)
+        assertEquals(clickable(text(label(R.string.proxy_xray_title))).id, toggle.id)
+        assertEquals(ToggleableState.Off, toggle.config[SemanticsProperties.ToggleableState])
+        assertTrue(hasText(label(R.string.proxy_menu_stopped)))
+        assertEquals(true, tag("proxy-menu-node-a").config[SemanticsProperties.Selected])
+        assertEquals(false, tag("proxy-menu-node-b").config[SemanticsProperties.Selected])
+        click(tag("proxy-menu-node-a"))
+        assertTrue(fixture.actions.isEmpty())
+        clickText("2 · West")
+        assertEquals(listOf("select:b"), fixture.actions)
+        fixture.state = fixture.state.copy(selectedId = "b")
+        fixture.manualActive = true
+        settle()
+        assertEquals(true, tag("proxy-menu-node-b").config[SemanticsProperties.Selected])
+        assertEquals(listOf(label(R.string.proxy_manual_title)), tag("proxy-menu-back").texts())
+        assertEquals(tag("proxy-menu-back").id, clickable(text(label(R.string.proxy_manual_title))).id)
+        clickText(label(R.string.proxy_xray_title))
+        assertEquals(listOf("select:b", "start"), fixture.actions)
+        fixture.state = fixture.state.copy(running = true)
+        settle()
+        assertEquals(listOf("West"), tag("proxy-menu-back").texts())
+        assertEquals(ToggleableState.On, tag("proxy-menu-xray").config[SemanticsProperties.ToggleableState])
+        assertTrue(hasText(label(R.string.proxy_xray_running)))
+        assertFalse(hasText(label(R.string.proxy_manual_title)))
+        click(tag("proxy-menu-node-c"))
+        assertEquals(listOf("select:b", "start", "select:c"), fixture.actions)
+        fixture.state = fixture.state.copy(busy = true, switching = true)
+        settle()
+        assertEquals(listOf("West"), tag("proxy-menu-back").texts())
+        assertEquals(true, tag("proxy-menu-node-b").config[SemanticsProperties.Selected])
+        assertEquals(false, tag("proxy-menu-node-c").config[SemanticsProperties.Selected])
+        fixture.state = fixture.state.copy(selectedId = "c", busy = false, switching = false)
+        settle()
+        assertEquals(listOf("East"), tag("proxy-menu-back").texts())
+        assertEquals(true, tag("proxy-menu-node-c").config[SemanticsProperties.Selected])
+        click(tag("proxy-menu-xray"))
+        assertEquals(listOf("select:b", "start", "select:c", "stop"), fixture.actions)
+        fixture.state = fixture.state.copy(running = false)
+        settle()
+        assertSame(popup, popupViews().single())
+        assertEquals(listOf(label(R.string.proxy_manual_title)), tag("proxy-menu-back").texts())
+        assertTrue(hasText(label(R.string.proxy_menu_stopped)))
+        click(tag("proxy-menu-back"))
+        assertEquals(listOf(label(R.string.proxy_manual_title)), tag("proxy-menu-entry").texts())
+        fixture.manualActive = false
+        settle()
+        assertEquals(listOf(label(R.string.proxy_title)), tag("proxy-menu-entry").texts())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyLocksControlsWhileBusyTestingOrSwitchingAndShowsErrors(): Unit = render {
+        val base = XrayState(nodes = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East")), selectedId = "a")
+        val fixture = ProxyFixture(base)
+        val popup = openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        for ((state, status) in listOf(
+            base.copy(busy = true) to R.string.proxy_menu_busy,
+            base.copy(testing = true) to R.string.proxy_testing,
+            base.copy(running = true, switching = true) to R.string.proxy_menu_switching
+        )) {
+            fixture.state = state
+            settle()
+            assertTrue(hasText(label(status)))
+            tryDisabledClick("proxy-menu-xray")
+            tryDisabledClick("proxy-menu-node-a")
+            tryDisabledClick("proxy-menu-node-b")
+            tryDisabledClick("proxy-menu-test-all")
+            assertTrue(fixture.actions.isEmpty())
+        }
+        fixture.state = base.copy(running = true, busy = true, switching = true, error = XrayError.START)
+        settle()
+        assertTrue(hasText(label(R.string.proxy_menu_switching)))
+        assertFalse(hasText(label(R.string.proxy_xray_error_start)))
+        fixture.state = base.copy(running = true, error = XrayError.SWITCH_RESTORED)
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_error_switch_restored)))
+        assertEquals(listOf("West"), tag("proxy-menu-back").texts())
+        assertEquals(true, tag("proxy-menu-node-a").config[SemanticsProperties.Selected])
+        fixture.state = base.copy(error = XrayError.START)
+        settle()
+        assertSame(popup, popupViews().single())
+        assertTrue(hasText(label(R.string.proxy_xray_error_start)))
+        assertFalse(tag("proxy-menu-xray").config.contains(SemanticsProperties.Disabled))
+        assertFalse(tag("proxy-menu-node-b").config.contains(SemanticsProperties.Disabled))
+        assertFalse(tag("proxy-menu-test-all").config.contains(SemanticsProperties.Disabled))
+        val outside = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_OUTSIDE, 0f, 0f, 0)
+        try {
+            assertTrue(popup.onTouchEvent(outside))
+        } finally {
+            outside.recycle()
+        }
+        settle()
+        assertTrue(popupViews().isEmpty())
+        assertTrue(fixture.actions.isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyEmptyAndUnreadableStatesGuideToSettingsAndDismissPopup(): Unit = render {
+        val fixture = ProxyFixture(XrayState(busy = true, unreadable = true))
+        openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        assertTrue(hasText(label(R.string.proxy_menu_busy)))
+        assertFalse(hasText(label(R.string.proxy_xray_unreadable)))
+        assertFalse(hasText(label(R.string.proxy_xray_empty)))
+        assertFalse(hasText(label(R.string.proxy_xray_add)))
+        tryDisabledClick("proxy-menu-test-all")
+        fixture.state = XrayState(nodes = listOf(XrayNodeOption("cached", "West")), selectedId = "cached", unreadable = true)
+        settle()
+        tryDisabledClick("proxy-menu-test-all")
+        fixture.state = XrayState()
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_empty)))
+        assertTrue(tag("proxy-menu-xray").config.contains(SemanticsProperties.Disabled))
+        assertFalse(hasText(label(R.string.proxy_menu_nodes)))
+        tryDisabledClick("proxy-menu-test-all")
+        assertTrue(fixture.actions.isEmpty())
+        clickText(label(R.string.proxy_xray_add))
+        assertEquals(listOf("settings"), fixture.actions)
+        assertTrue(popupViews().isEmpty())
+        fixture.state = XrayState(unreadable = true)
+        clickDescription(label(R.string.chat_more_actions))
+        click(tag("proxy-menu-entry"))
+        assertTrue(hasText(label(R.string.proxy_xray_unreadable)))
+        assertTrue(hasText(label(R.string.proxy_xray_recover)))
+        assertFalse(hasText(label(R.string.proxy_xray_add)))
+        assertFalse(hasText(label(R.string.proxy_xray_empty)))
+        assertTrue(tag("proxy-menu-xray").config.contains(SemanticsProperties.Disabled))
+        tryDisabledClick("proxy-menu-test-all")
+        assertEquals(listOf("settings"), fixture.actions)
+        clickText(label(R.string.proxy_menu_settings))
+        assertEquals(listOf("settings", "settings"), fixture.actions)
+        assertTrue(popupViews().isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyTestAllRunsOnceWithoutClosingAndReportsCompletedNodes(): Unit = render {
+        val options = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East"), XrayNodeOption("c", "South"))
+        val base = XrayState(nodes = options, selectedId = "a")
+        val fixture = ProxyFixture(base)
+        val popup = openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        val button = tag("proxy-menu-test-all", merged = true)
+        assertEquals(Role.Button, button.config[SemanticsProperties.Role])
+        assertEquals(listOf(label(R.string.proxy_menu_test_all)), button.texts())
+        assertTrue(fixture.actions.isEmpty())
+        click(button)
+        assertEquals(listOf("test-all"), fixture.actions)
+        assertSame(popup, popupViews().single())
+
+        val testing = base.copy(busy = true, testing = true, testingAll = true)
+        fixture.state = testing
+        settle()
+        assertEquals(listOf(label(R.string.proxy_menu_test_progress, 0, 3)), tag("proxy-menu-test-all", merged = true).texts())
+        tryDisabledClick("proxy-menu-test-all")
+        tryDisabledClick("proxy-menu-xray")
+        tryDisabledClick("proxy-menu-node-b")
+        assertEquals(listOf("test-all"), fixture.actions)
+        val partial = mapOf("c" to XrayLatency.Failed, "a" to XrayLatency.Measured(73L))
+        fixture.state = testing.copy(latencies = partial)
+        settle()
+        assertFalse(hasText(label(R.string.proxy_menu_test_progress, 0, 3)))
+        assertEquals(listOf(label(R.string.proxy_menu_test_progress, 2, 3)), tag("proxy-menu-test-all", merged = true).texts())
+        assertEquals(listOf(label(R.string.proxy_menu_latency, 73L)), tag("proxy-menu-latency-a").texts())
+        assertEquals(listOf(label(R.string.proxy_menu_failed)), tag("proxy-menu-latency-c").texts())
+        assertEquals(listOf("East"), tag("proxy-menu-node-b").texts())
+        tryDisabledClick("proxy-menu-test-all")
+        fixture.state = base.copy(latencies = partial + ("b" to XrayLatency.Timeout))
+        settle()
+        assertFalse(hasText(label(R.string.proxy_menu_test_progress, 2, 3)))
+        assertEquals(listOf(label(R.string.proxy_menu_timeout)), tag("proxy-menu-latency-b").texts())
+        assertEquals(listOf(label(R.string.proxy_menu_test_all)), tag("proxy-menu-test-all", merged = true).texts())
+        assertFalse(tag("proxy-menu-test-all").config.contains(SemanticsProperties.Disabled))
+        assertEquals(listOf("test-all"), fixture.actions)
+        assertSame(popup, popupViews().single())
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyLatencyBadgesFollowNodeIdsAndAlignWithSwitchBesideEllipsizedNames(): Unit = render {
+        val name = "Long station ".repeat(24).trimEnd()
+        val options = listOf(XrayNodeOption("b", name, "1 · $name"), XrayNodeOption("a", name, "2 · $name"),
+            XrayNodeOption("c", "South"))
+        val results = mapOf("c" to XrayLatency.Failed, "b" to XrayLatency.Timeout, "a" to XrayLatency.Measured(1234L))
+        val fixture = ProxyFixture(XrayState(nodes = options, selectedId = "b", latencies = results))
+        openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        val toggle = tag("proxy-menu-switch")
+        assertEquals(tag("proxy-menu-xray").id, clickable(toggle).id)
+        val expected = mapOf("a" to label(R.string.proxy_menu_latency, 1234L), "b" to label(R.string.proxy_menu_timeout),
+            "c" to label(R.string.proxy_menu_failed))
+        for (node in options) {
+            val row = tag("proxy-menu-node-${node.id}")
+            val badge = tag("proxy-menu-latency-${node.id}")
+            assertEquals(48, row.size.height)
+            assertEquals(listOf(expected.getValue(node.id)), badge.texts())
+            assertEquals(row.id, clickable(badge).id)
+            assertTrue(badge.size.width > 0 && badge.size.height > 0)
+            assertTrue(text(node.label).bounds().right <= badge.bounds().left)
+            assertEquals("Latency badge for ${node.id}", toggle.bounds().right, badge.bounds().right, 0.5f)
+        }
+        assertSingleLineEllipsis("1 · $name")
+        assertSingleLineEllipsis("2 · $name")
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyNodeListScrollsIndependentlyBetweenBackAndSettings(): Unit = render {
+        val nodes = List(16) { XrayNodeOption("id-$it", "Node $it") }
+        val fixture = ProxyFixture(XrayState(nodes = nodes, selectedId = "id-0"))
+        openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        val back = tag("proxy-menu-back").bounds()
+        val settings = tag("proxy-menu-settings").bounds()
+        val button = tag("proxy-menu-test-all").bounds()
+        val list = tag("proxy-menu-nodes")
+        assertEquals(220, list.size.width)
+        assertEquals(240, list.size.height)
+        repeat(5) { index ->
+            val row = tag("proxy-menu-node-id-$index")
+            assertEquals(48, row.size.height)
+            assertEquals(list.bounds().top + index * 48, row.bounds().top, 0.5f)
+        }
+        assertTrue(list.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f)
+        assertTrue(requireNotNull(list.config[SemanticsActions.ScrollToIndex].action).invoke(15))
+        settle()
+        assertEquals(back, tag("proxy-menu-back").bounds())
+        assertEquals(settings, tag("proxy-menu-settings").bounds())
+        assertEquals(button, tag("proxy-menu-test-all").bounds())
+        assertEquals(list.bounds().bottom, tag("proxy-menu-node-id-15").bounds().bottom, 0.5f)
+        clickText("Node 15")
+        assertEquals(listOf("select:id-15"), fixture.actions)
+    }
+
+    @Test
+    fun proxyShortcutReturnsToChatWithoutChangingRegularSettingsOrMcpBack() {
+        assertEquals(SettingsSection.Proxy, SettingsShortcut.Proxy.section)
+        assertEquals(SettingsSection.Mcp, SettingsShortcut.Mcp.section)
+        for (shortcut in SettingsShortcut.entries) {
+            assertNull(shortcut.section.menuParent(shortcut, expanded = false))
+            assertNull(shortcut.section.menuParent(shortcut, expanded = true))
+            assertNull(shortcut.section.menuParent(null, expanded = true))
+            assertEquals(SettingsSection.Menu, shortcut.section.menuParent(null, expanded = false))
+        }
+        assertNull(SettingsSection.Menu.menuParent(null, expanded = false))
     }
 
     @Test(timeout = 30_000)
@@ -370,6 +686,35 @@ class PluginMenuSpacingTest {
         coVerify(exactly = 0) { fixture.actions.invoke(any(), any(), any(), any()) }
     }
 
+    private class ProxyFixture(initial: XrayState) {
+        var state by mutableStateOf(initial)
+        var manualActive by mutableStateOf(false)
+        val actions = mutableListOf<String>()
+
+        @Composable fun Header() {
+            ChatHeader("Session", null, 0, 0, {}, {}, {}, {},
+                onOpenMcp = { actions += "mcp" },
+                proxyMenu = {
+                    ProxyMenuModel(
+                        state = state,
+                        manualActive = manualActive,
+                        onStart = { actions += "start" },
+                        onStop = { actions += "stop" },
+                        onSelect = { actions += "select:$it" },
+                        onTestAll = { actions += "test-all" },
+                        onOpenSettings = { actions += "settings" }
+                    )
+                })
+        }
+    }
+
+    private fun Ui.openHeader(fixture: ProxyFixture): View {
+        screen = { fixture.Header() }
+        settle()
+        clickDescription(label(R.string.chat_more_actions))
+        return popupViews().single()
+    }
+
     private class DrawerFixture(count: Int) {
         val id = "drawer.sample"
         private val hash = "a".repeat(64)
@@ -438,14 +783,14 @@ class PluginMenuSpacingTest {
 
     private class Ui(val activity: ComponentActivity, val view: ComposeView, val pump: (Int) -> Unit) {
         var screen by mutableStateOf<@Composable () -> Unit>({})
-        fun nodes(): Collection<SemanticsNode> {
+        fun nodes(merged: Boolean = false): Collection<SemanticsNode> {
             val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView
             val views = if (dialog != null) listOf(dialog) else listOf(view) + popupViews()
-            return views.mapNotNull(::findRoot).distinct().flatMap { it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false) }
+            return views.mapNotNull(::findRoot).distinct().flatMap { it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged) }
         }
         fun label(resource: Int, vararg args: Any) = activity.getString(resource, *args)
         fun speedEntry() = label(R.string.speed_tier_menu_entry, label(R.string.speed_tier_standard))
-        fun tag(value: String) = nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == value }
+        fun tag(value: String, merged: Boolean = false) = nodes(merged).single { it.config.getOrNull(SemanticsProperties.TestTag) == value }
         fun hasText(value: String) = nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
         fun text(value: String) = nodes().single { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
         fun clickDescription(value: String) = click(nodes().single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(value) == true })
@@ -460,6 +805,20 @@ class PluginMenuSpacingTest {
             assertFalse(target.config.contains(SemanticsProperties.Disabled))
             assertTrue(requireNotNull(target.config[SemanticsActions.OnClick].action).invoke())
             settle()
+        }
+        fun tryDisabledClick(id: String) {
+            val node = tag(id)
+            assertTrue(id, node.config.contains(SemanticsProperties.Disabled))
+            node.config.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+        }
+        fun assertSingleLineEllipsis(value: String) {
+            val node = text(value)
+            val layouts = mutableListOf<TextLayoutResult>()
+            assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action).invoke(layouts))
+            val layout = layouts.single()
+            assertEquals(1, layout.layoutInput.maxLines)
+            assertEquals(TextOverflow.Ellipsis, layout.layoutInput.overflow)
+            assertTrue(node.size.width > 0 && layout.multiParagraph.intrinsics.maxIntrinsicWidth > node.size.width)
         }
         fun assertMainMenuRows() {
             val labels = listOf(label(R.string.chat_new_session), label(R.string.chat_open_git), label(R.string.chat_open_terminal),
@@ -532,6 +891,8 @@ class PluginMenuSpacingTest {
     }
 
     companion object {
+        private fun SemanticsNode.texts(): List<String> =
+            config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } + children.flatMap { it.texts() }
         private fun SemanticsNode.bounds() = Rect(positionInRoot.x, positionInRoot.y, positionInRoot.x + size.width, positionInRoot.y + size.height)
         @Suppress("UNCHECKED_CAST")
         private fun popupViews(): List<View> {

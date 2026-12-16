@@ -1,0 +1,323 @@
+package com.aicode.feature.settings.domain
+
+import com.aicode.feature.settings.data.remote.XrayCore
+import com.aicode.feature.settings.data.repository.XrayNodeStore
+import java.io.File
+import java.io.IOException
+import java.util.Base64
+import java.util.UUID
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class XrayNodeImportTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private val file get() = File(temp.root, "node.enc")
+    private val uuid = UUID(0L, 1L).toString()
+    private val key = "A".repeat(43)
+    private val password = "fixture-only"
+    private val detail = "fixture-storage-diagnostic"
+    private val vless = "vless://$uuid@node.example.test:443?security=reality&flow=xtls-rprx-vision&pbk=$key"
+    private val trojan = "trojan://$password@edge.example.test:443?security=tls"
+    private val vmessJson = """{"v":"2","ps":"Beta","add":"vm.example.test","port":"8080","id":"$uuid","net":"ws"}"""
+    private val vmess = "vmess://" + Base64.getEncoder().encodeToString(vmessJson.encodeToByteArray())
+    private val sensitive = listOf("vless://", "vmess://", "trojan://", vmess.substringAfter("://"), uuid, key, password, detail)
+    private var rejectRead = false
+    private var rejectWrite = false
+
+    private fun numberedNode(index: Int) = "trojan://$password@edge$index.example.test:443#Edge$index"
+
+    private fun TestScope.openManager(
+        encrypt: (ByteArray) -> ByteArray = { it.reversedArray() },
+        decrypt: (ByteArray) -> ByteArray = { it.reversedArray() }
+    ): XrayProxyManager {
+        val store = XrayNodeStore(file, encrypt = {
+            if (rejectWrite) throw IOException(detail)
+            encrypt(it)
+        }, decrypt = {
+            if (rejectRead) throw IOException(detail)
+            decrypt(it)
+        })
+        return XrayProxyManager(
+            store = store,
+            core = XrayCore { error("Unexpected core call") },
+            scope = this,
+            publish = { error("Unexpected route change") },
+            measure = { _, _ -> error("Unexpected probe") },
+            measureAll = { error("Unexpected batch probe") }
+        ).also { testScheduler.runCurrent() }
+    }
+
+    private fun TestScope.settled(
+        manager: XrayProxyManager,
+        error: XrayError? = null,
+        line: Int? = null,
+        imported: Int? = null,
+        skipped: Int = 0,
+        unreadable: Boolean = false
+    ): XrayState {
+        testScheduler.runCurrent()
+        val state = manager.state.value
+        val text = state.toString()
+        assertFalse(sensitive.any { it in text })
+        assertFalse(state.running)
+        assertFalse(state.busy)
+        assertEquals(unreadable, state.unreadable)
+        assertEquals(error, state.error)
+        assertEquals(line, state.errorLine)
+        assertEquals(imported, state.imported)
+        assertEquals(skipped, state.skipped)
+        if (state.nodes.isEmpty()) {
+            assertNull(state.selectedId)
+            assertNull(state.name)
+        } else {
+            assertEquals(state.nodes.size, state.nodes.distinctBy { it.id }.size)
+            assertEquals(state.nodes.single { it.id == state.selectedId }.name, state.name)
+        }
+        return state
+    }
+
+    private fun assertSameNodes(expected: XrayState, actual: XrayState) {
+        assertEquals(expected.nodes, actual.nodes)
+        assertEquals(expected.selectedId, actual.selectedId)
+    }
+
+    @Test
+    fun mixedBatchIgnoresBlankLinesAndKeepsFirstAliasOfEachOutbound() = runTest {
+        val manager = openManager()
+        manager.add("\r\n  $vless#Alpha  \r\n\t\r\n$vmess\r\n$vless&type=raw#Alias\r\n$trojan#Gamma\r\n")
+        val first = settled(manager, imported = 3, skipped = 1)
+        assertEquals(listOf("Alpha", "Beta", "Gamma"), first.nodes.map { it.name })
+        assertEquals(first.nodes.first().id, first.selectedId)
+
+        val restored = openManager()
+        assertSameNodes(first, settled(restored))
+        restored.add("$vmess#Other\n$trojan&type=tcp#Renamed")
+        assertSameNodes(first, settled(restored, imported = 0, skipped = 2))
+    }
+
+    @Test
+    fun selectionSurvivesRestartAndAppendDisambiguatesEqualNamesWithoutReordering() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess")
+        val first = settled(manager, imported = 2)
+        val beta = first.nodes.last().id
+        manager.select(beta)
+        val selected = settled(manager)
+        assertEquals(first.nodes, selected.nodes)
+        assertEquals(beta, selected.selectedId)
+
+        val restored = openManager()
+        assertSameNodes(selected, settled(restored))
+        restored.add("$vless#Ignored\n$vless&fp=firefox#Alpha")
+        val appended = settled(restored, imported = 1, skipped = 1)
+        assertEquals(listOf("Alpha", "Beta", "Alpha"), appended.nodes.map { it.name })
+        assertEquals(first.nodes.map { it.id }, appended.nodes.take(2).map { it.id })
+        assertEquals(beta, appended.selectedId)
+        assertEquals(3, appended.nodes.map { it.label }.distinct().size)
+        assertSameNodes(appended, settled(openManager()))
+    }
+
+    @Test
+    fun legacyUtf8LinkRemainsSelectedAfterFirstAppendAndRestart() = runTest {
+        val legacy = "$vless#Café".encodeToByteArray().reversedArray()
+        file.writeBytes(legacy)
+        val manager = openManager()
+        val original = settled(manager)
+        assertEquals("Café", original.nodes.single().name)
+        assertArrayEquals(legacy, file.readBytes())
+
+        manager.add("$vless#Alias\n$vmess")
+        val upgraded = settled(manager, imported = 1, skipped = 1)
+        assertEquals(listOf("Café", "Beta"), upgraded.nodes.map { it.name })
+        assertEquals(original.selectedId, upgraded.selectedId)
+        assertSameNodes(upgraded, settled(openManager()))
+    }
+
+    @Test
+    fun invalidUnsupportedAndOverlongLinesReportPhysicalPositionAndAbortWholeBatch() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha")
+        val original = settled(manager, imported = 1)
+        val before = file.readBytes()
+        for ((bad, error) in listOf(
+            "$vless#%" to XrayError.INVALID_LINK,
+            "$vless&type=ws" to XrayError.UNSUPPORTED,
+            "$vless#".padEnd(8193, 'x') to XrayError.LIMIT
+        )) {
+            manager.add("\r\n$vmess\r\n  \r\n$bad\r\n$trojan#Gamma")
+            assertSameNodes(original, settled(manager, error, line = 4))
+            assertArrayEquals(before, file.readBytes())
+        }
+    }
+
+    @Test
+    fun acceptsExactLinkAndBatchLimitsButRejectsOneExtraCharacterBeforeWriting() = runTest {
+        val manager = openManager()
+        val batch = (1..32).joinToString("\n") { numberedNode(it).padEnd(if (it == 1) 8192 else 8191, 'x') }
+        assertEquals(XrayNodeStore.MAX_IMPORT_CHARS, batch.length)
+        manager.add("$batch\n")
+        assertTrue(settled(manager, XrayError.LIMIT).nodes.isEmpty())
+        assertFalse(file.exists())
+
+        manager.add(batch)
+        val imported = settled(manager, imported = 32)
+        assertEquals(32, imported.nodes.size)
+        assertSameNodes(imported, settled(openManager()))
+    }
+
+    @Test
+    fun nodeLimitCountsDistinctOutboundsAndNeverCommitsAPartialBatch() = runTest {
+        val manager = openManager()
+        val max = XrayNodeStore.MAX_NODES
+        assertEquals(64, max)
+        manager.add((1 until max).joinToString("\n", transform = ::numberedNode))
+        val initial = settled(manager, imported = max - 1)
+        val before = file.readBytes()
+        manager.add("${numberedNode(1)}\n${numberedNode(max)}\n${numberedNode(max + 1)}")
+        assertSameNodes(initial, settled(manager, XrayError.LIMIT, line = 3))
+        assertArrayEquals(before, file.readBytes())
+
+        manager.add("${numberedNode(max)}\n${numberedNode(1)}")
+        val full = settled(manager, imported = 1, skipped = 1)
+        assertEquals(max, full.nodes.size)
+        assertSameNodes(full, settled(openManager()))
+    }
+
+    @Test
+    fun replacementRejectsAnotherOutboundButAllowsRenamingAndEditingTheSelectedNode() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$trojan#Gamma")
+        val original = settled(manager, imported = 2)
+        val id = original.nodes.first().id
+        val before = file.readBytes()
+        manager.replace(id, "$trojan&type=tcp#Other")
+        assertSameNodes(original, settled(manager, XrayError.DUPLICATE))
+        assertArrayEquals(before, file.readBytes())
+
+        manager.replace(id, "$vless#Renamed")
+        assertEquals("Renamed", settled(manager).name)
+        manager.replace(id, vmess)
+        val edited = settled(manager)
+        assertEquals(id, edited.selectedId)
+        assertEquals(original.nodes.map { it.id }, edited.nodes.map { it.id })
+        assertEquals(listOf("Beta", "Gamma"), edited.nodes.map { it.name })
+        assertSameNodes(edited, settled(openManager()))
+    }
+
+    @Test
+    fun deletingSelectedNodeKeepsRemainingNodesAndLastDeletionClearsStorage() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val original = settled(manager, imported = 3)
+        val middle = original.nodes[1].id
+        manager.select(middle)
+        assertEquals(middle, settled(manager).selectedId)
+        manager.delete(middle)
+        val remaining = settled(manager)
+        assertEquals(original.nodes.filterNot { it.id == middle }, remaining.nodes)
+
+        val restored = openManager()
+        assertSameNodes(remaining, settled(restored))
+        restored.delete(remaining.selectedId)
+        val last = settled(restored).nodes.single()
+        restored.delete(last.id)
+        assertTrue(settled(restored).nodes.isEmpty())
+        assertFalse(file.exists())
+        assertTrue(settled(openManager()).nodes.isEmpty())
+    }
+
+    @Test
+    fun decryptionFailureBlocksImportAndPreservesCiphertextUntilExplicitClear() = runTest {
+        val original = "$vless#Alpha".encodeToByteArray().reversedArray()
+        file.writeBytes(original)
+        rejectRead = true
+        val manager = openManager()
+        val damaged = settled(manager, XrayError.STORAGE, unreadable = true)
+        assertTrue(damaged.nodes.isEmpty())
+        manager.add(vmess)
+        assertSameNodes(damaged, settled(manager, XrayError.STORAGE, unreadable = true))
+        assertArrayEquals(original, file.readBytes())
+
+        manager.delete(null)
+        assertTrue(settled(manager).nodes.isEmpty())
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun failedWritesNeverChangeSelectionOrNodesInMemoryOrOnDisk() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess")
+        val original = settled(manager, imported = 2)
+        val before = file.readBytes()
+        rejectWrite = true
+        for (edit in listOf<() -> Unit>(
+            { manager.add("$trojan#Gamma") },
+            { manager.select(original.nodes.last().id) },
+            { manager.replace(original.nodes.first().id, "$vless#Renamed") },
+            { manager.delete(original.selectedId) }
+        )) {
+            edit()
+            assertSameNodes(original, settled(manager, XrayError.STORAGE))
+            assertArrayEquals(before, file.readBytes())
+        }
+        rejectWrite = false
+        assertSameNodes(original, settled(openManager()))
+    }
+
+    @Test
+    fun emptyDecryptionOrInvalidCiphertextSizeNeverOverwritesTheOriginal() = runTest {
+        val original = "$vless#Alpha".encodeToByteArray().reversedArray()
+        file.writeBytes(original)
+        val unreadable = openManager(decrypt = { ByteArray(0) })
+        settled(unreadable, XrayError.STORAGE, unreadable = true)
+        unreadable.add(vmess)
+        settled(unreadable, XrayError.STORAGE, unreadable = true)
+        assertArrayEquals(original, file.readBytes())
+        for (size in listOf(0, 2 * 1024 * 1024 + 1)) {
+            val manager = openManager(encrypt = { ByteArray(size) })
+            val before = settled(manager)
+            manager.add(vmess)
+            assertSameNodes(before, settled(manager, XrayError.STORAGE))
+            assertArrayEquals(original, file.readBytes())
+        }
+    }
+
+    @Test
+    fun generatedLabelsCannotCollideWithNumberedAliases() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess#Alpha\n$trojan#1%20%C2%B7%20Alpha")
+        val imported = settled(manager, imported = 3)
+        assertEquals(3, imported.nodes.map { it.label }.distinct().size)
+        assertSameNodes(imported, settled(openManager()))
+    }
+
+    @Test
+    fun fallbackAddressDoesNotExposeRealityShortId() = runTest {
+        val manager = openManager()
+        manager.add(vless.replace("node.example.test", "deadbeef.example.test") + "&sid=deadbeef")
+        val imported = settled(manager, imported = 1)
+        assertEquals("VLESS", imported.name)
+        assertFalse("deadbeef" in imported.toString())
+        assertSameNodes(imported, settled(openManager()))
+    }
+
+    @Test
+    fun credentialsRepeatedInAliasesStayOutOfStateAfterRestart() = runTest {
+        val manager = openManager()
+        manager.add("$vless#$key\n$vmess#$uuid\n$trojan#$password")
+        val imported = settled(manager, imported = 3)
+        assertEquals(3, imported.nodes.size)
+        assertSameNodes(imported, settled(openManager()))
+    }
+}

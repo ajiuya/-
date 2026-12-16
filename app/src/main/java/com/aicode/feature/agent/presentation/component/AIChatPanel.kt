@@ -92,6 +92,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.core.util.throttleLatest
 import com.aicode.R
@@ -125,6 +126,7 @@ import com.aicode.feature.agent.presentation.hasVisibleContent
 import com.aicode.feature.onboarding.domain.OnboardingStep
 import com.aicode.feature.onboarding.presentation.onboardingTarget
 import com.aicode.feature.settings.presentation.SettingsViewModel
+import com.aicode.feature.settings.presentation.XrayViewModel
 import com.aicode.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository.Companion.DEFAULT_TYPEWRITER_CHARS_PER_SECOND
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
@@ -989,6 +991,7 @@ fun AIChatPanel(
     onDismissModelSheetInOnboarding: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     visible: Boolean = true,
+    onOpenProxySettings: (() -> Unit)? = null,
     onInteractionInProgressChanged: (Any, Boolean) -> Unit = { _, _ -> },
 ) {
     ToolPreviewWorkVisibility(visible) {
@@ -2167,6 +2170,22 @@ fun AIChatPanel(
                 onSpeedTierChange = viewModel::setSpeedTier,
                 providerConfig = activeProvider,
                 onOpenMcp = onOpenMcp,
+                proxyMenu = {
+                    if (onOpenProxySettings == null) null else {
+                        val xray = hiltViewModel<XrayViewModel>()
+                        val state by xray.state.collectAsStateWithLifecycle()
+                        val manualActive by xray.manualActive.collectAsStateWithLifecycle()
+                        ProxyMenuModel(
+                            state = state,
+                            manualActive = manualActive,
+                            onStart = xray::start,
+                            onStop = xray::stop,
+                            onSelect = xray::select,
+                            onTestAll = xray::testAll,
+                            onOpenSettings = onOpenProxySettings
+                        )
+                    }
+                },
                 onOpenProjectTools = onOpenProjectTools,
                 sessionId = currentSessionId,
                 workflowMenu = workflowSession?.let {

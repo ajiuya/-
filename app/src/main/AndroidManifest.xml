@@ -56,6 +56,12 @@
             android:theme="@style/Theme.AICode" />
 
         <service
+            android:name=".feature.settings.data.remote.XrayProbeService"
+            android:process=":xray_probe"
+            android:exported="false"
+            android:stopWithTask="true" />
+
+        <service
             android:name=".feature.player.presentation.PlayerPlaybackService"
             android:exported="false"
             android:stopWithTask="true"

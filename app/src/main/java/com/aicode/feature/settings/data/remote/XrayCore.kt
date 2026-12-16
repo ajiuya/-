@@ -11,6 +11,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -47,8 +49,35 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
             }
             putJsonArray("outbounds") { add(node.outbound()) }
         }
-        call("runXray", config)
+        call("runXray", buildJsonObject { put("xrayJson", config.toString()) })
         check(running())
+    }
+
+    fun pingBatch(nodes: List<XrayNode>): IntArray {
+        require(nodes.size in 1..BATCH_SIZE)
+        val payload = buildJsonObject {
+            put("url", AppProxy.PROBE_URL)
+            put("timeout", BATCH_TIMEOUT_SECONDS)
+            putJsonArray("configs") {
+                for (node in nodes) addJsonObject {
+                    val config = buildJsonObject { putJsonArray("outbounds") { add(node.outbound()) } }
+                    put("xrayJson", config.toString())
+                }
+            }
+        }
+        val results = call("pingBatch", payload).getValue("results").jsonArray
+        check(results.size == nodes.size)
+        return IntArray(nodes.size) { index ->
+            val item = results[index].jsonObject
+            val success = item.getValue("success").jsonPrimitive.boolean
+            val delay = item.getValue("delay").jsonPrimitive.int
+            // libXray 失败时的 10000 / 11000 是状态码，成功时 0 也是有效毫秒数。
+            when {
+                success && delay in 0..BATCH_TIMEOUT_SECONDS * 1000 -> delay
+                !success && delay == 11_000 -> TIMED_OUT
+                else -> FAILED
+            }
+        }
     }
 
     fun stop() {
@@ -56,18 +85,25 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
         check(!running())
     }
 
-    private fun running() = call("getXrayState").getValue("running").jsonPrimitive.boolean
+    fun running() = call("getXrayState").getValue("running").jsonPrimitive.boolean
 
-    private fun call(method: String, config: JsonObject? = null): JsonObject {
+    private fun call(method: String, payload: JsonObject? = null): JsonObject {
         val request = buildJsonObject {
             put("apiVersion", LibXray.LibXrayAPIVersion)
             put("method", method)
-            if (config != null) putJsonObject("payload") { put("xrayJson", config.toString()) }
+            if (payload != null) put("payload", payload)
         }
         val result = Json.parseToJsonElement(invoke(request.toString())).jsonObject
         // 原生 error 可能含节点字段，不把响应附到异常或日志。
         check(result.getValue("success").jsonPrimitive.boolean)
         return result.getValue("data").jsonObject
+    }
+
+    companion object {
+        const val BATCH_SIZE = 5
+        const val BATCH_TIMEOUT_SECONDS = 5
+        const val FAILED = -1
+        const val TIMED_OUT = -2
     }
 }
 

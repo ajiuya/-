@@ -21,6 +21,7 @@ internal class XrayNode private constructor(
     fun outbound(): JsonObject = config
 
     companion object {
+        const val MAX_LINK_CHARS = 8192
         private const val FLOW = "xtls-rprx-vision"
         private val vlessOptions = setOf(
             "type", "security", "flow", "encryption", "headerType", "fp", "sni", "pbk", "sid", "spx"
@@ -48,7 +49,7 @@ internal class XrayNode private constructor(
         )
 
         fun parse(link: String): XrayNode = try {
-            require(link.length <= 8192)
+            require(link.length <= MAX_LINK_CHARS)
             val text = link.trim()
             val scheme = text.substringBefore("://", "").lowercase()
             require(scheme.isNotEmpty() && text.none { it.isISOControl() })
@@ -119,7 +120,8 @@ internal class XrayNode private constructor(
             require(shortIdPattern.matches(sid))
             val spx = params["spx"] ?: "/"
             require(path.matches(spx) && "//" !in spx && spx.split('/').none { it == "." || it == ".." })
-            return XrayNode(safeName(name, address, sid, shortId = true), buildJsonObject {
+            val fallback = if (sid.isNotEmpty() && address.contains(sid, ignoreCase = true)) "VLESS" else address
+            return XrayNode(safeName(name, fallback, sid, shortId = true), buildJsonObject {
                 put("protocol", "vless")
                 putJsonObject("settings") {
                     put("address", address)
