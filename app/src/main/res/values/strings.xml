@@ -482,6 +482,9 @@
     <string name="settings_goal_max_tokens_input_hint">填不小于 1000 的整数</string>
     <string name="settings_vision_model">识图模型</string>
     <string name="settings_compaction_model">压缩模型</string>
+    <string name="settings_compaction_reasoning_effort">压缩思考强度</string>
+    <string name="settings_compaction_reasoning_effort_desc">默认为低，按实际压缩模型自动适配，不影响聊天。</string>
+    <string name="settings_compaction_model_default">模型默认</string>
     <string name="settings_title_model">标题总结模型</string>
     <string name="settings_image_gen_model">生图模型</string>
     <string name="settings_mcp">MCP 服务器</string>

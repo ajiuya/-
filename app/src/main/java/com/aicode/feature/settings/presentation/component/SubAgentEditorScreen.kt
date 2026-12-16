@@ -534,7 +534,7 @@ private fun ToolPickerSheet(
  * 而且只在选中时渲染尾部图标会让行内文字随勾选左右跳。图标始终占位，未选中时透明。
  */
 @Composable
-private fun PickerRow(
+internal fun PickerRow(
     title: String,
     selected: Boolean,
     onClick: () -> Unit
@@ -589,7 +589,7 @@ private fun AgentSaveError.messageRes(): Int = when (this) {
 private fun ReasoningEffort.withApiLabel(): String =
     stringResource(R.string.common_label_with_api, stringResource(labelRes()), apiValue)
 
-private fun ReasoningEffort.labelRes(): Int = when (this) {
+internal fun ReasoningEffort.labelRes(): Int = when (this) {
     ReasoningEffort.NONE -> R.string.chat_reasoning_effort_none
     ReasoningEffort.MINIMAL -> R.string.chat_reasoning_effort_minimal
     ReasoningEffort.LOW -> R.string.chat_reasoning_effort_low

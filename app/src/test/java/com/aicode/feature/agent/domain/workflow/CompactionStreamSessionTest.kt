@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentImage
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
@@ -290,6 +291,7 @@ class CompactionStreamSessionTest {
         assertTrue(classified.retryable)
         assertNull(classified.cause)
         assertEquals("compaction_upstream_interrupted", classified.message)
+        assertNull(classified.detail)
         for (code in listOf("invalid_request_error", "private-provider-detail", "upstream_ws_outcome_unknown_extra")) {
             val rejected = CompactionStreamErrors.classify(StreamApiException(code, "upstream_ws_outcome_unknown"))
             assertEquals("compaction_invalid_response", rejected.code)
@@ -323,6 +325,62 @@ class CompactionStreamSessionTest {
             } }, records = records) }
             assertEquals(if (http in listOf(408, 429, 499, 500, 524)) 2 else 1, records.size)
             assertTrue(records.all { it.errorCode == "compaction_http_$http" })
+        }
+    }
+
+    @Test fun unsupportedEffortKeepsOnlyEnumsAndDoesNotRetryOrRecordProviderDetails() = runTest {
+        val message = """gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max"""
+        val records = mutableListOf<CompactionStreamAttempt>()
+        val updates = mutableListOf<CompactionStreamUpdate>()
+        val s = session()
+        val error = runCatching {
+            s.call({ flow {
+                throw IllegalStateException("PRIVATE_WRAPPER", EnrichedHttpException(
+                    "HTTP 400: $message", 400, "PRIVATE_BODY", IOException("PRIVATE_CAUSE")
+                ))
+            } }, updates, records)
+        }.exceptionOrNull() as CompactionStreamException
+        assertEquals(1, s.attempts)
+        assertEquals("compaction_http_400", error.code)
+        assertEquals(error.code, error.message)
+        assertFalse(error.retryable)
+        assertNull(error.cause)
+        assertEquals(CompactionFailureDetail.UnsupportedReasoningEffort(
+            ReasoningEffort.NONE, listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH,
+                ReasoningEffort.XHIGH, ReasoningEffort.MAX)
+        ), error.detail)
+        assertSame(error, CompactionStreamErrors.classify(error))
+        assertEquals(error.code, records.single().errorCode)
+        val event = AgentEvent.CompactionFailed(error.code, "attempt", error.detail)
+        val exposed = "$error $event $records $updates"
+        assertFalse(exposed.contains("PRIVATE_"))
+        assertFalse(exposed.contains("gpt-6.3-astra"))
+        assertFalse(exposed.contains("does not support"))
+    }
+
+    @Test fun onlyRecognizedProviderFailuresCanSupplySafeDetails() {
+        val raw = """{"error":{"message":"reasoning_effort \"PRIVATE_VALUE\" is not supported"},"key":"PRIVATE_BODY"}"""
+        val classified = CompactionStreamErrors.classify(EnrichedHttpException("HTTP 400", 400, raw, IOException()))
+        assertEquals(CompactionFailureDetail.UnsupportedReasoningEffort(null, emptyList()), classified.detail)
+        assertNull(CompactionStreamErrors.classify(IllegalStateException(raw)).detail)
+        assertNull(CompactionStreamErrors.classify(EnrichedHttpException(raw, 401, raw, IOException())).detail)
+        assertNull(CompactionStreamErrors.classify(EnrichedHttpException("private", 400, "unknown", IOException())).detail)
+        val stream = CompactionStreamErrors.classify(StreamApiException(
+            "invalid_request_error", "level 'minimal' not supported, valid levels: low, high, PRIVATE_VALUE"
+        ))
+        assertEquals("compaction_invalid_response", stream.code)
+        assertFalse(stream.retryable)
+        assertEquals(CompactionFailureDetail.UnsupportedReasoningEffort(
+            ReasoningEffort.MINIMAL, listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH)
+        ), stream.detail)
+        for ((code, expected) in listOf(
+            "context_length_exceeded" to CompactionFailureDetail.ContextLimit,
+            "model_not_found" to CompactionFailureDetail.ModelNotFound,
+            "insufficient_quota" to CompactionFailureDetail.QuotaExceeded
+        )) {
+            val failure = CompactionStreamErrors.classify(StreamApiException(code, "private"))
+            assertEquals("compaction_invalid_response", failure.code)
+            assertEquals(expected, failure.detail)
         }
     }
 

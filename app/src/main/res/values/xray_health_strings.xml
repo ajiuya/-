@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xray_health_enhanced_keepalive_title">增强保活</string>
+    <string name="xray_health_enhanced_keepalive_summary">提高后台稳定性，CPU 可能更耗电。</string>
+    <string name="xray_health_route_checks_title">线路检测</string>
+    <string name="xray_health_route_checks_summary">约每 2 分钟及切网后，通过节点访问现有 Google 204 检测地址；消耗少量流量，默认关闭。</string>
+    <string name="xray_health_backup_title">备用节点</string>
+    <string name="xray_health_backup_none">无</string>
+    <string name="xray_health_backup_summary">仅开启线路检测后可选；连续检测失败且备用节点验证成功后才会切换。</string>
+    <string name="xray_health_restore_title">重新打开时恢复</string>
+    <string name="xray_health_restore_summary">进程异常退出后，仅在主动打开 App 时恢复；主动停止或划掉 App 后不恢复。</string>
+    <string name="xray_health_status_offline">离线</string>
+    <string name="xray_health_status_checking">检测线路中…</string>
+    <string name="xray_health_status_degraded">线路异常</string>
+    <string name="xray_health_status_recovering">重连中…</string>
+    <string name="xray_health_status_failed">恢复失败</string>
+    <string name="xray_health_retry">重试</string>
+</resources>

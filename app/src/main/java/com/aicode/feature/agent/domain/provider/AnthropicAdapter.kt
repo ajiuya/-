@@ -257,7 +257,7 @@ class AnthropicAdapter @Inject constructor(
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "Anthropic", seq)
 
-        // 流式请求整体可重试；重试前上层会收到 Retrying 事件并清空已展示文本。
+        // 仅首个有效内容到达前可自动重试；已有输出的流断开直接失败，避免重放。
         val triedKeys = mutableSetOf(currentKeyId())
         var contentObserved = false
         try {
@@ -319,7 +319,7 @@ class AnthropicAdapter @Inject constructor(
                 try {
                     val reader = rb.charStream().buffered()
                     // 收到服务端 message_stop 事件即 break 正常结束；readLine() 返回 null 则视为
-                    // 流被异常截断（网络中断/TCP 重置/readTimeout），必须抛异常让重试/日志接管——
+                    // 流被异常截断（网络中断/TCP 重置/readTimeout）必须抛异常；只有尚未收到内容时才会重试。
                     // 否则原本会用截断数据「正常完成」，表现为 AI 突然中断且无任何错误日志。
                     // （收到 message_stop 即 break，故走到 readLine()==null 时必然未收到过结束标记。）
                     while (true) {
@@ -411,7 +411,7 @@ class AnthropicAdapter @Inject constructor(
                                                     thinkingBlocks.getOrPut(idx) { ThinkingBlockAcc(type = "thinking") }
                                                         .thinking.append(t)
                                                 }
-                                                // 思考内容不落库、可重试重流出，但收到即说明连接已活，取消首字节超时。
+                                                // 思考内容不落库，但收到后当前流不再自动重放；同时取消首字节超时。
                                                 firstContent.receivedContent()
                                                 observeContent()
                                                 send(AIStreamChunk.ReasoningDelta(t))

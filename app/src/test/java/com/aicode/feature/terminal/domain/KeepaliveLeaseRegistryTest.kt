@@ -185,6 +185,43 @@ class KeepaliveLeaseRegistryTest {
     }
 
     @Test
+    fun lockHealthSeparatesOnDemandLocksFromMeasuredAndRetryingLocks() {
+        registry.acquire("network", cpu = false, network = true)
+        val required = registry.snapshot()
+        assertFalse(required.cpuLockHeld)
+        assertTrue(required.wifiRequired)
+        assertFalse(required.wifiLockHeld)
+
+        registry.setLockState(
+            cpuHeld = false,
+            wifiHeld = false,
+            cpuRetryAttempts = 0,
+            cpuRetryPending = false,
+            cpuRetryExhausted = false,
+            wifiRetryAttempts = 1,
+            wifiRetryPending = true,
+            wifiRetryExhausted = false
+        )
+        val retrying = registry.snapshot()
+        assertFalse(retrying.wifiLockHeld)
+        assertEquals(1, retrying.wifiLockRetryAttempts)
+        assertTrue(retrying.wifiLockRetryPending)
+
+        registry.setLockState(
+            cpuHeld = false,
+            wifiHeld = true,
+            cpuRetryAttempts = 0,
+            cpuRetryPending = false,
+            cpuRetryExhausted = false,
+            wifiRetryAttempts = 0,
+            wifiRetryPending = false,
+            wifiRetryExhausted = false
+        )
+        assertTrue(registry.snapshot().wifiLockHeld)
+        assertFalse(registry.snapshot().cpuLockHeld)
+    }
+
+    @Test
     fun onlyUnsuspendedCpuOrNetworkLeasesCreateActiveDemand() {
         registry.setPersistent(true)
         registry.acquire("display", false, false)

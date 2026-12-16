@@ -56,6 +56,7 @@ import com.aicode.feature.agent.domain.tool.plan.PlanApprovalDecision
 import com.aicode.feature.agent.domain.tool.question.UserQuestionAnswer
 import com.aicode.feature.agent.domain.tool.toTransportString
 import com.aicode.feature.agent.domain.workflow.AgentEvent
+import com.aicode.feature.agent.domain.workflow.CompactionFailureDetail
 import com.aicode.feature.agent.domain.workflow.ToolPreviewImageCache
 import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.AgentUIState
@@ -787,22 +788,53 @@ class AgentRunManager internal constructor(
         return true
     }
 
-    private fun compactionFailureMessage(code: String): String = context.getString(when {
-        code == "compaction_total_timeout" -> R.string.compaction_error_total_timeout
-        code == "compaction_first_chunk_timeout" -> R.string.compaction_error_first_content_timeout
-        code == "compaction_idle_timeout" -> R.string.compaction_error_idle_timeout
-        code in setOf("compaction_no_final", "compaction_missing_stop") -> R.string.compaction_error_missing_terminal
-        code.contains("timeout") -> R.string.compaction_error_timeout
-        code == "compaction_http_401" || code == "compaction_http_403" -> R.string.compaction_error_authentication
-        code == "compaction_http_429" -> R.string.compaction_error_rate_limit
-        code.startsWith("compaction_http_") -> R.string.compaction_error_service
-        code == "compaction_io" -> R.string.compaction_error_network
-        code == "compaction_upstream_interrupted" -> R.string.compaction_error_upstream_interrupted
-        code == "compaction_truncated" -> R.string.compaction_error_truncated
-        code in setOf("compaction_attempt_limit", "compaction_block_limit", "compaction_budget_unreachable") -> R.string.compaction_error_budget
-        code == "compaction_busy" -> R.string.compaction_error_busy
-        else -> R.string.compaction_error_incomplete
-    })
+    private fun compactionFailureMessage(code: String, detail: CompactionFailureDetail? = null): String {
+        val http = Regex("compaction_http_([45][0-9]{2})").matchEntire(code)?.groupValues?.get(1)?.toInt()
+        val reason = when {
+            detail != null && (http != null || code == "compaction_invalid_response") -> compactionDetailMessage(detail)
+            http != null -> context.getString(when (http) {
+                400, 422 -> R.string.compaction_error_bad_request
+                401 -> R.string.compaction_error_authentication
+                402 -> R.string.compaction_error_quota
+                403 -> R.string.compaction_error_forbidden
+                404 -> R.string.compaction_error_not_found
+                408, 504, 524 -> R.string.compaction_error_timeout
+                413 -> R.string.compaction_error_too_large
+                429 -> R.string.compaction_error_rate_limit
+                499 -> R.string.compaction_error_network
+                in 400..499 -> R.string.compaction_error_request_rejected
+                else -> R.string.compaction_error_service
+            })
+            else -> context.getString(when (code) {
+                "compaction_total_timeout" -> R.string.compaction_error_total_timeout
+                "compaction_first_chunk_timeout" -> R.string.compaction_error_first_content_timeout
+                "compaction_idle_timeout" -> R.string.compaction_error_idle_timeout
+                "compaction_no_final", "compaction_missing_stop" -> R.string.compaction_error_missing_terminal
+                "compaction_timeout" -> R.string.compaction_error_timeout
+                "compaction_io" -> R.string.compaction_error_network
+                "compaction_upstream_interrupted" -> R.string.compaction_error_upstream_interrupted
+                "compaction_ws_outcome_unknown" -> R.string.compaction_error_ws_unknown
+                "compaction_truncated" -> R.string.compaction_error_truncated
+                "compaction_attempt_limit", "compaction_block_limit", "compaction_budget_unreachable" -> R.string.compaction_error_budget
+                "compaction_busy" -> R.string.compaction_error_busy
+                else -> R.string.compaction_error_incomplete
+            })
+        }
+        return if (http == null) reason else context.getString(R.string.compaction_error_http, http.toString(), reason)
+    }
+
+    private fun compactionDetailMessage(detail: CompactionFailureDetail): String = when (detail) {
+        is CompactionFailureDetail.UnsupportedReasoningEffort -> {
+            val reason = detail.rejected?.let { context.getString(R.string.compaction_error_unsupported_effort, it.apiValue) }
+                ?: context.getString(R.string.compaction_error_unsupported_current_effort)
+            if (detail.supported.isEmpty()) reason else context.getString(
+                R.string.compaction_error_supported_efforts, reason, detail.supported.joinToString { it.apiValue }
+            )
+        }
+        CompactionFailureDetail.ContextLimit -> context.getString(R.string.compaction_error_context_limit)
+        CompactionFailureDetail.ModelNotFound -> context.getString(R.string.compaction_error_model_not_found)
+        CompactionFailureDetail.QuotaExceeded -> context.getString(R.string.compaction_error_quota)
+    }
 
     private fun setGenerationSpeed(sessionId: String, speed: AgentEvent.GenerationSpeed?) {
         if (speed != null && speed.tokensPerSecond <= 0.0) return
@@ -2647,7 +2679,7 @@ class AgentRunManager internal constructor(
                         is AgentEvent.ContextUsage -> _contextUsages.value += sessionId to event
                         is AgentEvent.CompactionFailed -> {
                             if (!acceptCompactionEvent(sessionId, requestJob, event)) return@collect
-                            messagePersistenceUseCase.persist(sessionId, MessageRole.TOOL, compactionFailureMessage(event.reason),
+                            messagePersistenceUseCase.persist(sessionId, MessageRole.TOOL, compactionFailureMessage(event.reason, event.detail),
                                 toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true)
                         }
                         is AgentEvent.AssistantText -> {
@@ -4184,7 +4216,7 @@ class AgentRunManager internal constructor(
                     if (event is AgentEvent.CompactionFailed) {
                         failed = true
                         if (writable()) messagePersistenceUseCase.persist(sessionId = sid, role = MessageRole.TOOL,
-                            content = compactionFailureMessage(event.reason), toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true)
+                            content = compactionFailureMessage(event.reason, event.detail), toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true)
                     }
                 }
                 capture.assertCurrent()

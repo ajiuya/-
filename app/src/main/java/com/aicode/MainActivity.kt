@@ -119,6 +119,7 @@ import com.aicode.feature.settings.data.repository.AppThemeMode
 import com.aicode.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aicode.feature.settings.data.repository.ScreenOnSettingsRepository
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
+import com.aicode.feature.settings.domain.XrayProxyManager
 import com.aicode.feature.settings.presentation.SettingsViewModel
 import com.aicode.feature.settings.presentation.FetchState
 import com.aicode.feature.settings.presentation.UpdateCheckUiState
@@ -156,6 +157,9 @@ class MainActivity : ComponentActivity() {
     /** 用于冷启动时在前台恢复常驻保活通知（App.onCreate 的启动可能被后台 FGS 限制挡掉）。 */
     @Inject
     lateinit var keepaliveSettings: KeepaliveSettingsRepository
+
+    @Inject
+    internal lateinit var xrayProxyManager: dagger.Lazy<XrayProxyManager>
 
     @Inject
     lateinit var themeSettings: ThemeSettingsRepository
@@ -380,6 +384,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         TaskKeepaliveController.onAppVisible(this)
+        xrayProxyManager.get().onAppVisible()
         val persistentRevision = TaskKeepaliveController.persistentRevision()
         lifecycleScope.launch {
             if (keepaliveSettings.isEnabled() &&

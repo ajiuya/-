@@ -318,6 +318,7 @@ fun SettingsScreen(
     val visionModel by viewModel.visionModel.collectAsStateWithLifecycle()
     val compactionProviderId by viewModel.compactionProviderId.collectAsStateWithLifecycle()
     val compactionModel by viewModel.compactionModel.collectAsStateWithLifecycle()
+    val compactionReasoningEffort by viewModel.compactionReasoningEffort.collectAsStateWithLifecycle()
     val titleProviderId by viewModel.titleProviderId.collectAsStateWithLifecycle()
     val titleModel by viewModel.titleModel.collectAsStateWithLifecycle()
     val subagentTierSelections by viewModel.subagentTierSelections.collectAsStateWithLifecycle()
@@ -1114,6 +1115,7 @@ fun SettingsScreen(
                     visionModel = visionModel,
                     compactionProviderId = compactionProviderId,
                     compactionModel = compactionModel,
+                    compactionReasoningEffort = compactionReasoningEffort,
                     titleProviderId = titleProviderId,
                     titleModel = titleModel,
                     imageGenProviderId = imageGenProviderId,
@@ -1125,6 +1127,7 @@ fun SettingsScreen(
                     onClearVisionModel = { viewModel.clearVisionModel() },
                     onSelectCompactionModel = { pid, m -> viewModel.setCompactionModel(pid, m) },
                     onClearCompactionModel = { viewModel.clearCompactionModel() },
+                    onSetCompactionReasoningEffort = viewModel::setCompactionReasoningEffort,
                     onSelectTitleModel = { pid, m -> viewModel.setTitleModel(pid, m) },
                     onClearTitleModel = { viewModel.clearTitleModel() },
                     onSelectImageGenModel = { pid, m -> viewModel.setImageGenModel(pid, m) },

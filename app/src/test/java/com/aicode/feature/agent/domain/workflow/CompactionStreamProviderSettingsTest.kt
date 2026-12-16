@@ -4,6 +4,8 @@ import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.ReasoningCapability
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AnthropicAdapter
@@ -73,6 +75,7 @@ class CompactionStreamProviderSettingsTest {
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("deepseek-v4-pro", contextTokens = 200_000, outputTokens = 32_768)
         every { prompts.resolvePrompt(any()) } returns "Summarize {{INSTRUCTION}}"
         coEvery { settings.compactionThresholdPercent() } returns 90
+        coEvery { settings.compactionReasoningEffort() } returns ReasoningEffort.LOW
         return ContextCompactor(
             mockk<AgentMessageDao>(relaxed = true), metadata, prompts,
             mockk<LlmCallRecordDao>(relaxed = true), settings,
@@ -106,17 +109,22 @@ class CompactionStreamProviderSettingsTest {
     fun repeatedApplyRestoresCapturedCapRatherThanMetadataOrLastAppliedLimit() {
         for (initialCap in listOf(null, 24_576)) {
             val provider = provider(mockk(), initialCap)
+            val initialCapability = initialCap?.let { ReasoningCapability(levels = listOf(ReasoningEffort.HIGH)) }
+            provider.reasoningCapability = initialCapability
             val settings = CompactionStreamProviderSettings(provider)
             val policy = CompactionStreamPolicy(firstChunkTimeoutMs = 50_000, idleTimeoutMs = 60_000)
             assertEquals(32_768, settings.outputLimit)
             settings.apply(8_192, policy)
             assertApplied(provider, 8_192, policy)
+            provider.reasoningCapability = ReasoningCapability(levels = listOf(ReasoningEffort.LOW))
             settings.apply(2_048, policy)
             assertApplied(provider, 2_048, policy)
             settings.restore()
             assertRestored(provider, initialCap)
+            assertSame(initialCapability, provider.reasoningCapability)
             settings.restore()
             assertRestored(provider, initialCap)
+            assertSame(initialCapability, provider.reasoningCapability)
         }
     }
 

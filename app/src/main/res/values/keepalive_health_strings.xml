@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="keepalive_health_protection_title">保护状态</string>
+    <string name="keepalive_health_summary">%1$s · CPU：%2$s · Wi-Fi：%3$s</string>
+    <string name="keepalive_health_service_confirmed">前台服务已确认</string>
+    <string name="keepalive_health_service_idle">按需运行，当前无活动任务</string>
+    <string name="keepalive_health_service_suspended">用户划除后已暂停</string>
+    <string name="keepalive_health_service_recovering">前台服务恢复中（第 %1$d 次尝试，共 3 次）</string>
+    <string name="keepalive_health_service_exhausted">前台服务恢复次数已用尽</string>
+    <string name="keepalive_health_service_starting">等待前台服务确认</string>
+    <string name="keepalive_health_service_unavailable">前台服务尚未确认</string>
+    <string name="keepalive_health_cpu_measured">已实测持有</string>
+    <string name="keepalive_health_cpu_on_demand">按需，当前未申请</string>
+    <string name="keepalive_health_cpu_retry">恢复锁中（第 %1$d 次尝试，共 3 次）</string>
+    <string name="keepalive_health_cpu_exhausted">锁恢复次数已用尽</string>
+    <string name="keepalive_health_cpu_unconfirmed">需要持锁，但尚未确认</string>
+    <string name="keepalive_health_wifi_measured">已实测持有</string>
+    <string name="keepalive_health_wifi_on_demand">按需，当前未申请</string>
+    <string name="keepalive_health_wifi_retry">恢复锁中（第 %1$d 次尝试，共 3 次）</string>
+    <string name="keepalive_health_wifi_exhausted">锁恢复次数已用尽</string>
+    <string name="keepalive_health_wifi_unconfirmed">需要持锁，但尚未确认</string>
+    <string name="keepalive_health_battery_title">系统电池优化</string>
+    <string name="keepalive_health_battery_subtitle">点击查看或调整系统电池优化设置</string>
+    <string name="keepalive_health_battery_exempt">已豁免</string>
+    <string name="keepalive_health_battery_optimized">受系统优化</string>
+</resources>

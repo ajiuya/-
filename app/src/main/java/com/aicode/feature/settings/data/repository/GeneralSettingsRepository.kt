@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aicode.core.datastore.preferencesCorruptionHandler
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.model.SpeedTier
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
@@ -61,6 +62,7 @@ class GeneralSettingsRepository @Inject constructor(
         private val ENTER_TO_SEND_KEY = booleanPreferencesKey("enter_to_send")
         private val AUTO_EXPAND_REASONING_KEY = booleanPreferencesKey("auto_expand_reasoning")
         private val COMPACTION_THRESHOLD_PERCENT_KEY = intPreferencesKey("compaction_threshold_percent")
+        private val COMPACTION_REASONING_EFFORT_KEY = stringPreferencesKey("compaction_reasoning_effort")
         private val SENDFILE_MAX_SIZE_MB_KEY = intPreferencesKey("sendfile_max_size_mb")
         private val GOAL_MAX_TURNS_KEY = intPreferencesKey("goal_max_turns")
         private val GOAL_MAX_TOKENS_KEY = intPreferencesKey("goal_max_tokens")
@@ -234,14 +236,32 @@ class GeneralSettingsRepository @Inject constructor(
     /** 压缩前读取一次触发阈值百分比。 */
     suspend fun compactionThresholdPercent(): Int = compactionThresholdPercentFlow.first()
 
-    /** 备份快照：回车发送开关与压缩阈值。 */
+    private fun parseCompactionReasoningEffort(value: String?): ReasoningEffort =
+        ReasoningEffort.fromApiValue(value?.lowercase()) ?: ReasoningEffort.LOW
+
+    val compactionReasoningEffortFlow: Flow<ReasoningEffort> = context.generalDataStore.data.map {
+        parseCompactionReasoningEffort(it.asMap()[COMPACTION_REASONING_EFFORT_KEY] as? String)
+    }
+
+    suspend fun compactionReasoningEffort(): ReasoningEffort = compactionReasoningEffortFlow.first()
+
+    suspend fun setCompactionReasoningEffort(effort: ReasoningEffort) {
+        context.generalDataStore.edit { it[COMPACTION_REASONING_EFFORT_KEY] = effort.name }
+    }
+
+    /** 备份快照：回车发送开关与压缩设置。 */
     suspend fun enterToSendSnapshot(): Boolean = enterToSendFlow.first()
 
     suspend fun compactionThresholdPercentSnapshot(): Int = compactionThresholdPercentFlow.first()
 
+    suspend fun compactionReasoningEffortSnapshot(): String = compactionReasoningEffort().name
+
     suspend fun restoreEnterToSend(enabled: Boolean) = setEnterToSend(enabled)
 
     suspend fun restoreCompactionThresholdPercent(percent: Int) = setCompactionThresholdPercent(percent)
+
+    suspend fun restoreCompactionReasoningEffort(value: String) =
+        setCompactionReasoningEffort(parseCompactionReasoningEffort(value))
 
     /** sendFile 单个文件大小上限（MB）；默认 100，下限 1，不设上限。 */
     val sendFileMaxSizeMbFlow: Flow<Int> = context.generalDataStore.data.map {

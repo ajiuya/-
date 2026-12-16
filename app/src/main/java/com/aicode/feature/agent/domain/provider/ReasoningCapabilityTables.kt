@@ -61,7 +61,8 @@ internal object ReasoningCapabilityTables {
         val core6 = core4 + ReasoningEffort.MAX
         return when {
             // GPT-6 系：Astra / Sol 不支持 none（官方 400），其余支持。
-            id.startsWith("gpt-6.1-sol") || id.startsWith("gpt-6-astra") -> cap(core6, canDisable = false)
+            id.startsWith("gpt-6.1-sol") || id.startsWith("gpt-6-astra") ||
+                id.startsWith("gpt-6.3-astra") -> cap(core6, canDisable = false)
             id.startsWith("gpt-6") -> cap(listOf(ReasoningEffort.NONE) + core6, canDisable = true, default = ReasoningEffort.MEDIUM)
             id.startsWith("gpt-5.6") -> cap(listOf(ReasoningEffort.NONE) + core6, canDisable = true, default = ReasoningEffort.MEDIUM)
             id.startsWith("gpt-5.5-pro") || id.startsWith("gpt-5.4-pro") || id.startsWith("gpt-5.2-pro") ->

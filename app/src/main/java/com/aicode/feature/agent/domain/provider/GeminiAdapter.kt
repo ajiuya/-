@@ -334,7 +334,7 @@ class GeminiAdapter @Inject constructor(
                                             if (text.isNotEmpty()) {
                                                 budget.add(text)
                                                 if (isThought) {
-                                                    // 思考增量：仅 UI 实时展示，不计入正文、不计入正文（不落库，重试时可安全重新流出）
+                                                    // 思考增量仅用于 UI 实时展示，不计入正文；收到后当前流不再自动重放。
                                                     firstContent.receivedContent()
                                                     onContent()
                                                     send(AIStreamChunk.ReasoningDelta(text))

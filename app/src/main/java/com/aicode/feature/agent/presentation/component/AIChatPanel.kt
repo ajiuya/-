@@ -2182,6 +2182,7 @@ fun AIChatPanel(
                             onStop = xray::stop,
                             onSelect = xray::select,
                             onTestAll = xray::testAll,
+                            onRetry = xray::retry,
                             onOpenSettings = onOpenProxySettings
                         )
                     }

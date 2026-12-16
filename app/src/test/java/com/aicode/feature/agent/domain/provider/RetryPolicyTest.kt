@@ -17,6 +17,7 @@ import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Call
 import retrofit2.Callback
@@ -254,27 +255,31 @@ class RetryPolicyTest {
      * 本测试会以 IllegalStateException（透明性违规）失败。
      */
     @Test
-    fun firstContent_timeout_during_suspended_send_retries_cleanly() = runTest {
+    fun firstContentTimeoutDuringSuspendedNonContentSendRetriesCleanly() = runTest {
         val events = mutableListOf<String>()
-        var attempt = 0
+        var attempts = 0
         val chunks = channelFlow {
             streamWithStaircaseRetry(
                 maxRetries = 1,
                 attemptOnce = { onContent ->
                     withFirstContentTimeout(100) { guard ->
-                        onContent()
-                        if (attempt++ == 0) {
-                            send("content-1")
-                            // 会合点挂起（消费端 delay 中），超时取消信号落点
-                            send("content-2")
-                            org.junit.Assert.fail("首次尝试应在挂起的 send 上被首字节超时打断")
+                        attempts++
+                        if (attempts == 1) {
+                            send("request-started")
+                            send("waiting-for-first-content")
+                            org.junit.Assert.fail("首次尝试应在非正文 send 上被首内容超时打断")
                         } else {
                             guard.receivedContent()
+                            onContent()
                             send("recovered")
                         }
                     }
                 },
-                onRetry = { a, _, _ -> send("retry-$a") }
+                onRetry = { attempt, max, error ->
+                    assertEquals(1, max)
+                    assertEquals(RetryErrorInfo(RetryErrorKind.FIRST_CONTENT_TIMEOUT), error)
+                    send("retry-$attempt")
+                }
             )
         }.buffer(0)
 
@@ -282,29 +287,93 @@ class RetryPolicyTest {
             delay(1_000)
             events.add(it)
         }
-        assertEquals(listOf("content-1", "retry-1", "recovered"), events)
+
+        assertEquals(2, attempts)
+        assertEquals(listOf("request-started", "retry-1", "recovered"), events)
     }
 
     @Test
-    fun partialContentDisconnects_respectRetryLimit() = runTest {
+    fun firstContentTimeoutDuringSuspendedSendDoesNotReplayDeliveredOutput() = runTest {
+        val events = mutableListOf<String>()
+        var attempts = 0
+        val chunks = channelFlow {
+            streamWithStaircaseRetry(
+                maxRetries = 1,
+                attemptOnce = { onContent ->
+                    withFirstContentTimeout(100) {
+                        attempts++
+                        onContent()
+                        send("content-1")
+                        // 会合点挂起（消费端 delay 中），首内容 watchdog 在已有输出后触发。
+                        send("content-2")
+                        org.junit.Assert.fail("首次尝试应在挂起的 send 上被首内容超时打断")
+                    }
+                },
+                onRetry = { a, _, _ -> send("retry-$a") }
+            )
+        }.buffer(0)
+
+        val failure = runCatching {
+            chunks.collect {
+                events.add(it)
+                delay(1_000)
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure is FirstContentTimeoutException)
+        assertEquals(100L, (failure as FirstContentTimeoutException).timeoutMs)
+        assertEquals(1, attempts)
+        assertEquals(listOf("content-1"), events)
+    }
+
+    @Test
+    fun partialContentDisconnectDoesNotRetryOrSwitchKey() = runTest {
         var requests = 0
+        var keyFailures = 0
         val retries = mutableListOf<Int>()
         try {
             streamWithStaircaseRetry(
                 maxRetries = 2,
+                onKeyFailure = { _, _ -> keyFailures++; true },
                 attemptOnce = { onContent ->
                     requests++
                     onContent()
-                    if (requests > 3) org.junit.Assert.fail("Retry limit exceeded")
                     throw IOException("Connection reset")
                 },
                 onRetry = { attempt, _, _ -> retries.add(attempt) }
             )
             org.junit.Assert.fail("Expected IOException")
         } catch (_: IOException) {
-            assertEquals(3, requests)
-            assertEquals(listOf(1, 2), retries)
+            assertEquals(1, requests)
+            assertEquals(0, keyFailures)
+            assertEquals(emptyList<Int>(), retries)
         }
+    }
+
+    @Test
+    fun keySwitchCallbackCannotOverrideNoReplayAfterContent() = runTest {
+        val error = StreamApiException("rate_limit_error", "limited")
+        var requests = 0
+        var retries = 0
+        val permissions = mutableListOf<Boolean>()
+        val failure = runCatching {
+            streamWithStaircaseRetry(
+                maxRetries = 2,
+                onKeyFailure = { _, canReplay -> permissions += canReplay; true },
+                attemptOnce = { onContent ->
+                    requests++
+                    if (requests == 1) {
+                        onContent()
+                        throw error
+                    }
+                },
+                onRetry = { _, _, _ -> retries++ }
+            )
+        }.exceptionOrNull()
+        assertEquals(error, failure)
+        assertEquals(1, requests)
+        assertEquals(0, retries)
+        assertEquals(listOf(false), permissions)
     }
 
     @Test

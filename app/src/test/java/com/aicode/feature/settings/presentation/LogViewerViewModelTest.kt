@@ -11,6 +11,7 @@ import com.aicode.core.util.LogLevel
 import com.aicode.feature.agent.domain.container.ConnectionState
 import com.aicode.feature.agent.domain.container.ContainerImageCatalogData
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.skill.SkillRepository
 import com.aicode.feature.agent.domain.subagent.AgentDefinitionRepository
@@ -798,6 +799,7 @@ class LogViewerViewModelTest {
             every { maxNetworkRetriesFlow } returns MutableStateFlow(0)
             every { enterToSendFlow } returns MutableStateFlow(false)
             every { compactionThresholdPercentFlow } returns MutableStateFlow(85)
+            every { compactionReasoningEffortFlow } returns MutableStateFlow(ReasoningEffort.LOW)
             every { sendFileMaxSizeMbFlow } returns MutableStateFlow(100)
             every { goalMaxTurnsFlow } returns MutableStateFlow(50)
             every { goalMaxTokensFlow } returns MutableStateFlow(500_000)

@@ -13,7 +13,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 object TaskKeepaliveController {
     private const val TAG = "TaskKeepalive"
-    private const val PREFS = "task_keepalive"
+    internal const val PREFS = "task_keepalive"
+    internal const val XRAY_PENDING = "resume_xray_on_open"
     private const val TASK_REMOVED = "task_removed"
     private const val INPUT_LEASE_MS = 60 * 60 * 1000L
     private const val START_TIMEOUT_MS = 10_000L
@@ -131,7 +132,10 @@ object TaskKeepaliveController {
     @Synchronized
     internal fun onTaskRemoved(context: Context) {
         initialize(context)
-        val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(TASK_REMOVED, true).commit()
+        val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(TASK_REMOVED, true)
+            .putBoolean(XRAY_PENDING, false)
+            .commit()
         if (!saved) FileLogger.w(TAG, "Could not persist user task-removal state")
         registry.setSuspended(true)
         registry.markUnavailable()
@@ -185,6 +189,32 @@ object TaskKeepaliveController {
         scheduleRecovery()
         publish()
         FileLogger.e(TAG, "Foreground protection unavailable; errorType=${error.javaClass.simpleName}")
+    }
+
+    @Synchronized
+    internal fun updateLockHealth(
+        instance: TerminalKeepaliveService,
+        cpuHeld: Boolean,
+        wifiHeld: Boolean,
+        cpuRetryAttempts: Int,
+        cpuRetryPending: Boolean,
+        cpuRetryExhausted: Boolean,
+        wifiRetryAttempts: Int,
+        wifiRetryPending: Boolean,
+        wifiRetryExhausted: Boolean
+    ) {
+        if (service != null && service !== instance) return
+        registry.setLockState(
+            cpuHeld = cpuHeld,
+            wifiHeld = wifiHeld,
+            cpuRetryAttempts = cpuRetryAttempts,
+            cpuRetryPending = cpuRetryPending,
+            cpuRetryExhausted = cpuRetryExhausted,
+            wifiRetryAttempts = wifiRetryAttempts,
+            wifiRetryPending = wifiRetryPending,
+            wifiRetryExhausted = wifiRetryExhausted
+        )
+        publish()
     }
 
     @Synchronized

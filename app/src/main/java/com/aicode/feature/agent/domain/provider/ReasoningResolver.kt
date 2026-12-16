@@ -42,7 +42,9 @@ object ReasoningResolver {
     ): ReasoningCapability {
         val fromTable = ReasoningCapabilityTables.forProtocol(protocol, model)
         val base = declared?.takeIf { it.isKnown } ?: return fromTable
-        val levels = base.levels.takeIf { it.isNotEmpty() } ?: fromTable.levels
+        // 白名单约束档位，但 Anthropic / Gemini 仍需按模型代际换算预算和独立的关闭开关。
+        val learned = base.source == ReasoningCapability.Source.LEARNED
+        val levels = if (learned) base.levels else base.levels.ifEmpty { fromTable.levels }
         val canDisable = base.canDisable || fromTable.canDisable
         return when (protocol) {
             // Anthropic / Gemini 的「能否关闭」需要代际知识（models.dev 的 toggle 标注不全），
@@ -56,7 +58,7 @@ object ReasoningResolver {
                 budgetMax = base.budgetMax ?: fromTable.budgetMax,
                 defaultLevel = base.defaultLevel ?: fromTable.defaultLevel
             )
-            else -> base.copy(
+            else -> if (learned) base else base.copy(
                 levels = levels,
                 canDisable = canDisable,
                 disableKind = when {

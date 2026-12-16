@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.provider
 
+import com.aicode.core.net.LoopbackProxy
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -24,11 +25,13 @@ internal class ResponsesWebSocketIdentity(
     val key: String,
     val model: String,
     val sessionId: String?,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val proxyRouteIdentity: LoopbackProxy?
 ) {
     fun matches(other: ResponsesWebSocketIdentity): Boolean =
         url == other.url && key == other.key && model == other.model &&
-            sessionId == other.sessionId && headers == other.headers
+            sessionId == other.sessionId && headers == other.headers &&
+            proxyRouteIdentity === other.proxyRouteIdentity
 }
 
 internal class ResponsesWebSocketConnection(private val client: OkHttpClient) {
@@ -230,7 +233,8 @@ internal fun responsesWebSocketIdentity(
     key: String,
     model: String,
     sessionId: String?,
-    customHeaders: Map<String, String>
+    customHeaders: Map<String, String>,
+    proxyRouteIdentity: LoopbackProxy?
 ): ResponsesWebSocketIdentity = ResponsesWebSocketIdentity(
     url = url,
     key = key,
@@ -238,5 +242,6 @@ internal fun responsesWebSocketIdentity(
     sessionId = sessionId,
     headers = buildMap {
         customHeaders.forEach { (name, value) -> put(name.lowercase(Locale.ROOT), value) }
-    }
+    },
+    proxyRouteIdentity = proxyRouteIdentity
 )

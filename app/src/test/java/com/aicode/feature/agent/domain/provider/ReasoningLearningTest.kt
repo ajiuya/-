@@ -11,7 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 从 400 文案里学习档位白名单：两种真实错误格式各有用例。 */
+/** 从服务端拒绝请求的提示里学习档位白名单。 */
 class ReasoningLearningTest {
 
     @After
@@ -40,6 +40,31 @@ class ReasoningLearningTest {
             ),
             ReasoningLearning.parseSupportedLevels(message)
         )
+    }
+
+    @Test
+    fun astraCannotDisableBeforeAnyChannelError() {
+        for (protocol in listOf(ReasoningProtocol.OPENAI_CHAT, ReasoningProtocol.OPENAI_RESPONSES)) {
+            val plan = ReasoningResolver.plan(protocol, "openai/gpt-6.3-astra", "none")
+            assertEquals(ReasoningWire.Effort("low"), plan.wire)
+            assertEquals(ReasoningEffort.LOW, plan.effectiveLevel)
+            assertEquals(ReasoningWire.Effort("max"), ReasoningResolver.plan(protocol, "gpt-6.3-astra", "max").wire)
+        }
+    }
+
+    @Test
+    fun channelEffortListOverridesGenericModelWithoutReenablingNone() {
+        val message = """status_code=400, gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max"""
+        val alias = "gpt-6.3"
+        ReasoningLearning.observe("p1", alias, IllegalStateException(message), null, "channel")
+        val learned = requireNotNull(ReasoningLearning.recall("p1", alias, "channel"))
+        assertEquals(listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH,
+            ReasoningEffort.XHIGH, ReasoningEffort.MAX), learned.levels)
+        assertEquals(ReasoningWire.Effort("low"),
+            ReasoningResolver.plan(ReasoningProtocol.OPENAI_RESPONSES, alias, "none", learned).wire)
+        assertEquals(ReasoningWire.DisableEffortNone,
+            ReasoningResolver.plan(ReasoningProtocol.OPENAI_RESPONSES, alias, "none").wire)
+        assertNull(ReasoningLearning.parseSupportedLevels("does not support verbosity; use low, medium or high"))
     }
 
     @Test

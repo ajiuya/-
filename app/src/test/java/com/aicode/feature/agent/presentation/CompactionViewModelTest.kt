@@ -20,6 +20,7 @@ import com.aicode.feature.agent.domain.recovery.RecoveryStatus
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.workflow.AgentEvent
+import com.aicode.feature.agent.domain.workflow.CompactionFailureDetail
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.CHILD
 import com.aicode.feature.agent.presentation.SubAgentViewModelQueueFixture.Companion.PARENT
 import com.aicode.feature.agent.presentation.component.RewindOption
@@ -585,6 +586,59 @@ class CompactionViewModelTest {
     }
 
     @Test
+    fun automaticAndManualFailuresShowHttpStatusAndOnlyWhitelistedEffortValues() = runTest(dispatcher, timeout = 15.seconds) {
+        val detail = CompactionFailureDetail.UnsupportedReasoningEffort(
+            ReasoningEffort.NONE, listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH,
+                ReasoningEffort.XHIGH, ReasoningEffort.MAX)
+        )
+        val failure = AgentEvent.CompactionFailed("compaction_http_400", ATTEMPT, detail)
+        val automatic = startAutomatic(PARENT)
+        automatic.send(USAGE)
+        automatic.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
+        automatic.send(failure)
+        cancel(automatic.owner)
+
+        val manual = startManual(PARENT)
+        manual.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
+        manual.send(failure)
+        finish(manual, changed = false)
+
+        val reason = context.getString(R.string.compaction_error_unsupported_effort, "none")
+        val levels = context.getString(R.string.compaction_error_supported_efforts, reason, "low, medium, high, xhigh, max")
+        val card = safeFailure().copy(content = context.getString(R.string.compaction_error_http, "400", levels))
+        assertEquals(listOf(card, card), persisted)
+        assertTrue(card.content.contains("HTTP 400"))
+        assertTrue(card.content.contains("none"))
+        assertTrue(card.content.contains("low, medium, high, xhigh, max"))
+        assertEquals(USAGE, vm.contextUsages.value[PARENT])
+        assertHidden(PARENT)
+    }
+
+    @Test
+    fun httpCardsRequireExactErrorCodesAndFallbackToLocalizedReasons() = runTest(dispatcher, timeout = 15.seconds) {
+        for ((code, expected) in listOf(
+            "compaction_http_400" to R.string.compaction_error_bad_request,
+            "compaction_http_401" to R.string.compaction_error_authentication,
+            "compaction_http_403" to R.string.compaction_error_forbidden,
+            "compaction_http_429" to R.string.compaction_error_rate_limit,
+            "compaction_http_503" to R.string.compaction_error_service,
+            "compaction_http_400: $FAKE_SECRET" to R.string.compaction_error_incomplete,
+            "compaction_http_4000" to R.string.compaction_error_incomplete
+        )) {
+            val manual = startManual(PARENT)
+            manual.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
+            manual.send(AgentEvent.CompactionFailed(code, ATTEMPT))
+            finish(manual, changed = false)
+            val reason = context.getString(expected)
+            val content = if (expected == R.string.compaction_error_incomplete) reason
+                else context.getString(R.string.compaction_error_http, code.takeLast(3), reason)
+            assertEquals(listOf(safeFailure().copy(content = content)), persisted)
+            assertFalse(persisted.single().content.contains(FAKE_SECRET))
+            persisted.clear()
+        }
+    }
+
+    @Test
     fun compressionFailuresDistinguishTotalFirstContentIdleAndMissingTerminal() = runTest(dispatcher, timeout = 15.seconds) {
         val cases = listOf(
             "compaction_total_timeout" to R.string.compaction_error_total_timeout,
@@ -592,6 +646,7 @@ class CompactionViewModelTest {
             "compaction_idle_timeout" to R.string.compaction_error_idle_timeout,
             "compaction_no_final" to R.string.compaction_error_missing_terminal,
             "compaction_missing_stop" to R.string.compaction_error_missing_terminal,
+            "compaction_ws_outcome_unknown" to R.string.compaction_error_ws_unknown,
             "compaction_upstream_interrupted" to R.string.compaction_error_upstream_interrupted
         )
         for ((code, resource) in cases) {

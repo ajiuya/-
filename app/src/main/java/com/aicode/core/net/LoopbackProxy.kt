@@ -69,6 +69,9 @@ internal class LoopbackProxy private constructor(val httpPort: Int, val socksPor
     companion object {
         const val HOST = "127.0.0.1"
 
+        // 端口 0 不能监听，恢复期间不把流量交给旧端口的下一位占用者。
+        val unavailable: LoopbackProxy by lazy { LoopbackProxy(0, 0) }
+
         fun allocate(): LoopbackProxy {
             val address = InetAddress.getByName(HOST)
             return ServerSocket(0, 1, address).use { http ->

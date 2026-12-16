@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.provider
 
+import com.aicode.core.net.AppProxy
 import com.aicode.core.util.AILogger
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
@@ -468,7 +469,7 @@ class OpenAIAdapter @Inject constructor(
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "OpenAI", seq)
 
-        // 流式请求整体可重试；重试前上层会收到 Retrying 事件并清空已展示文本。
+        // 仅首个有效内容到达前可自动重试；已有输出的流断开直接失败，避免重放。
         try {
             val triedKeys = mutableSetOf(currentKeyId())
             streamWithStaircaseRetry(
@@ -519,7 +520,7 @@ class OpenAIAdapter @Inject constructor(
                 try {
                     val reader = rb.charStream().buffered()
                     // 收到服务端 [DONE] 标记即 break 正常结束；readLine() 返回 null 则视为
-                    // 流被异常截断（网络中断/TCP 重置/readTimeout），必须抛异常让重试/日志接管——
+                    // 流被异常截断（网络中断/TCP 重置/readTimeout）必须抛异常；只有尚未收到内容时才会重试。
                     // 否则原本会用截断数据「正常完成」，表现为 AI 突然中断且无任何错误日志。
                     // （收到 [DONE] 即 break，故走到 readLine()==null 时必然未收到过结束标记。）
                     while (true) {
@@ -568,8 +569,7 @@ class OpenAIAdapter @Inject constructor(
                             }
                             // 思考过程增量：标准 OpenAI 走 reasoning_content，部分第三方兼容服务
                             // （如 mimo）走顶层 reasoning 或 reasoning_details（reasoning.text 数组）。
-                            // 仅 UI 实时展示，不计入正文（思考不落库，重试时重新流出即可，无重复文本风险），
-                            // 但收到即说明连接已活，取消首字节超时。
+                            // 仅 UI 实时展示，不计入正文；收到思考增量后连接已活，取消首字节超时且不再重放当前流。
                             val reasoningText = delta.get("reasoning_content")?.takeIf { !it.isJsonNull }?.asString
                                 ?: delta.get("reasoning")?.takeIf { !it.isJsonNull }?.asString
                                 ?: delta.get("reasoning_details")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -829,14 +829,17 @@ class OpenAIAdapter @Inject constructor(
                             val endpoint = baseUrl
                             val key = apiKey
                             val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, true, endpoint, chosenSpeedTier)
-                            val identity = responsesWebSocketIdentity(resolveApiUrl(endpoint), key, model, logSessionId, extraHeaders(key))
+                            val proxyRouteIdentity = AppProxy.embedded
+                            val identity = responsesWebSocketIdentity(
+                                resolveApiUrl(endpoint), key, model, logSessionId, extraHeaders(key), proxyRouteIdentity
+                            )
                             val connected = responsesWebSocket.open(identity)
                             session = connected
                             coroutineContext.ensureActive()
                             if (!useResponseWebSocket || !useResponseApi) throw ResponsesWebSocketProtocolException()
                             val input = responsesWebSocket.send(connected, request, httpHooksActive) {
                                 useResponseWebSocket && useResponseApi && identity.matches(responsesWebSocketIdentity(
-                                    resolveApiUrl(baseUrl), apiKey, model, logSessionId, extraHeaders(apiKey)
+                                    resolveApiUrl(baseUrl), apiKey, model, logSessionId, extraHeaders(apiKey), AppProxy.embedded
                                 ))
                             }
                             onContent()

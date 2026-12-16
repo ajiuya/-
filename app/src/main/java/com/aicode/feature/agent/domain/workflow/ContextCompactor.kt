@@ -12,9 +12,15 @@ import com.aicode.feature.agent.domain.context.CompactionProgressPolicy
 import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aicode.feature.agent.domain.model.ReasoningPlan
+import com.aicode.feature.agent.domain.model.ReasoningWire
 import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
+import com.aicode.feature.agent.domain.provider.clampedFrom
+import com.aicode.feature.agent.domain.provider.reasoningPlanFor
+import com.aicode.feature.agent.domain.provider.toReasoningCapability
+import com.aicode.feature.agent.domain.provider.wireSummary
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
@@ -22,6 +28,7 @@ import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.domain.model.ModelContextPolicy
+import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.domain.model.ProviderType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -265,6 +272,20 @@ class ContextCompactor @Inject constructor(
                 )
                 check(outputLimit > 0) { "Summary model has no output budget" }
                 providerSettings.apply(outputLimit, streamPolicy)
+                val requestedEffort = generalSettingsRepository.compactionReasoningEffort().apiValue
+                val declared = summaryMetadata.toReasoningCapability()
+                if (declared != null) aiProvider.reasoningCapability = declared
+                // 推断元数据的 false 也可能表示未知，此时仍需由协议和模型能力表判断。
+                val noReasoning = summaryMetadata.source == ModelMetadata.Source.MODELS_DEV &&
+                    !summaryMetadata.supportsReasoning && declared == null
+                val reasoningPlan = reasoningPlanFor(aiProvider, requestedEffort.takeUnless { noReasoning })
+                val effort = when (reasoningPlan.wire) {
+                    ReasoningWire.Omit -> null
+                    else -> reasoningPlan.effectiveLevel?.apiValue ?: requestedEffort
+                }
+                val onAttempt: suspend (CompactionStreamAttempt) -> Unit = {
+                    recordAttempt(aiProvider, sessionId, it, requestedEffort, reasoningPlan)
+                }
                 val summaryBudget = minOf(ModelContextPolicy.effectiveInputBudget(summaryMetadata), summaryContext - outputLimit)
                 val prompt = withContext(Dispatchers.IO) {
                     systemPromptProvider.resolvePrompt("agent/compact-summary.md").replace(LEADING_COMMENT, "")
@@ -286,6 +307,7 @@ class ContextCompactor @Inject constructor(
                         .add(aiProvider.javaClass.name).add(aiProvider.providerId).add(aiProvider.model)
                         .add(aiProvider.baseUrl).add(aiProvider.useFullUrl.toString()).add(aiProvider.useResponseApi.toString())
                         .add(aiProvider.temperature.toString()).add(aiProvider.reasoningCapability.toString())
+                        .add(requestedEffort).add(reasoningPlan.wireSummary())
                         .add(expectedGeneration.toString()).add(inputBudget.toString()).add(summaryBudget.toString())
                         .add(outputLimit.toString()).add(aiProvider.requestOutputTokenLimit.toString())
                         .add(streamPolicy.toString()).add(systemPrompt)
@@ -324,6 +346,7 @@ class ContextCompactor @Inject constructor(
                         streamPolicy = streamPolicy,
                         streamSession = streamSession,
                         provider = aiProvider,
+                        reasoningEffort = effort,
                         onStreamUpdate = { phase, update ->
                             reportProgress(progress.copy(
                                 phase = phase,
@@ -335,7 +358,7 @@ class ContextCompactor @Inject constructor(
                                 lastErrorCode = update.lastErrorCode,
                             ))
                         },
-                        onAttempt = { recordAttempt(aiProvider, sessionId, it) },
+                        onAttempt = onAttempt,
                         onLeafSuccess = { characters, leafBlocks ->
                             reportProgress(CompactionProgressPolicy.summarized(
                                 previous = progress,
@@ -394,7 +417,7 @@ class ContextCompactor @Inject constructor(
                         var pendingLimit = streamSession.materialBudget(materialLimit)
                         var pending = prepareBlock(pendingLimit)
                         rollingSummary = streamSession.summarize(
-                            stream = { aiProvider.completeStream(SUMMARY_SYSTEM, pending.request, emptyList(), reasoningEffort = "none") },
+                            stream = { aiProvider.completeStream(SUMMARY_SYSTEM, pending.request, emptyList(), reasoningEffort = effort) },
                             retryLocalTimeouts = (aiProvider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                             onUpdate = { update ->
                                 reportProgress(progress.copy(
@@ -406,7 +429,7 @@ class ContextCompactor @Inject constructor(
                                     lastErrorCode = update.lastErrorCode,
                                 ))
                             },
-                            onAttempt = { recordAttempt(aiProvider, sessionId, it) },
+                            onAttempt = onAttempt,
                             requestFingerprint = { CompactionFingerprint().add(SUMMARY_SYSTEM)
                                 .add((pending.request.single() as AgentMessage.UserMessage).content).finish() },
                             materialBudget = { pendingLimit },
@@ -518,7 +541,8 @@ class ContextCompactor @Inject constructor(
                 currentCoroutineContext().ensureActive()
                 return it
             }
-            val code = CompactionStreamErrors.classify(e).code
+            val failure = CompactionStreamErrors.classify(e)
+            val code = failure.code
             if (code == "compaction_checkpoint_mismatch") sessionId?.let(::discardCheckpoint)
             FileLogger.w(TAG, "压缩上下文失败，保留原历史：$code")
             notifyBestEffort {
@@ -528,7 +552,7 @@ class ContextCompactor @Inject constructor(
                     elapsedMs = streamSession.elapsedMs,
                 ), CompactionPhase.FAILED))
             }
-            notifyBestEffort { onEvent(AgentEvent.CompactionFailed(code, attemptId)) }
+            notifyBestEffort { onEvent(AgentEvent.CompactionFailed(code, attemptId, failure.detail)) }
             return unchanged
         } finally {
             try {
@@ -540,14 +564,22 @@ class ContextCompactor @Inject constructor(
         }
     }
 
-    private suspend fun recordAttempt(provider: AIProvider, sessionId: String?, attempt: CompactionStreamAttempt) {
+    private suspend fun recordAttempt(
+        provider: AIProvider,
+        sessionId: String?,
+        attempt: CompactionStreamAttempt,
+        requestedEffort: String,
+        reasoningPlan: ReasoningPlan,
+    ) {
         val response = attempt.response
         try {
             llmCallRecordDao.insert(LlmCallRecordEntity(
                 sessionId = sessionId,
                 providerId = provider.providerId.ifBlank { null },
                 model = provider.model,
-                reasoningEffort = "none",
+                reasoningEffort = requestedEffort,
+                reasoningWire = reasoningPlan.wireSummary(),
+                reasoningClampedFrom = reasoningPlan.clampedFrom(requestedEffort),
                 kind = "compaction",
                 inputTokens = response?.inputTokens ?: 0,
                 outputTokens = attempt.outputTokens,

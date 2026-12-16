@@ -1,5 +1,7 @@
 package com.aicode.feature.agent.domain.provider
 
+import com.aicode.core.net.AppProxy
+import com.aicode.core.net.LoopbackProxy
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.data.remote.openai.ResponsesEvent
 import com.aicode.feature.agent.domain.model.AgentMessage
@@ -151,6 +153,56 @@ class OpenAIResponsesWebSocketTest {
         assertEquals(6, fixture.handshakes.size)
         verify(atLeast = 5) { fixture.socket.cancel() }
         fixture.adapter.close()
+    }
+
+    @Test
+    fun embeddedProxySwitchStopAndRestartRebuildSocketAfterHealthyRequestFinishes() = runTest {
+        val previousProxy = AppProxy.embedded
+        val fixture = Fixture()
+        val user = AgentMessage.UserMessage(content = "hello")
+        val continuation = listOf(user, AgentMessage.AssistantMessage(content = "done"), AgentMessage.UserMessage(content = "next"))
+        try {
+            AppProxy.embedded = mockk<LoopbackProxy>()
+            val activeRequestSent = CompletableDeferred<Unit>()
+            fixture.reply = { activeRequestSent.complete(Unit) }
+            val activeRequest = async { fixture.send(listOf(user)) }
+            activeRequestSent.await()
+
+            AppProxy.embedded = mockk<LoopbackProxy>()
+            fixture.text(completed("r1", """[{"type":"message","content":[{"type":"output_text","text":"done"}]}]"""))
+            assertEquals("done", activeRequest.await().filterIsInstance<AIStreamChunk.Final>().single().response.content)
+            assertEquals(1, fixture.handshakes.size)
+            verify(exactly = 0) { fixture.socket.cancel() }
+
+            fixture.reply = { it.text(completed("r${it.payloads.size}")) }
+            fixture.send(continuation)
+            assertEquals(2, fixture.handshakes.size)
+            assertFalse(fixture.payloads.last().has("previous_response_id"))
+            val fullInput = fixture.payloads.last().getAsJsonArray("input")
+            assertEquals(4, fullInput.size())
+
+            AppProxy.embedded = null
+            fixture.send(continuation)
+            assertEquals(3, fixture.handshakes.size)
+            assertFalse(fixture.payloads.last().has("previous_response_id"))
+            assertEquals(fullInput, fixture.payloads.last().getAsJsonArray("input"))
+
+            AppProxy.embedded = mockk<LoopbackProxy>()
+            fixture.send(continuation)
+            assertEquals(4, fixture.handshakes.size)
+            assertFalse(fixture.payloads.last().has("previous_response_id"))
+            assertEquals(fullInput, fixture.payloads.last().getAsJsonArray("input"))
+
+            fixture.send(continuation + AgentMessage.UserMessage(content = "again"))
+            assertEquals(4, fixture.handshakes.size)
+            assertEquals(5, fixture.payloads.size)
+            assertEquals("r4", fixture.payloads.last().get("previous_response_id").asString)
+            assertEquals(1, fixture.payloads.last().getAsJsonArray("input").size())
+            verify(exactly = 3) { fixture.socket.cancel() }
+        } finally {
+            AppProxy.embedded = previousProxy
+            fixture.adapter.close()
+        }
     }
 
     @Test

@@ -41,9 +41,11 @@ import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.AppSwitch
 import com.aicode.feature.settings.domain.XrayLatency
 import com.aicode.feature.settings.domain.XrayState
+import com.aicode.feature.settings.presentation.canRetry
 import com.aicode.feature.settings.presentation.component.SettingsDivider
 import com.aicode.feature.settings.presentation.component.SettingsRow
 import com.aicode.feature.settings.presentation.component.xrayErrorText
+import com.aicode.feature.settings.presentation.component.xrayHealthStatusResource
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.Check
@@ -58,7 +60,8 @@ internal class ProxyMenuModel(
     val onStop: () -> Unit,
     val onSelect: (String) -> Unit,
     val onTestAll: () -> Unit,
-    val onOpenSettings: () -> Unit
+    val onOpenSettings: () -> Unit,
+    val onRetry: () -> Unit
 )
 
 @Composable
@@ -94,6 +97,7 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
     val canToggle = idle && (state.running || (!state.unreadable && state.name != null))
     val canTestAll = idle && !state.unreadable && state.nodes.isNotEmpty()
     val empty = idle && !state.unreadable && state.nodes.isEmpty()
+    val healthStatus = xrayHealthStatusResource(state.health)
     val menuWidth = 220.dp
     val rowHeight = 48.dp
     Column(Modifier.width(menuWidth)) {
@@ -111,6 +115,7 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
                 state.switching -> R.string.proxy_menu_switching
                 state.testing && !state.testingAll -> R.string.proxy_testing
                 state.busy && !state.testingAll -> R.string.proxy_menu_busy
+                healthStatus != null -> healthStatus
                 state.running -> R.string.proxy_xray_running
                 else -> R.string.proxy_menu_stopped
             }),
@@ -132,6 +137,13 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
                 )
             }
         )
+        if (idle && state.canRetry) {
+            SettingsRow(
+                title = stringResource(R.string.xray_health_retry),
+                modifier = Modifier.testTag("proxy-menu-retry").heightIn(min = rowHeight)
+                    .clickable(role = Role.Button, onClick = model.onRetry)
+            )
+        }
         if (idle) xrayErrorText(state)?.let { message ->
             Text(
                 text = message,

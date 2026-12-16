@@ -477,6 +477,36 @@ class ContextMessageRoundtripTest {
     }
 
     @Test
+    fun compactionEffortOnlyExportsWithAppSettings() = runTest {
+        coEvery { generalSettings.compactionReasoningEffortSnapshot() } returns "HIGH"
+        val included = ByteArrayOutputStream()
+        val excluded = ByteArrayOutputStream()
+        manager.export(null, noDataOptions.copy(appSettings = true), included)
+        manager.export(null, noDataOptions, excluded)
+        val withSettings = json.decodeFromString<BackupMetadata>(readArchive(included.toByteArray()).getValue("metadata.json"))
+        val withoutSettings = json.decodeFromString<BackupMetadata>(readArchive(excluded.toByteArray()).getValue("metadata.json"))
+        assertEquals("HIGH", withSettings.compactionReasoningEffort)
+        assertNull(withoutSettings.compactionReasoningEffort)
+        coVerify(exactly = 1) { generalSettings.compactionReasoningEffortSnapshot() }
+    }
+
+    @Test
+    fun bothBackupFormatsOnlyRestoreExplicitCompactionEffortWithinSettingsScope() = runTest {
+        for (file in listOf("metadata.json", "snapshot.json")) {
+            for (field in listOf("", ",\"compactionReasoningEffort\":null", ",\"compactionReasoningEffort\":\"NONE\"")) {
+                val content = """{"schemaVersion":71,"createdAt":0,"themeMode":"DARK"$field}"""
+                manager.import(ByteArrayInputStream(archive(file to content)), null).getOrThrow()
+            }
+        }
+        val excluded = BackupMetadata(schemaVersion = 71, createdAt = 0,
+            includesAppSettings = false, compactionReasoningEffort = "HIGH")
+        val backup = archive("metadata.json" to json.encodeToString(BackupMetadata.serializer(), excluded))
+        manager.import(ByteArrayInputStream(backup), null).getOrThrow()
+        coVerify(exactly = 2) { generalSettings.restoreCompactionReasoningEffort("NONE") }
+        coVerify(exactly = 2) { generalSettings.restoreCompactionReasoningEffort(any()) }
+    }
+
+    @Test
     fun reasoningPreferenceExportIsScopedToAppSettings() = runTest {
         coEvery { generalSettings.autoExpandReasoning() } returns true
         val included = ByteArrayOutputStream()

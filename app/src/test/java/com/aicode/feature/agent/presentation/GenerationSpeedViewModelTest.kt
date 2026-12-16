@@ -294,28 +294,40 @@ class GenerationSpeedViewModelTest {
         val grandchild = "grandchild"
         fixture.sessionRows[other] = fixture.sessionRows.getValue(PARENT).copy(id = other, title = "Other")
         fixture.sessionRows[grandchild] = fixture.sessionRows.getValue(CHILD).copy(id = grandchild, parentId = CHILD)
-        val speed = AgentEvent.GenerationSpeed(23.0, estimated = false)
-        every { fixture.workflow.executeEvents(any(), any(), any()) } returns flow {
-            emit(speed)
-            emit(AgentEvent.Completed)
+        val samples = mapOf(
+            PARENT to AgentEvent.GenerationSpeed(21.0, estimated = false),
+            CHILD to AgentEvent.GenerationSpeed(22.0, estimated = false),
+            other to AgentEvent.GenerationSpeed(23.0, estimated = false),
+            grandchild to AgentEvent.GenerationSpeed(24.0, estimated = false)
+        )
+        // 子会话完成通知会异步触发父会话请求，只有指定的采样请求应产生速率读数。
+        every { fixture.workflow.executeEvents(any(), any(), any()) } answers {
+            val id = requireNotNull(secondArg<AgentContext>().sessionId)
+            val sample = if (firstArg<String>() == "sample-$id") samples.getValue(id) else null
+            flow {
+                if (sample != null) emit(sample)
+                emit(AgentEvent.Completed)
+            }
         }
-        for (id in listOf(PARENT, CHILD, other, grandchild)) {
+        for (id in samples.keys) {
             vm.executeAgentRequestStream("sample-$id", targetSessionId = id).join()
         }
         vm.selectSession(PARENT)
         runCurrent()
+        assertEquals(samples, fixture.manager.generationSpeeds.value)
         vm.setSessionProviderModel("new-provider", "new-model")
         vm.selectSession(other)
         runCurrent()
 
-        assertEquals(speed, vm.generationSpeed.value)
+        assertEquals(samples - PARENT - CHILD, fixture.manager.generationSpeeds.value)
+        assertEquals(samples.getValue(other), vm.generationSpeed.value)
         assertEquals("model", fixture.sessionRows.getValue(other).model)
         assertEquals("model", fixture.sessionRows.getValue(grandchild).model)
         assertEquals("new-model", fixture.sessionRows.getValue(PARENT).model)
         assertEquals("new-model", fixture.sessionRows.getValue(CHILD).model)
         vm.selectSession(grandchild)
         runCurrent()
-        assertEquals(speed, vm.generationSpeed.value)
+        assertEquals(samples.getValue(grandchild), vm.generationSpeed.value)
         vm.selectSession(CHILD)
         runCurrent()
         assertNull(vm.generationSpeed.value)

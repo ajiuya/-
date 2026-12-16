@@ -553,13 +553,12 @@ suspend fun <T> retryStaircase(
  * 流式请求的重试封装（保持原方法名）。
  *
  * @param onKeyFailure 多 Key 切换回调：在判定为「不可重试」的失败时先调用，入参为
- *        (触发失败, 是否允许重发)。仅当本次尝试尚未收到任何内容时才会传入允许重发；
- *        已吐字时仍可能切换（供后续请求用新 Key）但不会重发，避免用户看到重复内容。
- *        返回 false 时，尚未吐字的限流类失败会退避重试，其余抛出原异常。
+ *        (触发失败, 是否允许重发)。仅当本次尝试尚未收到内容时允许切换并重发；已有正文、思考或工具提议后，
+ *        只允许切换供后续独立请求使用，当前流始终以原异常结束。回调返回 false 时，未收到内容的限流错误才退避重试。
  * @param onRetry 重试前回调，参数为 (当前重试次数, 最大重试次数)；用于通知上层"正在重试"。
  *                回调在 delay 之前调用，确保 UI 能立即展示重试状态。声明为 suspend 以便
  *                调用方在其中通过 Flow 的 emit() 推送重试事件。
- * @param attemptOnce 单次流式请求；收到内容后调用 onContent，以判定 Key 切换时是否允许重发。
+ * @param attemptOnce 单次流式请求；收到正文、思考或工具提议后调用 onContent，之后不得重试当前请求。
  * @param maxRetries 最大重试次数（不含首次请求），由调用方按「偏好设置 → 网络」传入；0 表示不重试。
  */
 suspend fun streamWithStaircaseRetry(
@@ -580,13 +579,17 @@ suspend fun streamWithStaircaseRetry(
         } catch (e: Throwable) {
             coroutineContext.ensureActive()
             logFailure(e, attempt, maxRetries, receivedContent)
+            if (receivedContent) {
+                if (!isRetriableNetworkError(e)) onKeyFailure?.invoke(e, false)
+                throw e
+            }
             if (!isRetriableNetworkError(e)) {
-                if (onKeyFailure?.invoke(e, !receivedContent) == true) {
+                if (onKeyFailure?.invoke(e, true) == true) {
                     attempt = 0
                     continue
                 }
-                // 限流且尚未吐字、又无 Key 可切（单 Key）→ 退避重试；已吐字不重发，保持原行为
-                if (!(isRateLimitError(e) && !receivedContent)) throw e
+                // 尚未吐字且无 Key 可切（单 Key）时，限流错误退避重试。
+                if (!isRateLimitError(e)) throw e
             }
             if (attempt >= maxRetries) throw e
             val wait = retryDelayMillis(attempt, e)

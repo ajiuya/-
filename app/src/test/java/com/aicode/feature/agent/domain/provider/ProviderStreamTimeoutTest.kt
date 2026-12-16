@@ -47,6 +47,24 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
     enum class StreamProtocol {
         OPENAI_CHAT, OPENAI_RESPONSES, ANTHROPIC, GEMINI_GENERATE, GEMINI_INTERACTIONS;
 
+        fun outputLine(kind: OutputKind): String = when (kind) {
+            OutputKind.TEXT -> textLine("body")
+            OutputKind.REASONING -> when (this) {
+                OPENAI_CHAT -> """data: {"choices":[{"delta":{"reasoning_content":"thought"}}]}"""
+                OPENAI_RESPONSES -> """data: {"type":"response.reasoning_text.delta","delta":"thought"}"""
+                ANTHROPIC -> """data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thought"}}"""
+                GEMINI_GENERATE -> """data: {"candidates":[{"content":{"parts":[{"text":"thought","thought":true}]}}]}"""
+                GEMINI_INTERACTIONS -> """data: {"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"thought"}}}"""
+            }
+            OutputKind.TOOL_PROPOSAL -> when (this) {
+                OPENAI_CHAT -> """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"readFile","arguments":"{}"}}]}}]}"""
+                OPENAI_RESPONSES -> """data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"readFile","arguments":"{}"}}"""
+                ANTHROPIC -> """data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-1","name":"readFile","input":{}}}"""
+                GEMINI_GENERATE -> """data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"readFile","args":{}}}]}}]}"""
+                GEMINI_INTERACTIONS -> """data: {"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call-1","name":"readFile"}}"""
+            }
+        }
+
         fun textLine(text: String): String = when (this) {
             OPENAI_CHAT -> """data: {"choices":[{"delta":{"content":"$text"}}]}"""
             OPENAI_RESPONSES -> """data: {"type":"response.output_text.delta","delta":"$text"}"""
@@ -63,6 +81,8 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
             GEMINI_INTERACTIONS -> """data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}"""
         }
     }
+
+    enum class OutputKind { TEXT, REASONING, TOOL_PROPOSAL }
 
     private var wasOnline = true
 
@@ -81,6 +101,7 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
     fun eofWithoutTerminalIsInterruptedRatherThanFalseFinal() = runBlocking(Dispatchers.IO) {
         val contentReceived = CountDownLatch(1)
         val harness = Harness { ControlledBody(sse(protocol.textLine("partial")), beforeEof = contentReceived) }
+        harness.provider.maxNetworkRetries = 2
         val chunks = mutableListOf<AIStreamChunk>()
         val error = collectFailure(harness.provider, chunks) {
             if (it is AIStreamChunk.TextDelta) contentReceived.countDown()
@@ -91,6 +112,46 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
         assertTrue(chunks.none { it is AIStreamChunk.Final || it is AIStreamChunk.Retrying })
         assertEquals(1, harness.calls.size)
         assertTrue(harness.calls.single().body.closed.get())
+    }
+
+    @Test(timeout = 20_000)
+    fun deliveredTextReasoningOrToolProposalThenDisconnectIsNeverReplayed() = runBlocking(Dispatchers.IO) {
+        for (kind in OutputKind.entries) {
+            val delivered = CountDownLatch(1)
+            val disconnect = IOException("Connection reset by peer")
+            val harness = Harness {
+                ControlledBody(sse(protocol.outputLine(kind)), endFailure = disconnect, beforeEof = delivered)
+            }
+            harness.provider.maxNetworkRetries = 2
+            var keySwitches = 0
+            harness.provider.keySwitcher = { _, _, _ -> keySwitches++; KeySwitchOutcome("replacement", 2, 2) }
+            val chunks = mutableListOf<AIStreamChunk>()
+
+            val failure = collectFailure(harness.provider, chunks) { chunk ->
+                val received = when (kind) {
+                    OutputKind.TEXT -> chunk is AIStreamChunk.TextDelta
+                    OutputKind.REASONING -> chunk is AIStreamChunk.ReasoningDelta
+                    OutputKind.TOOL_PROPOSAL -> chunk is AIStreamChunk.ToolCallDeclared
+                }
+                if (received) delivered.countDown()
+            }
+
+            assertEquals(IOException::class.java, failure.javaClass)
+            assertEquals(disconnect.message, failure.message)
+            assertEquals(RetryErrorKind.CONNECTION_RESET, failure.toRetryErrorInfo().kind)
+            assertEquals("$kind must preserve the original disconnect", disconnect, generateSequence(failure) { it.cause }.last())
+            assertEquals("$kind must issue one request", 1, harness.calls.size)
+            assertEquals("$kind must not switch keys", 0, keySwitches)
+            assertTrue("$kind must not retry or finish", chunks.none {
+                it is AIStreamChunk.Retrying || it is AIStreamChunk.KeySwitched || it is AIStreamChunk.Final
+            })
+            when (kind) {
+                OutputKind.TEXT -> assertEquals(listOf("body"), chunks.filterIsInstance<AIStreamChunk.TextDelta>().map { it.text })
+                OutputKind.REASONING -> assertEquals(listOf("thought"), chunks.filterIsInstance<AIStreamChunk.ReasoningDelta>().map { it.text })
+                OutputKind.TOOL_PROPOSAL -> assertEquals(listOf("readFile"), chunks.filterIsInstance<AIStreamChunk.ToolCallDeclared>().map { it.name })
+            }
+            assertTrue("$kind body must be closed", harness.calls.single().body.closed.get())
+        }
     }
 
     @Test(timeout = 10_000)
@@ -175,6 +236,7 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
     @Test(timeout = 10_000)
     fun partialContentThenBlockedReadIsIdleTimeoutNotFirstContentTimeout() = runBlocking(Dispatchers.IO) {
         val harness = Harness { ControlledBody(sse(protocol.textLine("partial")), blockAtEnd = true) }
+        harness.provider.maxNetworkRetries = 2
         harness.provider.firstByteTimeoutMs = 5_000
         harness.provider.streamIdleTimeoutMs = 100
         val chunks = mutableListOf<AIStreamChunk>()

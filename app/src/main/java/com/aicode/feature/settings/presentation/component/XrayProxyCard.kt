@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
@@ -46,16 +48,30 @@ import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.AdaptiveModalBottomSheet
+import com.aicode.core.ui.AppSwitch
 import com.aicode.core.ui.AppTextField
 import com.aicode.core.ui.dialogTextFieldColors
 import com.aicode.feature.settings.data.repository.XrayNodeStore
 import com.aicode.feature.settings.domain.XrayError
+import com.aicode.feature.settings.domain.XrayHealth
+import com.aicode.feature.settings.domain.XrayNodeOption
 import com.aicode.feature.settings.domain.XrayState
 import com.aicode.feature.settings.domain.model.XrayNode
+import com.aicode.feature.settings.presentation.canRetry
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
 
-private enum class XrayDialog { ADD, REPLACE, DELETE, SELECT }
+private enum class XrayDialog { ADD, REPLACE, DELETE, SELECT, BACKUP }
+
+@StringRes
+internal fun xrayHealthStatusResource(health: XrayHealth): Int? = when (health) {
+    XrayHealth.NORMAL -> null
+    XrayHealth.OFFLINE -> R.string.xray_health_status_offline
+    XrayHealth.CHECKING -> R.string.xray_health_status_checking
+    XrayHealth.DEGRADED -> R.string.xray_health_status_degraded
+    XrayHealth.RECOVERING -> R.string.xray_health_status_recovering
+    XrayHealth.FAILED -> R.string.xray_health_status_failed
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -67,14 +83,23 @@ internal fun XrayProxyCard(
     onSelect: (String) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onTestLatency: () -> Unit
+    onTestLatency: () -> Unit,
+    onSetEnhancedKeepalive: (Boolean) -> Unit = {},
+    onSetRouteChecks: (Boolean) -> Unit = {},
+    onSetBackup: (String?) -> Unit = {},
+    onSetRestoreOnOpen: (Boolean) -> Unit = {},
+    onRetry: () -> Unit = {}
 ) {
-    val idle = !state.busy && !state.testing && !state.switching
+    val idle = !state.busy && !state.testing && !state.testingAll && !state.switching
     val hasNodes = !state.unreadable && state.nodes.isNotEmpty()
     val selected = if (hasNodes) state.nodes.firstOrNull { it.id == state.selectedId } else null
     val showControls = state.running || selected != null
     val canManage = !state.running && (selected != null || state.unreadable)
-    var dialog by remember(state) { mutableStateOf<XrayDialog?>(null) }
+    val healthStatus = xrayHealthStatusResource(state.health)
+    val canMeasure = state.health != XrayHealth.FAILED && state.health != XrayHealth.RECOVERING
+    var dialog by remember(state.nodes, state.selectedId, state.running, state.busy) {
+        mutableStateOf<XrayDialog?>(null)
+    }
 
     SettingsGroupHeader(text = stringResource(R.string.proxy_xray_title))
     SettingsGroup {
@@ -89,6 +114,7 @@ internal fun XrayProxyCard(
             subtitle = stringResource(
                 when {
                     state.switching -> R.string.proxy_menu_switching
+                    healthStatus != null -> healthStatus
                     state.running -> R.string.proxy_xray_running
                     selected != null -> R.string.proxy_xray_stopped
                     state.unreadable -> R.string.proxy_xray_recover
@@ -116,7 +142,12 @@ internal fun XrayProxyCard(
                 modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md),
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
-                if (state.running && !state.switching) {
+                if (state.canRetry) {
+                    OutlinedButton(onClick = onRetry, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.xray_health_retry))
+                    }
+                }
+                if (state.running && !state.switching && canMeasure) {
                     if (state.httpPort != null && state.socksPort != null) {
                         Text(
                             text = stringResource(R.string.proxy_xray_ports, state.httpPort, state.socksPort),
@@ -131,12 +162,12 @@ internal fun XrayProxyCard(
                 }
                 OutlinedButton(
                     onClick = onTestLatency,
-                    enabled = idle && selected != null,
+                    enabled = idle && canMeasure && selected != null,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(stringResource(if (state.testing) R.string.proxy_testing else R.string.proxy_xray_test))
                 }
-                if (idle && state.error == null && state.latencyMs != null) {
+                if (idle && canMeasure && state.error == null && state.latencyMs != null) {
                     Text(
                         text = stringResource(R.string.proxy_xray_latency, state.latencyMs),
                         style = MaterialTheme.typography.titleSmall,
@@ -200,12 +231,46 @@ internal fun XrayProxyCard(
                 }
             }
         }
+        XrayHealthSwitch(
+            R.string.xray_health_enhanced_keepalive_title, R.string.xray_health_enhanced_keepalive_summary,
+            state.enhancedKeepalive, idle, "xray-health-enhanced-keepalive", onSetEnhancedKeepalive
+        )
+        XrayHealthSwitch(
+            R.string.xray_health_route_checks_title, R.string.xray_health_route_checks_summary,
+            state.routeChecks, idle, "xray-health-route-checks", onSetRouteChecks
+        )
+        if (state.routeChecks) {
+            SettingsDivider()
+            val backup = state.nodes.firstOrNull { it.id == state.backupId }
+            SettingsRow(
+                title = stringResource(R.string.xray_health_backup_title),
+                subtitle = backup?.label ?: stringResource(R.string.xray_health_backup_none),
+                onClick = { dialog = XrayDialog.BACKUP },
+                modifier = Modifier.testTag("xray-health-backup"),
+                enabled = idle && hasNodes && state.nodes.any { it.id != state.selectedId }
+            )
+            Text(
+                text = stringResource(R.string.xray_health_backup_summary),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.semanticColors.subtleText,
+                modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.md)
+            )
+        }
+        XrayHealthSwitch(
+            R.string.xray_health_restore_title, R.string.xray_health_restore_summary,
+            state.restoreOnOpen, idle, "xray-health-restore-on-open", onSetRestoreOnOpen
+        )
     }
 
     if (!idle) return
     val dismiss = { dialog = null }
     when (dialog) {
-        XrayDialog.SELECT -> if (hasNodes) XrayNodePicker(state, dismiss, onSelect)
+        XrayDialog.SELECT -> if (hasNodes) {
+            XrayNodePicker(state, dismiss) { it?.let(onSelect) }
+        }
+        XrayDialog.BACKUP -> if (state.routeChecks && hasNodes) {
+            XrayNodePicker(state, dismiss, backup = true, onSelect = onSetBackup)
+        }
         XrayDialog.ADD -> if (!state.unreadable) {
             XrayLinkDialog(replacing = false, onDismiss = dismiss, onSave = onAdd)
         }
@@ -240,28 +305,58 @@ internal fun XrayProxyCard(
     }
 }
 
+@Composable
+private fun XrayHealthSwitch(
+    @StringRes title: Int,
+    @StringRes summary: Int,
+    checked: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onChange: (Boolean) -> Unit
+) {
+    SettingsDivider()
+    SettingsRow(
+        title = stringResource(title),
+        subtitle = stringResource(summary),
+        enabled = enabled,
+        modifier = Modifier.testTag(tag).toggleable(value = checked, enabled = enabled, role = Role.Switch) {
+            if (enabled) onChange(it)
+        },
+        trailing = { AppSwitch(checked = checked, onCheckedChange = null, enabled = enabled) }
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun XrayNodePicker(state: XrayState, onDismiss: () -> Unit, onSelect: (String) -> Unit) {
+private fun XrayNodePicker(
+    state: XrayState,
+    onDismiss: () -> Unit,
+    backup: Boolean = false,
+    onSelect: (String?) -> Unit
+) {
+    val selectedId = if (backup) state.backupId else state.selectedId
+    val options = remember(state.nodes, state.selectedId, backup) {
+        if (backup) listOf<XrayNodeOption?>(null) + state.nodes.filterNot { it.id == state.selectedId } else state.nodes
+    }
     AdaptiveModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ) {
-        SettingsGroupHeader(text = stringResource(R.string.proxy_menu_nodes))
+        SettingsGroupHeader(text = stringResource(if (backup) R.string.xray_health_backup_title else R.string.proxy_menu_nodes))
         LazyColumn(
             modifier = Modifier.weight(1f, fill = false).selectableGroup(),
             state = rememberLazyListState(
-                initialFirstVisibleItemIndex = state.nodes.indexOfFirst { it.id == state.selectedId }.coerceAtLeast(0)
+                initialFirstVisibleItemIndex = options.indexOfFirst { it?.id == selectedId }.coerceAtLeast(0)
             ),
             contentPadding = PaddingValues(bottom = Spacing.lg)
         ) {
-            items(state.nodes, key = { it.id }) { node ->
-                val selected = node.id == state.selectedId
+            items(options, key = { it?.id ?: "xray-backup-none" }) { node ->
+                val selected = node?.id == selectedId
                 SettingsRow(
-                    title = node.label,
+                    title = node?.label ?: stringResource(R.string.xray_health_backup_none),
                     modifier = Modifier.selectable(selected = selected, role = Role.RadioButton) {
                         onDismiss()
-                        if (!selected) onSelect(node.id)
+                        if (!selected) onSelect(node?.id)
                     },
                     trailing = {
                         if (selected) {

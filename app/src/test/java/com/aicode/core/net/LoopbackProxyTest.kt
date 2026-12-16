@@ -102,6 +102,31 @@ class LoopbackProxyTest {
     }
 
     @Test
+    fun recoveryKeepsGlobalTrafficOnLocalEndpointWithoutOverridingExceptions() {
+        val registry = mockk<ProviderProxyRegistry>()
+        every { registry.findByUrl(any(), any()) } returns null
+        every { registry.findByUrl(endpoint.host, endpoint.path) } returns ProviderProxyEntry(
+            "provider", ProxyType.SOCKS5, "127.0.0.1", 7891, "", ""
+        )
+        AppProxy.registerProviderProxyRegistry(registry)
+        AppProxy.embedded = LoopbackProxy.unavailable
+        val other = endpoint.resolve("/elsewhere")
+        for (uri in listOf(other, URI("http://node.example.test/"), URI("wss://node.example.test/"))) {
+            val route = AppProxy.selector.select(uri).single()
+            assertNotEquals(Proxy.NO_PROXY, route)
+            val address = route.address() as InetSocketAddress
+            assertTrue(address.address.isLoopbackAddress)
+            assertEquals(0, address.port)
+        }
+        assertEquals(0, URI(AppProxy.proxyEnv(context).getValue("ALL_PROXY")).port)
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("https://api.direct.test/")).single())
+        assertEquals(Proxy.NO_PROXY, AppProxy.selector.select(URI("http://localhost/")).single())
+        assertEquals(7891, (AppProxy.selector.select(endpoint).single().address() as InetSocketAddress).port)
+        AppProxy.embedded = null
+        assertEquals(7890, (AppProxy.selector.select(other).single().address() as InetSocketAddress).port)
+    }
+
+    @Test
     fun embeddedRoutingBypassesLocalGatewaysAndRespectsImplicitHttpsPorts() {
         val prefs = context.getSharedPreferences(ProxySettingsRepository.PREFS_NAME, Context.MODE_PRIVATE)
         every { prefs.getString("no_proxy", any()) } returns "node.example.test:443"

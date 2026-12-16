@@ -58,10 +58,19 @@ class RecoveryMigrationParseTest {
             assertTrue(fence, source.contains(fence))
         }
         val sessions = File("src/main/java/com/aicode/feature/agent/data/local/dao/ChatSessionDao.kt").readText()
-        val emptyQuery = sessions.substringBefore("suspend fun getEmptyRootSessionByWorkspace").substringAfterLast("@Query")
-        assertTrue(emptyQuery.contains("agent_recovery_requests"))
-        assertTrue(emptyQuery.contains("q.generation = chat_sessions.executionGeneration"))
-        assertTrue(emptyQuery.contains("autoDispatchBlockedReason IS NULL"))
+        val emptyRoot = sessions.substringAfter("const val EMPTY_ROOT = \"\"\"", "").substringBefore("\"\"\"")
+        for (fence in listOf(
+            "agent_recovery_requests q WHERE q.sessionId = chat_sessions.id",
+            "q.generation = chat_sessions.executionGeneration",
+            "q.status NOT IN ('COMPLETED', 'ABANDONED')",
+            "autoDispatchBlockedReason IS NULL"
+        )) {
+            assertTrue(fence, emptyRoot.contains(fence))
+        }
+        for (method in listOf("getEmptyRootSessionByWorkspace", "getEmptyRootSessionByWorkspaceRef", "emptyLocalChatCandidates")) {
+            val query = sessions.substringBefore("suspend fun $method(", "").substringAfterLast("@Query(", "")
+            assertTrue(method, "suspend fun " !in query && "NON_EMPTY_ANCESTORS" in query && "EMPTY_ROOT" in query)
+        }
     }
 
     @Test

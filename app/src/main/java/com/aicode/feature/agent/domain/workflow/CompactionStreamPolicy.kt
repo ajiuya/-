@@ -1,10 +1,12 @@
 package com.aicode.feature.agent.domain.workflow
 
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
-import com.aicode.feature.agent.domain.provider.StreamApiException
+import com.aicode.feature.agent.domain.provider.ReasoningLearning
 import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
+import com.aicode.feature.agent.domain.provider.StreamApiException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -36,7 +38,11 @@ internal data class CompactionStreamPolicy(
 }
 
 /** 不携带上游正文或异常 cause，message 只允许固定安全码。 */
-internal class CompactionStreamException(val code: String, val retryable: Boolean = false) : Exception(code)
+internal class CompactionStreamException(
+    val code: String,
+    val retryable: Boolean = false,
+    val detail: CompactionFailureDetail? = null
+) : Exception(code)
 
 internal object CompactionStreamErrors {
     fun classify(error: Throwable): CompactionStreamException {
@@ -53,9 +59,16 @@ internal object CompactionStreamErrors {
                 else -> null
             }
         }
-        if (http != null) return CompactionStreamException(
-            "compaction_http_$http", http == 408 || http == 429 || http == 499 || http in 500..599
-        )
+        if (http != null) {
+            val source = chain.filterIsInstance<EnrichedHttpException>().firstOrNull { it.statusCode == http }
+            val detail = when (http) {
+                400, 402, 404, 413, 422, 429 -> safeDetail(source?.message) ?: safeDetail(source?.upstreamErrorBody)
+                else -> null
+            }
+            return CompactionStreamException(
+                "compaction_http_$http", http == 408 || http == 429 || http == 499 || http in 500..599, detail
+            )
+        }
         chain.filterIsInstance<StreamApiException>().firstOrNull()?.let {
             return when (it.code?.lowercase()) {
                 "rate_limit_exceeded", "rate_limit_error", "too_many_requests" ->
@@ -63,11 +76,35 @@ internal object CompactionStreamErrors {
                 "server_error", "internal_error", "server_is_overloaded", "overloaded" ->
                     CompactionStreamException("compaction_http_503", true)
                 "upstream_ws_outcome_unknown" -> CompactionStreamException("compaction_upstream_interrupted", true)
-                else -> CompactionStreamException("compaction_invalid_response")
+                else -> CompactionStreamException("compaction_invalid_response", detail = safeDetail(it.code) ?: safeDetail(it.message))
             }
         }
         if (chain.any { it is IOException }) return CompactionStreamException("compaction_io", true)
         return CompactionStreamException("compaction_failed")
+    }
+
+    private val effortParameter = Regex("""\breasoning[ ._]effort\b""")
+    private val effortValue = Regex(
+        """\b(?:reasoning[ ._]effort|level|unsupported value)\b['"`]?\s*[:=]?\s*['"`]?([a-z]+)(?=['"`\s;,.]|$)"""
+    )
+
+    private fun safeDetail(raw: String?): CompactionFailureDetail? {
+        val text = raw?.take(4096)?.replace("\\\"", "\"")?.lowercase() ?: return null
+        val supported = ReasoningLearning.parseSupportedLevels(text).orEmpty()
+        val rejected = effortValue.findAll(text)
+            .mapNotNull { ReasoningEffort.fromApiValue(it.groupValues[1]) }.firstOrNull()
+        val unsupported = "does not support" in text || "not supported" in text || "unsupported" in text || "invalid" in text
+        return when {
+            (effortParameter.containsMatchIn(text) && (unsupported || supported.isNotEmpty())) ||
+                (rejected != null && supported.isNotEmpty()) ->
+                CompactionFailureDetail.UnsupportedReasoningEffort(rejected, supported.filterNot { it == rejected })
+            "context_length_exceeded" in text || "context_window_exceeded" in text || "maximum context length" in text ->
+                CompactionFailureDetail.ContextLimit
+            "model_not_found" in text || "model not found" in text -> CompactionFailureDetail.ModelNotFound
+            "insufficient_quota" in text || "quota_exceeded" in text || "exceeded your current quota" in text ->
+                CompactionFailureDetail.QuotaExceeded
+            else -> null
+        }
     }
 
     fun validate(response: AIResponse) {
@@ -132,6 +169,7 @@ internal class CompactionStreamProviderSettings(private val provider: AIProvider
     private val switcher = provider.keySwitcher
     private val firstByte = provider.firstByteTimeoutMs
     private val idle = provider.streamIdleTimeoutMs
+    private val reasoningCapability = provider.reasoningCapability
 
     fun apply(output: Int, policy: CompactionStreamPolicy) {
         provider.maxOutputTokens = output
@@ -149,5 +187,6 @@ internal class CompactionStreamProviderSettings(private val provider: AIProvider
         provider.keySwitcher = switcher
         provider.firstByteTimeoutMs = firstByte
         provider.streamIdleTimeoutMs = idle
+        provider.reasoningCapability = reasoningCapability
     }
 }

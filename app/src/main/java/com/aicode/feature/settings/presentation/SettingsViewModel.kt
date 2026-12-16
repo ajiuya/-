@@ -33,6 +33,7 @@ import com.aicode.feature.agent.domain.mcp.McpServerEntry
 import com.aicode.feature.agent.domain.mcp.McpServerStatus
 import com.aicode.feature.agent.domain.mcp.McpToolDescriptor
 import com.aicode.feature.agent.domain.mcp.auth.McpOAuthCancelledException
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.permission.PermissionRule
 import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.permission.PermissionRulesRepository
@@ -601,6 +602,8 @@ class SettingsViewModel @Inject constructor(
 
     private val _compactionThresholdPercent = MutableStateFlow(85)
     val compactionThresholdPercent: StateFlow<Int> = _compactionThresholdPercent.asStateFlow()
+    val compactionReasoningEffort: StateFlow<ReasoningEffort> = generalSettingsRepository.compactionReasoningEffortFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ReasoningEffort.LOW)
 
     private val _sendFileMaxSizeMb = MutableStateFlow(100)
     val sendFileMaxSizeMb: StateFlow<Int> = _sendFileMaxSizeMb.asStateFlow()
@@ -2496,6 +2499,12 @@ class SettingsViewModel @Inject constructor(
     fun setCompactionThresholdPercent(percent: Int) {
         viewModelScope.launch {
             generalSettingsRepository.setCompactionThresholdPercent(percent)
+        }
+    }
+
+    fun setCompactionReasoningEffort(effort: ReasoningEffort) {
+        viewModelScope.launch {
+            generalSettingsRepository.setCompactionReasoningEffort(effort)
         }
     }
 

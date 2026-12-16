@@ -31,11 +31,13 @@ internal class StoredXrayNode(val id: String, private val link: String) {
 internal data class XrayNodes(
     val nodes: List<StoredXrayNode>,
     val selectedId: String,
-    @Required private val version: Int = 1
+    @Required private val version: Int = 1,
+    val backupId: String? = null
 ) {
     init {
         require(version == 1 && nodes.size in 1..XrayNodeStore.MAX_NODES)
         require(nodes.distinctBy { it.id }.size == nodes.size && nodes.any { it.id == selectedId })
+        require(backupId == null || (backupId != selectedId && nodes.any { it.id == backupId }))
     }
 
     val selected: StoredXrayNode get() = nodes.first { it.id == selectedId }
