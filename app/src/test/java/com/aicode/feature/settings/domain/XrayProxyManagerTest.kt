@@ -176,6 +176,31 @@ class XrayProxyManagerTest {
     }
 
     @Test
+    fun deletingOtherNodesWhileRunningKeepsTheLiveRouteAndItsMeasurements() = runTest {
+        val manager = manager()
+        manager.add(betaLink)
+        testScheduler.runCurrent()
+        val beta = manager.state.value.nodes.last().id
+        manager.start()
+        testScheduler.runCurrent()
+        batch = { flowOf(intArrayOf(27, 31)) }
+        manager.testAll()
+        testScheduler.runCurrent()
+        manager.testLatency()
+        testScheduler.runCurrent()
+        val before = events.toList()
+        manager.delete(beta)
+        assertSettled(manager, active.copy(latencyMs = 27L, latencies = mapOf(legacyId to XrayLatency.Measured(27L))))
+        assertEquals(listOf(legacyId), store.read().nodes.map { it.id })
+        assertEquals(legacyId, store.read().selectedId)
+        manager.delete(legacyId)
+        testScheduler.runCurrent()
+        assertEquals(legacyId, store.read().selectedId)
+        assertTrue(manager.state.value.running)
+        assertEquals(before, events)
+    }
+
+    @Test
     fun emptyStoreIgnoresStartAndProbe() = runTest {
         val manager = manager(seed = false)
         assertSettled(manager, XrayState())

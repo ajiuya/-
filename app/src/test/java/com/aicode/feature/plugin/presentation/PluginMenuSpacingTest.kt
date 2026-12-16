@@ -224,6 +224,24 @@ class PluginMenuSpacingTest {
     }
 
     @Test(timeout = 30_000)
+    fun runningNodeLengthDoesNotChangeTheMainMenuWidth(): Unit = render {
+        val name = "Singapore direct line 4 AWS ".repeat(16).trimEnd()
+        val options = listOf(XrayNodeOption("a", "East"), XrayNodeOption("b", name))
+        val fixture = ProxyFixture(XrayState(nodes = options, selectedId = "a", running = true))
+        val popup = openHeader(fixture)
+        val width = popup.width
+        fixture.state = fixture.state.copy(selectedId = "b")
+        settle()
+        assertEquals(width, popup.width)
+        assertEquals(width, tag("proxy-menu-entry").size.width)
+        assertSingleLineEllipsis(name)
+        click(tag("proxy-menu-entry"))
+        assertEquals(220, tag("proxy-menu-back").size.width)
+        click(tag("proxy-menu-back"))
+        assertEquals(width, popup.width)
+    }
+
+    @Test(timeout = 30_000)
     fun proxyPreselectsByIdTogglesOnceAndFollowsConfirmedRunningNode(): Unit = render {
         val options = listOf(XrayNodeOption("a", "West", "1 · West"), XrayNodeOption("b", "West", "2 · West"),
             XrayNodeOption("c", "East"))
@@ -477,6 +495,96 @@ class PluginMenuSpacingTest {
         click(tag("proxy-menu-retry"))
         click(tag("proxy-menu-xray"))
         assertEquals(listOf("retry", "stop", "retry", "stop"), fixture.actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun xraySettingsKeepDetailsFoldedAndConfirmDeletionWithoutSelectingTheNode(): Unit = render {
+        val longName = "West coast direct transit ".repeat(20).trimEnd()
+        val state = XrayState(
+            nodes = listOf(XrayNodeOption("a", longName), XrayNodeOption("b", "East")),
+            selectedId = "a", running = true, httpPort = 18080, socksPort = 11080,
+            latencyMs = 42, routeChecks = true, backupId = "b"
+        )
+        val actions = mutableListOf<String>()
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onSelect = { actions += "select:$it" }, onStart = {}, onStop = { actions += "stop" }, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        assertSingleLineEllipsis(longName)
+        assertTrue(hasText(label(R.string.proxy_xray_latency, 42L)))
+        val ports = label(R.string.proxy_xray_ports, 18080, 11080)
+        assertFalse(hasText(ports))
+        click(tag("xray-details"))
+        assertTrue(hasText(ports))
+        assertTrue(hasText(label(R.string.proxy_xray_routing)))
+        click(tag("xray-details"))
+        assertFalse(hasText(ports))
+        click(tag("xray-manage"))
+        tryDisabledClick("xray-delete-a")
+        assertTrue(hasText(label(R.string.proxy_xray_active_hint)))
+        assertTrue(hasText(label(R.string.xray_health_backup_title)))
+        click(tag("xray-delete-b"))
+        assertTrue(hasText(label(R.string.proxy_xray_delete_selected_message, "East")))
+        clickText(label(R.string.common_cancel))
+        assertTrue(actions.isEmpty())
+        assertTrue(hasText(label(R.string.proxy_xray_active_hint)))
+        assertFalse(hasText(label(R.string.proxy_xray_delete_title)))
+        click(tag("xray-delete-b"))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf("delete:b"), actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun xraySettingsAllowDeletingTheStoppedSelectionAndPickingAnotherNode(): Unit = render {
+        val actions = mutableListOf<String>()
+        val state = XrayState(nodes = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East")), selectedId = "a")
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onSelect = { actions += "select:$it" }, onStart = { actions += "start" }, onStop = {}, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        click(tag("xray-manage"))
+        assertTrue(hasText(label(R.string.proxy_xray_replace)))
+        assertTrue(clickable(text("West")).config[SemanticsProperties.Selected])
+        clickText("East")
+        assertEquals(listOf("select:b"), actions)
+        click(tag("xray-manage"))
+        click(tag("xray-delete-a"))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf("select:b", "delete:a"), actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun unreadableXrayStoreRequiresAnExplicitClearAndNeverShowsNodeActions(): Unit = render {
+        val deleted = mutableListOf<String?>()
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = XrayState(unreadable = true, error = XrayError.STORAGE),
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = { deleted.add(it) }, onSelect = {},
+                    onStart = {}, onStop = {}, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        assertFalse(hasText(label(R.string.proxy_xray_add)))
+        assertFalse(hasText(label(R.string.proxy_xray_replace)))
+        clickText(label(R.string.common_delete))
+        assertTrue(hasText(label(R.string.proxy_xray_delete_damaged_message)))
+        clickText(label(R.string.common_cancel))
+        assertTrue(deleted.isEmpty())
+        clickText(label(R.string.common_delete))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf<String?>(null), deleted)
     }
 
     @Test(timeout = 30_000)
@@ -937,7 +1045,7 @@ class PluginMenuSpacingTest {
     private class Ui(val activity: ComponentActivity, val view: ComposeView, val pump: (Int) -> Unit) {
         var screen by mutableStateOf<@Composable () -> Unit>({})
         fun nodes(merged: Boolean = false): Collection<SemanticsNode> {
-            val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView
+            val dialog = ShadowDialog.getShownDialogs().lastOrNull { it.isShowing }?.window?.decorView
             val views = if (dialog != null) listOf(dialog) else listOf(view) + popupViews()
             return views.mapNotNull(::findRoot).distinct().flatMap { it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged) }
         }
@@ -1019,7 +1127,7 @@ class PluginMenuSpacingTest {
             runCurrent()
             layout(view, true)
             popupViews().forEach { layout(it, false) }
-            ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let { layout(it, true) }
+            ShadowDialog.getShownDialogs().lastOrNull { it.isShowing }?.window?.decorView?.let { layout(it, true) }
             if (clock.hasAwaiters) clock.sendFrame(++frame * 16_000_000L)
             runCurrent()
         } }

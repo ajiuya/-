@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="xray_health_enhanced_keepalive_title">Enhanced keep-alive</string>
-    <string name="xray_health_enhanced_keepalive_summary">Improves background stability; CPU usage and battery drain may increase.</string>
+    <string name="xray_health_enhanced_keepalive_summary">Improves background stability but may use more battery.</string>
     <string name="xray_health_route_checks_title">Route checks</string>
-    <string name="xray_health_route_checks_summary">Checks the active node against the existing Google 204 endpoint about every 2 minutes and after network changes. Uses a small amount of data; off by default.</string>
+    <string name="xray_health_route_checks_summary">Checks Google 204 about every 2 minutes and after network changes. Uses a little data.</string>
     <string name="xray_health_backup_title">Backup node</string>
     <string name="xray_health_backup_none">None</string>
-    <string name="xray_health_backup_summary">Available only when route checks are enabled. Switches only after repeated check failures and successful validation of the backup.</string>
+    <string name="xray_health_backup_summary">Switches only after three consecutive failures and a successful backup check.</string>
     <string name="xray_health_restore_title">Restore when reopened</string>
-    <string name="xray_health_restore_summary">After an unexpected process exit, restores only when you open the app yourself. It will not restore after you stop the proxy or swipe the app away.</string>
+    <string name="xray_health_restore_summary">Restores interrupted connections unless you stopped the proxy or swiped the app away.</string>
     <string name="xray_health_status_offline">Offline</string>
     <string name="xray_health_status_checking">Checking route…</string>
     <string name="xray_health_status_degraded">Route unstable</string>

@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -53,6 +54,8 @@ import compose.icons.feathericons.ChevronRight
 import compose.icons.feathericons.Globe
 import compose.icons.feathericons.Settings
 
+private val ProxyMenuWidth = 220.dp
+
 internal class ProxyMenuModel(
     val state: XrayState,
     val manualActive: Boolean,
@@ -83,7 +86,8 @@ internal fun ProxyMenuEntry(model: ProxyMenuModel, onClick: () -> Unit) {
         leadingIcon = { Icon(FeatherIcons.Globe, contentDescription = null) },
         trailingIcon = { Icon(FeatherIcons.ChevronRight, contentDescription = null) },
         colors = MenuDefaults.itemColors(textColor = tint, leadingIconColor = tint, trailingIconColor = tint),
-        modifier = Modifier.testTag("proxy-menu-entry")
+        // 固有宽度不取节点名，实际行宽仍跟随其他菜单项。
+        modifier = Modifier.fillMaxWidth().width(ProxyMenuWidth).testTag("proxy-menu-entry")
             .then(if (active) Modifier.background(tint.copy(alpha = 0.12f), RoundedCornerShape(Radius.sm)) else Modifier)
             .semantics { selected = active },
         onClick = onClick
@@ -98,9 +102,8 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
     val canTestAll = idle && !state.unreadable && state.nodes.isNotEmpty()
     val empty = idle && !state.unreadable && state.nodes.isEmpty()
     val healthStatus = xrayHealthStatusResource(state.health)
-    val menuWidth = 220.dp
     val rowHeight = 48.dp
-    Column(Modifier.width(menuWidth)) {
+    Column(Modifier.width(ProxyMenuWidth)) {
         DropdownMenuItem(
             text = { ProxyMenuTitle(model) },
             leadingIcon = { Icon(FeatherIcons.ArrowLeft, contentDescription = stringResource(R.string.common_back)) },
@@ -165,7 +168,7 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
                 ProxyMenuHint(stringResource(R.string.proxy_menu_nodes))
                 // DropdownMenu 会查询固有宽高，LazyColumn 需要两轴都给出确定尺寸。
                 LazyColumn(
-                    modifier = Modifier.size(menuWidth, rowHeight * minOf(5, state.nodes.size))
+                    modifier = Modifier.size(ProxyMenuWidth, rowHeight * minOf(5, state.nodes.size))
                         .testTag("proxy-menu-nodes"),
                     state = rememberLazyListState(
                         initialFirstVisibleItemIndex = state.nodes.indexOfFirst { it.id == state.selectedId }.coerceAtLeast(0)

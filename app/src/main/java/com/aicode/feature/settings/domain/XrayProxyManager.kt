@@ -53,7 +53,8 @@ import okhttp3.OkHttpClient
 internal enum class XrayHealth { NORMAL, OFFLINE, CHECKING, DEGRADED, RECOVERING, FAILED }
 
 internal enum class XrayError {
-    INVALID_LINK, UNSUPPORTED, LIMIT, DUPLICATE, STORAGE, CORE, START, STOP, SWITCH_RESTORED,
+    INVALID_LINK, UNSUPPORTED_PROTOCOL, UNSUPPORTED_TRANSPORT, UNSUPPORTED_SECURITY, UNSUPPORTED,
+    LIMIT, DUPLICATE, STORAGE, CORE, START, STOP, SWITCH_RESTORED,
     SWITCH_FAILED, LISTENER, TIMEOUT, TLS, RESPONSE, PROBE
 }
 
@@ -187,6 +188,7 @@ internal class XrayProxyManager(
         val ids = options.mapTo(mutableSetOf()) { it.id }
         status.value = status.value.copy(
             nodes = options, selectedId = list.selectedId, backupId = list.backupId, unreadable = false,
+            latencyMs = status.value.latencyMs?.takeIf { status.value.selectedId == list.selectedId },
             latencies = status.value.latencies.filterKeys { it != replacedId && it in ids }
         )
     }
@@ -198,8 +200,13 @@ internal class XrayProxyManager(
         }
         return try {
             StoredXrayNode(id, link)
-        } catch (_: UnsupportedOperationException) {
-            fail(XrayError.UNSUPPORTED, line)
+        } catch (error: UnsupportedOperationException) {
+            fail(when (error) {
+                is XrayNode.UnsupportedProtocol -> XrayError.UNSUPPORTED_PROTOCOL
+                is XrayNode.UnsupportedTransport -> XrayError.UNSUPPORTED_TRANSPORT
+                is XrayNode.UnsupportedSecurity -> XrayError.UNSUPPORTED_SECURITY
+                else -> XrayError.UNSUPPORTED
+            }, line)
             null
         } catch (_: IllegalArgumentException) {
             fail(XrayError.INVALID_LINK, line)
@@ -305,18 +312,25 @@ internal class XrayProxyManager(
         showNodes(next, replacedId = id)
     }
 
-    fun delete(id: String?) = submit {
-        if (active != null || id != status.value.selectedId) return@submit
+    fun delete(id: String?) = submit(keepLatency = true) {
+        val snapshot = status.value
         if (id == null) {
-            if (!status.value.unreadable) return@submit
+            if (!snapshot.unreadable || active != null) return@submit
         } else {
+            if (snapshot.unreadable || snapshot.nodes.none { it.id == id }) return@submit
+            if (id == snapshot.selectedId && (active != null || snapshot.running)) return@submit
             val current = store.read()
-            if (id != current.selectedId) return@submit
+            if (current.selectedId != snapshot.selectedId || current.nodes.none { it.id == id }) return@submit
             val remaining = current.nodes.filterNot { it.id == id }
             if (remaining.isNotEmpty()) {
-                val selected = remaining.first().id
-                val next = current.copy(nodes = remaining, selectedId = selected, backupId = current.backupId?.takeUnless { it == selected })
+                val selected = if (current.selectedId == id) remaining.first().id else current.selectedId
+                val next = current.copy(
+                    nodes = remaining,
+                    selectedId = selected,
+                    backupId = current.backupId?.takeUnless { it == id || it == selected }
+                )
                 store.save(next)
+                if (next.backupId != current.backupId) routeFailures = 0
                 return@submit showNodes(next)
             }
         }
@@ -765,6 +779,7 @@ internal class XrayProxyManager(
 
     private fun submit(
         testing: Boolean = false, testingAll: Boolean = false, priority: AtomicBoolean? = null,
+        keepLatency: Boolean = testingAll,
         action: suspend () -> Unit
     ) {
         // 健康检查持锁时界面仍可操作。此时停止和关闭检测必须排队，已禁用的手动操作仍拒绝重入。
@@ -777,7 +792,7 @@ internal class XrayProxyManager(
             status.value = status.value.copy(
                 busy = true, testing = testing || testingAll, testingAll = testingAll, error = null, errorLine = null,
                 latencies = if (testingAll) emptyMap() else status.value.latencies,
-                latencyMs = if (testingAll) status.value.latencyMs else null, imported = null, skipped = 0
+                latencyMs = if (keepLatency) status.value.latencyMs else null, imported = null, skipped = 0
             )
         }
         if (acquired) markBusy()

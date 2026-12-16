@@ -93,6 +93,43 @@ class XrayNodeImportTest {
     }
 
     @Test
+    fun expandedTransportsAndShadowsocksSurviveReloadAndDeduplicateByOutbound() = runTest {
+        val manager = openManager()
+        val login = "aes-128-gcm:$password"
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(login.encodeToByteArray())
+        val legacy = Base64.getEncoder().encodeToString("$login@ss.example.test:8388".encodeToByteArray())
+        val links = listOf(
+            "$vless#Alpha", "$vmess#Beta", "$trojan&type=grpc&serviceName=example#Gamma",
+            "vless://$uuid@node.example.test:443?security=tls&type=ws&path=%2Fchat#East | 2",
+            "ss://$encoded@ss.example.test:8388#Delta", "ss://$legacy#Duplicate"
+        )
+        manager.add(links.joinToString("\n"))
+        val result = settled(manager, imported = 5, skipped = 1)
+        assertEquals(listOf("Alpha", "Beta", "Gamma", "East | 2", "Delta"), result.nodes.map { it.label })
+        val restored = settled(openManager())
+        assertSameNodes(result, restored)
+        assertFalse(encoded in restored.toString())
+        assertFalse(legacy in restored.toString())
+    }
+
+    @Test
+    fun trojanBatchWithBothCertificateFlagsSurvivesReloadAndDeduplicates() = runTest {
+        val manager = openManager()
+        val first = "trojan://$uuid@edge.example.test:31001?security=tls&insecure=0&headerType=" +
+            "&fp=firefox&type=tcp&allowInsecure=0&sni=192.0.2.7"
+        val second = first.replace("31001", "31002").replace("firefox", "edge")
+        val third = second.replace("31002", "31003").replace("192.0.2.7", "edge.example.test")
+        manager.add("$first#%E6%B5%8B%E8%AF%95%20A\n\n$second#B\n\n$third#C")
+        val imported = settled(manager, imported = 3)
+        assertEquals(listOf("测试 A", "B", "C"), imported.nodes.map { it.name })
+
+        val restored = openManager()
+        assertSameNodes(imported, settled(restored))
+        restored.add(first.replace("&insecure=0", ""))
+        assertSameNodes(imported, settled(restored, imported = 0, skipped = 1))
+    }
+
+    @Test
     fun mixedBatchIgnoresBlankLinesAndKeepsFirstAliasOfEachOutbound() = runTest {
         val manager = openManager()
         manager.add("\r\n  $vless#Alpha  \r\n\t\r\n$vmess\r\n$vless&type=raw#Alias\r\n$trojan#Gamma\r\n")
@@ -152,6 +189,10 @@ class XrayNodeImportTest {
         val before = file.readBytes()
         for ((bad, error) in listOf(
             "$vless#%" to XrayError.INVALID_LINK,
+            "unsupported://node.example.test" to XrayError.UNSUPPORTED_PROTOCOL,
+            "$trojan&type=kcp" to XrayError.UNSUPPORTED_TRANSPORT,
+            "$trojan&allowInsecure=1" to XrayError.UNSUPPORTED_SECURITY,
+            "$trojan&insecure=1&allowInsecure=0" to XrayError.UNSUPPORTED_SECURITY,
             "$vless&type=ws" to XrayError.UNSUPPORTED,
             "$vless#".padEnd(8193, 'x') to XrayError.LIMIT
         )) {
@@ -213,6 +254,57 @@ class XrayNodeImportTest {
         assertEquals(original.nodes.map { it.id }, edited.nodes.map { it.id })
         assertEquals(listOf("Beta", "Gamma"), edited.nodes.map { it.name })
         assertSameNodes(edited, settled(openManager()))
+    }
+
+    @Test
+    fun deleteByIdPreservesSelectionAndClearsOnlyTheDeletedBackupAfterCommit() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val (a, b, c) = settled(manager, imported = 3).nodes
+        manager.select(c.id)
+        settled(manager)
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(b.id)
+        val initial = settled(manager)
+        val before = file.readBytes()
+        rejectWrite = true
+        manager.delete(b.id)
+        assertEquals(initial.copy(error = XrayError.STORAGE), settled(manager, XrayError.STORAGE))
+        assertArrayEquals(before, file.readBytes())
+        rejectWrite = false
+        manager.delete(a.id)
+        val remaining = settled(manager)
+        assertEquals(listOf(b, c), remaining.nodes)
+        assertEquals(c.id, remaining.selectedId)
+        assertEquals(b.id, remaining.backupId)
+        manager.delete(b.id)
+        assertNull(settled(manager).backupId)
+        manager.delete(a.id)
+        assertEquals(listOf(c), settled(manager).nodes)
+        val restored = settled(openManager())
+        assertNull(restored.backupId)
+        assertEquals(c.id, restored.selectedId)
+        assertEquals(listOf(c), restored.nodes)
+    }
+
+    @Test
+    fun deletingStoppedSelectionNeverLeavesTheNewSelectionAsItsOwnBackup() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val (a, b, c) = settled(manager, imported = 3).nodes
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(b.id)
+        assertEquals(b.id, settled(manager).backupId)
+        manager.delete(a.id)
+        val remaining = settled(manager)
+        assertEquals(listOf(b, c), remaining.nodes)
+        assertEquals(b.id, remaining.selectedId)
+        assertNull(remaining.backupId)
+        val restored = settled(openManager())
+        assertSameNodes(remaining, restored)
+        assertNull(restored.backupId)
     }
 
     @Test
