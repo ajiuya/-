@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.context.CompactionPhase
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.AIProvider
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -32,6 +33,7 @@ internal object HierarchicalCompaction {
         onLeafSuccess: suspend (Long, Int) -> Unit,
         onMergeSuccess: suspend (Int, Int) -> Unit,
         onMergeStarted: suspend (Int) -> Unit = {},
+        reasoningEffort: String? = ReasoningEffort.LOW.apiValue,
     ): Result {
         require(source.isNotEmpty())
         val rootCursor = CompactionText.Cursor(source)
@@ -100,7 +102,7 @@ internal object HierarchicalCompaction {
             var pending = prepare(pendingLimit)
             checkLeafBudget(pending)
             val summary = streamSession.summarize(
-                stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = "none") },
+                stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = reasoningEffort) },
                 retryLocalTimeouts = (provider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                 onUpdate = { onStreamUpdate(CompactionPhase.SUMMARIZING, it) },
                 onAttempt = onAttempt,
@@ -200,7 +202,7 @@ internal object HierarchicalCompaction {
                     var pending = prepare(pendingLimit)
                     checkMergeBudget(pending)
                     val summary = streamSession.summarize(
-                        stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = "none") },
+                        stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = reasoningEffort) },
                         retryLocalTimeouts = (provider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
                         onUpdate = { onStreamUpdate(CompactionPhase.MERGING, it) },
                         onAttempt = onAttempt,

@@ -140,16 +140,28 @@ class VlessNodeTest {
     }
 
     @Test
+    fun optionalFlowAndAlternativeRealityKeysKeepTheSameSecuritySettings() {
+        val original = XrayNode.parse(link).outbound()
+        val withoutFlow = XrayNode.parse(link.replace("flow=xtls-rprx-vision&", "")).outbound()
+        assertNull(withoutFlow.getValue("settings").jsonObject["flow"])
+        assertEquals(original["streamSettings"], withoutFlow["streamSettings"])
+        val aliases = link.replace("type=tcp", "network=raw").replace("pbk=", "publicKey=")
+            .replace("sid=", "shortId=").replace("sni=", "serverName=").replace("fp=", "fingerprint=")
+        assertEquals(original, XrayNode.parse(aliases).outbound())
+        listOf("publicKey=$pbk", "serverName=other.example.test", "network=tcp").forEach { assertRejected("$link&$it") }
+    }
+
+    @Test
     fun rejectsUnsupportedOptionsRatherThanIgnoringOrDowngradingThem() {
         listOf(
             "type=tcp" to "type=ws", "security=reality" to "security=tls", "security=reality" to "security=none",
             "flow=xtls-rprx-vision" to "flow=xtls-rprx-vision-udp443", "encryption=none" to "encryption=other",
             "headerType=none" to "headerType=http", "fp=chrome" to "fp=unsafe", "fp=chrome" to "fp=hellogolang",
-            "fp=chrome" to "fp=unknown", "security=reality&" to "", "flow=xtls-rprx-vision&" to ""
+            "fp=chrome" to "fp=unknown", "security=reality&" to "", "type=tcp" to "type=grpc"
         ).forEach { (from, to) -> assertRejected(link.replace(from, to), UnsupportedOperationException::class.java) }
         listOf(
-            "allowInsecure=1", "alpn=h2", "pqv=dummy", "ech=dummy", "pcs=x", "vcn=x", "publicKey=$pbk",
-            "password=dummy", "serverName=other.example.test", "network=tcp", "host=example.test", "unknown="
+            "allowInsecure=1", "alpn=h2", "pqv=dummy", "ech=dummy", "pcs=x", "vcn=x",
+            "password=dummy", "host=example.test", "unknown="
         ).forEach { assertRejected("$link&$it", UnsupportedOperationException::class.java) }
     }
 

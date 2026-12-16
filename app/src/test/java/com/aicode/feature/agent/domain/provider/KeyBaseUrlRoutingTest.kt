@@ -8,6 +8,7 @@ import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.tool.AgentTool
+import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.google.gson.JsonObject
 import io.mockk.every
 import io.mockk.mockk
@@ -303,6 +304,32 @@ class KeyBaseUrlRoutingTest {
                     assertEquals(1, a.requests().size)
                     assertEquals(1, b.requests().size)
                 }
+            }
+        }
+    }
+
+    @Test(timeout = 20_000)
+    fun rejectedMetadataNoneUsesLowestEffortOnNextOpenAIRequestWithoutReplay() = runBlocking(Dispatchers.IO) {
+        val rejected = KeyRoutingWireFixture.Reply("""{"error":{"message":"valid levels: low, medium, high"}}""", 400)
+        for (protocol in listOf(Protocol.CHAT, Protocol.RESPONSES)) for (stream in listOf(false, true)) {
+            KeyRoutingWireFixture(rejected, success(protocol, stream)).use { wire ->
+                val provider = adapter(protocol, wire).apply {
+                    baseUrl = wire.baseUrl
+                    model = "gpt-5.4"
+                    reasoningCapability = ModelMetadata(id = model, contextTokens = 1_050_000, supportsReasoning = true,
+                        reasoningLevels = listOf("none", "low", "medium", "high", "xhigh")).toReasoningCapability()
+                }
+                suspend fun send() {
+                    if (stream) provider.completeStream("sys", user, reasoningEffort = "none").toList()
+                    else provider.complete("sys", user, reasoningEffort = "none")
+                }
+                assertTrue(runCatching { send() }.isFailure)
+                assertEquals("none", effort(wire.requests().single().body, protocol))
+                send()
+                val next = wire.requests().last().body
+                assertFalse(next.has("thinking"))
+                assertFalse(next.has("enable_thinking"))
+                assertEquals("low", effort(next, protocol))
             }
         }
     }

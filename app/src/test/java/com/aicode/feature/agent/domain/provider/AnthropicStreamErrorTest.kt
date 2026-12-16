@@ -97,22 +97,18 @@ class AnthropicStreamErrorTest {
     }
 
     @Test
-    fun partialTextThenServerError_retriesWithinLimitWithoutFalseFinal() = runTest {
-        val api = FakeApi {
-            sseBody(textLine("partial"), errorLine("server_error"), messageStop)
-        }
+    fun partialTextThenServerErrorDoesNotReplayOrRetry() = runTest {
+        val delivered = CountDownLatch(1)
+        val api = FakeApi { partialThenServerError(delivered) }
         val chunks = mutableListOf<AIStreamChunk>()
 
-        val error = expectStreamError(adapter(api, maxRetries = 1), chunks)
+        val error = expectStreamError(adapter(api, maxRetries = 2), chunks, textDelivered = delivered)
 
         assertEquals("server_error", error.code)
-        assertEquals(2, api.calls.size)
-        assertEquals("partial", chunks.filterIsInstance<AIStreamChunk.TextDelta>().first().text)
-        assertEquals(
-            listOf(AIStreamChunk.Retrying(1, 1, RetryErrorInfo(RetryErrorKind.SERVER_ERROR))),
-            chunks.filterIsInstance<AIStreamChunk.Retrying>()
-        )
-        assertTrue(chunks.none { it is AIStreamChunk.Final })
+        assertEquals("upstream failure", error.message)
+        assertEquals(1, api.calls.size)
+        assertEquals(listOf("test-key-1"), api.requestedKeys)
+        assertEquals(listOf(AIStreamChunk.TextDelta("partial")), chunks)
     }
 
     @Test
@@ -404,32 +400,31 @@ class AnthropicStreamErrorTest {
     }
 
     @Test
-    fun signatureErrorAfterNetworkRetry_doesNotRecoverPreviouslyDeliveredContent() = runTest {
-        val raw = signatureBody("messages.1.content.0: Invalid signature in thinking block")
-        val api = FakeApi { sseBody(textLine("partial"), errorLine("server_error")) }.apply {
-            httpResponse = { attempt ->
-                if (attempt == 0) Response.success(sseBody(textLine("partial"), errorLine("server_error")))
-                else Response.error(400, raw.toResponseBody("application/json".toMediaType()))
+    fun contentDeliveredAfterNetworkRetryStopsFurtherAttempts() = runTest {
+        val delivered = CountDownLatch(1)
+        val api = FakeApi { attempt ->
+            when (attempt) {
+                0 -> sseBody(errorLine("server_error"))
+                1 -> partialThenServerError(delivered)
+                else -> throw AssertionError("Content-bearing stream must not be replayed")
             }
         }
-        val adapter = adapter(api, maxRetries = 1)
+        val adapter = adapter(api, maxRetries = 2)
         var keySwitches = 0
         adapter.keySwitcher = { _, _, _ -> keySwitches++; null }
         val chunks = mutableListOf<AIStreamChunk>()
 
-        val error = try {
-            adapter.completeStream("", signatureHistory()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
-            throw AssertionError("Expected HTTP error after retry")
-        } catch (e: EnrichedHttpException) {
-            e
-        }
+        val error = expectStreamError(adapter, chunks, signatureHistory(), delivered)
 
-        assertEquals(raw, error.upstreamErrorBody)
+        assertEquals("server_error", error.code)
+        assertEquals("upstream failure", error.message)
         assertEquals(0, keySwitches)
         assertEquals(2, api.calls.size)
-        assertEquals(1, chunks.filterIsInstance<AIStreamChunk.Retrying>().size)
-        assertEquals("partial", chunks.filterIsInstance<AIStreamChunk.TextDelta>().single().text)
-        assertTrue(chunks.none { it is AIStreamChunk.KeySwitched || it is AIStreamChunk.Final })
+        assertEquals(listOf("test-key-1", "test-key-1"), api.requestedKeys)
+        assertEquals(
+            listOf(AIStreamChunk.Retrying(1, 2, RetryErrorInfo(RetryErrorKind.SERVER_ERROR)), AIStreamChunk.TextDelta("partial")),
+            chunks
+        )
     }
 
     @Test
@@ -479,15 +474,24 @@ class AnthropicStreamErrorTest {
         return Response.error(raw.toResponseBody("application/json".toMediaType()), rawResponse)
     }
 
-    private fun failingBody(prefix: String, failure: Exception, beforeFailure: (() -> Unit)? = null): ResponseBody {
+    private fun partialThenServerError(delivered: CountDownLatch) = splitBody(textLine("partial")) {
+        check(delivered.await(5, TimeUnit.SECONDS)) { "Text was not delivered before the SSE error" }
+        errorLine("server_error") + "\n\n" + messageStop
+    }
+
+    private fun failingBody(prefix: String, failure: Exception, beforeFailure: (() -> Unit)? = null): ResponseBody =
+        splitBody(prefix) {
+            beforeFailure?.invoke()
+            throw failure
+        }
+
+    private fun splitBody(prefix: String, afterPrefix: () -> String): ResponseBody {
         val source = object : ForwardingSource(Buffer().writeUtf8(prefix + "\n\n")) {
+            private val tail by lazy { Buffer().writeUtf8(afterPrefix() + "\n\n") }
+
             override fun read(sink: Buffer, byteCount: Long): Long {
                 val read = super.read(sink, byteCount)
-                if (read == -1L) {
-                    beforeFailure?.invoke()
-                    throw failure
-                }
-                return read
+                return if (read == -1L) tail.read(sink, byteCount) else read
             }
         }.buffer()
         return object : ResponseBody() {
@@ -525,9 +529,15 @@ class AnthropicStreamErrorTest {
 
     private suspend fun expectStreamError(
         adapter: AnthropicAdapter,
-        chunks: MutableList<AIStreamChunk>
+        chunks: MutableList<AIStreamChunk>,
+        history: List<AgentMessage> = emptyList(),
+        textDelivered: CountDownLatch? = null
     ): StreamApiException = try {
-        adapter.completeStream("", emptyList()).filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).toList(chunks)
+        adapter.completeStream("", history)
+            .filterNot { it is AIStreamChunk.RequestQueued || it == AIStreamChunk.RequestStarted }.buffer(0).collect { chunk ->
+                chunks += chunk
+                if (chunk is AIStreamChunk.TextDelta) textDelivered?.countDown()
+            }
         throw AssertionError("Expected StreamApiException")
     } catch (e: StreamApiException) {
         e

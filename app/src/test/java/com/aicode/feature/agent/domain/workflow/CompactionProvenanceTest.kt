@@ -6,6 +6,7 @@ import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
 import com.aicode.feature.agent.domain.model.CONTEXT_SUMMARY_LEGACY_PREFIX
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
@@ -43,10 +44,12 @@ class CompactionProvenanceTest {
             compactor.streamPolicy = CompactionStreamPolicy(retryDelayMs = 0)
             coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("summary", contextTokens = 16_000)
             coEvery { settings.compactionThresholdPercent() } returns 90
+            coEvery { settings.compactionReasoningEffort() } returns ReasoningEffort.LOW
             coEvery { persistence.matchesCompactionSource(any(), any()) } returns true
             every { prompts.resolvePrompt(any()) } returns "{{INSTRUCTION}}"
             every { provider.providerId } returns "provider"
             every { provider.model } returns "summary"
+            every { provider.reasoningCapability } returns null
             every { provider.maxOutputTokens } returns 8_000
             every { provider.completeStream(any(), any(), any(), any()) } answers {
                 requests.add((secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content)

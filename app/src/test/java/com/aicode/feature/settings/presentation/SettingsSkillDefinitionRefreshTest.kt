@@ -27,6 +27,7 @@ import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RootfsSource
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.skill.SkillDefinitionSourceChanged
@@ -123,6 +124,7 @@ class SettingsSkillDefinitionRefreshTest {
     private val connectionStates = MutableStateFlow(ConnectionState.DISCONNECTED)
     private val remoteIdentities = MutableStateFlow<RemoteConnectionIdentity?>(null)
     private val sftpChannelLimits = MutableStateFlow(GeneralSettingsRepository.DEFAULT_SFTP_CHANNEL_LIMIT)
+    private val compactionEfforts = MutableStateFlow(ReasoningEffort.LOW)
     private val generalSettings = mockk<GeneralSettingsRepository>(relaxed = true) {
         every { typewriterCharsPerSecondFlow } returns MutableStateFlow(GeneralSettingsRepository.DEFAULT_TYPEWRITER_CHARS_PER_SECOND)
         every { autoExpandReasoningFlow } returns MutableStateFlow(false)
@@ -134,6 +136,7 @@ class SettingsSkillDefinitionRefreshTest {
         every { maxNetworkRetriesFlow } returns MutableStateFlow(0)
         every { enterToSendFlow } returns MutableStateFlow(false)
         every { compactionThresholdPercentFlow } returns MutableStateFlow(85)
+        every { compactionReasoningEffortFlow } returns compactionEfforts
         every { sendFileMaxSizeMbFlow } returns MutableStateFlow(100)
         every { goalMaxTurnsFlow } returns MutableStateFlow(50)
         every { goalMaxTokensFlow } returns MutableStateFlow(500_000)
@@ -1169,6 +1172,21 @@ class SettingsSkillDefinitionRefreshTest {
         assertTrue(oldReturned.isCompleted)
         assertEquals(listOf("NewRole"), viewModel.subAgents.value.map { it.name })
         assertNoGuestFreezeForExplicitSkillOperations()
+    }
+
+    @Test
+    fun compactionEffortFollowsPreferencesAndSurvivesClearingTheDedicatedModel() {
+        assertEquals(ReasoningEffort.LOW, viewModel.compactionReasoningEffort.value)
+        compactionEfforts.value = ReasoningEffort.HIGH
+        settle()
+        assertEquals(ReasoningEffort.HIGH, viewModel.compactionReasoningEffort.value)
+
+        viewModel.clearCompactionModel()
+        settle()
+        coVerify(exactly = 0) { generalSettings.setCompactionReasoningEffort(any()) }
+        viewModel.setCompactionReasoningEffort(ReasoningEffort.NONE)
+        settle()
+        coVerify(exactly = 1) { generalSettings.setCompactionReasoningEffort(ReasoningEffort.NONE) }
     }
 
     @Test

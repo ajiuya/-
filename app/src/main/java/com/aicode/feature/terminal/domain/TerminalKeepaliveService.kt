@@ -43,10 +43,15 @@ class TerminalKeepaliveService : Service() {
     private var stopping = false
     private var currentChannelId: String? = null
     private var cpuRenewAt = 0L
+    private var healthCheckAt = 0L
+    private var lockCheckScheduledAt = 0L
+    private val cpuRetry = LockRetry()
+    private val wifiRetry = LockRetry()
     private var protectionSequence = 0L
 
-    private val renewCpuLock = Runnable {
-        if (!stopping && foreground) reconcileTasks()
+    private val checkLocks = Runnable {
+        lockCheckScheduledAt = 0L
+        if (!stopping && foreground) reconcileProtection(refreshNotification = false)
     }
 
     inner class LocalBinder : Binder() {
@@ -93,39 +98,51 @@ class TerminalKeepaliveService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
+        clearProtection()
         serviceScope.cancel()
-        cancelTaskListNotification()
-        releaseCpuLock()
-        releaseWifiLock()
-        foreground = false
-        currentChannelId = null
-        cpuRenewAt = 0L
-        TaskKeepaliveController.detach(this)
         super.onDestroy()
     }
 
-    internal fun reconcileTasks() {
+    internal fun reconcileTasks() = reconcileProtection(refreshNotification = true)
+
+    private fun reconcileProtection(refreshNotification: Boolean) {
         if (stopping) return
         val snapshot = TaskKeepaliveController.snapshot()
         if (!snapshot.serviceRequired) {
             stopProtection()
             return
         }
-        if (!ensureForeground()) return
-        if (snapshot.cpuRequired) {
-            if (wakeLock?.isHeld != true || SystemClock.elapsedRealtime() >= cpuRenewAt) {
-                val acquired = acquireCpuLock()
-                cpuRenewAt = if (acquired) SystemClock.elapsedRealtime() + CPU_RENEW_MS else 0L
-                handler.removeCallbacks(renewCpuLock)
-                handler.postDelayed(renewCpuLock, CPU_RENEW_MS)
+        if (refreshNotification && !ensureForeground()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!snapshot.cpuRequired) {
+            cpuRenewAt = 0L
+            cpuRetry.reset()
+            releaseCpuLock()
+        } else if (wakeLock?.isHeld != true || now >= cpuRenewAt) {
+            val acquired = cpuRetry.tryAcquire(now, ::acquireCpuLock)
+            if (now >= cpuRenewAt || cpuRetry.exhausted) {
+                cpuRenewAt = if (acquired) now + CPU_RENEW_MS else 0L
             }
         } else {
-            handler.removeCallbacks(renewCpuLock)
-            cpuRenewAt = 0L
-            releaseCpuLock()
+            cpuRetry.reset()
         }
-        if (snapshot.wifiRequired) acquireWifiLock() else releaseWifiLock()
+        if (!snapshot.wifiRequired) {
+            wifiRetry.reset()
+            releaseWifiLock()
+        } else if (wifiLock?.isHeld != true) {
+            wifiRetry.tryAcquire(now, ::acquireWifiLock)
+        } else {
+            wifiRetry.reset()
+        }
+        val cpuHeld = wakeLock?.isHeld == true
+        val wifiHeld = wifiLock?.isHeld == true
+        val watchCpu = snapshot.cpuRequired && (cpuHeld || !cpuRetry.exhausted)
+        val watchWifi = snapshot.wifiRequired && (wifiHeld || !wifiRetry.exhausted)
+        if (watchCpu || watchWifi) {
+            if (now >= healthCheckAt) healthCheckAt = now + LOCK_HEALTH_CHECK_MS
+        } else healthCheckAt = 0L
+        scheduleLockCheck()
+        publishLockHealth(cpuHeld, wifiHeld)
     }
 
     private fun ensureForeground(): Boolean {
@@ -345,8 +362,15 @@ class TerminalKeepaliveService : Service() {
     )
 
     private fun stopProtection() {
+        clearProtection()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun clearProtection() {
         stopping = true
         handler.removeCallbacksAndMessages(null)
+        lockCheckScheduledAt = 0L
         liveJob?.cancel()
         liveJob = null
         cancelTaskListNotification()
@@ -355,9 +379,63 @@ class TerminalKeepaliveService : Service() {
         foreground = false
         currentChannelId = null
         cpuRenewAt = 0L
+        healthCheckAt = 0L
+        cpuRetry.reset()
+        wifiRetry.reset()
+        publishLockHealth(wakeLock?.isHeld == true, wifiLock?.isHeld == true)
         TaskKeepaliveController.detach(this)
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    }
+
+    private class LockRetry {
+        var retryAt = 0L
+            private set
+        var attempts = 0
+            private set
+        var exhausted = false
+            private set
+        val pending get() = retryAt != 0L
+
+        fun tryAcquire(now: Long, acquire: () -> Boolean): Boolean {
+            if (exhausted || now < retryAt) return false
+            if (pending) attempts++
+            if (acquire()) {
+                reset()
+                return true
+            }
+            val delay = LOCK_RETRY_DELAYS_MS.getOrNull(attempts)
+            exhausted = delay == null
+            retryAt = if (delay != null) now + delay else 0L
+            return false
+        }
+
+        fun reset() {
+            retryAt = 0L
+            attempts = 0
+            exhausted = false
+        }
+    }
+
+    private fun publishLockHealth(cpuHeld: Boolean, wifiHeld: Boolean) {
+        TaskKeepaliveController.updateLockHealth(
+            instance = this,
+            cpuHeld = cpuHeld,
+            wifiHeld = wifiHeld,
+            cpuRetryAttempts = cpuRetry.attempts,
+            cpuRetryPending = cpuRetry.pending,
+            cpuRetryExhausted = cpuRetry.exhausted,
+            wifiRetryAttempts = wifiRetry.attempts,
+            wifiRetryPending = wifiRetry.pending,
+            wifiRetryExhausted = wifiRetry.exhausted
+        )
+    }
+
+    private fun scheduleLockCheck() {
+        val next = listOf(cpuRenewAt, healthCheckAt, cpuRetry.retryAt, wifiRetry.retryAt)
+            .filter { it > 0L }.minOrNull() ?: 0L
+        if (lockCheckScheduledAt == next) return
+        handler.removeCallbacks(checkLocks)
+        lockCheckScheduledAt = next
+        if (next != 0L) handler.postDelayed(checkLocks, (next - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
     }
 
     private fun acquireCpuLock(): Boolean {
@@ -389,8 +467,8 @@ class TerminalKeepaliveService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun acquireWifiLock() {
-        runCatching {
+    private fun acquireWifiLock(): Boolean {
+        return runCatching {
             val manager = checkNotNull(applicationContext.getSystemService(WifiManager::class.java))
             val lock = wifiLock ?: manager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AiCode:ActiveTasks")
                 .apply { setReferenceCounted(false) }
@@ -400,7 +478,9 @@ class TerminalKeepaliveService : Service() {
                 check(lock.isHeld) { "Wi-Fi lock was not held after acquisition" }
                 FileLogger.i(TAG, "Wi-Fi lock acquired; held=true")
             }
+            lock.isHeld
         }.onFailure { FileLogger.w(TAG, "Wi-Fi lock acquisition failed; held=${wifiLock?.isHeld == true} errorType=${it.javaClass.simpleName}") }
+            .getOrDefault(false)
     }
 
     private fun releaseWifiLock() {
@@ -422,6 +502,8 @@ class TerminalKeepaliveService : Service() {
         private const val AGENT_CHANNEL_ID = "agent_live"
         private const val CPU_TIMEOUT_MS = 10 * 60 * 1000L
         private const val CPU_RENEW_MS = 5 * 60 * 1000L
+        private const val LOCK_HEALTH_CHECK_MS = 60_000L
+        private val LOCK_RETRY_DELAYS_MS = longArrayOf(1_000L, 3_000L, 10_000L)
         private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
         fun enablePersistent(context: Context): Boolean = TaskKeepaliveController.retryPersistent(context)

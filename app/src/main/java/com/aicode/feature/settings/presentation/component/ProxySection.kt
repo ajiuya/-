@@ -93,7 +93,12 @@ internal fun ProxySection(
                 onSelect = xrayViewModel::select,
                 onStart = xrayViewModel::start,
                 onStop = xrayViewModel::stop,
-                onTestLatency = xrayViewModel::testLatency
+                onTestLatency = xrayViewModel::testLatency,
+                onSetEnhancedKeepalive = xrayViewModel::setEnhancedKeepalive,
+                onSetRouteChecks = xrayViewModel::setRouteChecks,
+                onSetBackup = xrayViewModel::setBackup,
+                onSetRestoreOnOpen = xrayViewModel::setRestoreOnOpen,
+                onRetry = xrayViewModel::retry
             )
             if (state.running) {
                 SettingsGroup {

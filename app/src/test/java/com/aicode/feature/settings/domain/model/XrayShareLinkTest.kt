@@ -78,6 +78,29 @@ class XrayShareLinkTest {
     }
 
     @Test
+    fun trojanAcceptsBothCertificateFlagsWithoutChangingTlsSettings() {
+        val link = trojan.replace(sni, "192.0.2.7") + "&fp=firefox"
+        val expected = XrayNode.parse(link).outbound()
+        for (flags in listOf("insecure=0&allowInsecure=0", "allowInsecure=false&INSECURE=0", "insecure=FALSE&allowInsecure=0")) {
+            assertEquals(expected, XrayNode.parse("$link&$flags").outbound())
+        }
+        val tls = expected.getValue("streamSettings").jsonObject.getValue("tlsSettings").jsonObject
+        assertEquals(JsonPrimitive("192.0.2.7"), tls["serverName"])
+        assertEquals(JsonPrimitive("firefox"), tls["fingerprint"])
+        assertNull(tls["allowInsecure"])
+    }
+
+    @Test
+    fun neitherCertificateFlagCanOverrideTheOtherOrRepeat() {
+        for (flags in listOf("insecure=1&allowInsecure=0", "allowInsecure=0&insecure=1",
+            "allowInsecure=true&insecure=false", "insecure=0&allowInsecure=true", "insecure=unknown&allowInsecure=0")) {
+            assertRejected("$trojan&$flags", XrayNode.UnsupportedSecurity::class.java)
+        }
+        assertRejected("$trojan&insecure=0&%69nsecure=0")
+        assertRejected("$trojan&allowInsecure=0&ALLOWINSECURE=0")
+    }
+
+    @Test
     fun credentialsStayOutOfDisplayNamesAndNodeDescriptions() {
         val link = vmessLink { put("ps", id) }
         val vmess = XrayNode.parse(link)
@@ -98,8 +121,132 @@ class XrayShareLinkTest {
     }
 
     @Test
+    fun vlessTlsWebSocketPreservesHostPathSniAndPlainTextLabel() {
+        val node = XrayNode.parse("vless://$id@$address:443/?encryption=none&security=tls&type=ws" +
+            "&host=ws.example.test&path=%2Fchat%3Fed%3D2048&serverName=$sni&allowInsecure=false&flow=#West | Route 1")
+        assertEquals("West | Route 1", node.displayName)
+        val outbound = node.outbound()
+        assertNull(outbound.getValue("settings").jsonObject["flow"])
+        val stream = outbound.getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("tls"), stream["security"])
+        assertEquals(JsonPrimitive(sni), stream.getValue("tlsSettings").jsonObject["serverName"])
+        val ws = stream.getValue("wsSettings").jsonObject
+        assertEquals(JsonPrimitive("ws.example.test"), ws["host"])
+        assertEquals(JsonPrimitive("/chat?ed=2048"), ws["path"])
+    }
+
+    @Test
+    fun realityAllowsRawWithoutVisionAndGrpcWithServiceAndAuthority() {
+        val key = "A".repeat(43)
+        val link = "vless://$id@$address:443?security=reality&publicKey=$key&shortId=1122&sni=$sni&fp=chrome"
+        val raw = XrayNode.parse("$link&type=raw").outbound()
+        assertNull(raw.getValue("settings").jsonObject["flow"])
+        assertEquals(JsonPrimitive("tcp"), raw.getValue("streamSettings").jsonObject["network"])
+        val grpc = XrayNode.parse("$link&type=grpc&serviceName=api&authority=$sni&mode=multi").outbound()
+            .getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive(key), grpc.getValue("realitySettings").jsonObject["password"])
+        assertEquals(JsonPrimitive("1122"), grpc.getValue("realitySettings").jsonObject["shortId"])
+        val options = grpc.getValue("grpcSettings").jsonObject
+        assertEquals(JsonPrimitive("api"), options["serviceName"])
+        assertEquals(JsonPrimitive(sni), options["authority"])
+        assertEquals(JsonPrimitive(true), options["multiMode"])
+        assertRejected("$link&type=grpc&flow=xtls-rprx-vision", UnsupportedOperationException::class.java)
+    }
+
+    @Test
+    fun httpUpgradeXhttpAndVmessGrpcUseTransportSpecificKeys() {
+        val upgrade = XrayNode.parse(trojan.replace("type=tcp", "type=httpupgrade") + "&host=$sni&path=%2Fup")
+            .outbound().getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("/up"), upgrade.getValue("httpupgradeSettings").jsonObject["path"])
+        val xhttp = XrayNode.parse("vless://$id@$address:443?type=xhttp&security=tls&mode=stream-up&host=$sni&path=%2Fx")
+            .outbound().getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("stream-up"), xhttp.getValue("xhttpSettings").jsonObject["mode"])
+        assertEquals(JsonPrimitive(sni), xhttp.getValue("tlsSettings").jsonObject["serverName"])
+        val grpc = XrayNode.parse(vmessLink {
+            put("net", "grpc"); put("type", "gun"); put("path", "echo"); put("tls", "tls")
+        }).outbound().getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("echo"), grpc.getValue("grpcSettings").jsonObject["serviceName"])
+    }
+
+    @Test
+    fun shadowsocksAeadReadsSip002AndLegacyLinksWithoutExposingCredentials() {
+        val login = "aes-256-gcm:$password"
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(login.encodeToByteArray())
+        val legacy = Base64.getEncoder().encodeToString("$login@$address:8388".encodeToByteArray())
+        val node = XrayNode.parse("ss://$encoded@$address:8388/#Edge 3")
+        assertEquals("Edge 3", node.displayName)
+        assertEquals(node.outbound(), XrayNode.parse("ss://$legacy").outbound())
+        assertEquals(JsonPrimitive("shadowsocks"), node.outbound()["protocol"])
+        val server = node.outbound().getValue("settings").jsonObject
+        assertEquals(JsonPrimitive("aes-256-gcm"), server["method"])
+        assertEquals(JsonPrimitive(password), server["password"])
+        assertEquals(JsonPrimitive(8388), server["port"])
+        assertFalse(password in XrayNode.parse("ss://$legacy#$encodedPassword").displayName)
+        assertFalse(encoded in XrayNode.parse("ss://$encoded@$address:8388#$encoded").displayName)
+        assertRejected("ss://$encoded@$address:8388/?plugin=other", UnsupportedOperationException::class.java)
+        assertRejected("ss://none:test@$address:8388", UnsupportedOperationException::class.java)
+    }
+
+    @Test
+    fun supportedTransportMatrixKeepsTlsAndUsesOnlyTheRightTransportSettings() {
+        for (network in listOf("tcp", "ws", "grpc", "httpupgrade", "xhttp")) {
+            val links = listOf(
+                "vless://$id@$address:443?type=$network&security=tls&sni=$sni",
+                trojan.replace("type=tcp", "type=$network"),
+                vmessLink {
+                    put("net", network)
+                    put("tls", "tls")
+                    put("sni", sni)
+                    put("host", "")
+                    put("path", "")
+                }
+            )
+            for (link in links) {
+                val stream = XrayNode.parse(link).outbound().getValue("streamSettings").jsonObject
+                assertEquals(JsonPrimitive(network), stream["network"])
+                assertEquals(JsonPrimitive("tls"), stream["security"])
+                assertEquals(JsonPrimitive(sni), stream.getValue("tlsSettings").jsonObject["serverName"])
+                val expected = setOf("network", "security", "tlsSettings")
+                assertEquals(if (network == "tcp") expected else expected + "${network}Settings", stream.keys)
+            }
+        }
+        val reality = "vless://$id@$address:443?security=reality&pbk=${"A".repeat(43)}"
+        val stream = XrayNode.parse("$reality&type=splithttp&mode=packet-up").outbound().getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("reality"), stream["security"])
+        assertEquals(JsonPrimitive("packet-up"), stream.getValue("xhttpSettings").jsonObject["mode"])
+        for (network in listOf("ws", "httpupgrade")) {
+            assertRejected("$reality&type=$network", XrayNode.UnsupportedTransport::class.java)
+        }
+    }
+
+    @Test
+    fun shadowsocksRequiresAValidEndpointAndAeadCredentials() {
+        val method = "chacha20-ietf-poly1305"
+        val node = XrayNode.parse("ss://$method:$encodedPassword@[2001:db8::1]:8888#Test")
+        val server = node.outbound().getValue("settings").jsonObject
+        assertEquals(JsonPrimitive(method), server["method"])
+        assertEquals(JsonPrimitive("2001:db8::1"), server["address"])
+        assertEquals(JsonPrimitive(password), server["password"])
+        for (link in listOf("$method:@$address:443", "$method:p%00@$address:443", "$method:p@$address:0",
+            "$method:p@$address:443/extra", "$method:p@wrong@$address:443", "not*base64")) {
+            assertRejected("ss://$link")
+        }
+    }
+
+    @Test
+    fun expandedTransportsRejectUnsafeOrConflictingOptions() {
+        val link = "vless://$id@$address:443?security=tls&sni=$sni"
+        assertRejected("$link&serverName=other.example.test")
+        assertRejected("$link&type=ws&path=%2Fx%0Ainjected")
+        for (option in listOf("insecure=1", "allowInsecure=true", "type=xhttp&extra=%7B%7D", "type=grpc&mode=unknown", "type=ws&flow=xtls-rprx-vision")) {
+            assertRejected("$link&$option", UnsupportedOperationException::class.java)
+        }
+    }
+
+    @Test
     fun rejectsUnsupportedProtocolAndInsecureTrojanOptions() {
-        assertRejected("ss://fixture@$address:443", UnsupportedOperationException::class.java)
+        assertRejected("ss://fixture@$address:443")
+        assertRejected("unsupported://fixture@$address:443", XrayNode.UnsupportedProtocol::class.java)
         assertRejected(trojan.replace("security=tls", "security=none"), UnsupportedOperationException::class.java)
         assertRejected("$trojan&allowInsecure=1", UnsupportedOperationException::class.java)
     }
@@ -151,7 +298,8 @@ class XrayShareLinkTest {
         }
         for (raw in listOf(
             vmessLink { put("aid", 1) },
-            vmessLink { put("net", "grpc") },
+            vmessLink { put("net", "grpc"); put("type", "http") },
+            vmessLink { put("net", "kcp") },
             vmessLink { put("tls", "tls"); put("allowInsecure", true) }
         )) assertRejected(raw, UnsupportedOperationException::class.java)
     }

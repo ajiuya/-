@@ -7,6 +7,7 @@ import com.aicode.feature.agent.domain.context.CompactionProgress
 import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
@@ -17,6 +18,7 @@ import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import com.aicode.feature.settings.domain.model.ModelContextPolicy
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -34,20 +36,26 @@ class CompactionHierarchySelectionTest {
             .removeSuffix("\n</history-material>")
     }
 
-    @Test fun known128kModelUsesIndependentLeavesAndSourceOrderedMergeLevels() = runTest { assertHierarchy(128_000) }
-    @Test fun unknownSummaryModelUsesConservativeHierarchyDespiteLargeMainWindow() = runTest { assertHierarchy(0) }
+    @Test fun known128kModelUsesIndependentLeavesAndSourceOrderedMergeLevels() = runTest {
+        assertHierarchy(128_000, ReasoningEffort.HIGH)
+    }
+    @Test fun unknownSummaryModelUsesConservativeHierarchyDespiteLargeMainWindow() = runTest {
+        assertHierarchy(0, ReasoningEffort.LOW)
+    }
 
-    private suspend fun assertHierarchy(summaryContext: Int) {
+    private suspend fun assertHierarchy(summaryContext: Int, effort: ReasoningEffort) {
         val metadata = mockk<ModelMetadataService>()
         val prompts = mockk<SystemPromptProvider>()
         val settings = mockk<GeneralSettingsRepository>()
         val provider = mockk<AIProvider>(relaxed = true)
         val main = mockk<AIProvider>(relaxed = true)
+        val records = mockk<LlmCallRecordDao>(relaxed = true)
         val compactor = ContextCompactor(mockk<AgentMessageDao>(relaxed = true), metadata, prompts,
-            mockk<LlmCallRecordDao>(relaxed = true), settings, mockk<MessagePersistenceUseCase>(relaxed = true))
+            records, settings, mockk<MessagePersistenceUseCase>(relaxed = true))
         compactor.streamPolicy = CompactionStreamPolicy(retryDelayMs = 0)
         every { provider.providerId } returns "summary-provider"
         every { provider.model } returns "summary"
+        every { provider.reasoningCapability } returns null
         every { provider.maxOutputTokens } returns 32_768
         every { main.providerId } returns "main-provider"
         every { main.model } returns "large-chat"
@@ -55,10 +63,11 @@ class CompactionHierarchySelectionTest {
         coEvery { metadata.resolve("main-provider", any(), any()) } returns ModelMetadata("large-chat", contextTokens = 1_000_000)
         coEvery { metadata.resolve("summary-provider", any(), any()) } returns summaryMetadata
         coEvery { settings.compactionThresholdPercent() } returns 90
+        coEvery { settings.compactionReasoningEffort() } returns effort
         every { prompts.resolvePrompt(any()) } answers { "${firstArg<String>()} {{INSTRUCTION}}" }
         val progress = mutableListOf<CompactionProgress>()
         val requests = mutableListOf<Request>()
-        every { provider.completeStream(any(), any(), any(), "none") } answers {
+        every { provider.completeStream(any(), any(), any(), effort.apiValue) } answers {
             val request = Request(firstArg(), secondArg(), progress.last())
             requests += request
             flowOf(AIStreamChunk.Final(AIResponse(if (request.isLeaf) "LEAF_${requests.size}" else "MERGE_${requests.size}", stopReason = "stop")))
@@ -81,6 +90,12 @@ class CompactionHierarchySelectionTest {
         val merges = requests.filterNot(Request::isLeaf)
         assertTrue(leaves.size > 4)
         assertTrue(merges.any { it.level > 1 })
+        coVerify(exactly = 1) { settings.compactionReasoningEffort() }
+        verify(exactly = requests.size) { provider.completeStream(any(), any(), any(), effort.apiValue) }
+        coVerify(exactly = requests.size) { records.insert(match {
+            it.status == "success" && it.reasoningEffort == effort.apiValue &&
+                it.reasoningWire == "effort=${effort.apiValue}" && it.reasoningClampedFrom == null
+        }) }
         assertTrue(requests.take(leaves.size).all(Request::isLeaf))
         assertTrue(leaves.all { previous !in it.content && "LEAF_" !in it.content && "<previous-summary>" !in it.content })
         val cap = if (summaryContext > 0) 29_952 else 16_384

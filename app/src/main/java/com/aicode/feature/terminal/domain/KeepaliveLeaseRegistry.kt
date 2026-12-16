@@ -14,7 +14,15 @@ internal class KeepaliveLeaseRegistry(private val nowMillis: () -> Long) {
         val suspended: Boolean,
         val recoveryAttempts: Int = 0,
         val recoveryPending: Boolean = false,
-        val recoveryExhausted: Boolean = false
+        val recoveryExhausted: Boolean = false,
+        val cpuLockHeld: Boolean = false,
+        val wifiLockHeld: Boolean = false,
+        val cpuLockRetryAttempts: Int = 0,
+        val cpuLockRetryPending: Boolean = false,
+        val cpuLockRetryExhausted: Boolean = false,
+        val wifiLockRetryAttempts: Int = 0,
+        val wifiLockRetryPending: Boolean = false,
+        val wifiLockRetryExhausted: Boolean = false
     ) {
         val protected: Boolean get() = serviceRequired && foreground
         val activeRequired: Boolean get() = cpuRequired || wifiRequired
@@ -29,6 +37,14 @@ internal class KeepaliveLeaseRegistry(private val nowMillis: () -> Long) {
     private var recoveryAttempts = 0
     private var recoveryPending = false
     private var recoveryExhausted = false
+    private var cpuLockHeld = false
+    private var wifiLockHeld = false
+    private var cpuLockRetryAttempts = 0
+    private var cpuLockRetryPending = false
+    private var cpuLockRetryExhausted = false
+    private var wifiLockRetryAttempts = 0
+    private var wifiLockRetryPending = false
+    private var wifiLockRetryExhausted = false
 
     @Synchronized
     fun acquire(owner: String, cpu: Boolean, network: Boolean) {
@@ -97,6 +113,27 @@ internal class KeepaliveLeaseRegistry(private val nowMillis: () -> Long) {
     }
 
     @Synchronized
+    fun setLockState(
+        cpuHeld: Boolean,
+        wifiHeld: Boolean,
+        cpuRetryAttempts: Int,
+        cpuRetryPending: Boolean,
+        cpuRetryExhausted: Boolean,
+        wifiRetryAttempts: Int,
+        wifiRetryPending: Boolean,
+        wifiRetryExhausted: Boolean
+    ) {
+        this.cpuLockHeld = cpuHeld
+        this.wifiLockHeld = wifiHeld
+        this.cpuLockRetryAttempts = cpuRetryAttempts
+        this.cpuLockRetryPending = cpuRetryPending
+        this.cpuLockRetryExhausted = cpuRetryExhausted
+        this.wifiLockRetryAttempts = wifiRetryAttempts
+        this.wifiLockRetryPending = wifiRetryPending
+        this.wifiLockRetryExhausted = wifiRetryExhausted
+    }
+
+    @Synchronized
     fun setRecoveryState(attempts: Int, pending: Boolean, exhausted: Boolean = false) {
         recoveryAttempts = attempts
         recoveryPending = pending
@@ -119,7 +156,15 @@ internal class KeepaliveLeaseRegistry(private val nowMillis: () -> Long) {
             suspended = suspended,
             recoveryAttempts = recoveryAttempts,
             recoveryPending = recoveryPending,
-            recoveryExhausted = recoveryExhausted
+            recoveryExhausted = recoveryExhausted,
+            cpuLockHeld = cpuLockHeld,
+            wifiLockHeld = wifiLockHeld,
+            cpuLockRetryAttempts = cpuLockRetryAttempts,
+            cpuLockRetryPending = cpuLockRetryPending,
+            cpuLockRetryExhausted = cpuLockRetryExhausted,
+            wifiLockRetryAttempts = wifiLockRetryAttempts,
+            wifiLockRetryPending = wifiLockRetryPending,
+            wifiLockRetryExhausted = wifiLockRetryExhausted
         )
     }
 }

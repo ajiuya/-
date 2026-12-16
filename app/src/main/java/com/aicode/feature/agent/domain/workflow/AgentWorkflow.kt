@@ -1,10 +1,22 @@
 package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.RetryErrorInfo
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import kotlinx.coroutines.flow.Flow
+
+sealed interface CompactionFailureDetail {
+    data class UnsupportedReasoningEffort(
+        val rejected: ReasoningEffort?,
+        val supported: List<ReasoningEffort>
+    ) : CompactionFailureDetail
+
+    data object ContextLimit : CompactionFailureDetail
+    data object ModelNotFound : CompactionFailureDetail
+    data object QuotaExceeded : CompactionFailureDetail
+}
 
 /**
  * Agent 执行过程中向 UI 推送的分步事件。
@@ -105,8 +117,12 @@ sealed class AgentEvent {
 
     data class ContextUsage(val inputTokens: Int, val inputBudget: Int, val estimated: Boolean) : AgentEvent()
 
-    /** 上下文压缩失败（如压缩模型不可用）。携带失败原因，UI 展示为可展开的失败卡片；不落库。 */
-    data class CompactionFailed(val reason: String, val attemptId: String) : AgentEvent()
+    /** [reason] 仅用于匹配错误码；失败卡片只使用本地化文案和 [detail] 中的白名单值。 */
+    data class CompactionFailed(
+        val reason: String,
+        val attemptId: String,
+        val detail: CompactionFailureDetail? = null
+    ) : AgentEvent()
 
     /**
      * 整个流程因错误终止（如流式请求被网络中断、达到迭代上限）。与 [Completed] 区别：携带错误，UI 应展示错误而非成功。

@@ -4,6 +4,7 @@ import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.dao.RecoveryDaoFixture
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
@@ -13,11 +14,14 @@ import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
+import com.aicode.feature.agent.domain.provider.AnthropicAdapter
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
+import com.aicode.feature.agent.domain.provider.KeyRoutingWireFixture
 import com.aicode.feature.agent.domain.provider.KeySwitchOutcome
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
@@ -59,9 +63,10 @@ class ContextCompactorTest {
     private val originalSwitcher: suspend (Throwable, String, Set<String>) -> KeySwitchOutcome? = { _, _, _ -> null }
     private var switcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = originalSwitcher
 
-    private fun prepare(context: Int = 16_000) {
+    private fun prepare(context: Int = 16_000, model: String = "summary", effort: ReasoningEffort = ReasoningEffort.LOW) {
         every { provider.providerId } returns "provider"
-        every { provider.model } returns "summary"
+        every { provider.model } returns model
+        every { provider.reasoningCapability } returns null
         every { provider.maxOutputTokens } answers { outputLimit }
         every { provider.maxOutputTokens = any() } answers { outputLimit = firstArg() }
         every { provider.maxNetworkRetries } answers { retries }
@@ -72,10 +77,11 @@ class ContextCompactorTest {
         every { provider.streamIdleTimeoutMs = any() } answers { idle = firstArg() }
         every { provider.keySwitcher } answers { switcher }
         every { provider.keySwitcher = any() } answers { switcher = firstArg() }
-        coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata(id = "summary", contextTokens = context)
+        coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata(id = model, contextTokens = context)
         coEvery { settings.compactionThresholdPercent() } returns 90
+        coEvery { settings.compactionReasoningEffort() } returns effort
         every { prompts.resolvePrompt(any()) } returns "{{INSTRUCTION}}"
-        every { provider.completeStream(any(), any(), any(), any()) } returns complete()
+        every { provider.completeStream(any(), any(), any(), "low") } returns complete()
         every { persistence.nextTimestamp() } returnsMany listOf(300L, 301L)
         coEvery { persistence.matchesCompactionSource(any(), any()) } returns true
         coEvery { dao.pendingRecoveryAssistantIdsForCompaction(any()) } returns emptyList()
@@ -200,7 +206,7 @@ class ContextCompactorTest {
     @Test fun multipleBlocksMergePreviousAndRetainLatestGoalWithStableAttemptId() = runTest {
         prepare()
         val requests = mutableListOf<List<AgentMessage>>()
-        every { provider.completeStream(any(), capture(requests), any(), "none") } returns complete()
+        every { provider.completeStream(any(), capture(requests), any(), "low") } returns complete()
         val events = mutableListOf<AgentEvent>()
         val original = history()
         val result = compactor.compactIfNeeded(original, provider, force = true, onEvent = { events.add(it) })
@@ -224,8 +230,108 @@ class ContextCompactorTest {
         assertEquals(100, events.progress().last().percent)
         assertTrue(events.progress().zipWithNext().all { (a, b) -> a.percent <= b.percent })
         assertRestored()
-        coVerify(exactly = requests.size) { records.insert(match { it.status == "success" && it.reasoningEffort == "none" }) }
+        coVerify(exactly = 1) { settings.compactionReasoningEffort() }
+        verify(exactly = requests.size) { provider.completeStream(any(), any(), any(), "low") }
+        coVerify(exactly = requests.size) { records.insert(match {
+            it.status == "success" && it.reasoningEffort == "low" && it.reasoningWire == "effort=low" && it.reasoningClampedFrom == null
+        }) }
         coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
+    }
+
+    @Test fun astraCannotDisableReasoningAndRecordsBothRequestedAndEffectiveEffort() = runTest {
+        prepare(200_000, model = "gpt-6.3-astra", effort = ReasoningEffort.NONE)
+
+        assertTrue(compactor.compactIfNeeded(history(), provider, force = true).compacted)
+
+        verify(exactly = 1) { provider.completeStream(any(), any(), any(), "low") }
+        coVerify(exactly = 1) { records.insert(match {
+            it.status == "success" && it.reasoningEffort == "none" && it.reasoningWire == "effort=low" && it.reasoningClampedFrom == "none"
+        }) }
+    }
+
+    private fun prepareAnthropic(wire: KeyRoutingWireFixture): AnthropicAdapter {
+        val modelId = "claude-sonnet-4-5"
+        prepare(200_000, model = modelId, effort = ReasoningEffort.HIGH)
+        coEvery { metadata.resolve(any(), any(), modelId) } returns ModelMetadata(
+            id = modelId, contextTokens = 200_000, outputTokens = 64_000,
+            supportsReasoning = true, reasoningBudgetMin = 1_024
+        )
+        return AnthropicAdapter(wire.api(AnthropicApi::class.java)).apply {
+            baseUrl = wire.baseUrl
+            model = modelId
+            maxOutputTokens = 64_000
+        }
+    }
+
+    @Test fun anthropicHighFitsRollingSummaryAndRecordsEffectiveBudget() = runTest {
+        assertAnthropicCompactionBudget(hierarchical = false)
+    }
+
+    @Test fun anthropicHighFitsEveryLeafAndMergeAndRecordsEffectiveBudget() = runTest {
+        assertAnthropicCompactionBudget(hierarchical = true)
+    }
+
+    @Test fun anthropicUsesLowAtExactMinimumBudget() = runTest {
+        assertAnthropicCompactionBudget(hierarchical = false, modelLimit = 5_120, expectedBudget = 1_024)
+    }
+
+    private suspend fun assertAnthropicCompactionBudget(
+        hierarchical: Boolean, modelLimit: Int = 64_000, expectedBudget: Int = 4_096
+    ) {
+        val reply = KeyRoutingWireFixture.Reply(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"handoff\"}}\n\n" +
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" +
+                "data: {\"type\":\"message_stop\"}\n\n", streaming = true
+        )
+        KeyRoutingWireFixture(*Array(16) { reply }).use { wire ->
+            val adapter = prepareAnthropic(wire).apply { maxOutputTokens = modelLimit }
+            if (hierarchical) compactor.streamPolicy = compactor.streamPolicy.copy(materialTokens = 4_096)
+            val events = mutableListOf<AgentEvent>()
+            val result = compactor.compactIfNeeded(history(), adapter, force = true, onEvent = { events += it })
+            assertTrue(events.filterIsInstance<AgentEvent.CompactionFailed>().toString(), result.compacted)
+            assertEquals(hierarchical, events.progress().any { it.phase == CompactionPhase.MERGING })
+            val requests = wire.requests()
+            assertTrue(requests.isNotEmpty())
+            for (request in requests) {
+                assertEquals(minOf(8_192, modelLimit), request.body["max_tokens"].asInt)
+                assertEquals(expectedBudget, request.body.getAsJsonObject("thinking")["budget_tokens"].asInt)
+            }
+            coVerify(exactly = requests.size) { records.insert(match {
+                it.status == "success" && it.reasoningEffort == "high" &&
+                    it.reasoningWire == "budget=$expectedBudget" && it.reasoningClampedFrom == "high"
+            }) }
+            assertEquals(modelLimit, adapter.maxOutputTokens)
+            assertNull(adapter.requestOutputTokenLimit)
+            assertNull(adapter.reasoningCapability)
+        }
+    }
+
+    @Test fun anthropicNoThinkingLevelFitsFailsBeforeSendingAndRestoresSettings() = runTest {
+        KeyRoutingWireFixture().use { wire ->
+            val adapter = prepareAnthropic(wire).apply { maxOutputTokens = 5_119 }
+            val events = mutableListOf<AgentEvent>()
+            val original = history()
+            val result = compactor.compactIfNeeded(original, adapter, force = true, onEvent = { events += it })
+            assertFalse(result.compacted)
+            assertSame(original, result.messages)
+            assertTrue(wire.requests().isEmpty())
+            assertEquals("compaction_budget_unreachable", events.filterIsInstance<AgentEvent.CompactionFailed>().single().reason)
+            assertEquals(5_119, adapter.maxOutputTokens)
+            assertNull(adapter.requestOutputTokenLimit)
+            assertNull(adapter.reasoningCapability)
+        }
+    }
+
+    @Test fun toggleOnlyModelOmitsUnsupportedReasoningLevel() = runTest {
+        prepare(200_000, model = "kimi-k2.5", effort = ReasoningEffort.HIGH)
+        every { provider.completeStream(any(), any(), any(), null) } returns complete()
+
+        assertTrue(compactor.compactIfNeeded(history(), provider, force = true).compacted)
+
+        verify(exactly = 1) { provider.completeStream(any(), any(), any(), null) }
+        coVerify(exactly = 1) { records.insert(match {
+            it.status == "success" && it.reasoningEffort == "high" && it.reasoningWire == "omitted"
+        }) }
     }
 
     @Test fun separateAttemptsHaveDifferentIds() = runTest {
@@ -403,7 +509,7 @@ class ContextCompactorTest {
         coEvery { dao.getMessagesBySessionOnce("session") } returns rows
         coEvery { dao.pendingRecoveryAssistantIdsForCompaction("session") } returns listOf(declaration.id)
         val requests = mutableListOf<List<AgentMessage>>()
-        every { provider.completeStream(any(), capture(requests), any(), "none") } returns complete()
+        every { provider.completeStream(any(), capture(requests), any(), "low") } returns complete()
 
         val result = compactor.compactIfNeeded(original, provider, sessionId = "session", currentInputTokens = 15_000)
 
@@ -512,7 +618,7 @@ class ContextCompactorTest {
 
     @Test fun streamBypassDisablesHiddenRetriesAndRestoresEveryProperty() = runTest {
         prepare()
-        every { provider.completeStream(any(), any(), any(), "none") } returns flow {
+        every { provider.completeStream(any(), any(), any(), "low") } returns flow {
             assertEquals(0, provider.maxNetworkRetries)
             assertNull(provider.keySwitcher)
             assertEquals(120_000L, provider.firstByteTimeoutMs)
@@ -532,7 +638,7 @@ class ContextCompactorTest {
         )) {
             provider.maxOutputTokens = configured
             coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("summary", contextTokens = 200_000, outputTokens = metadataLimit)
-            every { provider.completeStream(any(), any(), any(), "none") } returns flow {
+            every { provider.completeStream(any(), any(), any(), "low") } returns flow {
                 assertEquals(expected, provider.maxOutputTokens)
                 emit(AIStreamChunk.Final(AIResponse("summary", stopReason = "stop")))
             }

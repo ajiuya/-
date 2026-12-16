@@ -112,6 +112,17 @@ class TaskKeepaliveControllerTest {
     }
 
     @Test
+    fun taskRemovalClearsDeferredProxyResumeFlagInTheSamePreferences() {
+        val preferences = context.getSharedPreferences(TaskKeepaliveController.PREFS, Context.MODE_PRIVATE)
+        assertTrue(preferences.edit().putBoolean(TaskKeepaliveController.XRAY_PENDING, true).commit())
+
+        TaskKeepaliveController.onTaskRemoved(context)
+
+        assertTrue(TaskKeepaliveController.isSuspended(context))
+        assertFalse(preferences.getBoolean(TaskKeepaliveController.XRAY_PENDING, true))
+    }
+
+    @Test
     fun staleWorkerReadCannotOverrideUserDisable() {
         val revision = TaskKeepaliveController.persistentRevision()
         TaskKeepaliveController.setPersistent(context, false)

@@ -12,6 +12,7 @@ import android.os.Process
 import androidx.work.Configuration
 import androidx.hilt.work.HiltWorkerFactory
 import com.aicode.core.net.AppProxy
+import com.aicode.core.net.LoopbackProxy
 import com.aicode.core.ui.ThumbnailCache
 import com.aicode.core.util.AILogger
 import com.aicode.core.util.FileLogger
@@ -24,6 +25,7 @@ import com.aicode.feature.agent.domain.mcp.McpManager
 import com.aicode.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aicode.feature.settings.data.repository.LanguageSettingsRepository
 import com.aicode.feature.settings.data.repository.LogSettingsRepository
+import com.aicode.feature.settings.data.repository.XrayRuntimeSettings
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.presentation.component.SponsorImageLoader
 import com.aicode.feature.terminal.domain.KeepaliveWorker
@@ -160,6 +162,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 全局代理入口：必须在任何 Hilt 注入 / OkHttpClient 构建之前设置，
         // 使 App 侧全部 HTTP 链路（对话、MCP、更新检查等）按需走全局/提供商代理。
         // 用 base 而非下文才定义的局部 context：attachBaseContext 阶段 base 即合法 Context。
+        if (XrayRuntimeSettings(base).pending) AppProxy.embedded = LoopbackProxy.unavailable
         AppProxy.applyGlobal(base)
         val tag = base.getSharedPreferences(LANG_PREFS, android.content.Context.MODE_PRIVATE)
             .getString(LANG_KEY, null)

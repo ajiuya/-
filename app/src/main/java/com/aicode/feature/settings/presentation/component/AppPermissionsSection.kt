@@ -38,12 +38,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.R
 import com.aicode.core.theme.Spacing
 import com.aicode.feature.accessibility.isAjiuAccessibilityServiceEnabled
 import com.aicode.feature.accessibility.openAccessibilitySettings
 import com.aicode.feature.agent.domain.shizuku.ShizukuState
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
+import com.aicode.feature.terminal.domain.KeepaliveLeaseRegistry
+import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Activity
 import compose.icons.feathericons.Bell
@@ -272,6 +275,8 @@ internal fun BackgroundRunSection(
     onToggleApprovalNotification: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val keepaliveHealth by TaskKeepaliveController.states.collectAsStateWithLifecycle()
+    var batteryExempt by remember(context) { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var showNotificationDeniedDialog by remember { mutableStateOf(false) }
     // 通知权限申请成功后要打开的目标开关回调。
     var pendingNotificationToggle by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
@@ -289,6 +294,11 @@ internal fun BackgroundRunSection(
         } else {
             showNotificationDeniedDialog = true
         }
+    }
+
+    LifecycleResumeEffect(Unit) {
+        batteryExempt = isIgnoringBatteryOptimizations(context)
+        onPauseOrDispose { }
     }
 
     fun toggleWithNotificationPermission(onToggle: (Boolean) -> Unit, enabled: Boolean) {
@@ -319,6 +329,29 @@ internal fun BackgroundRunSection(
                         onCheckedChange = { enabled ->
                             toggleWithNotificationPermission(onToggleKeepalive, enabled)
                         }
+                    )
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.Shield,
+                title = stringResource(R.string.keepalive_health_protection_title),
+                subtitle = keepaliveHealthSummary(keepaliveHealth)
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.Zap,
+                title = stringResource(R.string.keepalive_health_battery_title),
+                subtitle = stringResource(R.string.keepalive_health_battery_subtitle),
+                onClick = { openBatteryOptimizationSettings(context, batteryExempt) },
+                trailing = {
+                    Text(
+                        text = stringResource(
+                            if (batteryExempt) R.string.keepalive_health_battery_exempt
+                            else R.string.keepalive_health_battery_optimized
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             )
@@ -440,6 +473,52 @@ private fun PermissionDeniedDialog(
             }
         }
     )
+}
+
+@Composable
+private fun keepaliveHealthSummary(state: KeepaliveLeaseRegistry.Snapshot): String {
+    val service = when {
+        state.suspended -> stringResource(R.string.keepalive_health_service_suspended)
+        state.protected -> stringResource(R.string.keepalive_health_service_confirmed)
+        !state.serviceRequired -> stringResource(R.string.keepalive_health_service_idle)
+        state.recoveryPending -> stringResource(R.string.keepalive_health_service_recovering, state.recoveryAttempts + 1)
+        state.recoveryExhausted -> stringResource(R.string.keepalive_health_service_exhausted)
+        state.startPending -> stringResource(R.string.keepalive_health_service_starting)
+        else -> stringResource(R.string.keepalive_health_service_unavailable)
+    }
+    val cpu = when {
+        state.cpuLockHeld -> stringResource(R.string.keepalive_health_cpu_measured)
+        !state.cpuRequired -> stringResource(R.string.keepalive_health_cpu_on_demand)
+        state.cpuLockRetryPending -> stringResource(
+            R.string.keepalive_health_cpu_retry, state.cpuLockRetryAttempts + 1
+        )
+        state.cpuLockRetryExhausted -> stringResource(R.string.keepalive_health_cpu_exhausted)
+        else -> stringResource(R.string.keepalive_health_cpu_unconfirmed)
+    }
+    val wifi = when {
+        state.wifiLockHeld -> stringResource(R.string.keepalive_health_wifi_measured)
+        !state.wifiRequired -> stringResource(R.string.keepalive_health_wifi_on_demand)
+        state.wifiLockRetryPending -> stringResource(
+            R.string.keepalive_health_wifi_retry, state.wifiLockRetryAttempts + 1
+        )
+        state.wifiLockRetryExhausted -> stringResource(R.string.keepalive_health_wifi_exhausted)
+        else -> stringResource(R.string.keepalive_health_wifi_unconfirmed)
+    }
+    return stringResource(R.string.keepalive_health_summary, service, cpu, wifi)
+}
+
+private fun openBatteryOptimizationSettings(context: android.content.Context, batteryExempt: Boolean) {
+    val intent = if (batteryExempt) {
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    } else {
+        Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        )
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+    }
 }
 
 /** Android 13+ 需通知权限；更低版本无需。 */

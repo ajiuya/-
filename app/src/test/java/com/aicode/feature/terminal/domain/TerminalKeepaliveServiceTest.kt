@@ -120,6 +120,85 @@ class TerminalKeepaliveServiceTest {
     }
 
     @Test
+    fun cpuLockLossIsRepairedBeforeRenewalWithoutMovingTheDeadline() {
+        val service = start(cpu = true, network = false)
+        val renewal = service.javaClass.getDeclaredField("cpuRenewAt").apply { isAccessible = true }
+        val deadline = renewal.getLong(service)
+        val wake = ShadowPowerManager.getLatestWakeLock()
+        assertTrue(wake.isHeld)
+        wake.release()
+        val main = shadowOf(Looper.getMainLooper())
+        main.idleFor(Duration.ofSeconds(59))
+        assertFalse(wake.isHeld)
+        main.idleFor(Duration.ofSeconds(1))
+        assertTrue(wake.isHeld)
+        assertTrue(TaskKeepaliveController.states.value.cpuLockHeld)
+        assertEquals(deadline, renewal.getLong(service))
+        main.idleFor(Duration.ofMinutes(4))
+        assertTrue(renewal.getLong(service) > deadline)
+        assertEquals(0, shadowOf(context.getSystemService(WifiManager::class.java)).activeLockCount)
+    }
+
+    @Test
+    fun wifiOnlyDemandReacquiresALostWifiLockWithoutTakingACpuLock() {
+        ShadowPowerManager.clearWakeLocks()
+        val service = start(cpu = false, network = true)
+        val wifi = shadowOf(context.getSystemService(WifiManager::class.java))
+        val lock = service.javaClass.getDeclaredField("wifiLock").apply { isAccessible = true }
+            .get(service) as WifiManager.WifiLock
+        assertTrue(lock.isHeld)
+        assertTrue(TaskKeepaliveController.snapshot().wifiLockHeld)
+        assertFalse(TaskKeepaliveController.snapshot().cpuRequired)
+        assertFalse(TaskKeepaliveController.snapshot().cpuLockHeld)
+
+        lock.release()
+        assertEquals(0, wifi.activeLockCount)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(1))
+
+        assertTrue(lock.isHeld)
+        assertEquals(1, wifi.activeLockCount)
+        assertTrue(TaskKeepaliveController.snapshot().wifiLockHeld)
+        assertFalse(TaskKeepaliveController.snapshot().cpuLockHeld)
+        assertTrue(ShadowPowerManager.getLatestWakeLock()?.isHeld != true)
+    }
+
+    @Test
+    fun wifiOnlyRetryRecoversAndIdlePersistentServiceCancelsChecks() {
+        ShadowPowerManager.clearWakeLocks()
+        val service = start(cpu = false, network = false)
+        TaskKeepaliveController.setPersistent(context, true)
+        val wifi = context.getSystemService(WifiManager::class.java)
+        val lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "test:wifi-only")
+            .apply { setReferenceCounted(false) }
+        service.javaClass.getDeclaredField("wifiLock").apply { isAccessible = true }.set(service, lock)
+        val wifiShadow = Shadow.extract<ShadowWifiManager.ShadowWifiLock>(lock)
+        val main = shadowOf(Looper.getMainLooper())
+        mockkObject(wifiShadow, recordPrivateCalls = true)
+        try {
+            every { wifiShadow["acquire"]() } throws SecurityException("rejected")
+            TaskKeepaliveController.acquire(context, owner, cpu = false, network = true)
+            main.idleFor(Duration.ofMillis(999))
+            assertTrue(TaskKeepaliveController.states.value.wifiLockRetryPending)
+            assertFalse(TaskKeepaliveController.states.value.wifiLockHeld)
+        } finally { unmockkObject(wifiShadow) }
+        main.idleFor(Duration.ofMillis(1))
+        assertTrue(lock.isHeld)
+        assertTrue(TaskKeepaliveController.states.value.wifiLockHeld)
+        assertFalse(TaskKeepaliveController.states.value.wifiLockRetryPending)
+        assertEquals(0, TaskKeepaliveController.states.value.wifiLockRetryAttempts)
+        assertEquals(0, TaskKeepaliveController.states.value.recoveryAttempts)
+        TaskKeepaliveController.release(context, owner)
+        assertTrue(TaskKeepaliveController.isProtected())
+        assertFalse(TaskKeepaliveController.states.value.wifiLockHeld)
+        assertFalse(lock.isHeld)
+        val scheduled = service.javaClass.getDeclaredField("lockCheckScheduledAt").apply { isAccessible = true }
+        assertEquals(0L, scheduled.getLong(service))
+        main.idleFor(Duration.ofMinutes(6))
+        assertEquals(0, shadowOf(wifi).activeLockCount)
+        assertTrue(ShadowPowerManager.getLatestWakeLock()?.isHeld != true)
+    }
+
+    @Test
     fun taskRemovalSuspendsProtectionAndLateLeasesCannotRestartIt() {
         val service = start(cpu = true)
         val wake = ShadowPowerManager.getLatestWakeLock()
@@ -218,6 +297,10 @@ class TerminalKeepaliveServiceTest {
         ))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals("agent_live", shadowOf(service).lastForegroundNotification.channelId)
+        val wake = ShadowPowerManager.getLatestWakeLock()
+        wake.release()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(1))
+        assertTrue(wake.isHeld)
     }
 
     @Test
@@ -523,6 +606,88 @@ class TerminalKeepaliveServiceTest {
             verify(exactly = 0) { FileLogger.e(any(), match { it.contains("private task details") }, any()) }
             verify(exactly = 0) { FileLogger.w(any(), match { it.contains("private task details") }, any()) }
         } finally { unmockkObject(cpuShadow, networkShadow, FileLogger) }
+    }
+
+    @Test
+    fun failedCpuAndWifiLockAcquisitionsRetryWithBackoffThenStopAfterThreeRetries() {
+        val service = start(cpu = false, network = false)
+        val cpuLock = service.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "test:cpu-retry")
+            .apply { setReferenceCounted(false) }
+        val wifiLock = context.getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "test:wifi-retry")
+            .apply { setReferenceCounted(false) }
+        val cpuShadow = shadowOf(cpuLock)
+        val wifiShadow = Shadow.extract<ShadowWifiManager.ShadowWifiLock>(wifiLock)
+        service.javaClass.getDeclaredField("wakeLock").apply { isAccessible = true }.set(service, cpuLock)
+        service.javaClass.getDeclaredField("wifiLock").apply { isAccessible = true }.set(service, wifiLock)
+        mockkObject(cpuShadow, wifiShadow, FileLogger, recordPrivateCalls = true)
+        try {
+            every { cpuShadow["acquire"](any<Long>()) } throws SecurityException("private")
+            every { wifiShadow["acquire"]() } throws SecurityException("private")
+            every { FileLogger.e(any(), any(), any()) } just Runs
+            every { FileLogger.w(any(), any(), any()) } just Runs
+            every { FileLogger.i(any(), any()) } just Runs
+            TaskKeepaliveController.acquire(context, owner, cpu = true, network = true)
+            assertTrue(TaskKeepaliveController.snapshot().cpuLockRetryPending)
+            assertTrue(TaskKeepaliveController.snapshot().wifiLockRetryPending)
+            repeat(30) { service.reconcileTasks() }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(999))
+            verify(exactly = 1) { cpuShadow["acquire"](any<Long>()) }
+            verify(exactly = 1) { wifiShadow["acquire"]() }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
+            assertEquals(1, TaskKeepaliveController.snapshot().cpuLockRetryAttempts)
+            assertEquals(1, TaskKeepaliveController.snapshot().wifiLockRetryAttempts)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+
+            assertEquals(3, TaskKeepaliveController.snapshot().cpuLockRetryAttempts)
+            assertEquals(3, TaskKeepaliveController.snapshot().wifiLockRetryAttempts)
+            assertTrue(TaskKeepaliveController.snapshot().cpuLockRetryExhausted)
+            assertTrue(TaskKeepaliveController.snapshot().wifiLockRetryExhausted)
+            assertFalse(TaskKeepaliveController.snapshot().cpuLockRetryPending)
+            assertFalse(TaskKeepaliveController.snapshot().wifiLockRetryPending)
+            assertFalse(TaskKeepaliveController.snapshot().cpuLockHeld)
+            assertFalse(TaskKeepaliveController.snapshot().wifiLockHeld)
+            verify(exactly = 4) { cpuShadow["acquire"](any<Long>()) }
+            verify(exactly = 4) { wifiShadow["acquire"]() }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(10))
+            verify(exactly = 4) { cpuShadow["acquire"](any<Long>()) }
+            verify(exactly = 4) { wifiShadow["acquire"]() }
+        } finally { unmockkObject(cpuShadow, wifiShadow, FileLogger) }
+    }
+
+    @Test
+    fun endingActiveDemandCancelsPendingLockRetriesAndTheirTimer() {
+        val service = start(cpu = false, network = false)
+        val cpuLock = service.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "test:cancel-cpu")
+            .apply { setReferenceCounted(false) }
+        val wifiLock = context.getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "test:cancel-wifi")
+            .apply { setReferenceCounted(false) }
+        val cpuShadow = shadowOf(cpuLock)
+        val wifiShadow = Shadow.extract<ShadowWifiManager.ShadowWifiLock>(wifiLock)
+        service.javaClass.getDeclaredField("wakeLock").apply { isAccessible = true }.set(service, cpuLock)
+        service.javaClass.getDeclaredField("wifiLock").apply { isAccessible = true }.set(service, wifiLock)
+        mockkObject(cpuShadow, wifiShadow, FileLogger, recordPrivateCalls = true)
+        try {
+            every { cpuShadow["acquire"](any<Long>()) } throws SecurityException("private")
+            every { wifiShadow["acquire"]() } throws SecurityException("private")
+            every { FileLogger.e(any(), any(), any()) } just Runs
+            every { FileLogger.w(any(), any(), any()) } just Runs
+            every { FileLogger.i(any(), any()) } just Runs
+            TaskKeepaliveController.acquire(context, owner, cpu = true, network = true)
+            assertTrue(TaskKeepaliveController.snapshot().cpuLockRetryPending)
+            assertTrue(TaskKeepaliveController.snapshot().wifiLockRetryPending)
+
+            TaskKeepaliveController.release(context, owner)
+            assertFalse(TaskKeepaliveController.snapshot().cpuLockRetryPending)
+            assertFalse(TaskKeepaliveController.snapshot().wifiLockRetryPending)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30))
+            verify(exactly = 1) { cpuShadow["acquire"](any<Long>()) }
+            verify(exactly = 1) { wifiShadow["acquire"]() }
+        } finally { unmockkObject(cpuShadow, wifiShadow, FileLogger) }
     }
 
     @Test

@@ -51,6 +51,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aicode.R
 import com.aicode.core.theme.Spacing
+import com.aicode.feature.agent.domain.model.ReasoningEffort
+import com.aicode.feature.agent.domain.provider.ReasoningResolver
+import com.aicode.feature.agent.domain.provider.reasoningCapabilityOf
+import com.aicode.feature.agent.domain.provider.reasoningProtocolOf
+import com.aicode.feature.agent.domain.provider.toReasoningCapability
 import com.aicode.feature.agent.domain.subagent.SubagentModelTier
 import com.aicode.feature.agent.domain.subagent.SubagentTierSelection
 import com.aicode.feature.onboarding.domain.OnboardingStep
@@ -82,6 +87,7 @@ internal fun DefaultModelsSection(
     visionModel: String,
     compactionProviderId: String,
     compactionModel: String,
+    compactionReasoningEffort: ReasoningEffort,
     titleProviderId: String,
     titleModel: String,
     imageGenProviderId: String,
@@ -93,6 +99,7 @@ internal fun DefaultModelsSection(
     onClearVisionModel: () -> Unit,
     onSelectCompactionModel: (providerId: String, model: String) -> Unit,
     onClearCompactionModel: () -> Unit,
+    onSetCompactionReasoningEffort: (ReasoningEffort) -> Unit,
     onSelectTitleModel: (providerId: String, model: String) -> Unit,
     onClearTitleModel: () -> Unit,
     onSelectImageGenModel: (providerId: String, model: String) -> Unit,
@@ -174,6 +181,14 @@ internal fun DefaultModelsSection(
                         modifier = Modifier.weight(2f)
                     )
                 }
+            )
+            SettingsDivider()
+            CompactionReasoningRow(
+                provider = providers.firstOrNull { it.id == compactionProviderId },
+                model = compactionModel,
+                modelMetadata = modelMetadata,
+                effort = compactionReasoningEffort,
+                onSelect = onSetCompactionReasoningEffort
             )
             SettingsDivider()
             SettingsRow(
@@ -340,6 +355,102 @@ internal fun DefaultModelsSection(
             },
             onDismiss = { tierSheet = null }
         )
+    }
+}
+
+internal data class CompactionEffortOptions(
+    val levels: List<ReasoningEffort>,
+    val selected: ReasoningEffort?
+)
+
+internal fun compactionEffortOptions(
+    provider: AIProviderConfig?,
+    model: String,
+    modelMetadata: Map<String, ModelMetadata>,
+    effort: ReasoningEffort
+): CompactionEffortOptions {
+    val generic = CompactionEffortOptions(ReasoningEffort.entries, effort)
+    if (provider == null || !provider.isEnabled || !provider.hasUsableApiKey || model.isBlank()) return generic
+    val metadata = modelMetadata[modelMetadataKey(provider.id, model)]
+    if (metadata?.source == ModelMetadata.Source.MODELS_DEV && !metadata.supportsReasoning &&
+        metadata.toReasoningCapability() == null
+    ) return CompactionEffortOptions(emptyList(), null)
+
+    val capability = reasoningCapabilityOf(provider, model, modelMetadata)
+    if (!capability.isKnown) return generic
+    val levels = capability.selectableLevels
+    val selected = if (effort in levels) effort else {
+        ReasoningResolver.plan(reasoningProtocolOf(provider), model, effort.apiValue, capability).effectiveLevel
+    }
+    return CompactionEffortOptions(levels, selected)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CompactionReasoningRow(
+    provider: AIProviderConfig?,
+    model: String,
+    modelMetadata: Map<String, ModelMetadata>,
+    effort: ReasoningEffort,
+    onSelect: (ReasoningEffort) -> Unit
+) {
+    val options = remember(provider, model, modelMetadata, effort) {
+        compactionEffortOptions(provider, model, modelMetadata, effort)
+    }
+    var showSheet by remember { mutableStateOf(false) }
+    val title = stringResource(R.string.settings_compaction_reasoning_effort)
+    val adjustable = options.levels.isNotEmpty()
+    SettingsRow(
+        icon = FeatherIcons.Zap,
+        title = title,
+        subtitle = stringResource(R.string.settings_compaction_reasoning_effort_desc),
+        onClick = if (adjustable) ({ showSheet = true }) else null,
+        trailing = {
+            Text(
+                text = stringResource(options.selected?.labelRes() ?: R.string.settings_compaction_model_default),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    )
+    if (showSheet && adjustable) {
+        AdaptiveModalBottomSheet(
+            onDismissRequest = { showSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = settingsPageBackground()
+        ) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState())
+                    .padding(horizontal = Spacing.lg).padding(bottom = Spacing.xl),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                SettingsGroupHeader(text = title)
+                SettingsGroup {
+                    if (options.levels.singleOrNull() == ReasoningEffort.NONE) {
+                        PickerRow(
+                            title = stringResource(R.string.settings_compaction_model_default),
+                            selected = options.selected == null,
+                            onClick = {
+                                onSelect(ReasoningEffort.LOW)
+                                showSheet = false
+                            }
+                        )
+                        SettingsDivider()
+                    }
+                    options.levels.forEachIndexed { index, level ->
+                        if (index > 0) SettingsDivider()
+                        PickerRow(
+                            title = stringResource(level.labelRes()),
+                            selected = level == options.selected,
+                            onClick = {
+                                onSelect(level)
+                                showSheet = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

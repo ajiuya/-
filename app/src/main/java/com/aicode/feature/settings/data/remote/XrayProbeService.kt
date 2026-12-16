@@ -58,8 +58,13 @@ internal class XrayProbeService : Service() {
 
     private suspend fun measure(ids: List<String>, receiver: Messenger) {
         try {
-            val nodes = XrayNodeStore(this).read().nodes
-            check(nodes.map { it.id } == ids)
+            val saved = XrayNodeStore(this).read()
+            val nodes = if (ids.size == 1 && ids.single() == saved.backupId) {
+                listOf(saved.nodes.single { it.id == saved.backupId })
+            } else {
+                check(saved.nodes.map { it.id } == ids)
+                saved.nodes
+            }
             XrayCore().pingGroups(nodes.map { it.parsed }) { index, delays ->
                 receiver.send(Message.obtain().apply {
                     what = index

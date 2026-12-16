@@ -8,6 +8,8 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Composable
@@ -73,11 +75,13 @@ import com.aicode.feature.plugin.runtime.PluginHostGateway
 import com.aicode.feature.plugin.runtime.PluginHostException
 import com.aicode.feature.plugin.runtime.PluginInvocationContext
 import com.aicode.feature.settings.domain.XrayError
+import com.aicode.feature.settings.domain.XrayHealth
 import com.aicode.feature.settings.domain.XrayLatency
 import com.aicode.feature.settings.domain.XrayNodeOption
 import com.aicode.feature.settings.domain.XrayState
 import com.aicode.feature.settings.presentation.component.SettingsSection
 import com.aicode.feature.settings.presentation.component.SettingsShortcut
+import com.aicode.feature.settings.presentation.component.XrayProxyCard
 import com.aicode.feature.settings.presentation.component.menuParent
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -217,6 +221,24 @@ class PluginMenuSpacingTest {
         clickText(label(R.string.speed_tier_open_mcp))
         assertEquals(listOf("mcp"), fixture.actions)
         assertTrue(popupViews().isEmpty())
+    }
+
+    @Test(timeout = 30_000)
+    fun runningNodeLengthDoesNotChangeTheMainMenuWidth(): Unit = render {
+        val name = "Singapore direct line 4 AWS ".repeat(16).trimEnd()
+        val options = listOf(XrayNodeOption("a", "East"), XrayNodeOption("b", name))
+        val fixture = ProxyFixture(XrayState(nodes = options, selectedId = "a", running = true))
+        val popup = openHeader(fixture)
+        val width = popup.width
+        fixture.state = fixture.state.copy(selectedId = "b")
+        settle()
+        assertEquals(width, popup.width)
+        assertEquals(width, tag("proxy-menu-entry").size.width)
+        assertSingleLineEllipsis(name)
+        click(tag("proxy-menu-entry"))
+        assertEquals(220, tag("proxy-menu-back").size.width)
+        click(tag("proxy-menu-back"))
+        assertEquals(width, popup.width)
     }
 
     @Test(timeout = 30_000)
@@ -431,6 +453,244 @@ class PluginMenuSpacingTest {
         }
         assertSingleLineEllipsis("1 · $name")
         assertSingleLineEllipsis("2 · $name")
+    }
+
+    @Test(timeout = 30_000)
+    fun proxyHealthStatesExposeRetryAndKeepTheRunningRouteStoppable(): Unit = render {
+        val fixture = ProxyFixture(
+            XrayState(
+                running = true,
+                nodes = listOf(XrayNodeOption("a", "West")),
+                selectedId = "a",
+                health = XrayHealth.OFFLINE
+            )
+        )
+        openHeader(fixture)
+        click(tag("proxy-menu-entry"))
+        assertTrue(hasText(label(R.string.xray_health_status_offline)))
+        assertFalse(hasText(label(R.string.proxy_xray_running)))
+        fixture.state = fixture.state.copy(health = XrayHealth.CHECKING)
+        settle()
+        assertTrue(hasText(label(R.string.xray_health_status_checking)))
+        assertFalse(hasText(label(R.string.xray_health_retry)))
+        fixture.state = fixture.state.copy(health = XrayHealth.DEGRADED)
+        settle()
+        assertTrue(hasText(label(R.string.xray_health_status_degraded)))
+        click(tag("proxy-menu-retry"))
+        assertEquals(listOf("retry"), fixture.actions)
+
+        fixture.state = fixture.state.copy(health = XrayHealth.RECOVERING, busy = false)
+        settle()
+        assertTrue(hasText(label(R.string.xray_health_status_recovering)))
+        assertEquals(ToggleableState.On, tag("proxy-menu-xray").config[SemanticsProperties.ToggleableState])
+        click(tag("proxy-menu-xray"))
+        assertEquals(listOf("retry", "stop"), fixture.actions)
+
+        fixture.state = fixture.state.copy(health = XrayHealth.FAILED, httpPort = null, socksPort = null)
+        settle()
+        assertTrue(hasText(label(R.string.xray_health_status_failed)))
+        assertEquals(220, tag("proxy-menu-back").size.width)
+        assertEquals(ToggleableState.On, tag("proxy-menu-xray").config[SemanticsProperties.ToggleableState])
+        assertFalse(hasText(label(R.string.proxy_menu_stopped)))
+        click(tag("proxy-menu-retry"))
+        click(tag("proxy-menu-xray"))
+        assertEquals(listOf("retry", "stop", "retry", "stop"), fixture.actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun xraySettingsKeepDetailsFoldedAndConfirmDeletionWithoutSelectingTheNode(): Unit = render {
+        val longName = "West coast direct transit ".repeat(20).trimEnd()
+        val state = XrayState(
+            nodes = listOf(XrayNodeOption("a", longName), XrayNodeOption("b", "East")),
+            selectedId = "a", running = true, httpPort = 18080, socksPort = 11080,
+            latencyMs = 42, routeChecks = true, backupId = "b"
+        )
+        val actions = mutableListOf<String>()
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onSelect = { actions += "select:$it" }, onStart = {}, onStop = { actions += "stop" }, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        assertSingleLineEllipsis(longName)
+        assertTrue(hasText(label(R.string.proxy_xray_latency, 42L)))
+        val ports = label(R.string.proxy_xray_ports, 18080, 11080)
+        assertFalse(hasText(ports))
+        click(tag("xray-details"))
+        assertTrue(hasText(ports))
+        assertTrue(hasText(label(R.string.proxy_xray_routing)))
+        click(tag("xray-details"))
+        assertFalse(hasText(ports))
+        click(tag("xray-manage"))
+        tryDisabledClick("xray-delete-a")
+        assertTrue(hasText(label(R.string.proxy_xray_active_hint)))
+        assertTrue(hasText(label(R.string.xray_health_backup_title)))
+        click(tag("xray-delete-b"))
+        assertTrue(hasText(label(R.string.proxy_xray_delete_selected_message, "East")))
+        clickText(label(R.string.common_cancel))
+        assertTrue(actions.isEmpty())
+        assertTrue(hasText(label(R.string.proxy_xray_active_hint)))
+        assertFalse(hasText(label(R.string.proxy_xray_delete_title)))
+        click(tag("xray-delete-b"))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf("delete:b"), actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun xraySettingsAllowDeletingTheStoppedSelectionAndPickingAnotherNode(): Unit = render {
+        val actions = mutableListOf<String>()
+        val state = XrayState(nodes = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East")), selectedId = "a")
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onSelect = { actions += "select:$it" }, onStart = { actions += "start" }, onStop = {}, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        click(tag("xray-manage"))
+        assertTrue(hasText(label(R.string.proxy_xray_replace)))
+        assertTrue(clickable(text("West")).config[SemanticsProperties.Selected])
+        clickText("East")
+        assertEquals(listOf("select:b"), actions)
+        click(tag("xray-manage"))
+        click(tag("xray-delete-a"))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf("select:b", "delete:a"), actions)
+    }
+
+    @Test(timeout = 30_000)
+    fun unreadableXrayStoreRequiresAnExplicitClearAndNeverShowsNodeActions(): Unit = render {
+        val deleted = mutableListOf<String?>()
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = XrayState(unreadable = true, error = XrayError.STORAGE),
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = { deleted.add(it) }, onSelect = {},
+                    onStart = {}, onStop = {}, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        assertFalse(hasText(label(R.string.proxy_xray_add)))
+        assertFalse(hasText(label(R.string.proxy_xray_replace)))
+        clickText(label(R.string.common_delete))
+        assertTrue(hasText(label(R.string.proxy_xray_delete_damaged_message)))
+        clickText(label(R.string.common_cancel))
+        assertTrue(deleted.isEmpty())
+        clickText(label(R.string.common_delete))
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf<String?>(null), deleted)
+    }
+
+    @Test(timeout = 30_000)
+    fun settingsExposeHealthSwitchesAndBackupSelectionOnlyWhenChecksAreEnabled(): Unit = render {
+        var state by mutableStateOf(
+            XrayState(
+                nodes = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East")),
+                selectedId = "a"
+            )
+        )
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state,
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onSelect = {},
+                    onStart = {}, onStop = {}, onTestLatency = {},
+                    onSetEnhancedKeepalive = { state = state.copy(enhancedKeepalive = it) },
+                    onSetRouteChecks = { state = state.copy(routeChecks = it) },
+                    onSetBackup = { state = state.copy(backupId = it) },
+                    onSetRestoreOnOpen = { state = state.copy(restoreOnOpen = it) }
+                )
+            }
+        }
+        settle()
+        assertEquals(ToggleableState.Off, tag("xray-health-enhanced-keepalive").config[SemanticsProperties.ToggleableState])
+        assertEquals(ToggleableState.Off, tag("xray-health-route-checks").config[SemanticsProperties.ToggleableState])
+        assertEquals(ToggleableState.Off, tag("xray-health-restore-on-open").config[SemanticsProperties.ToggleableState])
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "xray-health-backup" })
+        click(tag("xray-health-enhanced-keepalive"))
+        assertTrue(state.enhancedKeepalive)
+        click(tag("xray-health-restore-on-open"))
+        assertTrue(state.restoreOnOpen)
+        click(tag("xray-health-route-checks"))
+        assertTrue(state.routeChecks)
+        assertTrue(hasText(label(R.string.xray_health_backup_none)))
+
+        state = state.copy(running = true, httpPort = 18080, socksPort = 11080)
+        settle()
+        click(tag("xray-health-backup"))
+        state = state.copy(health = XrayHealth.CHECKING)
+        settle()
+        assertFalse(hasText("West"))
+        assertTrue(hasText("East"))
+        state = state.copy(health = XrayHealth.DEGRADED)
+        settle()
+        assertTrue(clickable(text(label(R.string.xray_health_backup_none))).config[SemanticsProperties.Selected])
+        clickText("East")
+        assertEquals("b", state.backupId)
+        assertEquals("a", state.selectedId)
+        assertTrue(hasText("East"))
+
+        click(tag("xray-health-backup"))
+        assertTrue(clickable(text("East")).config[SemanticsProperties.Selected])
+        clickText(label(R.string.xray_health_backup_none))
+        assertNull(state.backupId)
+        click(tag("xray-health-route-checks"))
+        assertFalse(state.routeChecks)
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "xray-health-backup" })
+    }
+
+    @Test(timeout = 30_000)
+    fun settingsShowLiveHealthAndKeepStopAvailableWithoutProxyPorts(): Unit = render {
+        var state by mutableStateOf(XrayState(
+            nodes = listOf(XrayNodeOption("a", "West")), selectedId = "a", running = true
+        ))
+        val actions = mutableListOf<String>()
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state,
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onSelect = {},
+                    onStart = { actions += "start" }, onStop = { actions += "stop" },
+                    onTestLatency = { actions += "test" }, onRetry = { actions += "retry" }
+                )
+            }
+        }
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_running)))
+        assertFalse(hasText(label(R.string.xray_health_retry)))
+        for ((health, status) in listOf(
+            XrayHealth.OFFLINE to R.string.xray_health_status_offline,
+            XrayHealth.CHECKING to R.string.xray_health_status_checking,
+            XrayHealth.DEGRADED to R.string.xray_health_status_degraded,
+            XrayHealth.RECOVERING to R.string.xray_health_status_recovering,
+            XrayHealth.FAILED to R.string.xray_health_status_failed
+        )) {
+            state = state.copy(health = health)
+            settle()
+            assertTrue(hasText(label(status)))
+            assertFalse(hasText(label(R.string.proxy_xray_running)))
+            assertFalse(hasText(label(R.string.proxy_xray_start)))
+            if (health == XrayHealth.DEGRADED || health == XrayHealth.FAILED) {
+                clickText(label(R.string.xray_health_retry))
+            }
+            if (health == XrayHealth.RECOVERING || health == XrayHealth.FAILED) {
+                assertFalse(hasText(label(R.string.proxy_xray_routing)))
+                clickText(label(R.string.proxy_xray_stop))
+            }
+        }
+        assertEquals(listOf("retry", "stop", "retry", "stop"), actions)
+        state = state.copy(running = false, health = XrayHealth.NORMAL)
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_stopped)))
+        assertFalse(hasText(label(R.string.xray_health_retry)))
+        clickText(label(R.string.proxy_xray_test))
+        assertEquals("test", actions.last())
     }
 
     @Test(timeout = 30_000)
@@ -702,7 +962,8 @@ class PluginMenuSpacingTest {
                         onStop = { actions += "stop" },
                         onSelect = { actions += "select:$it" },
                         onTestAll = { actions += "test-all" },
-                        onOpenSettings = { actions += "settings" }
+                        onOpenSettings = { actions += "settings" },
+                        onRetry = { actions += "retry" }
                     )
                 })
         }
@@ -784,7 +1045,7 @@ class PluginMenuSpacingTest {
     private class Ui(val activity: ComponentActivity, val view: ComposeView, val pump: (Int) -> Unit) {
         var screen by mutableStateOf<@Composable () -> Unit>({})
         fun nodes(merged: Boolean = false): Collection<SemanticsNode> {
-            val dialog = ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView
+            val dialog = ShadowDialog.getShownDialogs().lastOrNull { it.isShowing }?.window?.decorView
             val views = if (dialog != null) listOf(dialog) else listOf(view) + popupViews()
             return views.mapNotNull(::findRoot).distinct().flatMap { it.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged) }
         }
@@ -866,7 +1127,7 @@ class PluginMenuSpacingTest {
             runCurrent()
             layout(view, true)
             popupViews().forEach { layout(it, false) }
-            ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView?.let { layout(it, true) }
+            ShadowDialog.getShownDialogs().lastOrNull { it.isShowing }?.window?.decorView?.let { layout(it, true) }
             if (clock.hasAwaiters) clock.sendFrame(++frame * 16_000_000L)
             runCurrent()
         } }

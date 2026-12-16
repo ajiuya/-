@@ -20,17 +20,23 @@ internal class XrayNode private constructor(
 ) {
     fun outbound(): JsonObject = config
 
+    class UnsupportedProtocol : UnsupportedOperationException()
+    class UnsupportedTransport : UnsupportedOperationException()
+    class UnsupportedSecurity : UnsupportedOperationException()
+
     companion object {
         const val MAX_LINK_CHARS = 8192
         private const val FLOW = "xtls-rprx-vision"
-        private val vlessOptions = setOf(
-            "type", "security", "flow", "encryption", "headerType", "fp", "sni", "pbk", "sid", "spx"
+        private val streamOptions = setOf(
+            "type", "host", "path", "sni", "fp", "alpn", "allowInsecure", "serviceName", "authority", "mode"
         )
-        private val trojanOptions = setOf(
-            "type", "security", "headerType", "sni", "fp", "alpn", "host", "path", "allowInsecure"
-        )
-        private val vmessOptions = setOf(
-            "v", "ps", "add", "port", "id", "aid", "scy", "net", "type", "host", "path", "tls", "sni", "fp", "alpn", "allowInsecure"
+        private val uriOptions = streamOptions + setOf("security", "headerType", "encryption", "insecure")
+        private val vlessOptions = uriOptions + setOf("flow", "pbk", "sid", "spx")
+        private val vmessOptions = streamOptions + setOf("v", "ps", "add", "port", "id", "aid", "scy", "net", "tls")
+        private val queryAliases = mapOf(
+            "network" to "type", "servername" to "sni", "peer" to "sni", "fingerprint" to "fp",
+            "publickey" to "pbk", "shortid" to "sid", "spiderx" to "spx",
+            "allowinsecure" to "allowInsecure", "headertype" to "headerType", "servicename" to "serviceName"
         )
         private val fingerprints = setOf(
             "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"
@@ -54,10 +60,14 @@ internal class XrayNode private constructor(
             val scheme = text.substringBefore("://", "").lowercase()
             require(scheme.isNotEmpty() && text.none { it.isISOControl() })
             require(text.indexOf("://", scheme.length + 3) == -1)
+            // 导出工具常直接拼接带空格的备注，不能让备注影响 URI 的主机和端口校验。
+            val body = text.substringBefore('#')
+            val name = decode(text.substringAfter('#', ""))
             when (scheme) {
-                "vmess" -> parseVmess(text.substringAfter("://"))
-                "vless", "trojan" -> parseUri(URI.create(text), scheme)
-                else -> throw UnsupportedOperationException()
+                "vmess" -> parseVmess(body.substringAfter("://"), name)
+                "ss" -> parseShadowsocks(body.substringAfter("://"), name)
+                "vless", "trojan" -> parseUri(URI.create(body), scheme, name)
+                else -> throw UnsupportedProtocol()
             }
         } catch (_: IllegalArgumentException) {
             // URI、Base64 和 JSON 解码错误可能包含整条分享链接，不能保留原异常。
@@ -68,9 +78,8 @@ internal class XrayNode private constructor(
             throw IllegalArgumentException()
         }
 
-        private fun parseUri(uri: URI, scheme: String): XrayNode {
-            require(uri.rawPath == "" || (scheme == "trojan" && uri.rawPath == "/"))
-            val user = requireNotNull(uri.rawUserInfo)
+        private fun endpointAddress(uri: URI): String {
+            require(uri.rawPath.isEmpty() || uri.rawPath == "/")
             val address = requireNotNull(uri.host).removeSurrounding("[", "]")
             val host = if (':' in address) {
                 require('%' !in address)
@@ -79,17 +88,25 @@ internal class XrayNode private constructor(
                 require(isDnsName(address) || isIpv4(address))
                 address
             }
+            val prefix = uri.rawUserInfo?.let { "$it@" }.orEmpty()
+            require(uri.port in 1..65535 && uri.rawAuthority == "$prefix$host:${uri.port}")
+            return address
+        }
+
+        private fun parseUri(uri: URI, scheme: String, name: String): XrayNode {
+            val user = requireNotNull(uri.rawUserInfo)
+            val address = endpointAddress(uri)
             val port = uri.port
-            require(port in 1..65535 && uri.rawAuthority == "$user@$host:$port")
-            val name = decode(uri.rawFragment.orEmpty())
             val params = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let(::parseQuery).orEmpty()
+            val allowed = if (scheme == "trojan") uriOptions else vlessOptions
+            if (params.keys.any { it !in allowed }) throw UnsupportedOperationException()
+            if (params["encryption"].orEmpty().lowercase() !in setOf("", "none")) throw UnsupportedSecurity()
+            val security = params["security"].orEmpty().lowercase()
             if (scheme == "trojan") {
-                if (params.keys.any { it !in trojanOptions } || (params["security"] ?: "tls").lowercase() != "tls") {
-                    throw UnsupportedOperationException()
-                }
+                if (security !in setOf("", "tls")) throw UnsupportedSecurity()
                 val password = decode(user)
                 require(password.isNotBlank() && !invisible.containsMatchIn(password))
-                val stream = transport(params, address, params["type"], params["headerType"], tls = true)
+                val stream = transport(params, address, params["type"], params["headerType"], "tls")
                 val fallback = if (address.contains(password, ignoreCase = true)) "Trojan" else address
                 return XrayNode(safeName(name, fallback, password), buildJsonObject {
                     put("protocol", "trojan")
@@ -102,24 +119,15 @@ internal class XrayNode private constructor(
                 })
             }
 
-            require(uuid.matches(user))
-            val network = params["type"]?.lowercase() ?: "tcp"
-            val fp = params["fp"]?.lowercase() ?: "chrome"
-            val header = params["headerType"].orEmpty()
-            if (params.keys.any { it !in vlessOptions } || (network != "tcp" && network != "raw") ||
-                params["security"]?.lowercase() != "reality" || params["flow"] != FLOW ||
-                (params["encryption"] ?: "none") != "none" ||
-                (header.isNotEmpty() && header != "none") || fp !in fingerprints
-            ) throw UnsupportedOperationException()
-
-            val sni = params["sni"]?.also { require(isDnsName(it)) } ?: address
-            val password = requireNotNull(params["pbk"])
-            require(password.length == 43 && Base64.getUrlDecoder().decode(password).size == 32)
-            require(!address.contains(user, ignoreCase = true) && !address.contains(password, ignoreCase = true))
+            require(uuid.matches(user) && !address.contains(user, ignoreCase = true))
+            if (security != "reality" && security != "tls") throw UnsupportedSecurity()
+            if (security == "tls" && listOf("pbk", "sid", "spx").any { !params[it].isNullOrEmpty() }) {
+                throw UnsupportedSecurity()
+            }
+            val flow = params["flow"].orEmpty()
+            if (flow.isNotEmpty() && flow != FLOW) throw UnsupportedSecurity()
+            val stream = transport(params, address, params["type"], params["headerType"], security)
             val sid = params["sid"].orEmpty()
-            require(shortIdPattern.matches(sid))
-            val spx = params["spx"] ?: "/"
-            require(path.matches(spx) && "//" !in spx && spx.split('/').none { it == "." || it == ".." })
             val fallback = if (sid.isNotEmpty() && address.contains(sid, ignoreCase = true)) "VLESS" else address
             return XrayNode(safeName(name, fallback, sid, shortId = true), buildJsonObject {
                 put("protocol", "vless")
@@ -128,27 +136,60 @@ internal class XrayNode private constructor(
                     put("port", port)
                     put("id", user.lowercase())
                     put("encryption", "none")
-                    put("flow", FLOW)
+                    if (flow.isNotEmpty()) put("flow", flow)
                 }
-                putJsonObject("streamSettings") {
-                    put("network", "tcp")
-                    put("security", "reality")
-                    putJsonObject("realitySettings") {
-                        put("serverName", sni)
-                        put("fingerprint", fp)
-                        put("password", password)
-                        put("shortId", sid)
-                        put("spiderX", spx)
-                    }
+                put("streamSettings", stream)
+            })
+        }
+
+        private fun decodeBase64(encoded: String): String {
+            val decoder = if ('-' in encoded || '_' in encoded) Base64.getUrlDecoder() else Base64.getDecoder()
+            return decoder.decode(encoded).decodeToString(throwOnInvalidSequence = true)
+        }
+
+        private fun parseShadowsocks(payload: String, name: String): XrayNode {
+            if (payload.substringAfter('?', "").isNotEmpty()) throw UnsupportedTransport()
+            val body = payload.substringBefore('?')
+            val login: String
+            val endpoint: String
+            val credentials = decode(body.substringBefore('@'))
+            if ('@' in body) {
+                login = if (':' in credentials) credentials else decodeBase64(credentials)
+                endpoint = body.substringAfter('@')
+            } else {
+                val decoded = decodeBase64(credentials)
+                require('@' in decoded && !invisible.containsMatchIn(decoded))
+                login = decoded.substringBeforeLast('@')
+                endpoint = decoded.substringAfterLast('@')
+            }
+            val uri = URI.create("ss://$endpoint")
+            require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null)
+            val address = endpointAddress(uri)
+            require(':' in login)
+            val method = when (val cipher = login.substringBefore(':').lowercase()) {
+                "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305" -> cipher
+                "chacha20-poly1305" -> "chacha20-ietf-poly1305"
+                else -> throw UnsupportedSecurity()
+            }
+            val password = login.substringAfter(':')
+            require(password.isNotBlank() && !invisible.containsMatchIn(password))
+            val fallback = if (address.contains(password, ignoreCase = true)) "Shadowsocks" else address
+            val label = safeName(name, fallback, password)
+            val display = if (label.contains(credentials.trimEnd('='))) fallback else label
+            return XrayNode(display, buildJsonObject {
+                put("protocol", "shadowsocks")
+                putJsonObject("settings") {
+                    put("address", address)
+                    put("port", uri.port)
+                    put("method", method)
+                    put("password", password)
                 }
             })
         }
 
-        private fun parseVmess(payload: String): XrayNode {
-            val encoded = payload.substringBefore('#')
-            if ('@' in encoded) throw UnsupportedOperationException()
-            val decoder = if ('-' in encoded || '_' in encoded) Base64.getUrlDecoder() else Base64.getDecoder()
-            val json = decoder.decode(encoded).decodeToString(throwOnInvalidSequence = true)
+        private fun parseVmess(encoded: String, alias: String): XrayNode {
+            if ('@' in encoded) throw UnsupportedProtocol()
+            val json = decodeBase64(encoded)
             val fields = mutableMapOf<String, String>()
             // v2 只接受平面字段，拒绝重复键、嵌套配置和尾随内容。
             JsonReader(json.reader()).use { reader ->
@@ -186,11 +227,12 @@ internal class XrayNode private constructor(
             require(uuid.matches(id) && !address.contains(id, ignoreCase = true))
             val security = fields["scy"].orEmpty().lowercase().ifEmpty { "auto" }
             val tls = fields["tls"].orEmpty().lowercase()
-            if ((fields["v"] ?: "2") != "2" || fields["aid"].orEmpty().ifEmpty { "0" } != "0" ||
-                tls !in setOf("", "none", "tls") || security !in setOf("auto", "aes-128-gcm", "chacha20-poly1305")
-            ) throw UnsupportedOperationException()
-            val stream = transport(fields, address, fields["net"], fields["type"], tls == "tls")
-            val name = decode(payload.substringAfter('#', "")).ifBlank { fields["ps"].orEmpty() }
+            if ((fields["v"] ?: "2") != "2" || fields["aid"].orEmpty().ifEmpty { "0" } != "0") throw UnsupportedProtocol()
+            if (tls !in setOf("", "none", "tls") || security !in setOf("auto", "aes-128-gcm", "chacha20-poly1305")) {
+                throw UnsupportedSecurity()
+            }
+            val stream = transport(fields, address, fields["net"], fields["type"], tls.ifEmpty { "none" })
+            val name = alias.ifBlank { fields["ps"].orEmpty() }
             return XrayNode(safeName(name, address, id), buildJsonObject {
                 put("protocol", "vmess")
                 putJsonObject("settings") {
@@ -204,57 +246,125 @@ internal class XrayNode private constructor(
         }
 
         private fun transport(
-            fields: Map<String, String>, address: String, type: String?, header: String?, tls: Boolean
+            fields: Map<String, String>, address: String, type: String?, header: String?, security: String
         ): JsonObject = buildJsonObject {
-            val network = when (type.orEmpty().lowercase()) {
+            val network = when (val value = type.orEmpty().lowercase()) {
                 "", "tcp", "raw" -> "tcp"
-                "ws" -> "ws"
-                else -> throw UnsupportedOperationException()
+                "websocket" -> "ws"
+                "splithttp" -> "xhttp"
+                "ws", "grpc", "httpupgrade", "xhttp" -> value
+                else -> throw UnsupportedTransport()
             }
-            if (header.orEmpty() !in setOf("", "none") ||
-                fields["allowInsecure"].orEmpty() !in setOf("", "0", "false")
-            ) throw UnsupportedOperationException()
+            // 有些导出器同时写入两个证书选项，必须分别校验，不能让后一个覆盖前一个。
+            for (key in listOf("insecure", "allowInsecure")) {
+                if (fields[key].orEmpty().lowercase() !in setOf("", "0", "false")) throw UnsupportedSecurity()
+            }
+            if (!fields["flow"].isNullOrEmpty() && network != "tcp") throw UnsupportedOperationException()
+            if (security == "reality" && network !in setOf("tcp", "grpc", "xhttp")) throw UnsupportedTransport()
+            val vmessGrpc = network == "grpc" && "net" in fields
+            val headerType = header.orEmpty().lowercase()
+            if (headerType !in setOf("", "none") && !(vmessGrpc && headerType in setOf("gun", "multi"))) {
+                throw UnsupportedTransport()
+            }
+            val mode = fields["mode"].orEmpty().lowercase()
+            if (network != "grpc" && (!fields["serviceName"].isNullOrEmpty() || !fields["authority"].isNullOrEmpty())) {
+                throw UnsupportedTransport()
+            }
+            if (network !in setOf("grpc", "xhttp") && mode.isNotEmpty()) throw UnsupportedTransport()
             put("network", network)
             val host = fields["host"].orEmpty()
-            val wsPath = fields["path"].orEmpty().ifEmpty { "/" }
-            if (network == "ws") {
-                require(host.isEmpty() || isDnsName(host) || isIpv4(host))
-                require(wsPath.startsWith('/') && !wsPath.startsWith("//") && '#' !in wsPath)
-                require(URI.create(wsPath).rawAuthority == null)
-                putJsonObject("wsSettings") {
-                    put("path", wsPath)
-                    if (host.isNotEmpty()) put("host", host)
+            val path = fields["path"].orEmpty()
+            val serverHost = when (network) {
+                "tcp" -> {
+                    if (host.isNotEmpty() || (path.isNotEmpty() && path != "/")) throw UnsupportedTransport()
+                    address
                 }
-            } else if (host.isNotEmpty() || wsPath != "/") throw UnsupportedOperationException()
-            put("security", if (tls) "tls" else "none")
-            if (tls) putJsonObject("tlsSettings") {
-                val sni = fields["sni"].orEmpty().ifEmpty { host.ifEmpty { address } }
-                require(sni == address || isDnsName(sni) || isIpv4(sni))
-                put("serverName", sni)
-                fields["fp"]?.takeIf { it.isNotEmpty() }?.lowercase()?.let {
-                    if (it !in fingerprints) throw UnsupportedOperationException()
-                    put("fingerprint", it)
+                "grpc" -> {
+                    val service = fields["serviceName"].orEmpty().ifEmpty { path }
+                    val authority = fields["authority"].orEmpty().ifEmpty { host }
+                    if ((path.isNotEmpty() && service != path) || (host.isNotEmpty() && host != authority)) {
+                        throw UnsupportedTransport()
+                    }
+                    val rpcMode = mode.ifEmpty { if (headerType == "multi") "multi" else "gun" }
+                    if (rpcMode !in setOf("gun", "multi") || (headerType in setOf("gun", "multi") && rpcMode != headerType)) {
+                        throw UnsupportedTransport()
+                    }
+                    require(service.none { it.isWhitespace() || it in "?#\\" } && !service.startsWith("//"))
+                    putJsonObject("grpcSettings") {
+                        put("serviceName", service)
+                        if (authority.isNotEmpty()) put("authority", authority)
+                        put("multiMode", rpcMode == "multi")
+                    }
+                    authority.ifEmpty { address }
                 }
-                fields["alpn"]?.takeIf { it.isNotEmpty() }?.let { alpn ->
-                    putJsonArray("alpn") {
-                        for (protocol in alpn.split(',').map { it.trim() }) {
-                            if (protocol != "http/1.1" && protocol != "h2") throw UnsupportedOperationException()
-                            add(JsonPrimitive(protocol))
+                else -> {
+                    val requestPath = path.ifEmpty { "/" }
+                    require(requestPath.startsWith('/') && !requestPath.startsWith("//") && '#' !in requestPath)
+                    require(URI.create(requestPath).rawAuthority == null)
+                    putJsonObject("${network}Settings") {
+                        put("path", requestPath)
+                        if (host.isNotEmpty()) put("host", host)
+                        if (network == "xhttp") {
+                            if (mode !in setOf("", "auto", "packet-up", "stream-up", "stream-one")) throw UnsupportedTransport()
+                            put("mode", mode.ifEmpty { "auto" })
                         }
+                    }
+                    host.ifEmpty { address }
+                }
+            }
+            require(serverHost == address || isDnsName(serverHost) || isIpv4(serverHost))
+            put("security", security)
+            when (security) {
+                "tls" -> put("tlsSettings", tlsSettings(fields, address, serverHost))
+                "reality" -> put("realitySettings", realitySettings(fields, address))
+            }
+        }
+
+        private fun tlsSettings(fields: Map<String, String>, address: String, serverHost: String) = buildJsonObject {
+            val sni = fields["sni"].orEmpty().ifEmpty { serverHost }
+            require(sni == address || isDnsName(sni) || isIpv4(sni))
+            put("serverName", sni)
+            fields["fp"]?.takeIf { it.isNotEmpty() }?.lowercase()?.let {
+                if (it !in fingerprints) throw UnsupportedSecurity()
+                put("fingerprint", it)
+            }
+            fields["alpn"]?.takeIf { it.isNotEmpty() }?.let { alpn ->
+                putJsonArray("alpn") {
+                    for (protocol in alpn.split(',').map { it.trim() }) {
+                        if (protocol != "http/1.1" && protocol != "h2") throw UnsupportedSecurity()
+                        add(JsonPrimitive(protocol))
                     }
                 }
             }
         }
 
+        private fun realitySettings(fields: Map<String, String>, address: String) = buildJsonObject {
+            val fp = fields["fp"].orEmpty().lowercase().ifEmpty { "chrome" }
+            if (fp !in fingerprints || !fields["alpn"].isNullOrEmpty()) throw UnsupportedSecurity()
+            val sni = fields["sni"]?.also { require(isDnsName(it)) } ?: address
+            val password = requireNotNull(fields["pbk"])
+            require(password.length == 43 && Base64.getUrlDecoder().decode(password).size == 32)
+            require(!address.contains(password, ignoreCase = true))
+            val sid = fields["sid"].orEmpty()
+            require(shortIdPattern.matches(sid))
+            val spx = fields["spx"] ?: "/"
+            require(path.matches(spx) && "//" !in spx && spx.split('/').none { it == "." || it == ".." })
+            put("serverName", sni)
+            put("fingerprint", fp)
+            put("password", password)
+            put("shortId", sid)
+            put("spiderX", spx)
+        }
+
         private fun parseQuery(query: String): Map<String, String> {
-            val params = sortedMapOf<String, String>(String.CASE_INSENSITIVE_ORDER)
+            val params = mutableMapOf<String, String>()
             for (pair in query.split('&')) {
                 val separator = pair.indexOf('=')
                 require(separator > 0)
-                val key = decode(pair.substring(0, separator))
+                val key = decode(pair.substring(0, separator)).lowercase()
                 val value = decode(pair.substring(separator + 1))
                 require(optionName.matches(key) && !invisible.containsMatchIn(value))
-                require(params.put(key, value) == null)
+                require(params.put(queryAliases[key] ?: key, value) == null)
             }
             return params
         }

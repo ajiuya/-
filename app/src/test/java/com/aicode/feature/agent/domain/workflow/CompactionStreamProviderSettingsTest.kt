@@ -4,6 +4,8 @@ import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.model.AgentMessage
+import com.aicode.feature.agent.domain.model.ReasoningCapability
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AnthropicAdapter
@@ -21,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -73,6 +76,7 @@ class CompactionStreamProviderSettingsTest {
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("deepseek-v4-pro", contextTokens = 200_000, outputTokens = 32_768)
         every { prompts.resolvePrompt(any()) } returns "Summarize {{INSTRUCTION}}"
         coEvery { settings.compactionThresholdPercent() } returns 90
+        coEvery { settings.compactionReasoningEffort() } returns ReasoningEffort.LOW
         return ContextCompactor(
             mockk<AgentMessageDao>(relaxed = true), metadata, prompts,
             mockk<LlmCallRecordDao>(relaxed = true), settings,
@@ -106,34 +110,60 @@ class CompactionStreamProviderSettingsTest {
     fun repeatedApplyRestoresCapturedCapRatherThanMetadataOrLastAppliedLimit() {
         for (initialCap in listOf(null, 24_576)) {
             val provider = provider(mockk(), initialCap)
+            val initialCapability = initialCap?.let { ReasoningCapability(levels = listOf(ReasoningEffort.HIGH)) }
+            provider.reasoningCapability = initialCapability
             val settings = CompactionStreamProviderSettings(provider)
             val policy = CompactionStreamPolicy(firstChunkTimeoutMs = 50_000, idleTimeoutMs = 60_000)
             assertEquals(32_768, settings.outputLimit)
             settings.apply(8_192, policy)
             assertApplied(provider, 8_192, policy)
+            provider.reasoningCapability = ReasoningCapability(levels = listOf(ReasoningEffort.LOW))
             settings.apply(2_048, policy)
             assertApplied(provider, 2_048, policy)
             settings.restore()
             assertRestored(provider, initialCap)
+            assertSame(initialCapability, provider.reasoningCapability)
             settings.restore()
             assertRestored(provider, initialCap)
+            assertSame(initialCapability, provider.reasoningCapability)
         }
     }
 
     @Test
-    fun otherProvidersKeepExistingMetadataOutputLimitBehaviorAndDefaultNoOpCap() {
-        for (provider in listOf(AnthropicAdapter(mockk()), GeminiAdapter(mockk()))) {
-            provider.maxOutputTokens = 32_768
-            provider.requestOutputTokenLimit = 24_576
-            assertNull(provider.requestOutputTokenLimit)
+    fun anthropicTemporarilyEnforcesAndRestoresTheRequestCap() = runTest {
+        for (initialCap in listOf(null, 24_576)) {
+            val provider: AIProvider = AnthropicAdapter(mockk()).apply {
+                model = "claude-sonnet-4-5"
+                maxOutputTokens = 32_768
+                requestOutputTokenLimit = initialCap
+            }
             val settings = CompactionStreamProviderSettings(provider)
-            settings.apply(8_192, CompactionStreamPolicy())
-            assertEquals(8_192, provider.maxOutputTokens)
-            assertNull(provider.requestOutputTokenLimit)
+            val policy = CompactionStreamPolicy()
+            settings.apply(8_192, policy)
+            assertApplied(provider, 8_192, policy)
+            val failure = runCatching { provider.completeStream("summary", history(), emptyList(), "high").toList() }.exceptionOrNull()
+            assertTrue(failure is AnthropicAdapter.OutputBudgetExceededException)
+            assertEquals(8_192, (failure as AnthropicAdapter.OutputBudgetExceededException).availableTokens)
+            assertEquals(12_288L, failure.requiredTokens)
             settings.restore()
             assertEquals(32_768, provider.maxOutputTokens)
-            assertNull(provider.requestOutputTokenLimit)
+            assertEquals(initialCap, provider.requestOutputTokenLimit)
         }
+    }
+
+    @Test
+    fun geminiKeepsExistingMetadataOutputLimitBehaviorAndDefaultNoOpCap() {
+        val provider = GeminiAdapter(mockk())
+        provider.maxOutputTokens = 32_768
+        provider.requestOutputTokenLimit = 24_576
+        assertNull(provider.requestOutputTokenLimit)
+        val settings = CompactionStreamProviderSettings(provider)
+        settings.apply(8_192, CompactionStreamPolicy())
+        assertEquals(8_192, provider.maxOutputTokens)
+        assertNull(provider.requestOutputTokenLimit)
+        settings.restore()
+        assertEquals(32_768, provider.maxOutputTokens)
+        assertNull(provider.requestOutputTokenLimit)
     }
 
     @Test

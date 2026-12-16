@@ -10,6 +10,7 @@ import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
 import com.aicode.feature.agent.domain.context.CompactionPhase
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
@@ -115,6 +116,7 @@ class CompactionCheckpointResumeTest {
             every { provider.maxOutputTokens = any() } answers { outputLimit = firstArg() }
             coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("summary", contextTokens = 16_000)
             coEvery { settings.compactionThresholdPercent() } returns 90
+            coEvery { settings.compactionReasoningEffort() } returns ReasoningEffort.LOW
             every { prompts.resolvePrompt(any()) } answers { prompt }
             every { persistence.nextTimestamp() } answers { timestamp++ }
             coEvery { persistence.matchesCompactionSource(any(), any()) } returns true
@@ -127,7 +129,7 @@ class CompactionCheckpointResumeTest {
                 commits += commit
                 onCommit(commit)
             }
-            every { provider.completeStream(any(), any(), any(), "none") } answers {
+            every { provider.completeStream(any(), any(), any(), "low") } answers {
                 val sent = Sent(firstArg(), (secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content, requests.size + 1)
                 requests += sent
                 flow {
@@ -292,6 +294,32 @@ class CompactionCheckpointResumeTest {
             assertEquals(change, f.requests.size, f.records.size)
             if (change == "session") assertSame(oldWork, f.work("s")) else assertEquals(0, f.store.size())
         }
+    }
+
+    @Test fun changedReasoningSelectionRestartsEvenWhenEffectiveEffortStaysLow() = runTest {
+        val f = Fixture(this)
+        f.model = "gpt-6.3-astra"
+        coEvery { f.metadata.resolve(any(), any(), any()) } returns ModelMetadata(f.model, contextTokens = 16_000)
+        val original = history()
+        f.persist(original)
+        f.respond = { if (it.ordinal == 2) invalid() else complete("OLD_SUMMARY") }
+        assertFalse(f.run(original).compacted)
+        assertEquals(1, f.work().completedCount)
+        assertEquals(2, f.requests.size)
+        assertEquals("low", f.records.first().reasoningEffort)
+
+        coEvery { f.settings.compactionReasoningEffort() } returns ReasoningEffort.NONE
+        f.respond = { complete("NEW_SUMMARY") }
+        assertTrue(f.run(original).compacted)
+
+        assertEquals(f.requests.first().key, f.requests[2].key)
+        assertFalse(f.requests.drop(2).any { "OLD_SUMMARY" in it.content })
+        assertEquals(f.requests.size, f.records.size)
+        assertEquals("none", f.records[2].reasoningEffort)
+        assertEquals("effort=low", f.records[2].reasoningWire)
+        assertEquals("none", f.records[2].reasoningClampedFrom)
+        coVerify(exactly = 2) { f.settings.compactionReasoningEffort() }
+        assertEquals(0, f.store.size())
     }
 
     @Test fun switchingBackToAnOldModelCannotResurrectItsDiscardedPrefix() = runTest {
@@ -544,7 +572,7 @@ class CompactionCheckpointResumeTest {
         var respond: suspend (Sent) -> AIResponse = { stopped(if (it.leaf) "LEAF_${it.ordinal}" else "MERGE_${it.ordinal}") }
 
         init {
-            every { provider.completeStream(any(), any(), any(), "none") } answers {
+            every { provider.completeStream(any(), any(), any(), "low") } answers {
                 val sent = Sent(firstArg(), (secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content, requests.size + 1)
                 requests += sent
                 flow {

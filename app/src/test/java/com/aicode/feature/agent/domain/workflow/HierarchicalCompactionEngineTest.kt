@@ -30,7 +30,7 @@ class HierarchicalCompactionEngineTest {
         val provider = mockk<AIProvider>(relaxed = true)
         val leaves = mutableListOf<String>()
         val merges = mutableListOf<String>()
-        every { provider.completeStream(any(), any(), any(), "none") } answers {
+        every { provider.completeStream(any(), any(), any(), "low") } answers {
             val text = (secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content
             complete(if ("<history-material " in text) {
                 leaves += text; "leaf-${leaves.size}"
@@ -58,6 +58,7 @@ class HierarchicalCompactionEngineTest {
         assertTrue(merges.all { mergeUnits(it).size in 1..4 })
         assertEquals(leaves.size, result.leafBlocks)
         assertEquals(merges.size, result.completedMerges)
+        verify(exactly = leaves.size + merges.size) { provider.completeStream(any(), any(), any(), "low") }
         assertEquals(source.length.toLong(), successes.last().first)
         val firstMerge = phases.indexOfFirst { it == CompactionPhase.MERGING }
         assertTrue(firstMerge > 0)
