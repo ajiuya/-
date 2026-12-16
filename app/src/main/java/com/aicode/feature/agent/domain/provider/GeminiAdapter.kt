@@ -67,10 +67,6 @@ class GeminiAdapter @Inject constructor(
     /** 当前模型的思考能力，由工作流按元数据注入；null 时由 [ReasoningResolver] 按模型名兜底。 */
     override var reasoningCapability: ReasoningCapability? = null
 
-    /** 服务端 400 学到的档位优先于元数据：它反映的是该渠道真实接受的白名单。 */
-    private fun effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
-        ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
-
     // 原生 generateContent 不发 generationConfig.temperature：Gemini 2.0 起服务端默认就是 1.0，与推荐值一致。
     override var temperature: Float? = null
 
@@ -144,7 +140,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Gemini", response, seq)
@@ -391,7 +387,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         } finally {
             sseLog.finish()
@@ -485,7 +481,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Gemini", response, seq)
@@ -636,7 +632,7 @@ class GeminiAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Gemini", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         } finally {
             sseLog.finish()

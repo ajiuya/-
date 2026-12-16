@@ -60,9 +60,17 @@ fun reasoningProtocolOf(provider: AIProvider): ReasoningProtocol = when (provide
     else -> if (provider.useResponseApi) ReasoningProtocol.OPENAI_RESPONSES else ReasoningProtocol.OPENAI_CHAT
 }
 
+/** 服务端 400 学到的档位优先于元数据；换 Key 时以本次实际尝试的端点为准。 */
+internal fun AIProvider.effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
+    ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
+
+internal fun AIProvider.observeReasoningError(error: Throwable, endpoint: String) {
+    ReasoningLearning.observe(providerId, model, error, effectiveReasoningCapability(endpoint), endpoint, reasoningProtocolOf(this))
+}
+
 /** 用与适配器完全相同的输入算一次 plan，供调用记录 / 排障展示「实际会发什么」。 */
 fun reasoningPlanFor(provider: AIProvider, effort: String?): ReasoningPlan {
-    val capability = ReasoningLearning.recall(provider.providerId, provider.model, provider.baseUrl) ?: provider.reasoningCapability
+    val capability = provider.effectiveReasoningCapability(provider.baseUrl)
     return ReasoningResolver.plan(reasoningProtocolOf(provider), provider.model, effort, capability)
 }
 

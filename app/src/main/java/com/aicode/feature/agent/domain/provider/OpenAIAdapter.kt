@@ -109,10 +109,6 @@ class OpenAIAdapter @Inject constructor(
     /** 当前模型的思考能力，由工作流按元数据注入；null 时由 [ReasoningResolver] 按模型名兜底。 */
     override var reasoningCapability: ReasoningCapability? = null
 
-    /** 服务端 400 学到的档位优先于元数据：它反映的是该渠道真实接受的白名单。 */
-    private fun effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
-        ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
-
     // null 时请求体不带 temperature（Gson 跳过 null 字段），交由服务端默认。
     override var temperature: Float? = null
 
@@ -212,7 +208,7 @@ class OpenAIAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "OpenAI", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "OpenAI", response, seq)
@@ -366,7 +362,7 @@ class OpenAIAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "OpenAI", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "OpenAI", response, seq)
@@ -650,7 +646,7 @@ class OpenAIAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "OpenAI", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         } finally {
             // 无论成功/失败/取消，把已收到的原始 SSE 落盘（重试时会从上次中断处续写）。
@@ -790,7 +786,7 @@ class OpenAIAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "OpenAI", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         } finally {
             sseLog.finish()

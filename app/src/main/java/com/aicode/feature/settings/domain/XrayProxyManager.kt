@@ -617,8 +617,10 @@ internal class XrayProxyManager(
         lastLink = monitor?.current
         protect(status.value.enhancedKeepalive)
         val remembered = settings?.remember(true) != false
-        status.value = status.value.copy(
+        val previous = status.value
+        status.value = previous.copy(
             selectedId = nodes.selectedId, backupId = nodes.backupId, running = true,
+            latencyMs = previous.latencyMs.takeIf { previous.selectedId == nodes.selectedId },
             httpPort = proxy.httpPort, socksPort = proxy.socksPort,
             health = if (lastLink?.online == false) XrayHealth.OFFLINE else XrayHealth.NORMAL,
             error = if (remembered) null else XrayError.STORAGE

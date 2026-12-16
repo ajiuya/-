@@ -63,13 +63,10 @@ class AnthropicAdapter @Inject constructor(
     override var customHeaders: Map<String, String> = emptyMap()
 
     override var maxOutputTokens: Int? = null
+    override var requestOutputTokenLimit: Int? = null
 
     /** 当前模型的思考能力，由工作流按元数据注入；null 时由 [ReasoningResolver] 按模型名兜底。 */
     override var reasoningCapability: ReasoningCapability? = null
-
-    /** 服务端 400 学到的档位优先于元数据：它反映的是该渠道真实接受的白名单。 */
-    private fun effectiveReasoningCapability(endpoint: String): ReasoningCapability? =
-        ReasoningLearning.recall(providerId, model, endpoint) ?: reasoningCapability
 
     // null 时请求体不带 temperature（Gson 跳过 null 字段），交由服务端默认；开启 thinking 时官方要求必须不带。
     override var temperature: Float? = null
@@ -116,7 +113,7 @@ class AnthropicAdapter @Inject constructor(
                 model = model,
                 messages = converted.messages,
                 system = buildSystemPayload(systemPrompt),
-                max_tokens = resolveMaxTokens(thinking),
+                max_tokens = resolveMaxTokens(thinking, requestOutputTokenLimit),
                 temperature = if (thinking != null) null else temperature,
                 thinking = thinking,
                 output_config = outputConfig,
@@ -156,7 +153,7 @@ class AnthropicAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Anthropic", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         }
         AILogger.logResponse(logSessionId, "Anthropic", response, seq)
@@ -201,7 +198,7 @@ class AnthropicAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?
-    ): Flow<AIStreamChunk> = completeStream(systemPrompt, messages, tools, reasoningEffort, null)
+    ): Flow<AIStreamChunk> = completeStream(systemPrompt, messages, tools, reasoningEffort, requestOutputTokenLimit)
 
     internal fun completeStream(
         systemPrompt: String,
@@ -500,7 +497,7 @@ class AnthropicAdapter @Inject constructor(
             val enriched = e.enrichWithHttpErrorBody()
             AILogger.logError(logSessionId, "Anthropic", enriched, seq)
             // 400 文案常带白名单：学到之后后续请求直接用，不再重复踩同一个档位。
-            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability(attemptBaseUrl), attemptBaseUrl)
+            observeReasoningError(enriched, attemptBaseUrl)
             throw enriched
         } finally {
             // 无论成功/失败/取消，把已收到的原始 SSE 落盘（重试时会从上次中断处续写）。
@@ -532,16 +529,17 @@ class AnthropicAdapter @Inject constructor(
     internal class OutputBudgetExceededException(val availableTokens: Int, val requiredTokens: Long) :
         IllegalStateException("Output token budget insufficient: available=$availableTokens, required=$requiredTokens")
 
-    /**
-     * 最大输出 token：优先用模型元数据的输出上限，缺失时回退 [DEFAULT_MAX_TOKENS]。
-     * 开启 thinking 时思考预算计入 max_tokens，须留出正文空间，故不得低于预算 + [MIN_CONTENT_TOKENS]。
-     */
-    private fun resolveMaxTokens(thinking: AnthropicThinkingConfig?, requestOutputTokenLimit: Int? = null): Int {
+    /** 预算型思考也占用 max_tokens；预检和实际发包须为正文预留相同的空间。 */
+    internal fun minimumOutputTokens(thinkingBudget: Int?): Long =
+        thinkingBudget?.toLong()?.plus(MIN_CONTENT_TOKENS) ?: 1L
+
+    /** 没有显式请求上限时保留原有行为，允许为思考预算补足正文空间。 */
+    private fun resolveMaxTokens(thinking: AnthropicThinkingConfig?, requestOutputTokenLimit: Int?): Int {
         val limit = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS
         val budget = thinking?.budget_tokens
         if (requestOutputTokenLimit != null) {
             val cappedLimit = minOf(limit, requestOutputTokenLimit)
-            val required = budget?.toLong()?.plus(MIN_CONTENT_TOKENS) ?: 1L
+            val required = minimumOutputTokens(budget)
             if (cappedLimit < required) throw OutputBudgetExceededException(cappedLimit, required)
             return cappedLimit
         }

@@ -12,11 +12,13 @@ import com.aicode.feature.agent.domain.context.CompactionProgressPolicy
 import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.model.ReasoningPlan
 import com.aicode.feature.agent.domain.model.ReasoningWire
 import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
+import com.aicode.feature.agent.domain.provider.AnthropicAdapter
 import com.aicode.feature.agent.domain.provider.clampedFrom
 import com.aicode.feature.agent.domain.provider.reasoningPlanFor
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
@@ -278,7 +280,7 @@ class ContextCompactor @Inject constructor(
                 // 推断元数据的 false 也可能表示未知，此时仍需由协议和模型能力表判断。
                 val noReasoning = summaryMetadata.source == ModelMetadata.Source.MODELS_DEV &&
                     !summaryMetadata.supportsReasoning && declared == null
-                val reasoningPlan = reasoningPlanFor(aiProvider, requestedEffort.takeUnless { noReasoning })
+                val reasoningPlan = compactionReasoningPlan(aiProvider, requestedEffort.takeUnless { noReasoning }, outputLimit)
                 val effort = when (reasoningPlan.wire) {
                     ReasoningWire.Omit -> null
                     else -> reasoningPlan.effectiveLevel?.apiValue ?: requestedEffort
@@ -562,6 +564,25 @@ class ContextCompactor @Inject constructor(
                 notifyBestEffort { onEvent(AgentEvent.CompactionFinished(attemptId)) }
             }
         }
+    }
+
+    /** 仅压缩允许按正文空间降档。滚动、分块、归并和调用记录共用这里选出的计划。 */
+    private fun compactionReasoningPlan(provider: AIProvider, requested: String?, outputLimit: Int): ReasoningPlan {
+        val plan = reasoningPlanFor(provider, requested)
+        if (provider !is AnthropicAdapter || plan.wire !is ReasoningWire.Budget) return plan
+        if (provider.minimumOutputTokens(plan.wire.tokens) <= outputLimit) return plan
+
+        // 逐档交给同一解析器处理端点白名单及模型的预算上下界，不静默关闭思考。
+        val selected = requireNotNull(plan.effectiveLevel)
+        for (level in ReasoningEffort.entries.asReversed()) {
+            if (level >= selected || level == ReasoningEffort.NONE) continue
+            val candidate = reasoningPlanFor(provider, level.apiValue)
+            val budget = candidate.wire as? ReasoningWire.Budget ?: continue
+            if (provider.minimumOutputTokens(budget.tokens) <= outputLimit) {
+                return candidate.copy(reason = ReasoningPlan.Reason.CLAMPED_DOWN)
+            }
+        }
+        throw CompactionStreamException("compaction_budget_unreachable")
     }
 
     private suspend fun recordAttempt(

@@ -37,12 +37,20 @@ object ReasoningLearning {
         model: String,
         error: Throwable?,
         current: ReasoningCapability?,
-        baseUrl: String? = null
+        baseUrl: String? = null,
+        protocol: ReasoningProtocol = ReasoningProtocol.OPENAI_CHAT
     ) {
         val message = error?.message ?: return
         val levels = parseSupportedLevels(message) ?: return
         if (providerId.isBlank() || model.isBlank()) return
-        val base = current ?: ReasoningCapabilityTables.forProtocol(ReasoningProtocol.OPENAI_CHAT, model)
+        // 目录中的 none 和独立开关尚未区分。先按实际协议补全，再让端点白名单裁剪档位；
+        // 预算型、已学习或显式指定的能力不应重新推断关闭方式。
+        val base = when {
+            current == null -> ReasoningCapabilityTables.forProtocol(protocol, model)
+            current.source == ReasoningCapability.Source.MODELS_DEV && current.budgetMin == null ->
+                ReasoningResolver.capability(protocol, model, current)
+            else -> current
+        }
         val noneAllowed = levels.contains(ReasoningEffort.NONE)
         // EFFORT_NONE 的「关闭」与档位同值空间（effort="none"）：白名单里没有 none 说明
         // 该渠道连关闭也拒，必须摘掉 canDisable，否则下次仍发 none、永远重复同一个 400。

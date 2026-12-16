@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -129,19 +130,40 @@ class CompactionStreamProviderSettingsTest {
     }
 
     @Test
-    fun otherProvidersKeepExistingMetadataOutputLimitBehaviorAndDefaultNoOpCap() {
-        for (provider in listOf(AnthropicAdapter(mockk()), GeminiAdapter(mockk()))) {
-            provider.maxOutputTokens = 32_768
-            provider.requestOutputTokenLimit = 24_576
-            assertNull(provider.requestOutputTokenLimit)
+    fun anthropicTemporarilyEnforcesAndRestoresTheRequestCap() = runTest {
+        for (initialCap in listOf(null, 24_576)) {
+            val provider: AIProvider = AnthropicAdapter(mockk()).apply {
+                model = "claude-sonnet-4-5"
+                maxOutputTokens = 32_768
+                requestOutputTokenLimit = initialCap
+            }
             val settings = CompactionStreamProviderSettings(provider)
-            settings.apply(8_192, CompactionStreamPolicy())
-            assertEquals(8_192, provider.maxOutputTokens)
-            assertNull(provider.requestOutputTokenLimit)
+            val policy = CompactionStreamPolicy()
+            settings.apply(8_192, policy)
+            assertApplied(provider, 8_192, policy)
+            val failure = runCatching { provider.completeStream("summary", history(), emptyList(), "high").toList() }.exceptionOrNull()
+            assertTrue(failure is AnthropicAdapter.OutputBudgetExceededException)
+            assertEquals(8_192, (failure as AnthropicAdapter.OutputBudgetExceededException).availableTokens)
+            assertEquals(12_288L, failure.requiredTokens)
             settings.restore()
             assertEquals(32_768, provider.maxOutputTokens)
-            assertNull(provider.requestOutputTokenLimit)
+            assertEquals(initialCap, provider.requestOutputTokenLimit)
         }
+    }
+
+    @Test
+    fun geminiKeepsExistingMetadataOutputLimitBehaviorAndDefaultNoOpCap() {
+        val provider = GeminiAdapter(mockk())
+        provider.maxOutputTokens = 32_768
+        provider.requestOutputTokenLimit = 24_576
+        assertNull(provider.requestOutputTokenLimit)
+        val settings = CompactionStreamProviderSettings(provider)
+        settings.apply(8_192, CompactionStreamPolicy())
+        assertEquals(8_192, provider.maxOutputTokens)
+        assertNull(provider.requestOutputTokenLimit)
+        settings.restore()
+        assertEquals(32_768, provider.maxOutputTokens)
+        assertNull(provider.requestOutputTokenLimit)
     }
 
     @Test

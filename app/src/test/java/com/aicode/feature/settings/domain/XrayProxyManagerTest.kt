@@ -1156,6 +1156,9 @@ class XrayProxyManagerTest {
         manager.setBackup(betaId)
         testScheduler.runCurrent()
         assertEquals(betaId, manager.state.value.backupId)
+        manager.testLatency()
+        testScheduler.runCurrent()
+        assertEquals(27L, manager.state.value.latencyMs)
         probe = { throw IOException(detail) }
         events.clear()
 
@@ -1168,6 +1171,7 @@ class XrayProxyManagerTest {
         assertTrue(backupChecks > 0)
         assertEquals(betaId, manager.state.value.selectedId)
         assertEquals(null, manager.state.value.backupId)
+        assertEquals(null, manager.state.value.latencyMs)
         assertTrue(manager.state.value.running)
         assertEquals("beta.example.test", startedAddresses.last())
     }
