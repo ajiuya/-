@@ -53,7 +53,7 @@ class XrayNodeImportTest {
             core = XrayCore { error("Unexpected core call") },
             scope = this,
             publish = { error("Unexpected route change") },
-            measure = { _, _ -> error("Unexpected probe") },
+            measure = { _, _, _ -> error("Unexpected probe") },
             measureAll = { error("Unexpected batch probe") }
         ).also { testScheduler.runCurrent() }
     }
@@ -90,6 +90,25 @@ class XrayNodeImportTest {
     private fun assertSameNodes(expected: XrayState, actual: XrayState) {
         assertEquals(expected.nodes, actual.nodes)
         assertEquals(expected.selectedId, actual.selectedId)
+    }
+
+    @Test
+    fun vmessTcpHttpReloadsAndDistinguishesRequestHeaders() = runTest {
+        fun link(host: String, path: String) = "vmess://" + Base64.getEncoder().encodeToString(
+            """{"v":"2","add":"[2001:db8::8]","port":"80","id":"$uuid","net":"tcp","type":"http","host":"$host","path":"$path"}"""
+                .encodeToByteArray()
+        )
+        val first = link("one.example.test", "/")
+        val second = link("two.example.test", "/")
+        val third = link("one.example.test", "/other")
+        val manager = openManager()
+        manager.add("$first#One\n$second#Two\n$third#Three\n$first#Alias")
+        val added = settled(manager, imported = 3, skipped = 1)
+        assertEquals(listOf("One", "Two", "Three"), added.nodes.map { it.name })
+        val reloaded = openManager()
+        assertSameNodes(added, settled(reloaded))
+        reloaded.add(link("one.example.test", ""))
+        assertSameNodes(added, settled(reloaded, imported = 0, skipped = 1))
     }
 
     @Test

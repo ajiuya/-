@@ -35,7 +35,7 @@ internal class LoopbackProxy private constructor(val httpPort: Int, val socksPor
                     socket.soTimeout = timeout()
                     if (input.read() != 2) throw IOException()
                 }
-                Socket(Proxy.NO_PROXY).use { it.connect(http.address(), timeout()) }
+                if (httpPort != 0) Socket(Proxy.NO_PROXY).use { it.connect(http.address(), timeout()) }
                 return
             } catch (_: IOException) {
                 delay(remainingMs().coerceIn(0, 50))
@@ -76,6 +76,18 @@ internal class LoopbackProxy private constructor(val httpPort: Int, val socksPor
             val address = InetAddress.getByName(HOST)
             return ServerSocket(0, 1, address).use { http ->
                 ServerSocket(0, 1, address).use { socks -> LoopbackProxy(http.localPort, socks.localPort) }
+            }
+        }
+
+        fun allocateProbes(count: Int): List<LoopbackProxy> {
+            val address = InetAddress.getByName(HOST)
+            val listeners = mutableListOf<ServerSocket>()
+            return try {
+                // 选齐整批端口后再释放，避免系统在同一批内重复分配刚关闭的端口。
+                repeat(count) { listeners += ServerSocket(0, 1, address) }
+                listeners.map { LoopbackProxy(0, it.localPort) }
+            } finally {
+                listeners.forEach { it.close() }
             }
         }
     }

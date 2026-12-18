@@ -2530,6 +2530,7 @@
     <string name="proxy_menu_test_progress">Testing %1$d/%2$d</string>
     <string name="proxy_menu_latency">%1$d ms</string>
     <string name="proxy_menu_timeout">Timeout</string>
+    <string name="proxy_menu_bad_response">Non-204</string>
     <string name="proxy_menu_failed">Failed</string>
     <string name="proxy_menu_busy">Working…</string>
     <string name="proxy_menu_switching">Switching…</string>
@@ -2563,8 +2564,8 @@
     <string name="proxy_xray_routing">This app and new local terminals use temporary authentication automatically. No setup needed. Reopen existing terminals.</string>
     <string name="proxy_xray_test">Test latency</string>
     <string name="proxy_xray_latency">%1$d ms</string>
-    <string name="proxy_xray_test_hint">Measures the time for a new HTTPS request through the node, not bandwidth. Times out after 10 seconds.</string>
-    <string name="proxy_xray_test_stopped_hint">Xray starts only for the test and stops afterward without changing app traffic. The test measures HTTPS request time, not bandwidth, and times out after 10 seconds.</string>
+    <string name="proxy_xray_test_hint">Measures the time to open a connection through the node and receive HTTP 204, not bandwidth. Times out after 10 seconds.</string>
+    <string name="proxy_xray_test_stopped_hint">Temporarily starts Xray to measure the time to connect and receive HTTP 204. Times out after 10 seconds and stops without changing app traffic.</string>
     <string name="proxy_xray_error_invalid_link">Invalid node link. Use one complete link per line.</string>
     <string name="proxy_xray_error_limit">Save up to 64 nodes. Use at most 8192 characters per link and 262144 per import.</string>
     <string name="proxy_xray_error_duplicate">Another node already has this configuration. Use a different link.</string>
@@ -2582,7 +2583,7 @@
     <string name="proxy_xray_error_listener">Local proxy ports are not ready. Restart the node.</string>
     <string name="proxy_xray_error_tls">TLS handshake or certificate verification failed during the test. Check the system clock and node settings.</string>
     <string name="proxy_xray_error_response">The test endpoint did not return HTTP 204. Check the node and network.</string>
-    <string name="proxy_xray_error_probe">The HTTPS test request through this node failed. Check the network and node availability.</string>
+    <string name="proxy_xray_error_probe">The HTTP test request through this node failed. Check the network and node availability.</string>
 
     <!-- Provider editor: proxy (optional) -->
     <string name="provider_proxy_section">Proxy (optional)</string>

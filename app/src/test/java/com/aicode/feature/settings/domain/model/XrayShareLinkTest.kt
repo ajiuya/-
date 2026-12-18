@@ -1,5 +1,6 @@
 package com.aicode.feature.settings.domain.model
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -38,6 +39,56 @@ class XrayShareLinkTest {
         assertEquals(JsonPrimitive("none"), stream["security"])
         assertEquals(JsonPrimitive("ws.example.test"), ws["host"])
         assertEquals(JsonPrimitive("/socket"), ws["path"])
+    }
+
+    @Test
+    fun vmessTcpHttpPreservesIpv6EndpointAndRequestHeader() {
+        val outbound = XrayNode.parse(vmessLink {
+            put("add", "[2001:db8::8]"); put("port", "80"); put("fp", "chrome")
+            put("net", "tcp"); put("type", "http"); put("host", "edge.example.test"); put("path", "/")
+        }).outbound()
+        val settings = outbound.getValue("settings").jsonObject
+        assertEquals(JsonPrimitive("2001:db8::8"), settings["address"])
+        assertEquals(JsonPrimitive(80), settings["port"])
+        assertEquals(JsonPrimitive(id), settings["id"])
+        val stream = outbound.getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("tcp"), stream["network"])
+        assertEquals(JsonPrimitive("none"), stream["security"])
+        assertNull(stream["tlsSettings"])
+        val header = stream.getValue("tcpSettings").jsonObject.getValue("header").jsonObject
+        assertEquals(JsonPrimitive("http"), header["type"])
+        val request = header.getValue("request").jsonObject
+        assertEquals(JsonArray(listOf(JsonPrimitive("/"))), request["path"])
+        assertEquals(JsonArray(listOf(JsonPrimitive("edge.example.test"))), request.getValue("headers").jsonObject["Host"])
+    }
+
+    @Test
+    fun vmessRawHttpKeepsHostChoicesAndPathsSeparateFromTlsSni() {
+        val stream = XrayNode.parse(vmessLink {
+            put("net", "raw"); put("type", "http"); put("tls", "tls"); put("sni", sni)
+            put("host", "one.example.test, two.example.test"); put("path", "/chat?m=1,/second")
+        }).outbound().getValue("streamSettings").jsonObject
+        val request = stream.getValue("tcpSettings").jsonObject.getValue("header").jsonObject.getValue("request").jsonObject
+        assertEquals(JsonArray(listOf(JsonPrimitive("one.example.test"), JsonPrimitive("two.example.test"))),
+            request.getValue("headers").jsonObject["Host"])
+        assertEquals(JsonArray(listOf(JsonPrimitive("/chat?m=1"), JsonPrimitive("/second"))), request["path"])
+        assertEquals(JsonPrimitive(sni), stream.getValue("tlsSettings").jsonObject["serverName"])
+    }
+
+    @Test
+    fun httpHeaderRejectsUnsafeFieldsAndConflictingTransports() {
+        for (host in listOf("invalid host", "a.test,,b.test", "host.test\r\nX: 1", "a.test/extra", "user@host.test")) {
+            assertRejected(vmessLink { put("net", "tcp"); put("type", "http"); put("host", host) })
+        }
+        for (path in listOf("relative", "//host", "/ok,//bad", "/x#fragment", "/bad\nline", "/x%0D%0Ay")) {
+            assertRejected(vmessLink { put("net", "tcp"); put("type", "http"); put("path", path) })
+        }
+        assertRejected(vmessLink { put("net", "ws"); put("type", "http") }, XrayNode.UnsupportedTransport::class.java)
+        assertRejected(vmessLink { put("net", "tcp"); put("type", "none") }, XrayNode.UnsupportedTransport::class.java)
+        assertRejected(trojan + "http", XrayNode.UnsupportedTransport::class.java)
+        assertRejected(vmessLink {
+            put("net", "tcp"); put("type", "http"); put("tls", "tls"); put("allowInsecure", true)
+        }, XrayNode.UnsupportedSecurity::class.java)
     }
 
     @Test

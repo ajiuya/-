@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
@@ -22,33 +23,64 @@ import libXray.LibXray
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+internal enum class XrayProbe(val url: String) {
+    LATENCY("http://connectivitycheck.gstatic.com/generate_204"),
+    ROUTE(AppProxy.PROBE_URL)
+}
+
 internal class XrayCore(private val invoke: (String) -> String = { LibXray.invoke(it) }) {
-    fun start(node: XrayNode, proxy: LoopbackProxy) {
-        val config = buildJsonObject {
-            putJsonObject("log") { put("logLevel", "none") }
-            putJsonArray("inbounds") {
-                for ((protocol, port) in listOf("http" to proxy.httpPort, "socks" to proxy.socksPort)) {
-                    addJsonObject {
-                        put("listen", LoopbackProxy.HOST)
-                        put("port", port)
-                        put("protocol", protocol)
-                        putJsonObject("settings") {
-                            if (protocol == "socks") {
-                                put("auth", "password")
-                                put("udp", false)
-                            }
-                            putJsonArray("accounts") {
-                                addJsonObject {
-                                    put("user", proxy.username)
-                                    put("pass", proxy.password)
-                                }
-                            }
-                        }
-                    }
+    private fun inbound(proxy: LoopbackProxy, protocol: String, tag: String? = null) = buildJsonObject {
+        if (tag != null) put("tag", tag)
+        put("listen", LoopbackProxy.HOST)
+        put("port", if (protocol == "socks") proxy.socksPort else proxy.httpPort)
+        put("protocol", protocol)
+        putJsonObject("settings") {
+            if (protocol == "socks") {
+                put("auth", "password")
+                put("udp", false)
+            }
+            putJsonArray("accounts") {
+                addJsonObject {
+                    put("user", proxy.username)
+                    put("pass", proxy.password)
                 }
             }
-            putJsonArray("outbounds") { add(node.outbound()) }
         }
+    }
+
+    fun start(node: XrayNode, proxy: LoopbackProxy) = start(buildJsonObject {
+        putJsonObject("log") { put("logLevel", "none") }
+        putJsonArray("inbounds") {
+            add(inbound(proxy, "http"))
+            add(inbound(proxy, "socks"))
+        }
+        putJsonArray("outbounds") { add(node.outbound()) }
+    })
+
+    fun startProbes(nodes: List<XrayNode>, proxies: List<LoopbackProxy>) = start(buildJsonObject {
+        putJsonObject("log") { put("logLevel", "none") }
+        putJsonArray("inbounds") {
+            proxies.forEachIndexed { index, proxy -> add(inbound(proxy, "socks", "in-$index")) }
+        }
+        putJsonArray("outbounds") {
+            // 未命中路由时 Xray 默认使用首个出站，不能误用第一条节点的结果。
+            addJsonObject { put("protocol", "blackhole") }
+            nodes.forEachIndexed { index, node ->
+                add(JsonObject(node.outbound() + ("tag" to JsonPrimitive("out-$index"))))
+            }
+        }
+        putJsonObject("routing") {
+            putJsonArray("rules") {
+                for (index in nodes.indices) addJsonObject {
+                    put("type", "field")
+                    putJsonArray("inboundTag") { add(JsonPrimitive("in-$index")) }
+                    put("outboundTag", "out-$index")
+                }
+            }
+        }
+    })
+
+    private fun start(config: JsonObject) {
         call("runXray", buildJsonObject { put("xrayJson", config.toString()) })
         check(running())
     }
@@ -56,7 +88,7 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
     fun pingBatch(nodes: List<XrayNode>): IntArray {
         require(nodes.size in 1..BATCH_SIZE)
         val payload = buildJsonObject {
-            put("url", AppProxy.PROBE_URL)
+            put("url", XrayProbe.ROUTE.url)
             put("timeout", BATCH_TIMEOUT_SECONDS)
             putJsonArray("configs") {
                 for (node in nodes) addJsonObject {
@@ -104,12 +136,14 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
         const val BATCH_TIMEOUT_SECONDS = 5
         const val FAILED = -1
         const val TIMED_OUT = -2
+        const val BAD_RESPONSE = -3
     }
 }
 
 internal suspend fun measureXrayLatency(
     proxy: LoopbackProxy,
     timeoutMs: Long,
+    target: XrayProbe,
     builder: OkHttpClient.Builder = OkHttpClient.Builder()
 ): Long {
     val client = builder
@@ -128,7 +162,8 @@ internal suspend fun measureXrayLatency(
             response
         }
         .build()
-    val call = client.newCall(Request.Builder().url(AppProxy.PROBE_URL).build())
+    val request = Request.Builder().url(target.url).header("Cache-Control", "no-cache").build()
+    val call = client.newCall(request)
     val start = System.nanoTime()
     return try {
         suspendCancellableCoroutine { continuation ->

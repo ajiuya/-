@@ -85,6 +85,10 @@ object AppProxy {
         // config() 读不到代理设置，所有请求静默直连（表现为容器内代理生效而 App 侧不生效）。
         appContext = context.applicationContext ?: context
         ProxySelector.setDefault(selector)
+        installAuthenticator()
+    }
+
+    internal fun installAuthenticator() {
         java.net.Authenticator.setDefault(httpUrlConnectionAuthenticator)
     }
 

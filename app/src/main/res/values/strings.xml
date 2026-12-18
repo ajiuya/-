@@ -2529,7 +2529,8 @@
     <string name="proxy_menu_test_progress">测速中 %1$d/%2$d</string>
     <string name="proxy_menu_latency">%1$d ms</string>
     <string name="proxy_menu_timeout">超时</string>
-    <string name="proxy_menu_failed">失败</string>
+    <string name="proxy_menu_bad_response">响应异常</string>
+    <string name="proxy_menu_failed">连接失败</string>
     <string name="proxy_menu_busy">处理中…</string>
     <string name="proxy_menu_switching">切换中…</string>
     <string name="proxy_menu_stopped">已停止</string>
@@ -2562,8 +2563,8 @@
     <string name="proxy_xray_routing">本应用和新开的本地终端自动使用临时认证，无需填写。请重开已有终端。</string>
     <string name="proxy_xray_test">测试延迟</string>
     <string name="proxy_xray_latency">%1$d ms</string>
-    <string name="proxy_xray_test_hint">测量经节点新建 HTTPS 请求的耗时，不代表带宽。10 秒超时。</string>
-    <string name="proxy_xray_test_stopped_hint">测试时临时启动，测完即停，不影响应用流量。测量的是 HTTPS 请求耗时（10 秒超时），不代表带宽。</string>
+    <string name="proxy_xray_test_hint">测量经节点建立连接到收到 HTTP 204 的耗时，10 秒超时。不代表带宽。</string>
+    <string name="proxy_xray_test_stopped_hint">临时启动节点，测量建立连接到收到 HTTP 204 的耗时，10 秒超时。测完即停，不影响应用流量。</string>
     <string name="proxy_xray_error_invalid_link">节点链接无效，请检查每行是否为一条完整链接。</string>
     <string name="proxy_xray_error_limit">最多保存 64 个节点。每条链接最多 8192 个字符，每次导入最多 262144 个字符。</string>
     <string name="proxy_xray_error_duplicate">已有相同配置的节点，请选择其他链接。</string>
@@ -2581,7 +2582,7 @@
     <string name="proxy_xray_error_listener">本地代理端口尚未就绪，请重新启动节点。</string>
     <string name="proxy_xray_error_tls">测试连接的 TLS 握手或证书校验失败，请检查系统时间和节点配置。</string>
     <string name="proxy_xray_error_response">测试地址未返回预期的 HTTP 204，请检查节点和网络。</string>
-    <string name="proxy_xray_error_probe">经节点发送的 HTTPS 测试请求失败，请检查网络和节点是否可用。</string>
+    <string name="proxy_xray_error_probe">经节点发送的 HTTP 测试请求失败，请检查网络和节点是否可用。</string>
 
     <!-- 供应商编辑：代理（可选） -->
     <string name="provider_proxy_section">代理（可选）</string>
