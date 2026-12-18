@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.runtime
 
+import android.net.Uri
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandEvent
@@ -117,7 +118,8 @@ data class LocalRuntimeState(
     val busy: Boolean,
     val journalRepairAvailable: Boolean = false,
     val removalPending: Boolean = false,
-    val unpublishedInstall: Boolean = false
+    val unpublishedInstall: Boolean = false,
+    val installationReconciliationAvailable: Boolean = false
 ) {
     val installed: Boolean get() = instance != null && !recoveryRequired && journalHealthy
 }
@@ -170,10 +172,42 @@ interface LocalRuntimeCommands {
     fun revokeOwner(owner: RuntimeOwner)
 }
 
+data class ChrootVitals(
+    val cpuPercent: Double? = null,
+    val memoryBytes: Long? = null,
+    val processes: Int? = null,
+    val ageMillis: Long? = null,
+    val prepareMillis: Long? = null,
+    val handshakeMillis: Long? = null,
+    val readyMillis: Long? = null,
+    val ipcIsolated: Boolean? = null,
+    val utsIsolated: Boolean? = null,
+    val processGuard: Boolean? = null,
+    val dnsStale: Boolean = false,
+    val unknownCount: Int = 0
+)
+
+data class ChrootInspection(
+    val busy: Boolean?,
+    val rootfsBytes: Long?,
+    val homeBytes: Long?,
+    val views: Int,
+    val removalReceipt: Boolean
+)
+
 interface LocalRuntimeUserActions {
     val changes: StateFlow<Long>
     val pendingAuthorizations: StateFlow<List<LocalRuntimeAuthorization>>
     fun state(profile: ContainerProfile): LocalRuntimeState
+    fun observeChrootVitals(profile: ContainerProfile): Flow<ChrootVitals>
+    suspend fun inspectChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState): ChrootInspection
+    suspend fun reconcileChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState)
+    suspend fun exportChrootFromUser(
+        profile: ContainerProfile, expectedRoot: RootAccessState, uri: Uri, password: CharArray, progress: (Long) -> Unit
+    )
+    suspend fun restoreChrootFromUser(
+        profile: ContainerProfile, expectedRoot: RootAccessState, uri: Uri, password: CharArray, progress: (Long) -> Unit
+    ): ChrootInstance
 
     suspend fun prepareAuthorization(request: LocalRuntimeAuthorization): LocalRuntimeAuthorization
 

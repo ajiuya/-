@@ -11,8 +11,8 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 
 internal enum class ChrootFrameType(val wire: Int) {
-    LAUNCH(1), GO(2), STDIN(3), STDIN_EOF(4), RESIZE(5), SIGNAL(6), HEARTBEAT(7), STOP(8), WRITE_DECISION(9),
-    READY(128), STDOUT(129), STDERR(130), EXIT(131), CLEANUP(132), ERROR(133), STOP_REASON(134), WRITE_REVIEW(135)
+    LAUNCH(1), GO(2), STDIN(3), STDIN_EOF(4), RESIZE(5), SIGNAL(6), HEARTBEAT(7), STOP(8), WRITE_DECISION(9), WATCH(10),
+    READY(128), STDOUT(129), STDERR(130), EXIT(131), CLEANUP(132), ERROR(133), STOP_REASON(134), WRITE_REVIEW(135), STATS(136)
 }
 
 internal enum class ChrootWriteOp(val wire: Int) { PWRITE(1), TRUNCATE(2) }
@@ -199,8 +199,8 @@ internal object ChrootWireProtocol {
             ChrootFrameType.GO, ChrootFrameType.STDIN_EOF, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP -> length == 0
             ChrootFrameType.STDIN, ChrootFrameType.STDOUT, ChrootFrameType.STDERR -> length <= MAX_DATA
             ChrootFrameType.RESIZE -> length == 4
-            ChrootFrameType.SIGNAL, ChrootFrameType.CLEANUP -> length == 1
-            ChrootFrameType.READY -> length == 32
+            ChrootFrameType.WATCH, ChrootFrameType.SIGNAL, ChrootFrameType.CLEANUP -> length == 1
+            ChrootFrameType.STATS, ChrootFrameType.READY -> length == 32
             ChrootFrameType.EXIT -> length == 8
             ChrootFrameType.ERROR -> length in 1..1024
             ChrootFrameType.STOP_REASON -> length == 16

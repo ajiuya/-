@@ -120,7 +120,10 @@ object BackupCrypto {
     }
 
     /** 流式解密：v2 文件按分块解密，其余按旧格式（单次 GCM）兼容解密。 */
-    fun decryptStream(input: InputStream, output: OutputStream, password: CharArray) {
+    fun decryptStream(input: InputStream, output: OutputStream, password: CharArray) =
+        decryptStream(input, output, password, allowLegacy = true)
+
+    internal fun decryptStream(input: InputStream, output: OutputStream, password: CharArray, allowLegacy: Boolean) {
         val header = readFully(input, MAGIC.size + 1)
         var isV2 = true
         for (i in MAGIC.indices) {
@@ -130,6 +133,7 @@ object BackupCrypto {
             }
         }
         if (!isV2) {
+            require(allowLegacy) { "A chunked encrypted archive is required" }
             decryptLegacy(input, output, password, header)
             return
         }
@@ -145,8 +149,10 @@ object BackupCrypto {
         while (true) {
             val flag = input.read()
             if (flag < 0) throw IllegalArgumentException("加密备份文件已截断")
+            require(flag == 0 || flag == 1) { "Invalid encrypted chunk flag" }
             val len = readInt(input)
-            if (len < TAG_BYTES || len > CHUNK_SIZE + TAG_BYTES) {
+            if (len < TAG_BYTES || len > CHUNK_SIZE + TAG_BYTES ||
+                !allowLegacy && flag == 0 && len != CHUNK_SIZE + TAG_BYTES) {
                 throw IllegalArgumentException("加密备份文件已损坏")
             }
             val chunk = readFully(input, len)

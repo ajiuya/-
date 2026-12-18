@@ -1,5 +1,7 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import androidx.annotation.StringRes
+import com.aicode.R
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
@@ -33,6 +35,18 @@ internal data class ChrootRuntimeFailure private constructor(
         } else {
             require(nativeCode == null && nativeStage == null && errno == null)
         }
+    }
+
+    @StringRes
+    fun startupHint(): Int? = when (nativeStage) {
+        "aarch64" -> R.string.container_chroot_need_arm64
+        "root_identity", "required_capabilities", "capabilities", "capability_last", "capability_range" ->
+            R.string.container_chroot_need_privileges
+        "cgroup2_required", "cgroup2", "cgroup_parent", "cgroup_preflight", "exclusive_cgroup",
+        "cgroup_root_control", "cgroup_domain", "cgroup_type" -> R.string.container_chroot_need_cgroup
+        "unshare_mount", "private_mounts", "new_mount_namespace", "private_namespace", "private_tmpfs",
+        "clone_writable_root", "writable_os_flags", "writable_executable_os" -> R.string.container_chroot_need_mount
+        else -> null
     }
 
     companion object {

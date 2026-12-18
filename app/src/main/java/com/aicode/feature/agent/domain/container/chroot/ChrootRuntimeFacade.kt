@@ -1,6 +1,12 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
+import com.aicode.feature.agent.domain.container.runtime.ChrootInspection
+import com.aicode.feature.agent.domain.container.runtime.ChrootVitals
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flowOf
 import com.aicode.R
 import com.aicode.core.net.AppProxy
 import com.aicode.core.util.BoundedLineReader
@@ -62,11 +68,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
@@ -87,7 +93,12 @@ internal class ChrootRuntimeFacade internal constructor(
     private val cacheDirectory: File,
     private val scope: CoroutineScope,
     private val mobileBuild: MobileBuildConfigurator? = null,
-    private val legacyInstanceMessage: () -> String = { "This instance uses the legacy read-only format; create a new CHROOT for writable Root without migrating the old instance." }
+    private val documents: ContentResolver? = null,
+    private val networkSources: ChrootAppSourceCapture? = null,
+    private val startupMessage: (Int) -> String = { resource ->
+        if (resource == R.string.container_chroot_legacy_instance) "This instance uses the legacy read-only format; create a new CHROOT for writable Root without migrating the old instance."
+        else "CHROOT runtime could not start the requested task"
+    }
 ) : LocalRuntimeCommands, LocalRuntimeUserActions {
     @Inject
     constructor(
@@ -102,7 +113,7 @@ internal class ChrootRuntimeFacade internal constructor(
         mobileBuild: MobileBuildConfigurator
     ) : this(authority, manager, recovery, installer, settings, sessionFactory, sources::capture,
         File(context.cacheDir, "chroot-files"), CoroutineScope(SupervisorJob() + Dispatchers.IO), mobileBuild,
-        { context.getString(R.string.container_chroot_legacy_instance) }) {
+        context.contentResolver, sources, { context.getString(it) }) {
         mobileBuild.repairRunningHome = ::repairRunningGradleHome
     }
 
@@ -139,6 +150,7 @@ internal class ChrootRuntimeFacade internal constructor(
     private val flights = mutableMapOf<String, Flight>()
     private val bindings = ConcurrentHashMap<String, Binding>()
     private val busyInstances = ConcurrentHashMap.newKeySet<String>()
+    private val startups = ConcurrentHashMap<String, ChrootVitals>()
     private val busyProfiles = ConcurrentHashMap.newKeySet<String>()
     private val journalRepairBusy = AtomicBoolean()
     private val _changes = MutableStateFlow(0L)
@@ -318,7 +330,127 @@ internal class ChrootRuntimeFacade internal constructor(
             active?.activeLaunches ?: 0, owners, journalRepairBusy.get() || profile.id in busyProfiles || (instance != null && instance.id in busyInstances),
             journalRepairAvailable = recovery.canRepairInterruptedWrite.value && installer.isHealthy.value,
             removalPending = instance?.id?.let { it in installer.removalPending.value } == true,
-            unpublishedInstall = unpublished)
+            unpublishedInstall = unpublished,
+            installationReconciliationAvailable = instance != null && instance.id in installer.unpublishedInstalls.value &&
+                healthy && active?.activeLaunches == 0 && active.authorizedOwners == 0 && !active.blocked &&
+                !manager.hasUnverifiedCleanup(instance.id) && installer.canReconcile(instance))
+    }
+
+    override fun observeChrootVitals(profile: ContainerProfile): Flow<ChrootVitals> {
+        val id = profile.chrootInstance?.id ?: return flowOf(ChrootVitals())
+        return manager.observeResources(id).map { sample ->
+            val start = startups[id]
+            sample.copy(prepareMillis = start?.prepareMillis, handshakeMillis = start?.handshakeMillis,
+                readyMillis = start?.readyMillis, dnsStale = networkSources?.dnsStale(id) == true,
+                unknownCount = recovery.unknownLaunchIds(id).size)
+        }
+    }
+
+    private suspend fun <T> readInstance(
+        profile: ContainerProfile, root: RootAccessState, export: Boolean, reconcile: Boolean,
+        consume: (java.io.InputStream, () -> Unit) -> T
+    ): T = withContext(Dispatchers.IO) {
+        val instance = requireNotNull(profile.chrootInstance)
+        require(profile.isChroot && !profile.isBuiltin && instance.hasValidIdentity())
+        val job = currentCoroutineContext()[Job]!!
+        val snapshot = settings.captureProfileSnapshot()
+        require(snapshot.profiles.singleOrNull { it.id == profile.id } == profile &&
+            snapshot.profiles.count { it.chrootInstance?.id == instance.id } == 1)
+        fun checkIdle() {
+            job.ensureActive()
+            settings.checkProfileSnapshot(snapshot)
+            check(root.enabled && authority.accessState.value == root && !journalRepairBusy.get() &&
+                recovery.isHealthy.value && installer.isHealthy.value)
+            val active = manager.instanceState(instance.id)
+            check(!active.blocked && active.activeLaunches == 0 && active.authorizedOwners == 0)
+            if (reconcile || export) check(!manager.hasUnverifiedCleanup(instance.id))
+            if (export) check(instance.id !in installer.failedInstances.value)
+            if (reconcile) check(installer.canReconcile(instance))
+        }
+        authority.withLock {
+            checkIdle()
+            check(instance.id !in busyInstances && profile.id !in busyProfiles && issuances.none { it.instanceId == instance.id })
+            check(busyProfiles.add(profile.id))
+            if (!busyInstances.add(instance.id)) {
+                busyProfiles.remove(profile.id)
+                throw IOException("CHROOT maintenance already in progress")
+            }
+        }
+        changed()
+        try {
+            val session = sessionFactory.ensureFromUser(root)
+            checkIdle()
+            installer.readInstance(instance, root, session, export, reconcile, ::checkIdle, consume)
+        } finally {
+            busyInstances.remove(instance.id)
+            busyProfiles.remove(profile.id)
+            changed()
+        }
+    }
+
+    override suspend fun inspectChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState) =
+        readInstance(profile, expectedRoot, export = false, reconcile = false) { input, verify ->
+            ChrootSnapshot.inspection(input).also { verify() }
+        }
+
+    override suspend fun reconcileChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState) {
+        readInstance(profile, expectedRoot, export = false, reconcile = true) { input, verify ->
+            ChrootSnapshot.inspection(input).also { verify() }
+        }
+    }
+
+    override suspend fun exportChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState, uri: Uri,
+        password: CharArray, progress: (Long) -> Unit) {
+        require(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrBlank() && password.isNotEmpty())
+        val job = currentCoroutineContext()[Job]!!
+        readInstance(profile, expectedRoot, export = true, reconcile = false) { input, verify ->
+            job.ensureActive()
+            val output = documents?.openOutputStream(uri, "wt") ?: throw IOException("Cannot open CHROOT backup document")
+            output.use {
+                ChrootSnapshot.encrypt(input, it, password, { bytes ->
+                    job.ensureActive()
+                    check(authority.accessState.value == expectedRoot)
+                    progress(bytes)
+                }, verify)
+            }
+        }
+    }
+
+    override suspend fun restoreChrootFromUser(profile: ContainerProfile, expectedRoot: RootAccessState, uri: Uri,
+        password: CharArray, progress: (Long) -> Unit): ChrootInstance = withContext(Dispatchers.IO) {
+        require(uri.scheme == ContentResolver.SCHEME_CONTENT && !uri.authority.isNullOrBlank() && password.isNotEmpty())
+        require(profile.isChroot && !profile.isBuiltin && profile.chrootInstance == null && !profile.shareHostRoot &&
+            profile.chrootHostDirectories.isEmpty() && profile.extraBindings.isEmpty() && profile.extraArgs.isEmpty() && profile.env.isEmpty())
+        check(busyProfiles.add(profile.id))
+        changed()
+        try {
+            val job = currentCoroutineContext()[Job]!!
+            val snapshot = settings.captureProfileSnapshot()
+            require(snapshot.profiles.none { it.id == profile.id })
+            fun current() {
+                job.ensureActive()
+                settings.checkProfileSnapshot(snapshot)
+                check(expectedRoot.enabled && authority.accessState.value == expectedRoot && !journalRepairBusy.get() &&
+                    recovery.isHealthy.value && installer.isHealthy.value && installer.unpublishedInstalls.value.isEmpty())
+            }
+            current()
+            val input = documents?.openInputStream(uri) ?: throw IOException("Cannot open CHROOT snapshot")
+            input.use {
+                ChrootSnapshot.decrypt(it, checkNotNull(cacheDirectory.parentFile), password, progress, ::current) { restore ->
+                    val session = sessionFactory.ensureFromUser(expectedRoot)
+                    current()
+                    installer.install(profile, expectedRoot, session, restore) { instance ->
+                        settings.publishRestoredChroot(snapshot, profile, instance) {
+                            current()
+                            sessionFactory.checkSession(session)
+                        }
+                    }
+                }
+            }
+        } finally {
+            busyProfiles.remove(profile.id)
+            changed()
+        }
     }
 
     override suspend fun createInstanceFromUser(profile: ContainerProfile, expectedRoot: RootAccessState): ChrootInstance {
@@ -577,6 +709,7 @@ internal class ChrootRuntimeFacade internal constructor(
         reviewedFile: ChrootReviewedFile? = null,
         reviewedHostDirectory: Boolean = false
     ): LocalRuntimeProcess {
+        val startNanos = System.nanoTime()
         val cancellationOwner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
         var started: ChrootPublicProcess? = null
         try {
@@ -600,6 +733,7 @@ internal class ChrootRuntimeFacade internal constructor(
                     cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts,
                     reviewedFile = reviewedFile, reviewedHostDirectory = reviewedHostDirectory
                 )
+                var dispatchNanos = startNanos
                 suspend fun launchAuthorized(): ChrootLaunchHandle {
                     capture.checkCurrent()
                     val permit = manager.authorize(binding.leaseId, launch, request.revision)
@@ -607,6 +741,7 @@ internal class ChrootRuntimeFacade internal constructor(
                     val checkMountAccess = fresh.sources.checkPhoneDirectories.takeIf {
                         fresh.sources.profile.chrootHostDirectories.isNotEmpty()
                     }
+                    dispatchNanos = System.nanoTime()
                     return manager.launch(binding.leaseId, permit, launch, checkMountAccess) { capture.checkCurrent() }
                         ?: throw IOException("CHROOT runtime launch was denied")
                 }
@@ -620,13 +755,25 @@ internal class ChrootRuntimeFacade internal constructor(
                     process.stop(LocalRuntimeStopReason.STARTUP_FAILED)
                     // A structured stderr failure can arrive just after STOP marks READY false.
                     withContext(NonCancellable) { handle.awaitCleanup() }
-                    if (handle.nativeFailure.value?.nativeStage == "legacy_readonly_instance") throw IOException(legacyInstanceMessage())
+                    val nativeFailure = handle.nativeFailure.value
+                    val hint = if (nativeFailure?.nativeStage == "legacy_readonly_instance") R.string.container_chroot_legacy_instance
+                        else nativeFailure?.startupHint() ?: R.string.container_chroot_launch_failed
                     val detail = ChrootRuntimeDiagnostic(handle.instanceId, handle.launchId, handle.failure.value,
-                        handle.nativeFailure.value, handle.cleanupState.value).summary()
-                    throw IOException("CHROOT runtime could not start the requested task ($detail)")
+                        nativeFailure, handle.cleanupState.value).summary()
+                    throw IOException("${startupMessage(hint)} ($detail)")
                 }
                 currentCoroutineContext().ensureActive()
                 capture.checkCurrent()
+                val readyNanos = System.nanoTime()
+                startups[instance.id] = ChrootVitals(prepareMillis = (dispatchNanos - startNanos) / 1_000_000,
+                    handshakeMillis = (readyNanos - dispatchNanos) / 1_000_000, readyMillis = (readyNanos - startNanos) / 1_000_000)
+                networkSources?.let { sources ->
+                    val subscription = sources.track(fresh.sources, scope) {
+                        capture.checkCurrent()
+                        check(handle.cleanupState.value == null && handle.taskState.value == null)
+                    }
+                    scope.launch { try { handle.awaitCleanup() } finally { subscription.close() } }
+                }
                 process
             }
         } catch (failure: Throwable) {
@@ -886,8 +1033,11 @@ internal class ChrootRuntimeFacade internal constructor(
     }
 
     private fun digest(request: Request): String {
-        val buffer = ByteArrayOutputStream()
-        DataOutputStream(buffer).use { output ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        DataOutputStream(object : OutputStream() {
+            override fun write(value: Int) = digest.update(value.toByte())
+            override fun write(bytes: ByteArray, offset: Int, length: Int) = digest.update(bytes, offset, length)
+        }).use { output ->
             fun text(value: String) { val bytes = value.toByteArray(Charsets.UTF_8); output.writeInt(bytes.size); output.write(bytes) }
             text(GUEST_POLICY)
             text(request.owner.identity)
@@ -911,7 +1061,7 @@ internal class ChrootRuntimeFacade internal constructor(
                 output.writeLong(it.identity.device); output.writeLong(it.identity.inode)
             }
         }
-        return MessageDigest.getInstance("SHA-256").digest(buffer.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
+        return digest.digest().toHexString()
     }
 
     private fun checkSource(request: Request) {
@@ -996,6 +1146,6 @@ internal class ChrootRuntimeFacade internal constructor(
     private companion object {
         const val GUEST_POLICY = "root-guest-rw-git-auth-v2"
         val random = SecureRandom()
-        fun nonce(): String = ByteArray(12).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun nonce(): String = ByteArray(12).also(random::nextBytes).toHexString()
     }
 }

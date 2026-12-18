@@ -33,6 +33,8 @@ class ChrootMenuTest(unittest.TestCase):
         menu = (ASSETS / 'chroot/menu.sh').read_text()
         self.assertIn('CHROOT_HOME=/root', menu)
         self.assertIn('PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', menu)
+        for location in ('/etc/', '/usr/lib/os-release', '/lib/apk/', '/var/lib/dpkg/'):
+            menu = menu.replace(location, str(self.root) + location)
         parts.append(menu.replace('CHROOT_HOME=/root', f'CHROOT_HOME={self.root}')
                      .replace('PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', f'PATH={self.bin}'))
         self.entry.write_text('#!/bin/sh\n' + '\n'.join(parts))
@@ -45,7 +47,23 @@ class ChrootMenuTest(unittest.TestCase):
         return program
 
     def package_manager(self, command='apk'):
-        self.tool(command, '''printf '%s\\n' "$*" >> "$REQUESTS"
+        def fixture(name, text):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        fixture('etc/os-release', 'ID=alpine\n' if command == 'apk' else 'ID=debian\n')
+        fixture('lib/apk/db/installed', 'P:base\n')
+        fixture('etc/apk/world', 'base\n')
+        fixture('etc/apk/repositories', 'file:///repo\n')
+        fixture('etc/apt/sources.list', 'deb file:///repo stable main\n')
+        fixture('var/lib/dpkg/status', 'Package: base\n')
+        self.tool('dpkg', '''case "$1" in
+            --print-architecture) printf '%s' "${ARCH:-arm64}" ;;
+            --audit) printf '%s' "${AUDIT:-}" ;;
+            --configure) printf '%s\\n' "$*" >> "$REQUESTS" ;;
+            *) exit 90 ;; esac''')
+        self.tool(command, '''if [ "$1" = --print-arch ]; then printf '%s' "${ARCH:-aarch64}"; exit 0; fi
+printf '%s\\n' "$*" >> "$REQUESTS"
 case " $* " in
     *' update '*) exit "${FAIL_UPDATE:-0}" ;;
     *' search '*) printf '%s-1.0-r0\\n' "$3"; exit 0 ;;
@@ -92,6 +110,36 @@ done''')
             self.assertEqual(0, proc.returncode, output)
             self.assertIn('SHELL:-i', output)
         return output
+
+    def test_ubuntu_deb822_and_interrupted_configuration(self):
+        self.package_manager('apt-get')
+        (self.root / 'etc/os-release').write_text('ID="ubuntu"\n')
+        (self.root / 'etc/apt/sources.list').unlink()
+        sources = self.root / 'etc/apt/sources.list.d/ubuntu.sources'
+        sources.parent.mkdir()
+        sources.write_text('Types: deb\nURIs: file:///repo\nSuites: noble\nEnabled: no\n')
+        self.assertIn('deb822', self.interact('1\ny\n'))
+        sources.write_text('Types: deb\nURIs: file:///repo\nSuites: noble\n')
+        self.env['AUDIT'] = 'pending'
+        self.assertIn('未完成的配置', self.interact('1\ny\n'))
+        self.interact('2\nr\nn\n0\n')
+        self.assertEqual('', self.log.read_text())
+        self.interact('2\nr\ny\n0\n')
+        self.assertEqual('--configure -a\n', self.log.read_text())
+        self.assertFalse(self.ready.exists())
+        self.env.pop('AUDIT')
+        self.interact('1\ny\n')
+        self.assertTrue(self.ready.exists())
+
+    def test_alpine_missing_database_or_wrong_arch_is_not_repaired(self):
+        self.package_manager()
+        self.env['ARCH'] = 'x86_64'
+        self.assertIn('aarch64', self.interact('1\ny\n'))
+        self.env.pop('ARCH')
+        (self.root / 'lib/apk/db/installed').unlink()
+        self.assertIn('数据库', self.interact('1\ny\n'))
+        self.assertEqual('', self.log.read_text())
+        self.assertFalse(self.ready.exists())
 
     def test_exit_view_cancel_and_eof_remain_retryable(self):
         self.package_manager()

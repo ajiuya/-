@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.domain.container.chroot
 
+import com.aicode.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,6 +9,18 @@ import org.junit.Test
 import java.io.IOException
 
 class ChrootRuntimeFailureTest {
+    @Test
+    fun startupAdviceOnlyUsesSpecificValidatedNativeStages() {
+        fun hint(stage: String) = ChrootRuntimeFailure.nativeError("code=prepare_failed;stage=$stage;errno=1".toByteArray()).startupHint()
+        assertEquals(R.string.container_chroot_need_arm64, hint("aarch64"))
+        assertEquals(R.string.container_chroot_need_privileges, hint("required_capabilities"))
+        assertEquals(R.string.container_chroot_need_cgroup, hint("cgroup2_required"))
+        assertEquals(R.string.container_chroot_need_mount, hint("unshare_mount"))
+        assertNull(hint("rootfs_instance"))
+        assertNull(hint("cgroup2_required;path=untrusted"))
+        assertNull(hint("unexpected_mount"))
+    }
+
     @Test
     fun exactPublicErrorFieldsRetainOnlyWhitelistedCodeStageAndErrno() {
         val body = "code=prepare_failed;stage=app_control_authentication;errno=13".toByteArray()

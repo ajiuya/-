@@ -69,9 +69,16 @@ class ChrootRuntimeDeviceTest {
             /bin/busybox awk '/^Groups:/{print}' /proc/self/status
             /bin/busybox awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):|^NoNewPrivs:/{print}' /proc/self/status
             printf 'nproc_hard=%s\n' "${'$'}(ulimit -H -u)"
-            if /bin/busybox touch /etc/ajiu_verification_readonly > /tmp/ajiu_ro_out 2> /tmp/ajiu_ro_err; then exit 90; fi
+            probe="/etc/ajiu-verification-${'$'}1"
+            test ! -e "${'$'}probe" && test ! -L "${'$'}probe" || exit 89
+            (set -C; printf 'guest-v2\n' > "${'$'}probe")
+            test "${'$'}(/bin/busybox cat "${'$'}probe")" = guest-v2
+            /bin/busybox rm "${'$'}probe"
+            test ! -e "${'$'}probe"
+            test -s /etc/resolv.conf
+            if ( : >> /etc/resolv.conf ) 2> /tmp/ajiu_ro_err; then exit 90; fi
             /bin/busybox grep -qi 'read-only file system' /tmp/ajiu_ro_err
-            printf 'os_write_rejected\n'
+            printf 'guest_writable_dns_readonly\n'
             /bin/busybox nslookup docs.kernel.org 223.5.5.5 > /tmp/ajiu_dns_out 2> /tmp/ajiu_dns_err
             /bin/busybox grep -F 'Name:' /tmp/ajiu_dns_out > /dev/null
             /bin/busybox grep -F 'Address' /tmp/ajiu_dns_out > /dev/null
@@ -80,7 +87,7 @@ class ChrootRuntimeDeviceTest {
             printf 'stdio_error_marker\n' >&2
             exit 37
         """.trimIndent()
-        val run = fixture.start("stdio", listOf("/bin/sh", "-c", script))
+        val run = fixture.start("stdio", listOf("/bin/sh", "-c", script, "verification", fixture.runId))
         val drains = fixture.drain(run.handle)
         fixture.verify(listOf(run.handle), listOf(drains.output, drains.error)) {
             requireTrue(fixture.awaitReady(run.handle), "stdio_ready")
@@ -89,14 +96,14 @@ class ChrootRuntimeDeviceTest {
             requireTrue(result.error.contentEquals("stdio_error_marker\n".toByteArray()), "stdio_stderr")
             val lines = result.output.toString(Charsets.UTF_8).lineSequence().filter { it.isNotEmpty() }.toList()
             requireTrue(lines.size == 14 && lines.first() == "identity_begin" && lines.last() == "identity_end", "stdio_markers")
-            requireTrue(lines[1] == fixture.identity.uid.toString() && lines[2] == fixture.identity.gid.toString(), "guest_uid_gid")
-            requireTrue(parseNumbers(lines[3].substringAfter(':')) == fixture.identity.groups.sorted(), "guest_groups")
+            requireTrue(lines[1] == "0" && lines[2] == "0", "guest_uid_gid")
+            requireTrue(parseNumbers(lines[3].substringAfter(':')) == fixture.identity.groups.filter { it == 3003 }, "guest_groups")
             val status = lines.subList(4, 10).associate { it.substringBefore(':') to it.substringAfter(':').trim() }
-            for (key in listOf("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")) {
-                requireTrue(status[key]?.matches(Regex("0+")) == true, "guest_caps_zero")
-            }
+            requireTrue(listOf("CapInh", "CapAmb").all { status[it]?.toLongOrNull(16) == 0L } &&
+                listOf("CapPrm", "CapEff", "CapBnd").all { status[it]?.toLongOrNull(16) == 0x800000fbL },
+                "guest_exact_capability_allowlist")
             requireTrue(status["NoNewPrivs"] == "1", "guest_no_new_privs")
-            requireTrue(lines[10] == "nproc_hard=1024" && lines[11] == "os_write_rejected" && lines[12] == "dns_ok", "guest_limits_ro_dns")
+            requireTrue(lines[10] == "nproc_hard=1024" && lines[11] == "guest_writable_dns_readonly" && lines[12] == "dns_ok", "guest_limits_ro_dns")
             ChrootVerificationInstrumentation.recordDnsVerified()
         }
     }
@@ -204,8 +211,12 @@ class ChrootRuntimeDeviceTest {
                         requireRejected("worker_abort") { client.write("$directory/aborted.bin", abandoned, false) }
                         requireTrue(client.list(directory).isEmpty(), "worker_abort_removes_temporary")
                         client.delete(directory, true)
-                        requireRejected("worker_readonly", setOf(30)) {
-                            client.write("/etc/ajiu-worker-should-not-write", ByteArrayInputStream(byteArrayOf(1)), false)
+                        val probe = "/etc/ajiu-worker-${fixture.runId}"
+                        requireTrue(client.write(probe, ByteArrayInputStream(data), false) == data.size.toLong(), "worker_guest_write")
+                        client.openRead(probe).use { requireTrue(readBoundedBlocking(it, data.size + 1).contentEquals(data), "worker_guest_read") }
+                        client.delete(probe, false)
+                        requireRejected("worker_readonly", setOf(OsConstants.EBUSY)) {
+                            client.write("/etc/resolv.conf", ByteArrayInputStream(byteArrayOf(1)), true)
                         }
                         requireRejected("worker_proc", setOf(13)) { client.stat("/proc/self/status") }
                         requireRejected("worker_dev", setOf(13)) { client.stat("/dev/null") }
@@ -264,7 +275,11 @@ class ChrootRuntimeDeviceTest {
                 requireRejected("access_forbidden_symlink", setOf(13)) { access.readFile("/root/workspace/forbidden-link") }
                 requireRejected("access_proc", setOf(13)) { access.exists("/proc/self/status") }
                 requireRejected("access_dev", setOf(13)) { access.exists("/dev/null") }
-                requireRejected("access_readonly", setOf(30)) { access.writeBytes("/etc/ajiu-access-should-not-write", byteArrayOf(1), false) }
+                val probe = "/etc/ajiu-access-${fixture.runId}"
+                access.writeBytes(probe, data, false)
+                requireTrue(access.readBytes(probe, data.size.toLong()).contentEquals(data), "access_guest_write")
+                access.delete(probe)
+                requireRejected("access_readonly", setOf(OsConstants.EBUSY)) { access.writeBytes("/etc/resolv.conf", byteArrayOf(1), true) }
                 access.deleteRecursively("/root/workspace/access")
             }
         }
@@ -344,6 +359,7 @@ class ChrootRuntimeDeviceTest {
         val profileId = "device-$runId"
         @Volatile var instance: ChrootInstance? = null
         var expectedRoot: RootAccessState? = null
+        private var rootSession: ChrootRuntimeSession? = null
         private val sources = mutableListOf<Captured>()
         private var mounts: List<ChrootMount> = emptyList()
         private val sourceCurrent = AtomicBoolean(true)
@@ -363,15 +379,14 @@ class ChrootRuntimeDeviceTest {
             val containers = ContainerInstaller(context, ContainerOsDetector(context))
             requireTrue(containers.ASSET_ROOTFS == "container/arm/alpine-rootfs.bin", "arm_asset_required")
             installer = ChrootInstanceInstaller(
-                authority, ChrootArchiveWriter(), { id, identity ->
-                    factory.startInstaller(id, identity, factory.currentSession.value
-                        ?: throw ChrootRuntimeUnavailable("An explicitly established verification Root session is required"))
-                },
+                authority, ChrootArchiveWriter(),
+                { _, _ -> throw ChrootRuntimeUnavailable("An explicitly established verification Root session is required") },
                 { source ->
                     requireTrue(source == RootfsSource.Asset("alpine-rootfs.bin"), "fixed_asset_required")
                     context.assets.open(containers.ASSET_ROOTFS)
                 }, context.filesDir, File(journalDirectory, "installer.bin"), scope, Dispatchers.IO,
-                System::currentTimeMillis, AndroidProcess::myUid
+                System::currentTimeMillis, AndroidProcess::myUid,
+                startBound = factory::startInstaller
             )
             projects = File(context.filesDir, "projects")
             createOwnedDirectories(projects)
@@ -392,12 +407,17 @@ class ChrootRuntimeDeviceTest {
             foreground.requireUsable()
             val root = authority.accessSnapshot()
             requireTrue(root.enabled && root.authorityId.isNotBlank(), "user_enabled_root_required")
-            requireTrue(factory.currentSession.value != null, "verification_root_session_required")
+            foreground.requireUsable()
+            val session = factory.ensureFromUser(root)
+            rootSession = session
+            foreground.requireUsable()
+            factory.checkSession(session)
+            requireTrue(authority.accessSnapshot() == root, "verification_root_changed")
             expectedRoot = root
             val profile = ContainerProfile(profileId, "Chroot device verification", RootfsSource.Asset("alpine-rootfs.bin"),
                 "/bin/sh", isBuiltin = false, localRuntime = LocalContainerRuntime.CHROOT)
             foreground.requireUsable()
-            val installed = installer.installFromUser(profile, root)
+            val installed = installer.installFromUser(profile, root, session)
             instance = installed
             foreground.requireUsable()
             val home = installer.prepareHome(installed)
@@ -424,12 +444,14 @@ class ChrootRuntimeDeviceTest {
         private fun checkCurrent() {
             foreground.checkCurrent()
             requireTrue(sourceCurrent.get(), "verification_source_closed")
+            factory.checkSession(checkNotNull(rootSession))
         }
 
         fun spec(ownerTag: String, argv: List<String>, mode: ChrootIoMode = ChrootIoMode.STDIO, timeoutMs: Int = 30_000): ChrootLaunch {
             val installed = checkNotNull(instance) { "verification_not_installed" }
             return ChrootLaunch.freeze(installed.id, nonce(), "user:device:$runId:$ownerTag", token(),
-                ChrootFileIdentity(installed.device, installed.inode), identity, mode, 5_000, timeoutMs,
+                ChrootFileIdentity(installed.device, installed.inode), identity, mode,
+                if (mode == ChrootIoMode.PTY) ChrootRuntimeTimeouts.PTY_LEASE_MS else ChrootRuntimeTimeouts.STDIO_LEASE_MS, timeoutMs,
                 "/root/workspace", argv, listOf("PATH=/bin:/usr/bin", "HOME=/root", "LANG=C", "LC_ALL=C"), mounts)
         }
 
@@ -522,7 +544,9 @@ class ChrootRuntimeDeviceTest {
                 requireTrue(awaitReady(run.handle), "access_worker_ready")
                 val client = ChrootFileWorkerClient(run.handle.inputStream, run.handle.outputStream,
                     ::checkCurrent, { run.handle.outputStream.close() })
-                ChrootFileSession(sourceIdentity, client, cache, ::checkCurrent, listOf("/root/workspace", "/root"),
+                ChrootFileSession(sourceIdentity, client, cache, ::checkCurrent,
+                    writablePaths = listOf("/"),
+                    readOnlyPaths = mounts.filter { it.readOnly }.map { it.target },
                     closeOwner = {
                         runBlocking(Dispatchers.IO) {
                             withCleanup(
@@ -569,7 +593,11 @@ class ChrootRuntimeDeviceTest {
                     installer.isHealthy.value && installer.failedInstances.value.isEmpty()
                 if (allVerified && instance != null) {
                     validateSources()
-                    installer.removeFromUser(checkNotNull(instance), authority.accessSnapshot())
+                    val root = checkNotNull(expectedRoot)
+                    requireTrue(authority.accessSnapshot() == root, "verification_root_changed")
+                    val session = checkNotNull(rootSession)
+                    factory.checkSession(session)
+                    installer.removeFromUser(checkNotNull(instance), root, session)
                     removed = true
                 }
                 requireTrue(allVerified && (instance == null || removed), "verification_retained_for_recovery")
@@ -580,6 +608,7 @@ class ChrootRuntimeDeviceTest {
                 { record(allVerified, removed) },
                 { sourceCurrent.set(false) },
                 { withCleanup(cleanup = controls.values.map { control -> suspend { control.close() } }) {} },
+                { rootSession?.let { factory.closeIdleFromUser(it) } },
                 { scope.cancel() }
             )) {
                 withCleanup(cleanup = settleAll + removeVerified) {}

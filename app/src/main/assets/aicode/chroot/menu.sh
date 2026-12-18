@@ -53,6 +53,58 @@ chroot_jdk_package() {
     return 1
 }
 
+chroot_package_state() (
+    release=/etc/os-release
+    if [ -L "$release" ]; then
+        case "$(readlink "$release")" in ../usr/lib/os-release|/usr/lib/os-release) release=/usr/lib/os-release ;; esac
+    elif [ ! -e "$release" ]; then release=/usr/lib/os-release; fi
+    if [ -L "$release" ] || [ ! -f "$release" ] || ! os=$(_chroot_mirror_field ID); then
+        printf '无法识别镜像发行版，请检查 os-release。\n'; return 1
+    fi
+    printf '发行版：%s，包管理器：%s\n' "$os" "${PMGR:-未知}"
+    case "$os:$PMGR" in
+        alpine:apk)
+            [ "$(apk --print-arch)" = aarch64 ] || { printf '需要 aarch64 架构的 Alpine。\n'; return 1; }
+            [ -s /lib/apk/db/installed ] && [ -s /etc/apk/world ] || {
+                printf 'apk 数据库或 world 缺失，请核对镜像，不要清空数据库。\n'; return 1; }
+            grep -Eq '^[[:space:]]*[^#[:space:]]' /etc/apk/repositories || { printf '未找到可用的 apk 源。\n'; return 1; }
+            if [ "$1" = repair ]; then
+                chroot_confirm '运行 apk fix 修复已安装软件包？可能联网并执行软件包脚本，不继续原安装。' || return 2
+                apk fix || return 1
+            fi ;;
+        debian:apt|ubuntu:apt)
+            [ "$(dpkg --print-architecture)" = arm64 ] || { printf '需要 arm64 架构的 Debian 或 Ubuntu。\n'; return 1; }
+            [ -s /var/lib/dpkg/status ] || { printf 'dpkg 状态数据库缺失，请先核对镜像。\n'; return 1; }
+            enabled=no
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+                [ -f "$f" ] || continue
+                case "$f" in
+                    *.list) grep -Eq '^[[:space:]]*deb[[:space:]]' "$f" && enabled=yes ;;
+                    *.sources) awk 'BEGIN { RS=""; FS="\n" } {
+                        types=uris=suites=disabled=0
+                        for(i=1;i<=NF;i++) {
+                            line=tolower($i)
+                            if(line ~ /^types:.*[ \t]deb([ \t]|$)/) types=1
+                            if(line ~ /^uris:[ \t]*[^ \t]/) uris=1
+                            if(line ~ /^suites:[ \t]*[^ \t]/) suites=1
+                            if(line ~ /^enabled:[ \t]*(no|false|0)/) disabled=1
+                        }
+                        if(types && uris && suites && !disabled) found=1
+                    } END {exit !found}' "$f" && enabled=yes ;;
+                esac
+            done
+            [ "$enabled" = yes ] || { printf '未发现启用的 apt 源，请检查 sources.list 或 deb822 文件。\n'; return 1; }
+            if [ "$1" = repair ]; then
+                chroot_confirm '运行 dpkg --configure -a 配置未完成的软件包？维护脚本可能联网，不继续原安装。' || return 2
+                DEBIAN_FRONTEND=noninteractive dpkg --configure -a || return 1
+            fi
+            audit=$(dpkg --audit) || { printf '无法检查 dpkg，请检查锁和数据库。\n'; return 1; }
+            if [ -n "$audit" ]; then printf 'dpkg 检测到未完成的配置，请回到菜单选择 r 检查修复。\n'; return 1; fi ;;
+        *) printf '发行版与包管理器不匹配，暂不支持自动操作。\n'; return 1 ;;
+    esac
+    printf '软件包环境检查通过。\n'
+)
+
 chroot_install_packages() (
     cd "$CHROOT_HOME" || return 1
     unset ENV BASH_ENV CDPATH JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS JDK_JAVAC_OPTIONS NODE_OPTIONS PYTHONPATH PYTHONHOME
@@ -114,10 +166,11 @@ chroot_install_packages() (
         fi
     done
     if [ -n "$missing" ]; then
+        chroot_package_state check || return 1
         case "$PMGR" in
-            apk) apk update || return 1 ;;
-            apt) apt-get -o APT::Update::Error-Mode=any update || return 1 ;;
-        esac
+            apk) apk update ;;
+            apt) apt-get -o APT::Update::Error-Mode=any update ;;
+        esac || { printf '更新索引失败，请检查 DNS、网络、系统时间和软件源；未继续安装。\n'; return 1; }
         scenario=$1
         set --
         for pkg in $packages; do
@@ -127,9 +180,10 @@ chroot_install_packages() (
             set -- "$@" "$pkg"
         done
         case "$PMGR" in
-            apk) apk add "$@" || return 1 ;;
-            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-remove "$@" || return 1 ;;
-        esac
+            apk) apk add "$@" ;;
+            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-remove "$@" ;;
+        esac || { printf '安装未完成。请检查可用空间、包管理器锁和依赖状态，必要时进入 r；不要删除锁文件。\n'; return 1; }
+        chroot_package_state check || return 1
         hash -r 2>/dev/null || :
         for tool in $tools; do
             chroot_verify "$tool" "$scenario" || { printf '安装后 %s 仍不可用，请检查版本和路径。\n' "$tool"; return 1; }
@@ -170,7 +224,7 @@ chroot_scenarios() {
             i=$((i + 1))
         done
         printf '  9. Android / Kotlin（JDK 17+、SDK 36、Build Tools 35.0.0）\n'
-        printf '  c. 自选工具和 JDK 版本\n  m. 网络检测与软件源\n  s. 查看已有工具\n  0. 返回终端\n请选择：'
+        printf '  c. 自选工具和 JDK 版本\n  m. 网络检测与软件源\n  r. 软件包检查与中断修复\n  s. 查看已有工具\n  0. 返回终端\n请选择：'
         IFS= read -r choice || return 2
         case "$choice" in
             1) install_scenario_common; return ;;
@@ -184,7 +238,9 @@ chroot_scenarios() {
             9) chroot_android_install; return ;;
             c|C) chroot_custom; return ;;
             m|M) chroot_mirror_menu ;;
+            r|R) chroot_package_state repair || printf '未完成修复。请检查上方提示，不会自动重试安装。\n' ;;
             s|S)
+                chroot_package_state check || :
                 for tool in bash curl rg git node npm python3 pip3 java javac go rustc cargo php composer; do
                     if chroot_tool_ready "$tool"; then printf '  已找到 %s\n' "$tool"; else printf '  未找到 %s\n' "$tool"; fi
                 done

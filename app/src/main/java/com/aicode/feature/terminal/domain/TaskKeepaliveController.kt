@@ -66,10 +66,10 @@ object TaskKeepaliveController {
     }
 
     @Synchronized
-    fun acquireForInput(context: Context, owner: String): Boolean {
+    fun acquireForInput(context: Context, owner: String, network: Boolean = true): Boolean {
         initialize(context)
         val appContext = context.applicationContext
-        val expiresAt = registry.acquireTimed(owner, INPUT_LEASE_MS)
+        val expiresAt = registry.acquireTimed(owner, INPUT_LEASE_MS, network)
         inputExpirations.remove(owner)?.let { mainHandler.removeCallbacks(it) }
         lateinit var expire: Runnable
         expire = Runnable {
@@ -84,6 +84,13 @@ object TaskKeepaliveController {
         inputExpirations[owner] = expire
         mainHandler.postDelayed(expire, INPUT_LEASE_MS)
         return reconcile(context, allowStart = true)
+    }
+
+    @Synchronized
+    internal fun updateInputNetwork(context: Context, owner: String, enabled: Boolean) {
+        if (owner !in inputExpirations) return
+        registry.updateInputNetwork(owner, enabled)
+        reconcile(context, allowStart = false)
     }
 
     @Synchronized

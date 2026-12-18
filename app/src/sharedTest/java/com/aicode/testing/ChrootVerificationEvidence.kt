@@ -24,7 +24,7 @@ internal class VerificationAssertion private constructor(val marker: String) : A
 
         private val MARKERS: Set<String> = setOf(
             "stdio_ready", "stdio_exit", "stdio_stderr", "stdio_markers", "guest_uid_gid", "guest_groups",
-            "guest_caps_zero", "guest_no_new_privs", "guest_limits_ro_dns", "early_eof_ready", "early_eof_exit",
+            "guest_exact_capability_allowlist", "guest_no_new_privs", "guest_limits_ro_dns", "early_eof_ready", "early_eof_exit",
             "early_eof_output", "pty_ready", "pty_resize", "pty_exit", "pty_cleanup", "pty_markers", "pty_stderr",
             "file_prep_ready", "file_prep_exit", "file_prep_no_output", "file_worker_ready", "worker_chunk_write",
             "worker_stat", "worker_list", "worker_resolve", "worker_chunk_read", "worker_abort",
@@ -36,6 +36,7 @@ internal class VerificationAssertion private constructor(val marker: String) : A
             "access_renamed_link_nofollow", "access_renamed_link_reads_target", "access_unlink_renamed_keeps_target",
             "access_write_stream", "access_read_stream", "access_read_limit", "access_copy",
             "worker_guest_release_nonempty", "worker_guest_root_symlink", "worker_guest_root_read",
+            "worker_guest_write", "worker_guest_read", "access_guest_write",
             "access_forbidden_symlink", "access_proc", "access_dev", "access_readonly", "owners_ready",
             "owners_concurrent", "owner_permit_isolation", "owner_one_exit", "owner_two_exit", "owners_cleanup",
             "owners_output", "owners_stderr", "control_eof_go", "control_eof_cleanup", "revoked_lease_rejected",

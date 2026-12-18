@@ -11,7 +11,7 @@ internal object ChrootNetworkConfig {
     fun currentResolvConf(connectivity: ConnectivityManager): String? {
         val network = connectivity.activeNetwork ?: return null
         val properties = connectivity.getLinkProperties(network) ?: return null
-        return resolvConf(properties)
+        return resolvConf(properties).takeIf { connectivity.activeNetwork == network }
     }
 
     fun resolvConf(properties: LinkProperties): String? = resolvConf(properties.dnsServers)

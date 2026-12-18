@@ -13,6 +13,10 @@
 #include <grp.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <endian.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/openat2.h>
@@ -86,7 +90,7 @@ struct shared {
      * kernel-attested empty unique cgroup (members_resolved). */
     unsigned int resource_unsafe, members_resolved;
     /* One-way interprocess revocation, independent of the diagnostic first-writer race. */
-    unsigned int review_revoked, review_mounting;
+    unsigned int review_revoked, review_mounting, isolation;
 };
 struct task { pid_t pid; int fd; uint64_t start; };
 struct registry { struct task *tasks; size_t count, capacity; };
@@ -2065,6 +2069,24 @@ static int worker_arguments(const struct ajiu_launch *l, struct worker_args *arg
     return 0;
 }
 
+static bool guest_process_guard(void)
+{
+    struct sock_filter rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ptrace, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_getfd, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+    };
+    struct sock_fprog program = { .len = sizeof(rules)/sizeof(*rules), .filter = rules };
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0) == 0;
+}
+
 static void guest(struct runtime *r, int view, struct controller_io *io, int gate, int report, pid_t parent)
 {
     (void)alarm(30);
@@ -2076,7 +2098,11 @@ static void guest(struct runtime *r, int view, struct controller_io *io, int gat
     } else if (setpgid(0, 0) < 0) child_failure(report);
     if (byte_wait(gate, 'M', -1, now_ms() + 15000) < 0) child_failure(report);
     if (fchdir(view) < 0 || chroot(".") < 0 || chdir("/") < 0 || close(view) < 0) child_failure(report);
+    unsigned int isolation = unshare(CLONE_NEWIPC) == 0 ? 1U : 0U;
+    if (unshare(CLONE_NEWUTS) == 0) isolation |= 2U;
     if (guest_credentials(r, parent) < 0 || chdir(r->launch->cwd) < 0) child_failure(report);
+    if (guest_process_guard()) isolation |= 4U;
+    store(&r->shared->isolation, isolation);
     struct child_result ready = { IPC_MAGIC, 0, 0, 0 };
     if (exact_write(report, &ready, sizeof(ready)) < 0 || byte_wait(gate, 'G', -1, now_ms() + r->launch->lease_ms) < 0) child_failure(report);
     if (close(gate) < 0) child_failure(report);
@@ -2862,7 +2888,7 @@ static bool read_control(int control, struct ajiu_launch_session *session, bool 
         return false;
     }
     bool allowed = rc == 1 && (header->type == AJIU_GO || header->type == AJIU_HEARTBEAT ||
-        header->type == AJIU_STOP || header->type == AJIU_SIGNAL || header->type == AJIU_RESIZE);
+        header->type == AJIU_STOP || header->type == AJIU_SIGNAL || header->type == AJIU_RESIZE || header->type == AJIU_WATCH);
     if (!allowed || (header->type == AJIU_GO && !ready) ||
         ajiu_launch_session_accept(session, header, command, NULL) < 0) {
         *stopped = true; *stop_at = now; *error = errno ? errno : EPROTO;
@@ -2924,7 +2950,7 @@ static int review_control_step(struct runtime *r, int fd, struct ajiu_launch_ses
     memcpy(command, b->control_bytes + AJIU_HEADER_BYTES, h->length);
     if (h->type == AJIU_WRITE_DECISION)
         return review_stage_decision(b, s, ready, command, h->length, now) < 0 ? -1 : 1;
-    if ((h->type != AJIU_GO && h->type != AJIU_HEARTBEAT && h->type != AJIU_STOP && h->type != AJIU_SIGNAL) ||
+    if ((h->type != AJIU_GO && h->type != AJIU_HEARTBEAT && h->type != AJIU_STOP && h->type != AJIU_SIGNAL && h->type != AJIU_WATCH) ||
         (h->type == AJIU_GO && !ready) || ajiu_launch_session_accept(s, h, command, NULL) < 0) return review_error(EPROTO);
     return 1;
 }
@@ -3054,6 +3080,46 @@ static void review_cancel(struct runtime *r, int control)
     errno = saved;
 }
 
+static uint64_t resource_counter(int group, const char *name, const char *key)
+{
+    int fd = open_at(group, name, O_RDONLY | O_NONBLOCK, RESOLVE_BENEATH | RESOLVE_NO_XDEV);
+    if (fd < 0) return UINT64_MAX;
+    char buf[4096];
+    int rc = text(fd, buf, sizeof(buf));
+    close(fd);
+    if (rc < 0) return UINT64_MAX;
+    char *value = strstr(buf, key);
+    if (!value || (value != buf && value[-1] != '\n')) return UINT64_MAX;
+    value += strlen(key);
+    char *end;
+    errno = 0;
+    unsigned long long n = strtoull(value, &end, 10);
+    return !errno && end != value && (*end == '\n' || !*end) && n <= INT64_MAX ? n : UINT64_MAX;
+}
+
+static void emit_resources(struct runtime *r, int64_t now)
+{
+    if (current(&r->a[GROUP], r->a[CGROOT].fd, r->group_name) < 0) return;
+    uint32_t count = UINT32_MAX;
+    size_t capacity = (size_t)MAX_TASKS * 12U + 1;
+    char *members = malloc(capacity);
+    if (members && text(r->a[PROCS].fd, members, capacity) >= 0) {
+        count = 0;
+        for (char *p = members; *p; ++p) if (*p == '\n') ++count;
+    }
+    free(members);
+    uint32_t meta[] = { htobe32(load(&r->shared->isolation)), htobe32(count) };
+    uint64_t values[] = { htobe64(resource_counter(r->a[GROUP].fd, "cpu.stat", "usage_usec ")),
+        htobe64(resource_counter(r->a[GROUP].fd, "memory.current", "")), htobe64((uint64_t)now) };
+    unsigned char frame[AJIU_HEADER_BYTES + 32];
+    if (ajiu_encode_header(frame, AJIU_STATS, 32) < 0) return;
+    memcpy(frame + AJIU_HEADER_BYTES, meta, sizeof(meta));
+    memcpy(frame + AJIU_HEADER_BYTES + sizeof(meta), values, sizeof(values));
+    /* Broker stdout is a nonblocking pipe. One sub-PIPE_BUF write either fits or is skipped. */
+    ssize_t sent = write(STDOUT_FILENO, frame, sizeof(frame));
+    (void)sent;
+}
+
 static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bool *output_ok, unsigned char *body, int control)
 {
     int sockets[2] = {-1, -1}, controllerfd = -1, parentfd = -1;
@@ -3061,6 +3127,7 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
     bool ready = false, stopped = false, killed = false, controller_exited = false;
     bool no_children = false, got_exit = false, quiet = false, input_ok = true, controller_ok = true;
     bool enrollment_closed = false, migration_acknowledged = false;
+    int64_t watch_until = 0, sample_at = 0;
     const bool reviewed = r->launch->review.source != AJIU_SOURCE_NONE;
     const unsigned int ipc_wait = reviewed ? 0 : FRAME_WAIT;
     int64_t start = now_ms(), lease_at = start, command_at = 0, stop_at = 0, ping_at = start, guard_at = 0;
@@ -3135,6 +3202,11 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
                 if (rc < 0 && errno != EINTR) error = errno;
                 if (rc <= 0 || !read_control(control, session, ready, &header, command, &stopped, now, &stop_at, &error, r->shared)) break;
             }
+            if (header.type == AJIU_WATCH) {
+                watch_until = command[0] ? now + 15000 : 0;
+                if (!reviewed) break;
+                continue;
+            }
             lease_at = now_ms();
             if (header.type == AJIU_STOP) {
                 remember_stop(r->shared, AJIU_STOP_CONTROL_STOP, 0, 0, 0);
@@ -3153,6 +3225,12 @@ static int supervisor(struct runtime *r, struct ajiu_launch_session *session, bo
             if (!reviewed) break;
         }
         if (error && !stopped) { stopped = true; stop_at = now; }
+        if (!stopped && !got_exit && *output_ok && session->go_seen && now < watch_until && now >= sample_at) {
+            int saved = errno;
+            emit_resources(r, now);
+            errno = saved;
+            sample_at = now + 3000;
+        }
         if (stopped) review_cancel(r, control);
         for (size_t drain = 0; controller_ok && drain < 4; ++drain) {
             int rc = receive_controller_packet(r->shared, sockets[0], &packet, quiet);

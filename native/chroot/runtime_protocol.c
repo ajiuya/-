@@ -215,7 +215,9 @@ static int valid_header(uint16_t type, uint32_t length)
     case AJIU_STDOUT:
     case AJIU_STDERR: return length <= AJIU_MAX_DATA_BYTES;
     case AJIU_RESIZE: return length == 4;
+    case AJIU_WATCH:
     case AJIU_SIGNAL: return length == 1;
+    case AJIU_STATS: return length == 32;
     case AJIU_READY: return length == 32;
     case AJIU_EXIT: return length == 8;
     case AJIU_CLEANUP: return length == 1;
@@ -267,6 +269,7 @@ int ajiu_validate_frame_body(uint16_t type, const unsigned char *body, uint32_t 
 {
     if (!valid_header(type, length) || (!body && length != 0)) { errno = EPROTO; return -1; }
     switch (type) {
+    case AJIU_WATCH: if (body[0] <= 1) return 0; errno = EPROTO; return -1;
     case AJIU_STOP_REASON: {
         struct ajiu_stop_reason reason;
         return ajiu_decode_stop_reason(body, length, &reason);
@@ -301,6 +304,9 @@ int ajiu_validate_input(enum ajiu_protocol_phase phase, const struct ajiu_frame_
         case AJIU_STDIN:
         case AJIU_STDIN_EOF:
             return 0;
+        case AJIU_WATCH:
+            if (body[0] <= 1) return 0;
+            break;
         case AJIU_RESIZE:
             if (read16(body) > 0 && read16(body) <= 4096 && read16(body + 2) > 0 && read16(body + 2) <= 4096)
                 return 0;

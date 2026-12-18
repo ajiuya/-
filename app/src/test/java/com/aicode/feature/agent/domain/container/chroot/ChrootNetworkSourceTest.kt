@@ -99,6 +99,14 @@ class ChrootNetworkSourceTest {
             if (budget != null) writeBudget = budget - written
             written
         }
+        every { Os.pwrite(any(), any<ByteArray>(), any(), any(), any()) } answers {
+            val length = minOf(arg<Int>(3), maximumWriteSize)
+            descriptors.getValue(firstArg()).channel.write(ByteBuffer.wrap(arg(1), arg(2), length), arg<Long>(4))
+        }
+        every { Os.ftruncate(any(), any()) } answers {
+            descriptors.getValue(firstArg()).channel.truncate(secondArg())
+            Unit
+        }
         every { Os.fsync(any()) } answers {
             val opened = descriptors.getValue(firstArg())
             opened.channel.force(true)
@@ -150,6 +158,45 @@ class ChrootNetworkSourceTest {
             }
         }
         assertEquals(setOf(".instance", "resolv.conf"), entries(fixture.file.parentFile!!))
+    }
+
+    @Test
+    fun mountedResolverUpdatesOpenDescriptorButRejectsNewInodeAndRevokedOwner() {
+        val f = fixture(Source.RESOLVER)
+        val original = snapshot(f.file)
+        val pinned = ChrootFileIdentity(original.device, original.inode)
+        maximumWriteSize = 4
+        FileInputStream(f.file).use { bound ->
+            f.capture.refreshMountedResolver(f.file, MARKER, SECOND_DNS, f.uid, pinned) {}
+            assertEquals(SECOND_DNS, contents(bound))
+            f.capture.refreshMountedResolver(f.file, MARKER, THIRD_DNS, f.uid, pinned) {}
+            assertEquals(THIRD_DNS, contents(bound))
+            assertEquals(original.inode, snapshot(f.file).inode)
+            assertThrows(IOException::class.java) {
+                f.capture.refreshMountedResolver(f.file, MARKER, FIRST_DNS, f.uid, pinned) { throw IOException("revoked") }
+            }
+            assertEquals(THIRD_DNS, contents(bound))
+            val replacement = File(f.file.parentFile, "replacement")
+            writePrivate(replacement, FIRST_DNS)
+            Files.move(replacement.toPath(), f.file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            assertThrows(IOException::class.java) { f.capture.refreshMountedResolver(f.file, MARKER, SECOND_DNS, f.uid, pinned) {} }
+            assertEquals(FIRST_DNS, snapshot(f.file).content)
+            assertEquals(THIRD_DNS, contents(bound))
+        }
+    }
+
+    @Test
+    fun failedLiveRefreshRestoresThePinnedResolver() {
+        val f = fixture(Source.RESOLVER)
+        val before = snapshot(f.file)
+        every { Os.ftruncate(any(), any()) } throws IOException("disk error") andThenAnswer {
+            descriptors.getValue(firstArg()).channel.truncate(secondArg())
+            Unit
+        }
+        assertThrows(IOException::class.java) {
+            f.capture.refreshMountedResolver(f.file, MARKER, SECOND_DNS, f.uid, ChrootFileIdentity(before.device, before.inode)) {}
+        }
+        assertSourceUnchanged(f, before)
     }
 
     @Test
@@ -471,6 +518,7 @@ class ChrootNetworkSourceTest {
 
     private fun openHostFile(file: File, flags: Int, mode: Int): FileDescriptor {
         val options = mutableSetOf<OpenOption>(if (flags and OsConstants.O_WRONLY != 0) WRITE else READ)
+        if (flags and OsConstants.O_RDWR != 0) options += WRITE
         if (flags and OsConstants.O_NOFOLLOW != 0) options += NOFOLLOW_LINKS
         if (flags and OsConstants.O_TRUNC != 0) options += TRUNCATE_EXISTING
         val channel = if (flags and OsConstants.O_CREAT != 0) {

@@ -108,11 +108,20 @@ class TerminalTab(
     var capturedExecution: WorkspaceExecutionContext? = capturedExecution
         private set
 
+    internal var longTaskProtection: Boolean? = null
+    internal var adaptiveWifi = false
+    internal var powerMonitor: kotlinx.coroutines.Job? = null
+    internal var lastActivity = -1L
+
     internal fun retainChrootExecutionForTerminal() {
         check(runtimeTask != null)
         val execution = requireNotNull(capturedExecution)
         check(execution.localRuntimeCapture?.owner == runtimeOwner)
         capturedExecution = execution.retainedForTerminal()
+        if (runtimeOwner.kind == RuntimeOwnerKind.TERMINAL && runtimeOwner.scopeId == id &&
+            !isBackground && command == null && sourceSessionId == null && ownerPluginId == null &&
+            runState is RunState.Running && runtimeTask.taskState.value == null && runtimeTask.cleanupState.value == null
+        ) longTaskProtection = false
     }
 
     var historyError: String? = historyError

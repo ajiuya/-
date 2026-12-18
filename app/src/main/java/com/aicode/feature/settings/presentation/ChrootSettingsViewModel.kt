@@ -1,6 +1,11 @@
 package com.aicode.feature.settings.presentation
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
+import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.RootfsSource
+import com.aicode.feature.agent.domain.container.runtime.ChrootInspection
+import java.util.UUID
 import com.aicode.R
 import com.aicode.core.util.FileLogger
 import androidx.lifecycle.viewModelScope
@@ -35,7 +40,9 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 internal enum class ChrootInstanceAction {
-    CREATE, STOP, REMOVE, REPAIR_JOURNAL, RECOVER_REMOVE;
+    CREATE, STOP, REMOVE, REPAIR_JOURNAL, RECOVER_REMOVE, INSPECT, RECONCILE, EXPORT, RESTORE;
+
+    val transfer: Boolean get() = this == EXPORT || this == RESTORE
 
     val removesProfile: Boolean get() = this == REMOVE || this == RECOVER_REMOVE
 }
@@ -51,6 +58,15 @@ internal fun ChrootInstanceAction.isAvailable(
     val healthy = state.journalHealthy && !state.recoveryRequired && !state.removalPending && !state.unpublishedInstall
     return when (this) {
         ChrootInstanceAction.CREATE -> rootAvailable && healthy && state.instance == null
+        ChrootInstanceAction.RESTORE -> rootAvailable && healthy && state.instance == null && !profile.isBuiltin &&
+            profile.chrootHostDirectories.isEmpty() && !profile.shareHostRoot && profile.env.isEmpty()
+        ChrootInstanceAction.EXPORT, ChrootInstanceAction.INSPECT, ChrootInstanceAction.RECONCILE ->
+            rootAvailable && state.instance != null && state.journalHealthy && state.activeLaunches == 0 && state.authorizedOwners == 0 &&
+                when (this) {
+                    ChrootInstanceAction.EXPORT -> healthy
+                    ChrootInstanceAction.RECONCILE -> state.installationReconciliationAvailable
+                    else -> true
+                }
         ChrootInstanceAction.STOP -> healthy && state.instance != null
         ChrootInstanceAction.REMOVE -> rootAvailable && healthy
         ChrootInstanceAction.REPAIR_JOURNAL -> rootAvailable && state.journalRepairAvailable
@@ -90,6 +106,8 @@ internal data class ChrootSettingsUiState(
     val error: Int? = null,
     val addition: ContainerProfileAdditionUiState? = null,
     val info: Int? = null,
+    val inspection: ChrootInspection? = null,
+    val transferred: Long = 0L,
     val errorDiagnostic: String? = null
 )
 
@@ -104,6 +122,24 @@ internal class ChrootSettingsViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(ChrootSettingsUiState())
     val uiState = _uiState.asStateFlow()
     private var additionJob: Job? = null
+    private var transferJob: Job? = null
+
+    fun vitals(profile: ContainerProfile) = runtime.observeChrootVitals(profile)
+
+    fun requestRestore(name: String) {
+        if (name.isBlank() || name.length > 80 || name.any(Char::isISOControl) || _uiState.value.confirmation != null) return
+        val profile = ContainerProfile(UUID.randomUUID().toString(), name.trim(), RootfsSource.LocalFile("chroot-snapshot:arm64-v8a"),
+            null, isBuiltin = false, localRuntime = LocalContainerRuntime.CHROOT, createdAt = System.currentTimeMillis())
+        runAction(profile.id, null) {
+            val snapshot = containers.captureProfileSnapshot()
+            val root = rootSettings.snapshot()
+            require(snapshot.profiles.none { it.id == profile.id } && ChrootInstanceAction.RESTORE.isAvailable(profile, runtime.state(profile), root))
+            containers.checkProfileSnapshot(snapshot)
+            _uiState.update { it.copy(confirmation = ChrootConfirmation.Instance(ChrootInstanceAction.RESTORE, profile, root, snapshot)) }
+        }
+    }
+
+    fun cancelTransfer() { if (_uiState.value.workingAction?.transfer == true) transferJob?.cancel() }
 
     init {
         viewModelScope.launch {
@@ -203,6 +239,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
                 ?: error("CHROOT profile is no longer available")
             val root = rootSettings.snapshot()
             val state = runtime.state(profile)
+            require(action != ChrootInstanceAction.RESTORE)
             val reviewedAction = if (action == ChrootInstanceAction.REMOVE) chrootRemovalAction(state) else action
             if (state.unpublishedInstall && reviewedAction != ChrootInstanceAction.REPAIR_JOURNAL) throw UnpublishedInstall()
             require(reviewedAction.isAvailable(profile, state, root)) { "CHROOT action is unavailable" }
@@ -224,14 +261,22 @@ internal class ChrootSettingsViewModel @Inject constructor(
     }
 
     // Both result dialogs use the existing settings dismissal callback.
-    fun clearError() = _uiState.update { it.copy(error = null, info = null, errorDiagnostic = null) }
+    fun clearError() = _uiState.update { it.copy(error = null, info = null, inspection = null, errorDiagnostic = null) }
 
-    fun confirm() {
-        val confirmation = _uiState.value.confirmation ?: return
-        if (_uiState.value.workingProfileId != null) return
-        _uiState.update { it.copy(confirmation = null) }
-        if (confirmation !is ChrootConfirmation.Instance) return
-        runAction(confirmation.profile.id, confirmation.action) {
+    fun confirm() = confirmAction(null, null)
+
+    fun confirmTransfer(uri: Uri, password: CharArray) = confirmAction(uri, password)
+
+    private fun confirmAction(uri: Uri?, password: CharArray?) {
+        val confirmation = _uiState.value.confirmation as? ChrootConfirmation.Instance
+        if (confirmation == null || _uiState.value.workingProfileId != null || confirmation.action.transfer != (uri != null && password != null)) {
+            password?.fill('\u0000')
+            return
+        }
+        _uiState.update { it.copy(confirmation = null, transferred = 0) }
+        val job = runAction(confirmation.profile.id, confirmation.action, onCancelled = {
+            if (confirmation.action.transfer) _uiState.update { it.copy(error = R.string.chroot_transfer_cancelled) }
+        }) {
             if (confirmation.action.removesProfile) {
                 FileLogger.i("ChrootInstance", "action=${confirmation.action.name};phase=${ChrootRemovalPhase.ROOT_STATE.name};event=BEGIN")
             }
@@ -254,6 +299,28 @@ internal class ChrootSettingsViewModel @Inject constructor(
             if (state.unpublishedInstall && confirmation.action != ChrootInstanceAction.REPAIR_JOURNAL) throw UnpublishedInstall()
             require(confirmation.action.isAvailable(profile, state, confirmation.rootState)) { "CHROOT action is no longer available" }
             when (confirmation.action) {
+                ChrootInstanceAction.INSPECT -> {
+                    val report = runtime.inspectChrootFromUser(profile, confirmation.rootState)
+                    _uiState.update { it.copy(inspection = report) }
+                }
+                ChrootInstanceAction.RECONCILE -> {
+                    runtime.reconcileChrootFromUser(profile, confirmation.rootState)
+                    _uiState.update { it.copy(info = R.string.chroot_maintenance_done) }
+                }
+                ChrootInstanceAction.EXPORT, ChrootInstanceAction.RESTORE -> {
+                    val document = requireNotNull(uri)
+                    val secret = requireNotNull(password)
+                    val progress: (Long) -> Unit = { bytes ->
+                        _uiState.update { if (it.workingProfileId == profile.id && bytes / 1048576 != it.transferred / 1048576) it.copy(transferred = bytes) else it }
+                    }
+                    if (confirmation.action == ChrootInstanceAction.EXPORT) {
+                        runtime.exportChrootFromUser(profile, confirmation.rootState, document, secret, progress)
+                    } else {
+                        require(confirmation.snapshot.profiles.none { it.id == profile.id })
+                        runtime.restoreChrootFromUser(profile, confirmation.rootState, document, secret, progress)
+                    }
+                    _uiState.update { it.copy(info = R.string.chroot_maintenance_done) }
+                }
                 ChrootInstanceAction.CREATE -> runtime.createInstanceFromUser(profile, confirmation.rootState)
                 ChrootInstanceAction.STOP -> {
                     require(runtime.stopInstance(checkNotNull(state.instance)) == LocalRuntimeCleanup.VERIFIED) {
@@ -274,6 +341,10 @@ internal class ChrootSettingsViewModel @Inject constructor(
                     }
                 }
             }
+        }
+        if (password != null) {
+            transferJob = job
+            if (job == null) password.fill('\u0000') else job.invokeOnCompletion { password.fill('\u0000') }
         }
     }
 
@@ -336,7 +407,7 @@ internal class ChrootSettingsViewModel @Inject constructor(
                     is AddRootDisabled -> R.string.container_chroot_root_disabled
                     is UnpublishedInstall -> R.string.container_chroot_status_unpublished
                     is ChrootRemovalBusyException -> R.string.container_chroot_removal_busy
-                    else -> R.string.container_chroot_operation_failed
+                    else -> if (action?.transfer == true) R.string.chroot_transfer_error else R.string.container_chroot_operation_failed
                 }, diagnostic)
             } finally {
                 _uiState.update { state -> state.copy(

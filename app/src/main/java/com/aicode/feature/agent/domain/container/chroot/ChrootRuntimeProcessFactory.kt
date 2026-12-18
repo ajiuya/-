@@ -34,34 +34,13 @@ internal interface ChrootProcessFactory {
     }
 }
 
-@Singleton
-internal class ChrootRuntimeProcessFactory @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val broker: ChrootRootBroker
-) : ChrootProcessFactory {
-    val currentSession: StateFlow<ChrootRuntimeSession?> get() = broker.currentSession
-    val bootstrapCount: Int get() = broker.bootstrapCount
-    val registeredProcessCount: StateFlow<Int> get() = broker.registeredProcessCount
+internal object ChrootNativeFiles {
+    private val sha256 = Regex("[0-9a-f]{64}")
+    private val suPaths = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su")
 
-    suspend fun closeIdleFromUser(expected: ChrootRuntimeSession) = broker.closeIdleFromUser(expected)
+    fun suExecutable(): String? = suPaths.firstOrNull { File(it).canExecute() }
 
-    suspend fun ensureFromUser(expectedRoot: RootAccessState): ChrootRuntimeSession = ensureSession(expectedRoot)
-
-    suspend fun ensureSession(expectedRoot: RootAccessState): ChrootRuntimeSession = withContext(Dispatchers.IO) {
-        val helper = capture(BROKER_NAME, "broker")
-        broker.ensureSession(expectedRoot) { arguments ->
-            checkCaptured(helper, BROKER_NAME)
-            startBroker(helper, arguments)
-        }
-    }
-
-    fun checkSession(expected: ChrootRuntimeSession) = broker.checkSession(expected)
-
-    fun registerSessionRevocation(onRevoke: () -> Unit): AutoCloseable = broker.registerSessionRevocation(onRevoke)
-
-    override fun captureHelper(): ChrootHelperIdentity = capture(HELPER_NAME, "helper")
-
-    private fun capture(name: String, manifest: String): ChrootHelperIdentity {
+    fun capture(context: Context, name: String, manifest: String): ChrootHelperIdentity {
         if (AndroidProcess.myUid() < 10_000) throw ChrootRuntimeUnavailable("Runtime requires an application identity")
         val directory = File(context.applicationInfo.nativeLibraryDir).canonicalFile
         val helper = File(directory, name)
@@ -93,7 +72,7 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
             if (size == bytes.size) throw ChrootRuntimeUnavailable("Runtime helper manifest is oversized")
             String(bytes, 0, size, Charsets.US_ASCII).trim()
         }
-        if (!expected.matches(Regex("[0-9a-f]{64}"))) throw ChrootRuntimeUnavailable("Runtime helper manifest is invalid")
+        if (!sha256.matches(expected)) throw ChrootRuntimeUnavailable("Runtime helper manifest is invalid")
         val digest = MessageDigest.getInstance("SHA-256")
         helper.inputStream().use { input ->
             val buffer = ByteArray(65536)
@@ -103,7 +82,7 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
                 digest.update(buffer, 0, read)
             }
         }
-        val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val actual = digest.digest().toHexString()
         val after = Os.lstat(helper.path)
         if (before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_size != after.st_size ||
             before.st_mode != after.st_mode || actual != expected) {
@@ -111,6 +90,36 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
         }
         return ChrootHelperIdentity(helper.path, after.st_dev, after.st_ino, after.st_size, actual)
     }
+}
+
+@Singleton
+internal class ChrootRuntimeProcessFactory @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val broker: ChrootRootBroker
+) : ChrootProcessFactory {
+    val currentSession: StateFlow<ChrootRuntimeSession?> get() = broker.currentSession
+    val bootstrapCount: Int get() = broker.bootstrapCount
+    val registeredProcessCount: StateFlow<Int> get() = broker.registeredProcessCount
+
+    suspend fun closeIdleFromUser(expected: ChrootRuntimeSession) = broker.closeIdleFromUser(expected)
+
+    suspend fun ensureFromUser(expectedRoot: RootAccessState): ChrootRuntimeSession = ensureSession(expectedRoot)
+
+    suspend fun ensureSession(expectedRoot: RootAccessState): ChrootRuntimeSession = withContext(Dispatchers.IO) {
+        val helper = capture(BROKER_NAME, "broker")
+        broker.ensureSession(expectedRoot) { arguments ->
+            checkCaptured(helper, BROKER_NAME)
+            startBroker(helper, arguments)
+        }
+    }
+
+    fun checkSession(expected: ChrootRuntimeSession) = broker.checkSession(expected)
+
+    fun registerSessionRevocation(onRevoke: () -> Unit): AutoCloseable = broker.registerSessionRevocation(onRevoke)
+
+    override fun captureHelper(): ChrootHelperIdentity = capture(HELPER_NAME, "helper")
+
+    private fun capture(name: String, manifest: String) = ChrootNativeFiles.capture(context, name, manifest)
 
     private fun checkCaptured(helper: ChrootHelperIdentity, name: String) {
         val expectedPath = File(File(context.applicationInfo.nativeLibraryDir).canonicalFile, name)
@@ -138,6 +147,18 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
         }
     }
 
+    fun startMaintenance(
+        operation: Int, instanceId: String, identity: ChrootFileIdentity?,
+        expectedSession: ChrootRuntimeSession, checkCurrent: () -> Unit
+    ): Process {
+        require(operation in ChrootBrokerWire.SNAPSHOT..ChrootBrokerWire.INSPECT)
+        require((operation == ChrootBrokerWire.RESTORE) == (identity == null))
+        require(instanceId.matches(Regex("[0-9a-f]{24}")))
+        return broker.startChecked(operation, instanceId, identity, expectedSession, checkHelper = {
+            checkCaptured(capture(INSTALLER_NAME, "installer"), INSTALLER_NAME)
+        }, checkCurrent = checkCurrent)
+    }
+
     fun startRecoveryRemoval(
         instanceId: String,
         identity: ChrootFileIdentity,
@@ -152,7 +173,7 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
     }
 
     private fun startBroker(helper: ChrootHelperIdentity, arguments: List<String>): Process {
-        val su = SU_PATHS.firstOrNull { File(it).canExecute() }
+        val su = ChrootNativeFiles.suExecutable()
             ?: throw ChrootRuntimeUnavailable("Existing device root is unavailable")
         val command = "exec ${quote(helper.path)} " + arguments.joinToString(" ", transform = ::quote)
         return ProcessBuilder(su, "-c", command)
@@ -169,7 +190,7 @@ internal class ChrootRuntimeProcessFactory @Inject constructor(
         const val HELPER_NAME = "libajiu_chroot_runtime.so"
         const val INSTALLER_NAME = "libajiu_chroot_installer.so"
         const val BROKER_NAME = "libajiu_chroot_broker.so"
-        private val SU_PATHS = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su")
+        const val FILE_WORKER_NAME = "libajiu_file_worker.so"
         private fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
     }
 }

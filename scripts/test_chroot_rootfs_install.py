@@ -49,8 +49,21 @@ class RootfsStreamTest(unittest.TestCase):
     def test_duplicate_paths(self):
         self.run_stream(HEADER + record(1, "a") + record(1, "a") + END, False)
 
+    def test_package_setid_metadata_on_files_and_directories(self):
+        for kind, mode in ((2, 0o4755), (1, 0o2775), (2, 0o6750), (1, 0o3775)):
+            with self.subTest(kind=kind, mode=mode):
+                event = self.run_stream(HEADER + record(kind, "package", mode=mode) + END, True)
+                self.assertEqual(1, event["entries"])
+                self.assertEqual(0, event["file_bytes"])
+
+    def test_setid_metadata_rejected_on_links(self):
+        for kind in (3, 4):
+            for mode in (0o4755, 0o2775):
+                with self.subTest(kind=kind, mode=mode):
+                    self.run_stream(HEADER + record(2, "target") + record(kind, "link", b"target", mode=mode) + END, False)
+
     def test_privileged_modes_and_ids(self):
-        for kind, mode, uid, gid in ((2, 0o4755, 0, 0), (1, 0o2775, 0, 0), (2, 0o1777, 0, 0),
+        for kind, mode, uid, gid in ((2, 0o104755, 0, 0), (1, 0o42775, 0, 0), (2, 0o1777, 0, 0),
                                      (1, 0o755, 65536, 0), (1, 0o755, 0, 65536)):
             with self.subTest(kind=kind, mode=mode, uid=uid, gid=gid):
                 self.run_stream(HEADER + record(kind, "bad", mode=mode, uid=uid, gid=gid) + END, False)

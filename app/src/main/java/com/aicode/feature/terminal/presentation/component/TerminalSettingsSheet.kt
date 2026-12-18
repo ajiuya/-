@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -50,14 +51,18 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
+import com.aicode.core.ui.AppSwitch
+import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import com.aicode.feature.terminal.data.repository.TerminalSettings
 import com.aicode.feature.terminal.domain.font.TerminalFontManager
 import com.aicode.feature.terminal.domain.model.TerminalThemePreset
@@ -78,7 +83,11 @@ fun TerminalSettingsSheet(
     onSelectTheme: (String) -> Unit,
     onChangeFontSize: (Int) -> Unit,
     onChangeCursorStyle: (Int) -> Unit,
-    onChangeFontPath: (String) -> Unit
+    onChangeFontPath: (String) -> Unit,
+    longTaskProtection: Boolean? = null,
+    adaptiveWifi: Boolean = false,
+    onAdaptiveWifiChange: (Boolean) -> Unit = {},
+    onLongTaskProtectionChange: (Boolean) -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -107,6 +116,36 @@ fun TerminalSettingsSheet(
             )
 
             Spacer(Modifier.height(Spacing.md))
+
+            if (longTaskProtection != null) {
+                val status by TaskKeepaliveController.states.collectAsStateWithLifecycle()
+                val hint = when {
+                    !longTaskProtection -> R.string.terminal_chroot_keepalive_hint
+                    status.suspended -> R.string.terminal_chroot_keepalive_paused
+                    adaptiveWifi && status.protected && status.cpuLockHeld -> R.string.chroot_power_adaptive_hint
+                    status.protected && status.cpuLockHeld && status.wifiLockHeld -> R.string.terminal_chroot_keepalive_active
+                    else -> R.string.terminal_chroot_keepalive_unconfirmed
+                }
+                Row(
+                    Modifier.fillMaxWidth().toggleable(longTaskProtection, role = Role.Switch, onValueChange = onLongTaskProtectionChange)
+                        .padding(vertical = Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = Spacing.md)) {
+                        Text(stringResource(R.string.terminal_chroot_keepalive), style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    AppSwitch(checked = longTaskProtection, onCheckedChange = null)
+                }
+                if (longTaskProtection) {
+                    Row(Modifier.fillMaxWidth().toggleable(adaptiveWifi, role = Role.Switch, onValueChange = onAdaptiveWifiChange)
+                        .padding(vertical = Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.chroot_power_adaptive), modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        AppSwitch(checked = adaptiveWifi, onCheckedChange = null)
+                    }
+                }
+                Spacer(Modifier.height(Spacing.md))
+            }
 
             // 实时预览卡片
             TerminalPreviewCard(settings = settings.copy(fontSizeSp = sliderFontSize.roundToInt()))

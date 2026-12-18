@@ -26,6 +26,7 @@ enum ajiu_frame_type {
     AJIU_HEARTBEAT = 7,
     AJIU_STOP = 8,
     AJIU_WRITE_DECISION = 9,
+    AJIU_WATCH = 10,
     AJIU_READY = 128,
     AJIU_STDOUT = 129,
     AJIU_STDERR = 130,
@@ -33,7 +34,8 @@ enum ajiu_frame_type {
     AJIU_CLEANUP = 132,
     AJIU_ERROR = 133,
     AJIU_STOP_REASON = 134,
-    AJIU_WRITE_REVIEW = 135
+    AJIU_WRITE_REVIEW = 135,
+    AJIU_STATS = 136
 };
 
 enum ajiu_write_op { AJIU_WRITE_PWRITE = 1, AJIU_WRITE_TRUNCATE = 2 };

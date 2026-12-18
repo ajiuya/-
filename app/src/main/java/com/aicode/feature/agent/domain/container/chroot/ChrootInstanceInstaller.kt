@@ -8,6 +8,7 @@ import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.RootfsSource
+import com.aicode.feature.agent.domain.container.runtime.ChrootInspection
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeRemoval
 import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootAuthorityCoordinator
@@ -20,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -211,7 +214,9 @@ class ChrootInstanceInstaller internal constructor(
     private val startBound: ((String, ChrootFileIdentity?, ChrootRuntimeSession) -> Process)? = null,
     private val checkRecoverySession: ((ChrootRuntimeSession) -> Unit)? = null,
     private val startRecoveryBound: ((String, ChrootFileIdentity, ChrootRuntimeSession, () -> Unit) -> Process)? = null,
-    private val recoveryTimeoutMs: Long = transactionTimeoutMs
+    private val recoveryTimeoutMs: Long = transactionTimeoutMs,
+    private val startMaintenance: ((Int, String, ChrootFileIdentity?, ChrootRuntimeSession, () -> Unit) -> Process)? = null,
+    private val packageName: String = "com.moli"
 ) {
     @Inject
     internal constructor(
@@ -245,7 +250,9 @@ class ChrootInstanceInstaller internal constructor(
         startRecoveryBound = factory::startRecoveryRemoval,
         // Removal inspects every host process twice before unlinking. Its native deadline is
         // longer than installation's; leave time to collect the final evidence and exit status.
-        recoveryTimeoutMs = 100_000L
+        recoveryTimeoutMs = 100_000L,
+        startMaintenance = factory::startMaintenance,
+        packageName = context.packageName
     )
 
     private data class Pending(
@@ -272,7 +279,7 @@ class ChrootInstanceInstaller internal constructor(
     private data class Exchange(
         val exit: Int,
         val result: NativeResult,
-        val archive: ChrootArchiveWriter.Result?,
+        val archive: ChrootArchiveCounts?,
         val sendFailure: Throwable?
     )
 
@@ -281,7 +288,7 @@ class ChrootInstanceInstaller internal constructor(
         val done = CompletableDeferred<Unit>()
         val source = AtomicReference<InputStream?>()
         val stdin = AtomicReference<OutputStream?>()
-        val sender = AtomicReference<Deferred<ChrootArchiveWriter.Result?>?>()
+        val sender = AtomicReference<Deferred<ChrootArchiveCounts?>?>()
         @Volatile var cleanupVerified = false
         // A verified receipt settles this helper transaction, not the unknown instance's cleanup.
         @Volatile var recoveryReceiptVerified = false
@@ -344,6 +351,14 @@ class ChrootInstanceInstaller internal constructor(
         expectedRoot: RootAccessState,
         expectedSession: ChrootRuntimeSession? = null,
         publishInstalled: suspend (ChrootInstance) -> Unit = {}
+    ): ChrootInstance = install(profile, expectedRoot, expectedSession, null, publishInstalled)
+
+    internal suspend fun install(
+        profile: ContainerProfile,
+        expectedRoot: RootAccessState,
+        expectedSession: ChrootRuntimeSession?,
+        restoration: ChrootRestoration?,
+        publishInstalled: suspend (ChrootInstance) -> Unit
     ): ChrootInstance =
         withContext(dispatcher) {
             require(profile.isChroot && profile.chrootInstance == null)
@@ -368,18 +383,29 @@ class ChrootInstanceInstaller internal constructor(
                     if (lastGeneration == Long.MAX_VALUE) throw IOException("Install generation exhausted")
                     maxOf(1L, clock(), lastGeneration + 1).also { lastGeneration = it }
                 }
-                transact(Pending(id, false, generation, 0, 0), profile.rootfsSource, expectedRoot, expectedSession, publishInstalled) { exchange ->
+                restoration?.checkCurrent?.invoke()
+                val destination = restoration?.let { createRestoreHome(id) }
+                transact(Pending(id, false, generation, 0, 0), profile.rootfsSource, expectedRoot, expectedSession,
+                    publishInstalled, restoration = restoration, destination = destination) { exchange ->
                     val result = exchange.result
                     if (exchange.exit != 0 || !result.passed || result.cleanup != "installed" ||
                         result.path != rootPath(id) || result.device <= 0 || result.inode <= 0 ||
-                        exchange.sendFailure != null || exchange.archive == null || exchange.archive.entryCount == 0 ||
-                        result.entries != exchange.archive.nativeEntryCount.toLong() || result.fileBytes != exchange.archive.fileBytes
+                        exchange.sendFailure != null || exchange.archive == null || exchange.archive.entries == 0 ||
+                        result.entries != exchange.archive.entries.toLong() || result.fileBytes != exchange.archive.bytes
                     ) throw IOException("Native installation did not provide a verified installed instance")
                     ChrootInstance(id, result.device, result.inode, generation).also {
                         synchronized(journalGate) {
                             persist(LinkedHashMap(pending).apply {
                                 put(id, Pending(id, false, generation, result.device, result.inode))
                             })
+                        }
+                        if (destination != null) {
+                            checkNotNull(restoration).checkCurrent()
+                            val home = requireDirectory(File(filesDir, "chroot-home/$id"), filesDir, create = false)
+                            if (homeIdentity(home) != destination) throw IOException("CHROOT restore home was replaced")
+                            val marker = File(home, ".instance")
+                            if (Files.exists(marker.toPath(), NOFOLLOW_LINKS)) throw IOException("Unexpected CHROOT restore marker")
+                            fixedFile(marker, it.homeMarker().toByteArray(Charsets.US_ASCII))
                         }
                         prepareHome(it)
                     }
@@ -450,6 +476,126 @@ class ChrootInstanceInstaller internal constructor(
         return session
     }
 
+    private fun homeIdentity(home: File): ChrootFileIdentity {
+        val metadata = Files.readAttributes(home.toPath(), "unix:dev,ino,mode", NOFOLLOW_LINKS)
+        if ((metadata.getValue("mode") as Number).toInt() and 0x12 != 0) throw IOException("Unsafe CHROOT home permissions")
+        return ChrootFileIdentity((metadata.getValue("dev") as Number).toLong(), (metadata.getValue("ino") as Number).toLong())
+    }
+
+    private fun createRestoreHome(id: String): ChrootFileIdentity {
+        requireDirectory(filesDir, filesDir, false)
+        val parent = requireDirectory(File(filesDir, "chroot-home"), filesDir)
+        val home = File(parent, id)
+        if (Files.exists(File(filesDir, "chroot-dns/$id").toPath(), NOFOLLOW_LINKS)) throw IOException("Destination DNS already exists")
+        Files.createDirectory(home.toPath(), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        return homeIdentity(requireDirectory(home, filesDir, false))
+    }
+
+    private fun verifiedHome(instance: ChrootInstance): ChrootFileIdentity {
+        validateInstance(instance)
+        requireDirectory(filesDir, filesDir, false)
+        val marker = instance.homeMarker().toByteArray(Charsets.US_ASCII)
+        fun existing(name: String) = instanceDirectory(requireDirectory(File(filesDir, name), filesDir, false), instance.id, marker, true)
+        val home = existing("chroot-home")
+        val dns = existing("chroot-dns")
+        requireDirectory(File(home, "workspace"), filesDir, false)
+        val config = requireDirectory(File(home, ".aicode"), filesDir, false)
+        CONFIG_DIRECTORIES.forEach { requireDirectory(File(config, it), filesDir, false) }
+        val resolver = File(dns, "resolv.conf")
+        if (!Files.isRegularFile(resolver.toPath(), NOFOLLOW_LINKS)) throw IOException("Missing CHROOT resolver")
+        prepareDns(resolver, create = false)
+        return homeIdentity(home)
+    }
+
+    internal fun canReconcile(instance: ChrootInstance) = synchronized(journalGate) {
+        _isHealthy.value && instance.hasValidIdentity() && instance.id !in activeIds &&
+            pending[instance.id] == Pending(instance.id, false, instance.installGeneration, instance.device, instance.inode)
+    }
+
+    internal suspend fun <T> readInstance(
+        instance: ChrootInstance, root: RootAccessState, session: ChrootRuntimeSession,
+        export: Boolean, reconcile: Boolean, checkCurrent: () -> Unit,
+        consume: (InputStream, () -> Unit) -> T
+    ): T = withContext(dispatcher) {
+        transactionMutex.withLock {
+            ensureCurrent(root)
+            checkHealthy()
+            require(!reconcile || !export && canReconcile(instance))
+            require(!export || instance.id !in failedInstances.value)
+            val home = verifiedHome(instance)
+            val tx = Transaction(instance.id)
+            var registration: AutoCloseable? = null
+            var stderr: Deferred<ByteArray>? = null
+            var result: Deferred<T>? = null
+            fun current() {
+                tx.checkSending()
+                checkCurrent()
+                requireRecoverySession(root, session)
+            }
+            fun stop() {
+                tx.stopOnly()
+                scope.launch(dispatcher) { runCatching { tx.process?.destroy() } }
+            }
+            try {
+                val process = authority.withCurrent(root.authorityId, root.generation) {
+                    current()
+                    registration = authority.registerRevocation(onRevoke = ::stop, awaitStopped = {
+                        withTimeout(rollbackTimeoutMs) { tx.done.await() }
+                        if (!tx.cleanupVerified) throw IOException("CHROOT maintenance exit unconfirmed")
+                    })
+                    checkNotNull(startMaintenance).invoke(if (export) ChrootBrokerWire.SNAPSHOT else ChrootBrokerWire.INSPECT,
+                        instance.id, ChrootFileIdentity(instance.device, instance.inode), session, ::current).also { tx.process = it }
+                } ?: throw IOException("Root changed before CHROOT maintenance")
+                val errors = scope.async(dispatcher) { readBounded(process.errorStream, MAX_STDERR, tx) }
+                stderr = errors
+                val read = scope.async(dispatcher) {
+                    process.outputStream.use { it.write(ChrootSnapshot.homeHeader(appUid(), packageName, home)) }
+                    process.inputStream.use { input ->
+                        val value = consume(input) {
+                            if (process.waitFor() != 0) throw IOException("CHROOT inspection or export rejected")
+                            tx.cleanupVerified = true
+                            current()
+                            if (verifiedHome(instance) != home) throw IOException("CHROOT home changed")
+                        }
+                        check(tx.cleanupVerified)
+                        value
+                    }
+                }
+                result = read
+                val value = withTimeout(if (export) SNAPSHOT_TIMEOUT_MS else recoveryTimeoutMs) {
+                    read.await().also { if (errors.await().isNotEmpty()) throw IOException("Unexpected maintenance diagnostics") }
+                }
+                current()
+                if (reconcile) {
+                    require(value is ChrootInspection && value.busy == false && !value.removalReceipt && value.views == 0 &&
+                        value.rootfsBytes != null && value.homeBytes != null)
+                    authority.withCurrent(root.authorityId, root.generation) {
+                        current()
+                        synchronized(journalGate) {
+                            if (!canReconcile(instance) || readJournal() != pending ||
+                                Files.exists(File(journalFile.path + ".pending").toPath(), NOFOLLOW_LINKS)) throw IOException("CHROOT pending identity changed")
+                            finishIntent(instance.id, retain = false)
+                        }
+                    } ?: throw IOException("Root changed during reconciliation")
+                }
+                value
+            } finally {
+                if (!tx.cleanupVerified && tx.process != null) {
+                    stop()
+                    withContext(NonCancellable) {
+                        withTimeoutOrNull(rollbackTimeoutMs) {
+                            runInterruptible { tx.process?.waitFor() }.also { tx.cleanupVerified = it != null }
+                        }
+                    }
+                }
+                result?.cancel()
+                stderr?.cancel()
+                tx.done.complete(Unit)
+                registration?.close()
+            }
+        }
+    }
+
     fun prepareHome(instance: ChrootInstance, requireExisting: Boolean = false): File = synchronized(journalGate) {
         validateInstance(instance)
         if (appUid() < 10_000) throw IOException("Chroot home requires an application identity")
@@ -480,6 +626,8 @@ class ChrootInstanceInstaller internal constructor(
         expectedSession: ChrootRuntimeSession?,
         publish: suspend (T) -> Unit,
         checkRecoveryCurrent: () -> Unit = {},
+        restoration: ChrootRestoration? = null,
+        destination: ChrootFileIdentity? = null,
         accept: (Exchange) -> T
     ): T {
         if (intent.recover) beginRecoveryIntent(intent) else beginIntent(intent)
@@ -497,7 +645,7 @@ class ChrootInstanceInstaller internal constructor(
             val output = stdout?.await() ?: throw IOException("Installer output is unavailable")
             val errors = stderr?.await() ?: throw IOException("Installer error output is unavailable")
             val result = try {
-                nativeResult(output)
+                nativeResult(output, restoring = restoration != null)
             } catch (failure: Exception) {
                 if (intent.remove) throw ChrootRemovalException(ChrootRemovalDiagnostic.protocol(code, output.size, errors.size))
                 throw failure
@@ -515,9 +663,15 @@ class ChrootInstanceInstaller internal constructor(
                     }
                 )
                 tx.checkSending()
-                if (!intent.recover) tx.startAttempted = true
+                if (!intent.recover && restoration == null) tx.startAttempted = true
                 val removeIdentity = if (intent.remove) ChrootFileIdentity(intent.device, intent.inode) else null
-                val spawned = if (intent.recover) {
+                val spawned = if (restoration != null) {
+                    val starter = checkNotNull(startMaintenance)
+                    val session = requireRecoverySession(expectedRoot, expectedSession)
+                    restoration.checkCurrent()
+                    tx.startAttempted = true
+                    starter(ChrootBrokerWire.RESTORE, intent.id, null, session, restoration.checkCurrent)
+                } else if (intent.recover) {
                     val starter = startRecoveryBound
                         ?: throw ChrootRuntimeUnavailable("Recovery removal requires its dedicated native starter")
                     val session = requireRecoverySession(expectedRoot, expectedSession)
@@ -540,11 +694,30 @@ class ChrootInstanceInstaller internal constructor(
                 try {
                     runInterruptible {
                         tx.checkSending()
-                        if (source == null) {
+                        if (restoration != null) {
+                            val output = checkNotNull(tx.stdin.get())
+                            tx.source.set(restoration.input)
+                            output.write(ChrootSnapshot.homeHeader(appUid(), packageName, checkNotNull(destination)))
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                tx.checkSending()
+                                restoration.checkCurrent()
+                                val n = restoration.input.read(buffer)
+                                if (n < 0) break
+                                if (n == 0) throw IOException("Incomplete CHROOT restore stream")
+                                output.write(buffer, 0, n)
+                            }
+                            output.flush()
+                            tx.stdin.getAndSet(null)?.close()
+                            restoration.counts
+                        } else if (source == null) {
                             // Recovery evidence cannot hide an unsuccessful stdin/EOF exchange.
                             if (intent.recover) tx.stdin.getAndSet(null)?.close()
                             null
-                        } else sendArchive(tx, source)
+                        } else sendArchive(tx, source).let {
+                            if (it.entryCount == 0) throw IOException("Empty CHROOT image")
+                            ChrootArchiveCounts(it.nativeEntryCount, it.fileBytes)
+                        }
                     }
                 } catch (e: Throwable) {
                     tx.stopOnly()
@@ -556,7 +729,12 @@ class ChrootInstanceInstaller internal constructor(
             tx.sender.set(sender)
             tasks = listOfNotNull(stdout, stderr, exited, sender)
             if (tx.stopped.get()) tx.stopOnly()
-            val exchange = withTimeout(if (intent.remove) recoveryTimeoutMs else transactionTimeoutMs) { collect() }
+            val limit = when {
+                restoration != null -> SNAPSHOT_TIMEOUT_MS
+                intent.remove -> recoveryTimeoutMs
+                else -> transactionTimeoutMs
+            }
+            val exchange = withTimeout(limit) { collect() }
             tx.cleanupVerified = verifiedCleanup(intent, exchange)
             tx.recoveryReceiptVerified = verifiedRecoveryReceipt(intent, exchange)
             if (intent.remove && tx.cleanupVerified) publicationPending = true
@@ -672,7 +850,7 @@ class ChrootInstanceInstaller internal constructor(
         }
     }
 
-    private fun nativeResult(bytes: ByteArray): NativeResult {
+    private fun nativeResult(bytes: ByteArray, restoring: Boolean): NativeResult {
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         val keys = Regex("\"([a-z_]+)\"\\s*:").findAll(text).map { it.groupValues[1] }.toList()
@@ -705,8 +883,10 @@ class ChrootInstanceInstaller internal constructor(
         val device = number("device")
         val inode = number("inode")
         val error = number("errno")
-        if (!string("stage").matches(Regex("[a-z_]{1,64}")) || entries !in 0..65_536L ||
-            fileBytes !in 0..512L * 1024 * 1024 || device < 0 || inode < 0 || error !in 0..Int.MAX_VALUE.toLong() ||
+        val maxEntries = if (restoring) ChrootSnapshot.MAX_ENTRIES.toLong() else 65_536L
+        val maxBytes = if (restoring) ChrootSnapshot.MAX_CONTENT else 512L * 1024 * 1024
+        if (!string("stage").matches(Regex("[a-z_]{1,64}")) || entries !in 0..maxEntries ||
+            fileBytes !in 0..maxBytes || device < 0 || inode < 0 || error !in 0..Int.MAX_VALUE.toLong() ||
             passed && error != 0L
         ) throw IOException("Native result is outside protocol bounds")
         return NativeResult(passed, string("cleanup_state"), path, device, inode, entries, fileBytes, string("stage"), error.toInt())
@@ -879,9 +1059,9 @@ class ChrootInstanceInstaller internal constructor(
         return file
     }
 
-    private fun prepareDns(file: File) {
+    private fun prepareDns(file: File, create: Boolean = true) {
         val path = file.toPath()
-        if (!Files.exists(path, NOFOLLOW_LINKS)) {
+        if (create && !Files.exists(path, NOFOLLOW_LINKS)) {
             fixedFile(file, DNS.toByteArray(Charsets.US_ASCII))
         }
         val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -926,7 +1106,12 @@ class ChrootInstanceInstaller internal constructor(
             val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             if (!attributes.isRegularFile || attributes.size() != bytes.size.toLong() ||
                 Files.getOwner(file.toPath(), NOFOLLOW_LINKS) != Files.getOwner(filesDir.toPath(), NOFOLLOW_LINKS) ||
-                !Files.readAllBytes(file.toPath()).contentEquals(bytes)
+                (Files.getAttribute(file.toPath(), "unix:nlink", NOFOLLOW_LINKS) as Number).toLong() != 1L ||
+                !Files.newInputStream(file.toPath(), READ, NOFOLLOW_LINKS).use { input ->
+                    val actual = ByteArray(bytes.size)
+                    DataInputStream(input).readFully(actual)
+                    input.read() == -1 && actual.contentEquals(bytes)
+                }
             ) throw IOException("Existing App instance file differs; it was not replaced")
         } else {
             if (!create) throw IOException("Existing App instance identity is missing")
@@ -942,6 +1127,7 @@ class ChrootInstanceInstaller internal constructor(
     }
 
     private companion object {
+        const val SNAPSHOT_TIMEOUT_MS = 1_810_000L
         const val MAX_STDOUT = 16 * 1024
         const val MAX_STDERR = 16 * 1024
         const val MAX_PENDING = 1024

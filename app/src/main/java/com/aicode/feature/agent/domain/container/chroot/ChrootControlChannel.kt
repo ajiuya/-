@@ -131,8 +131,10 @@ internal class ChrootControlChannel(
                     close()
                     false
                 }
-            } catch (_: Exception) {
-                close()
+            } catch (failure: Exception) {
+                val skippedWatch = type == ChrootFrameType.WATCH && failure is ErrnoException &&
+                    (failure.errno == OsConstants.EAGAIN || failure.errno == OsConstants.EINTR)
+                if (!skippedWatch) close()
                 false
             }
         } finally {
@@ -208,12 +210,13 @@ internal class ChrootControlChannel(
 
         internal fun nameFor(token: ByteArray): String {
             require(token.size == 32 && token.any { it != 0.toByte() })
-            return "ajiu-chroot-control-" + token.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            return "ajiu-chroot-control-" + token.toHexString()
         }
 
         internal fun encodeControl(type: ChrootFrameType, body: ByteArray, reviewedFileView: Boolean = false): ByteArray {
-            require(type in setOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP, ChrootFrameType.SIGNAL, ChrootFrameType.RESIZE) ||
+            require(type in setOf(ChrootFrameType.GO, ChrootFrameType.HEARTBEAT, ChrootFrameType.STOP, ChrootFrameType.SIGNAL, ChrootFrameType.RESIZE, ChrootFrameType.WATCH) ||
                 (reviewedFileView && type == ChrootFrameType.WRITE_DECISION))
+            if (type == ChrootFrameType.WATCH) require(body.size == 1 && body[0].toInt() in 0..1)
             if (type == ChrootFrameType.SIGNAL) require(body.size == 1 && body[0].toInt() in setOf(1, 2, 15))
             if (type == ChrootFrameType.RESIZE) {
                 require(body.size == 4)

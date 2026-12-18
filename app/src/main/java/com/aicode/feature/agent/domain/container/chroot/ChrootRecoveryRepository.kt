@@ -493,8 +493,7 @@ internal class ChrootLegacyRecoveryJournal internal constructor(
 
         fun hash(value: String): String = hashBytes(value.toByteArray(Charsets.UTF_8))
 
-        fun hashBytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        fun hashBytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
         fun ownerKind(owner: String): String = owner.substringBefore(':').takeIf {
             it.matches(Regex("[a-z]{1,24}")) && it in setOf("chat", "terminal", "file", "maintenance", "user")

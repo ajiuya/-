@@ -163,6 +163,7 @@ class ChrootInstanceInstallerTest {
         checkRecoverySession: ((ChrootRuntimeSession) -> Unit)? = null,
         startRecoveryBound: ((String, ChrootFileIdentity, ChrootRuntimeSession, () -> Unit) -> Process)? = null,
         recoveryTimeout: Long = timeout,
+        maintenance: ((Int, String, ChrootFileIdentity?, ChrootRuntimeSession, () -> Unit) -> Process)? = null,
         appUid: () -> Int = { 10445 }
     ): Fixture {
         val repository = RootAccessSettingsRepository(RootMemoryDataStore(), backgroundScope)
@@ -182,7 +183,8 @@ class ChrootInstanceInstallerTest {
             startBound = startBound,
             checkRecoverySession = checkRecoverySession,
             startRecoveryBound = startRecoveryBound,
-            recoveryTimeoutMs = recoveryTimeout
+            recoveryTimeoutMs = recoveryTimeout,
+            startMaintenance = maintenance
         )
         return Fixture(installer, authority, root, scope, files, journal, process, starts, inputs, calls)
     }
@@ -620,6 +622,100 @@ class ChrootInstanceInstallerTest {
             fails { recovered.installer.installFromUser(profile, recovered.root) }
             fails { recovered.installer.removeFromUser(instance, recovered.root) }
             assertEquals(0, recovered.starts.get())
+        }
+    }
+
+    @Test
+    fun restoreStreamsOnlyIntoAFreshPinnedHomeAndPublishesAfterMatchingExit() = runTest {
+        val bytes = ByteArray(150_000) { it.toByte() }
+        val process = FakeProcess({ native(stage = "snapshot_restore", bytes = bytes.size) })
+        val files = temporary.newFolder()
+        val home = File(files, "chroot-home/$id")
+        fixture(files = files, process = process, maintenance = { op, key, pin, _, check ->
+            check()
+            assertEquals(ChrootBrokerWire.RESTORE, op)
+            assertEquals(id, key)
+            assertNull(pin)
+            assertTrue(home.list()!!.isEmpty())
+            process.onClose = { File(home, "restored").writeText("ok") }
+            process
+        }).use { f ->
+            val session = ChrootRuntimeSession("restore", f.root)
+            val restore = ChrootRestoration(bytes.inputStream(), ChrootArchiveCounts(2, bytes.size.toLong())) {
+                check(f.installer.unpublishedInstalls.value.isEmpty())
+            }
+            val published = mutableListOf<ChrootInstance>()
+            f.installer.install(profile, f.root, session, restore) {
+                assertTrue(process.waited.get())
+                assertEquals(it.homeMarker(), File(home, ".instance").readText())
+                assertEquals("ok", File(home, "restored").readText())
+                assertTrue(File(home, "workspace").isDirectory)
+                assertTrue(File(files, "chroot-dns/$id/resolv.conf").isFile)
+                published.add(it)
+            }
+            val attrs = Files.readAttributes(home.toPath(), "unix:dev,ino", NOFOLLOW_LINKS)
+            val identity = ChrootFileIdentity((attrs.getValue("dev") as Number).toLong(), (attrs.getValue("ino") as Number).toLong())
+            assertArrayEquals(ChrootSnapshot.homeHeader(10445, "com.moli", identity) + bytes, process.writes.toByteArray())
+            assertEquals(listOf(instance), published)
+            assertEquals(0, f.inputs.get())
+            assertEquals(0, f.starts.get())
+            assertTrue(f.installer.unpublishedInstalls.value.isEmpty())
+        }
+    }
+
+    @Test
+    fun restoreRefusesAnExistingHomeAndDoesNotPublishUnmatchedCounts() = runTest {
+        for (occupied in listOf(true, false)) {
+            val files = temporary.newFolder()
+            val home = File(files, "chroot-home/$id")
+            val sentinel = File(home, "existing")
+            if (occupied) { assertTrue(home.mkdirs()); sentinel.writeText("kept") }
+            val process = FakeProcess({ native(stage = "snapshot_restore", entries = 3) })
+            fixture(files = files, process = process, maintenance = { _, _, _, _, _ -> process }).use { f ->
+                val restore = ChrootRestoration(byteArrayOf(1, 2).inputStream(), ChrootArchiveCounts(2, 2)) {}
+                var published = false
+                fails { f.installer.install(profile, f.root, ChrootRuntimeSession("restore", f.root), restore) { published = true } }
+                assertFalse(published)
+                assertFalse(File(home, ".instance").exists())
+                assertEquals(!occupied, process.waited.get())
+                if (occupied) assertEquals("kept", sentinel.readText())
+                else assertEquals(setOf(id), f.installer.unpublishedInstalls.value)
+            }
+        }
+    }
+
+    @Test
+    fun matchingPublishedIdentityStillNeedsIdleReadOnlyInspectionToSettle() = runTest {
+        val files = temporary.newFolder()
+        val journal = File(temporary.newFolder(), "install.bin")
+        fixture(files = files, journal = journal).use { f ->
+            fails { f.installer.installFromUser(profile, f.root) { throw IOException("Interrupted") } }
+        }
+        val original = journal.readBytes()
+        var flags = 1
+        fixture(files = files, journal = journal, maintenance = { operation, key, pinned, _, check ->
+            check()
+            assertEquals(ChrootBrokerWire.INSPECT, operation)
+            assertEquals(identity, pinned)
+            assertEquals(id, key)
+            FakeProcess({ String(java.nio.ByteBuffer.allocate(32).putInt(0x4d495331).putInt(flags).array(), Charsets.US_ASCII) })
+        }).use { f ->
+            val session = ChrootRuntimeSession("maintenance", f.root)
+            suspend fun reconcile() = f.installer.readInstance(instance, f.root, session, false, true, {}) { stream, verify ->
+                ChrootSnapshot.inspection(stream).also { verify() }
+            }
+            assertFalse(f.installer.canReconcile(instance.copy(inode = 100)))
+            assertFalse(f.installer.canReconcile(instance.copy(installGeneration = 987)))
+            assertTrue(f.installer.canReconcile(instance))
+            fails { reconcile() }
+            flags = 8
+            fails { reconcile() }
+            assertArrayEquals(original, journal.readBytes())
+            flags = 24
+            assertEquals(false, reconcile().busy)
+            assertFalse(f.installer.canReconcile(instance))
+            assertTrue(f.installer.failedInstances.value.isEmpty())
+            assertEquals(0, f.starts.get())
         }
     }
 

@@ -80,7 +80,7 @@ import tempfile
 with tempfile.TemporaryDirectory(prefix='ajiu-review-offline-') as temporary:
     subprocess.run([sys.argv[1], temporary], check=True)
 PY
-for name in file_worker rootfs_install; do
+for name in file_worker rootfs_install rootfs_snapshot; do
     "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined -fno-sanitize-recover=all \
         "native/chroot/${name}_test.c" -o "$output_dir/$name-test"
     python3 - "$output_dir/$name-test" "$name" <<'PY'
@@ -114,8 +114,9 @@ for name in ('libajiu_chroot_runtime.so', 'libajiu_chroot_installer.so', 'libaji
 (out / 'artifacts.json').write_text(json.dumps(rows, indent=2) + '\n')
 print(json.dumps(rows, indent=2))
 PY
-cp /usr/share/doc/libc6-dev/copyright "$output_dir/licenses/glibc-copyright"
-cp /usr/share/doc/libgcc-14-dev/copyright "$output_dir/licenses/gcc-runtime-copyright"
+sysroot="$("$compiler" -print-sysroot)"
+cp "${sysroot%/}/usr/share/doc/libc6-dev/copyright" "$output_dir/licenses/glibc-copyright"
+cp "${sysroot%/}/usr/share/doc/libgcc-14-dev/copyright" "$output_dir/licenses/gcc-runtime-copyright"
 cp /usr/share/common-licenses/LGPL-2.1 "$output_dir/licenses/LGPL-2.1"
 cp /usr/share/common-licenses/GPL-3 "$output_dir/licenses/GPL-3"
 {
