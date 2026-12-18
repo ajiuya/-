@@ -494,6 +494,29 @@ class ContainerSettingsRepository internal constructor(
         return selected == profile.id
     }
 
+    internal suspend fun publishRestoredChroot(
+        snapshot: ContainerProfileSnapshot, profile: ContainerProfile, instance: ChrootInstance, checkCurrent: () -> Unit
+    ): Unit = mutateProfiles {
+        require(profile.isChroot && !profile.isBuiltin && profile.chrootInstance == null && instance.hasValidIdentity())
+        require(!profile.shareHostRoot && profile.chrootHostDirectories.isEmpty() && profile.env.isEmpty() &&
+            profile.extraArgs.isEmpty() && profile.extraBindings.isEmpty())
+        checkProfileSnapshotRevision(snapshot)
+        checkCurrent()
+        dataStore.edit { prefs ->
+            val current = prefs[CUSTOM_PROFILES_KEY]?.let { json.decodeFromString(profileSerializer, it) }.orEmpty()
+            if (current != snapshot.profiles || profile.id == snapshot.selectedProfileId || profile.id == snapshot.defaultContainerId ||
+                current.any { it.id == profile.id || it.chrootInstance?.id == instance.id }) {
+                throw CancellationException("Restored CHROOT needs a fresh profile and instance")
+            }
+            checkProfileSnapshotRevision(snapshot)
+            checkCurrent()
+            val next = listOf(profile.copy(chrootInstance = instance).frozenProfile()) + current
+            profileChangePending.set(true)
+            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, next)
+        }
+        publishProfileConfigurationChange()
+    }
+
     suspend fun publishChrootInstance(
         snapshot: ContainerProfileSnapshot,
         profile: ContainerProfile,

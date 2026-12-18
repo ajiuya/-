@@ -53,12 +53,18 @@ internal class KeepaliveLeaseRegistry(private val nowMillis: () -> Long) {
     }
 
     @Synchronized
-    fun acquireTimed(owner: String, durationMillis: Long): Long {
+    fun acquireTimed(owner: String, durationMillis: Long, network: Boolean = true): Long {
         require(owner.isNotBlank())
         require(durationMillis > 0)
         val expiresAt = nowMillis() + durationMillis
-        owners[owner] = Lease(cpu = true, network = true, expiresAt = expiresAt)
+        owners[owner] = Lease(cpu = true, network = network, expiresAt = expiresAt)
         return expiresAt
+    }
+
+    @Synchronized
+    fun updateInputNetwork(owner: String, network: Boolean) {
+        val current = owners[owner] ?: return
+        if (current.expiresAt != null && current.expiresAt > nowMillis()) owners[owner] = current.copy(network = network)
     }
 
     @Synchronized

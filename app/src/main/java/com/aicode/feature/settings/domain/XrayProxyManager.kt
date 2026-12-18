@@ -6,6 +6,7 @@ import com.aicode.core.net.LoopbackProxy
 import com.aicode.core.net.NetworkStatus
 import com.aicode.core.net.isConnectionReset
 import com.aicode.feature.settings.data.remote.XrayCore
+import com.aicode.feature.settings.data.remote.XrayProbe
 import com.aicode.feature.settings.data.remote.measureXrayLatency
 import com.aicode.feature.settings.data.remote.probeXrayNodes
 import com.aicode.feature.settings.data.repository.StoredXrayNode
@@ -61,6 +62,7 @@ internal enum class XrayError {
 internal sealed interface XrayLatency {
     data class Measured(val ms: Long) : XrayLatency
     data object Timeout : XrayLatency
+    data object BadResponse : XrayLatency
     data object Failed : XrayLatency
 }
 
@@ -99,7 +101,7 @@ internal class XrayProxyManager(
     private val core: XrayCore,
     private val scope: CoroutineScope,
     private val publish: (LoopbackProxy?) -> Unit,
-    private val measure: suspend (LoopbackProxy, Long) -> Long,
+    private val measure: suspend (LoopbackProxy, Long, XrayProbe) -> Long,
     private val measureAll: (List<String>) -> Flow<IntArray>,
     private val network: StateFlow<NetworkStatus.Snapshot>? = null,
     private val protect: (Boolean?) -> Unit = {},
@@ -117,7 +119,7 @@ internal class XrayProxyManager(
             AppProxy.embedded = proxy
             client.connectionPool.evictAll()
         },
-        { proxy, timeoutMs -> measureXrayLatency(proxy, timeoutMs) },
+        { proxy, timeoutMs, target -> measureXrayLatency(proxy, timeoutMs, target) },
         { ids -> probeXrayNodes(context, ids) },
         network = NetworkStatus.states,
         protect = { enhanced ->
@@ -125,7 +127,7 @@ internal class XrayProxyManager(
             else TaskKeepaliveController.acquire(context, OWNER, cpu = enhanced, network = true)
         },
         probeBackup = { id ->
-            probeXrayNodes(context, listOf(id)).single().single() in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000
+            probeXrayNodes(context, listOf(id), XrayProbe.ROUTE).single().single() in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000
         },
         settings = XrayRuntimeSettings(context),
         blockRoute = {
@@ -266,7 +268,7 @@ internal class XrayProxyManager(
         val snapshot = state.value
         when {
             !snapshot.running -> start()
-            snapshot.health == XrayHealth.DEGRADED -> testLatency()
+            snapshot.health == XrayHealth.DEGRADED && !snapshot.routeChecks -> testLatency()
             else -> monitor?.retry()
         }
     }
@@ -392,6 +394,7 @@ internal class XrayProxyManager(
                 delays.forEachIndexed { index, ms ->
                     results[ids[offset + index]] = when (ms) {
                         XrayCore.TIMED_OUT -> XrayLatency.Timeout
+                        XrayCore.BAD_RESPONSE -> XrayLatency.BadResponse
                         in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000 -> XrayLatency.Measured(ms.toLong())
                         else -> XrayLatency.Failed
                     }
@@ -436,7 +439,8 @@ internal class XrayProxyManager(
             // 单次测速不发布路由，也不能停掉本来就在工作的实例。
             if (running == null) closeCore()
         }
-        if (running != null && status.value.health != XrayHealth.OFFLINE) {
+        // 明文测速不能清除 HTTPS 线路故障，也不能推迟下一次自动检测。
+        if (running != null && !status.value.routeChecks && status.value.health != XrayHealth.OFFLINE) {
             if (status.value.error == null) {
                 routeFailures = 0
                 routeTicks = 0
@@ -452,7 +456,7 @@ internal class XrayProxyManager(
             if (remaining <= 0) throw SocketTimeoutException()
             try {
                 currentCoroutineContext().ensureActive()
-                val latency = measure(proxy, remaining)
+                val latency = measure(proxy, remaining, XrayProbe.LATENCY)
                 currentCoroutineContext().ensureActive()
                 if (deadline - System.nanoTime() <= 0) throw SocketTimeoutException()
                 return latency
@@ -531,12 +535,11 @@ internal class XrayProxyManager(
         val previousHealth = status.value.health
         status.value = status.value.copy(health = XrayHealth.CHECKING)
         try {
-            val reached = runProbe { measure(proxy, 6_000L) >= 0 } ?: return interval
+            val reached = runProbe { measure(proxy, 6_000L, XrayProbe.ROUTE) >= 0 } ?: return interval
             if (outdated(link)) return interval
             if (reached) {
                 routeFailures = 0
-                val staleProbe = status.value.error in listOf(XrayError.PROBE, XrayError.TIMEOUT, XrayError.TLS, XrayError.RESPONSE)
-                status.value = status.value.copy(health = XrayHealth.NORMAL, error = status.value.error.takeUnless { staleProbe })
+                status.value = status.value.copy(health = XrayHealth.NORMAL)
                 return interval
             }
             status.value = status.value.copy(health = XrayHealth.DEGRADED)

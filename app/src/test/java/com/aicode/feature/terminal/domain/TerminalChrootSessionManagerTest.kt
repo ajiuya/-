@@ -147,6 +147,66 @@ class TerminalChrootSessionManagerTest {
     }
 
     @Test
+    fun longTaskProtectionFollowsOnlyItsInteractiveTabAndPreservesTimedInput() = runTest(dispatcher) {
+        val first = TestTerminalRuntimeProcess()
+        val second = TestTerminalRuntimeProcess()
+        coEvery { factory.freeze(any(), any(), any()) } coAnswers { execution(secondArg()) }
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returnsMany listOf(first, second)
+        val a = requireNotNull(manager.tab(manager.createInteractiveTab()))
+        assertEquals(false, a.longTaskProtection)
+        manager.setLongTaskProtection(a, true)
+        manager.setLongTaskProtection(a, true)
+        a.onUserInput()
+        verify(exactly = 1) { TaskKeepaliveController.acquire(context, "local:term-1", true, true) }
+        verify(exactly = 1) { TaskKeepaliveController.acquireForInput(context, "local:term-1:input") }
+        val b = requireNotNull(manager.tab(manager.createInteractiveTab()))
+        manager.setLongTaskProtection(a, false)
+        assertEquals(true, a.longTaskProtection)
+        assertEquals(false, b.longTaskProtection)
+        manager.setLongTaskProtection(b, true)
+        manager.setLongTaskProtection(b, false)
+        verify(exactly = 2) { TaskKeepaliveController.acquire(context, "local:term-2", false, false) }
+        assertTrue(manager.closeTab(b.id))
+        manager.setLongTaskProtection(b, true)
+        verify(exactly = 1) { TaskKeepaliveController.acquire(context, "local:term-2", true, true) }
+        verify { TaskKeepaliveController.release(context, "local:term-2") }
+        verify(exactly = 0) { TaskKeepaliveController.release(context, "local:term-1") }
+        assertNull(b.longTaskProtection)
+        first.completeTask(LocalRuntimeTaskResult.Unknown)
+        first.cleanupState.value = LocalRuntimeCleanup.UNKNOWN
+        dispatcher.scheduler.runCurrent()
+        assertNull(a.longTaskProtection)
+        a.onUserInput()
+        verify(exactly = 1) { TaskKeepaliveController.acquireForInput(context, "local:term-1:input") }
+        verify { TaskKeepaliveController.release(context, "local:term-1") }
+        verify { TaskKeepaliveController.release(context, "local:term-1:input") }
+    }
+
+    @Test
+    fun revokedAndCompletedTabsCannotAcquireLongTaskProtection() = runTest(dispatcher) {
+        var valid = true
+        val task = TestTerminalRuntimeProcess()
+        coEvery { factory.freeze(any(), any(), any()) } coAnswers {
+            execution(secondArg()) { if (!valid) throw CancellationException("revoked") }
+        }
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } returns task
+        val tab = requireNotNull(manager.tab(manager.createInteractiveTab()))
+        valid = false
+        manager.setLongTaskProtection(tab, true)
+        assertEquals(false, tab.longTaskProtection)
+        valid = true
+        task.completeTask(LocalRuntimeTaskResult.Unknown)
+        manager.setLongTaskProtection(tab, true)
+        tab.onUserInput()
+        verify(exactly = 0) { TaskKeepaliveController.acquireForInput(context, "local:term-1:input") }
+        verify(exactly = 0) { TaskKeepaliveController.acquire(context, "local:term-1", true, true) }
+        val aiTab = addRuntimeTab("term-2", TestTerminalRuntimeProcess())
+        manager.activate(aiTab.id)
+        manager.setLongTaskProtection(aiTab, true)
+        assertNull(aiTab.longTaskProtection)
+    }
+
+    @Test
     fun aiOwnerIsFrozenAtCreationAndDifferentOrNativeOwnersCannotReadWriteResizeSignalOrClose() = runTest(dispatcher) {
         val tab = addRuntimeTab("term-1", TestTerminalRuntimeProcess())
         assertEquals(owner, tab.runtimeOwner)

@@ -2,6 +2,7 @@ package com.aicode.core.net
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aicode.feature.settings.data.remote.XrayProbe
 import com.aicode.feature.settings.data.remote.measureXrayLatency
 import com.aicode.feature.settings.data.repository.ProviderProxyEntry
 import com.aicode.feature.settings.data.repository.ProviderProxyRegistry
@@ -10,6 +11,7 @@ import com.aicode.feature.settings.domain.model.ProxyType
 import io.mockk.every
 import io.mockk.mockk
 import java.io.DataInputStream
+import java.io.InterruptedIOException
 import java.net.Authenticator
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -276,27 +278,77 @@ class LoopbackProxyTest {
     }
 
     @Test(timeout = 15000)
-    fun temporaryLatencyProbeAuthenticatesAndAcceptsOnlyTheFirst204() {
+    fun manualLatencyUsesHttpThroughAuthenticatedSocksAndRejectsRedirectsAndErrorPages() {
+        AppProxy.embedded = null
+        contextField.set(AppProxy, null)
+        Authenticator.setDefault(null)
+        AppProxy.installAuthenticator()
+        val target = URI("http://connectivitycheck.gstatic.com/generate_204")
+        assertEquals(target, URI(XrayProbe.LATENCY.url))
+        val temporary = LoopbackProxy.allocateProbes(1).single()
+        withSocksServer(target, "204 No Content", temporary) { builder ->
+            val elapsed = runBlocking {
+                temporary.awaitReady(System.nanoTime() + TimeUnit.SECONDS.toNanos(2))
+                measureXrayLatency(temporary, 4000, XrayProbe.LATENCY, builder)
+            }
+            assertTrue(elapsed >= 1L)
+        }
+        for (status in listOf("302 Found\r\nLocation: ${AppProxy.PROBE_URL}", "200 OK", "503 Unavailable\r\nRetry-After: 0")) {
+            withSocksServer(target, "$status\r\nContent-Length: 0") { builder ->
+                try {
+                    runBlocking { measureXrayLatency(proxy, 4000, XrayProbe.LATENCY, builder) }
+                    throw AssertionError("Expected a rejected HTTP response")
+                } catch (_: ProtocolException) { }
+            }
+        }
+        assertNull(AppProxy.embedded)
+    }
+
+    @Test(timeout = 10000)
+    fun manualTestClosesAnAuthenticatedConnectionThatDoesNotReturnHeaders() {
+        AppProxy.embedded = null
+        withSocksServer(URI(XrayProbe.LATENCY.url), null) { builder ->
+            try {
+                runBlocking { measureXrayLatency(proxy, 1000, XrayProbe.LATENCY, builder) }
+                throw AssertionError("Expected a timeout")
+            } catch (_: InterruptedIOException) { }
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun automaticRouteProbeAuthenticatesAndAcceptsOnlyTheFirst204() {
         AppProxy.embedded = null
         val target = URI(AppProxy.PROBE_URL)
+        assertEquals("https", target.scheme)
+        assertEquals(target, URI(XrayProbe.ROUTE.url))
         withSocksServer(target, "204 No Content") { builder ->
-            assertTrue(runBlocking { measureXrayLatency(proxy, 4000, builder) } >= 1L)
+            assertTrue(runBlocking { measureXrayLatency(proxy, 4000, XrayProbe.ROUTE, builder) } >= 1L)
         }
         withSocksServer(target, "503 Unavailable\r\nRetry-After: 0\r\nContent-Length: 0") { builder ->
             try {
-                runBlocking { measureXrayLatency(proxy, 4000, builder) }
+                runBlocking { measureXrayLatency(proxy, 4000, XrayProbe.ROUTE, builder) }
                 throw AssertionError("503 must not count as a successful probe")
             } catch (_: ProtocolException) { }
         }
         assertNull(AppProxy.embedded)
     }
 
-    private fun withSocksServer(target: URI, status: String, exchange: (OkHttpClient.Builder) -> Unit) {
+    private fun withSocksServer(
+        target: URI, status: String?, proxy: LoopbackProxy = this.proxy, exchange: (OkHttpClient.Builder) -> Unit
+    ) {
         val certificate = HeldCertificate.Builder().addSubjectAlternativeName(target.host).build()
         val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
         val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
         ServerSocket(proxy.socksPort, 1, InetAddress.getByName(LoopbackProxy.HOST)).use { listener ->
             val handled = CompletableFuture.runAsync {
+                if (proxy.httpPort == 0) listener.accept().use { readiness ->
+                    readiness.soTimeout = 2000
+                    val input = DataInputStream(readiness.getInputStream())
+                    val hello = ByteArray(3).also(input::readFully)
+                    assertTrue(hello.contentEquals(byteArrayOf(5, 1, 2)))
+                    readiness.getOutputStream().write(byteArrayOf(5, 2))
+                    assertEquals(-1, input.read())
+                }
                 listener.accept().use { socket ->
                     socket.soTimeout = 4000
                     val input = DataInputStream(socket.getInputStream())
@@ -311,18 +363,27 @@ class LoopbackProxyTest {
                     output.write(byteArrayOf(1, 0))
                     assertEquals(0x05010003, input.readInt())
                     assertEquals(target.host, field().decodeToString())
-                    assertEquals(443, input.readUnsignedShort())
+                    assertEquals(if (target.scheme == "https") 443 else 80, input.readUnsignedShort())
                     output.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 80))
-                    (serverTls.sslSocketFactory().createSocket(socket, target.host, 443, true) as SSLSocket).use { tls ->
-                        tls.useClientMode = false
-                        val lines = tls.inputStream.bufferedReader()
+                    val connection = if (target.scheme == "https") {
+                        (serverTls.sslSocketFactory().createSocket(socket, target.host, 443, true) as SSLSocket)
+                            .apply { useClientMode = false }
+                    } else socket
+                    connection.use { stream ->
+                        val lines = stream.getInputStream().bufferedReader()
                         assertEquals("GET ${target.path} HTTP/1.1", lines.readLine())
                         while (true) {
                             val header = requireNotNull(lines.readLine())
                             if (header.isEmpty()) break
                             assertFalse(header.startsWith("Proxy-Authorization:", ignoreCase = true))
+                            assertFalse(header.startsWith("Authorization:", ignoreCase = true))
+                            assertFalse(header.startsWith("Cookie:", ignoreCase = true))
                         }
-                        tls.outputStream.write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".encodeToByteArray())
+                        if (status == null) {
+                            assertEquals(-1, lines.read())
+                        } else {
+                            stream.getOutputStream().write("HTTP/1.1 $status\r\nConnection: close\r\n\r\n".encodeToByteArray())
+                        }
                     }
                 }
             }

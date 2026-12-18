@@ -586,9 +586,9 @@ internal class ChrootRecoveryRepository internal constructor(
         val PRIVATE_FILE = PosixFilePermissions.fromString("rw-------")
         val PRIVATE_DIR = PosixFilePermissions.fromString("rwx------")
         val random = SecureRandom()
-        fun nonce(): String = ByteArray(12).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun nonce(): String = ByteArray(12).also(random::nextBytes).toHexString()
         fun unknown(entry: ChrootRecoveryEntry) = entry.copy(phase = ChrootRecoveryPhase.UNKNOWN, cleanup = ChrootCleanupResult.UNKNOWN)
-        fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
         fun bytes(write: DataOutputStream.() -> Unit): ByteArray = ByteArrayOutputStream().also { out -> DataOutputStream(out).use(write) }.toByteArray()
     }
 }

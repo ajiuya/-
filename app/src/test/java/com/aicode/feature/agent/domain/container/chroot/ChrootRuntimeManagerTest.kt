@@ -254,6 +254,9 @@ class ChrootRuntimeManagerTest {
         val accepted = CompletableDeferred<Unit>()
         private val frames = Collections.synchronizedList(mutableListOf<ChrootFrame>())
         val sent get() = synchronized(frames) { frames.map { it.type } }
+        val watchValues get() = synchronized(frames) {
+            frames.filter { it.type == ChrootFrameType.WATCH }.map { it.body.single().toInt() }
+        }
         val decisionBodies get() = synchronized(frames) {
             frames.filter { it.type == ChrootFrameType.WRITE_DECISION }.map { it.body }
         }
@@ -1442,6 +1445,50 @@ class ChrootRuntimeManagerTest {
             fixture.finishHelper(handle)
             assertEquals(2, checks.get())
             assertEquals(listOf(ChrootFrameType.GO, ChrootFrameType.STOP), fixture.control.sent)
+        }
+    }
+
+    @Test
+    fun statsAreOptInAndOnlyTheLastObserverDisablesTheWatch() = runTest {
+        fixture().use { f ->
+            val handle = f.start()
+            f.ready()
+            assertTrue(f.control.watchValues.isEmpty())
+            withContext(Dispatchers.IO) {
+                withTimeout(5_000) {
+                    val stream = f.manager.observeResources(instance)
+                    val result = async { stream.first { it.processes != null } }
+                    eventually { f.control.watchValues == listOf(1) }
+                    assertNull(stream.first().processes)
+                    assertEquals(listOf(1), f.control.watchValues)
+                    fun frame(usage: Long, stamp: Long) = ByteBuffer.allocate(32).putInt(5).putInt(3)
+                        .putLong(usage).putLong(4096).putLong(stamp).array()
+                    f.factory.process.frame(ChrootFrameType.STATS, frame(1000, 1000))
+                    f.factory.process.frame(ChrootFrameType.STATS, frame(501000, 2000))
+                    val sample = result.await()
+                    assertEquals(3, sample.processes)
+                    assertEquals(4096L, sample.memoryBytes)
+                    assertEquals(true, sample.processGuard)
+                    assertEquals(false, sample.utsIsolated)
+                    assertEquals(listOf(1, 0), f.control.watchValues)
+                }
+            }
+            assertNull(handle.taskState.value)
+            f.finishHelper(handle)
+        }
+    }
+
+    @Test
+    fun watchBackpressureDoesNotStopTheTaskOrCountAsAnExit() = runTest {
+        fixture().use { f ->
+            val handle = f.start()
+            f.ready()
+            f.control.rejectType = ChrootFrameType.WATCH
+            withContext(Dispatchers.IO) { assertNull(f.manager.observeResources(instance).first().processes) }
+            assertTrue(f.control.watchValues.isEmpty())
+            assertFalse(ChrootFrameType.STOP in f.control.sent)
+            assertNull(handle.taskState.value)
+            f.finishHelper(handle)
         }
     }
 

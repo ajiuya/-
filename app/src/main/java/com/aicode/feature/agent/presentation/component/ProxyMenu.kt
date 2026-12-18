@@ -229,6 +229,7 @@ private fun ProxyLatencyBadge(latency: XrayLatency, modifier: Modifier = Modifie
     val text = when (latency) {
         is XrayLatency.Measured -> stringResource(R.string.proxy_menu_latency, latency.ms)
         XrayLatency.Timeout -> stringResource(R.string.proxy_menu_timeout)
+        XrayLatency.BadResponse -> stringResource(R.string.proxy_menu_bad_response)
         XrayLatency.Failed -> stringResource(R.string.proxy_menu_failed)
     }
     val colors = MaterialTheme.semanticColors

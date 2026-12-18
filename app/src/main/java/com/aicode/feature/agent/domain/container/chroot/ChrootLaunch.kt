@@ -2,8 +2,6 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
-import java.nio.CharBuffer
-import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Collections
 
@@ -98,8 +96,7 @@ class ChrootLaunch private constructor(
     private val payloadBytes: ByteArray
 ) {
     val reviewedFileView: Boolean get() = reviewedFile != null || reviewedHostDirectory
-    val digest: String = MessageDigest.getInstance("SHA-256").digest(payloadBytes)
-        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    val digest: String = MessageDigest.getInstance("SHA-256").digest(payloadBytes).toHexString()
 
     fun token(): ByteArray = tokenBytes.copyOf()
 
@@ -136,8 +133,7 @@ class ChrootLaunch private constructor(
         ): ChrootLaunch {
             require(nonce.matches(instanceId) && nonce.matches(launchId))
             require(token.size == 32 && token.any { it != 0.toByte() })
-            require(ownerIdentity.isNotBlank())
-            text(ownerIdentity, 512)
+            require(ownerIdentity.length <= 512 && ownerIdentity.isNotBlank())
             require(reviewedFile == null || !reviewedHostDirectory)
             reviewedFile?.validate(appIdentity.uid)
             if (reviewedFile != null || reviewedHostDirectory) {
@@ -151,14 +147,7 @@ class ChrootLaunch private constructor(
             require(commandTimeoutMs in 0..1_800_000)
             path(cwd)
             require(argv.size in 1..256 && argv.first().isNotEmpty())
-            argv.forEach { text(it, 65_536, allowEmpty = true) }
             require(environment.size <= 256)
-            val keys = HashSet<String>()
-            environment.forEach {
-                text(it, 65_536)
-                val key = it.substringBefore('=')
-                require('=' in it && environmentKey.matches(key) && keys.add(key))
-            }
             require(mounts.size <= 32 && mounts.map { it.target }.distinct().size == mounts.size)
             ChrootHostMountPolicy.validateCombination(mounts)
             mounts.forEach { mount ->
@@ -182,7 +171,7 @@ class ChrootLaunch private constructor(
             val frozenArgv = Collections.unmodifiableList(argv.toList())
             val frozenEnvironment = Collections.unmodifiableList(environment.toList())
             val frozenMounts = Collections.unmodifiableList(mounts.sortedBy { it.target.count { c -> c == '/' } })
-            val buffer = ByteArrayOutputStream()
+            val buffer = ByteArrayOutputStream(1024)
             DataOutputStream(buffer).use { output ->
                 output.write(frozenToken)
                 output.writeInt(frozenIdentity.uid)
@@ -207,7 +196,12 @@ class ChrootLaunch private constructor(
                 output.writeInt(frozenArgv.size)
                 frozenArgv.forEach { string(it, 65_536, allowEmpty = true) }
                 output.writeInt(frozenEnvironment.size)
-                frozenEnvironment.forEach { string(it, 65_536) }
+                val keys = HashSet<String>()
+                frozenEnvironment.forEach {
+                    string(it, 65_536)
+                    val key = it.substringBefore('=')
+                    require('=' in it && environmentKey.matches(key) && keys.add(key))
+                }
                 output.writeInt(frozenMounts.size)
                 frozenMounts.forEach { mount ->
                     output.writeInt(mount.kind.ordinal + 1)
@@ -259,13 +253,10 @@ class ChrootLaunch private constructor(
         }
 
         private fun text(value: String, limit: Int, allowEmpty: Boolean = false): ByteArray {
-            require('\u0000' !in value)
-            val bytes = Charsets.UTF_8.newEncoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .encode(CharBuffer.wrap(value))
-            require(bytes.remaining() <= limit && (allowEmpty || bytes.hasRemaining()))
-            return ByteArray(bytes.remaining()).also(bytes::get)
+            require(value.length <= limit && (allowEmpty || value.isNotEmpty()) && '\u0000' !in value)
+            val bytes = value.encodeToByteArray(throwOnInvalidSequence = true)
+            require(bytes.size <= limit)
+            return bytes
         }
 
         private fun path(value: String) {

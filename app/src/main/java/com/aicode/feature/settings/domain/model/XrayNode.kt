@@ -261,9 +261,10 @@ internal class XrayNode private constructor(
             }
             if (!fields["flow"].isNullOrEmpty() && network != "tcp") throw UnsupportedOperationException()
             if (security == "reality" && network !in setOf("tcp", "grpc", "xhttp")) throw UnsupportedTransport()
-            val vmessGrpc = network == "grpc" && "net" in fields
             val headerType = header.orEmpty().lowercase()
-            if (headerType !in setOf("", "none") && !(vmessGrpc && headerType in setOf("gun", "multi"))) {
+            val vmessHttp = "net" in fields && network == "tcp" && headerType == "http"
+            val vmessGrpc = "net" in fields && network == "grpc" && headerType in setOf("gun", "multi")
+            if (headerType !in setOf("", "none") && !vmessHttp && !vmessGrpc) {
                 throw UnsupportedTransport()
             }
             val mode = fields["mode"].orEmpty().lowercase()
@@ -276,7 +277,11 @@ internal class XrayNode private constructor(
             val path = fields["path"].orEmpty()
             val serverHost = when (network) {
                 "tcp" -> {
-                    if (host.isNotEmpty() || (path.isNotEmpty() && path != "/")) throw UnsupportedTransport()
+                    if (vmessHttp) {
+                        put("tcpSettings", tcpHttpSettings(host, path))
+                    } else if (host.isNotEmpty() || (path.isNotEmpty() && path != "/")) {
+                        throw UnsupportedTransport()
+                    }
                     address
                 }
                 "grpc" -> {
@@ -317,6 +322,25 @@ internal class XrayNode private constructor(
             when (security) {
                 "tls" -> put("tlsSettings", tlsSettings(fields, address, serverHost))
                 "reality" -> put("realitySettings", realitySettings(fields, address))
+            }
+        }
+
+        private fun tcpHttpSettings(host: String, path: String) = buildJsonObject {
+            val hosts = if (host.isEmpty()) emptyList() else host.split(',').map { it.trim() }
+            require(hosts.all { isDnsName(it) || isIpv4(it) })
+            val paths = path.ifEmpty { "/" }.split(',').map { it.trim() }
+            for (value in paths) {
+                require(value.startsWith('/') && !value.startsWith("//") && '#' !in value)
+                require(URI.create(value).rawAuthority == null && !invisible.containsMatchIn(decode(value)))
+            }
+            putJsonObject("header") {
+                put("type", "http")
+                putJsonObject("request") {
+                    putJsonArray("path") { paths.forEach { add(JsonPrimitive(it)) } }
+                    if (hosts.isNotEmpty()) putJsonObject("headers") {
+                        putJsonArray("Host") { hosts.forEach { add(JsonPrimitive(it)) } }
+                    }
+                }
             }
         }
 

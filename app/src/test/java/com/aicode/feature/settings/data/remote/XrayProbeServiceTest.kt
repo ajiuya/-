@@ -48,6 +48,7 @@ class XrayProbeServiceTest {
         var requests = 0
         var connect = true
         var accepted = true
+        var backup = false
 
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
             assertEquals(component, service.component)
@@ -57,7 +58,8 @@ class XrayProbeServiceTest {
             val target = Messenger(Handler(Looper.getMainLooper()) { request ->
                 requests++
                 assertEquals(setOf("nodes"), request.data.keySet())
-                assertEquals(ids, request.data.getStringArrayList("nodes"))
+                assertEquals(if (backup) 1 else 0, request.what)
+                assertEquals(if (backup) ids.take(1) else ids, request.data.getStringArrayList("nodes"))
                 respond(request.replyTo)
                 true
             })
@@ -104,6 +106,18 @@ class XrayProbeServiceTest {
         assertEquals(2, groups.size)
         assertArrayEquals(first, groups[0])
         assertArrayEquals(intArrayOf(29), groups[1])
+    }
+
+    @Test
+    fun backupValidationIsRequestedSeparatelyFromLatencyTests() = runTest {
+        val context = Binding { it.result(0, intArrayOf(18)) }.apply { backup = true }
+        val groups = mutableListOf<IntArray>()
+        val job = launch { probeXrayNodes(context, ids.take(1), XrayProbe.ROUTE).toList(groups) }
+        testScheduler.runCurrent()
+        shadowOf(Looper.getMainLooper()).idle()
+        job.join()
+        assertEquals(1, context.unbound)
+        assertArrayEquals(intArrayOf(18), groups.single())
     }
 
     @Test

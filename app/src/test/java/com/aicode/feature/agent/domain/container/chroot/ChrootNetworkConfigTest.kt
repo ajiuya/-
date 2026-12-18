@@ -46,7 +46,7 @@ class ChrootNetworkConfigTest {
         val mobile = mockk<Network>()
         val wifiProperties = mockk<LinkProperties>()
         val mobileProperties = mockk<LinkProperties>()
-        every { connectivity.activeNetwork } returnsMany listOf(wifi, mobile, mobile, null)
+        every { connectivity.activeNetwork } returnsMany listOf(wifi, wifi, mobile, mobile, mobile, null)
         every { connectivity.getLinkProperties(wifi) } returns wifiProperties
         every { connectivity.getLinkProperties(mobile) } returnsMany listOf(mobileProperties, null)
         every { wifiProperties.dnsServers } returns listOf(InetAddress.getByName("192.0.2.53"))
@@ -56,6 +56,20 @@ class ChrootNetworkConfigTest {
         assertNull(ChrootNetworkConfig.currentResolvConf(connectivity))
         assertNull(ChrootNetworkConfig.currentResolvConf(connectivity))
         assertNull(ChrootNetworkConfig.resolvConf(emptyList()))
+    }
+
+    @Test
+    fun networkChangedWhileReadingPropertiesDiscardsOldDnsThenRecovers() {
+        val connectivity = mockk<ConnectivityManager>()
+        val old = mockk<Network>()
+        val next = mockk<Network>()
+        val props = mockk<LinkProperties>()
+        every { connectivity.activeNetwork } returnsMany listOf(old, next, null, next, next)
+        every { connectivity.getLinkProperties(any()) } returns props
+        every { props.dnsServers } returns listOf(InetAddress.getByName("192.0.2.53"))
+        assertNull(ChrootNetworkConfig.currentResolvConf(connectivity))
+        assertNull(ChrootNetworkConfig.currentResolvConf(connectivity))
+        assertEquals("nameserver 192.0.2.53\n", ChrootNetworkConfig.currentResolvConf(connectivity))
     }
 
     @Test

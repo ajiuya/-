@@ -1483,6 +1483,8 @@ static bool decimal(const char *text, uint64_t *value)
     return result != 0;
 }
 
+#include "rootfs_snapshot.h"
+
 int main(int argc, char **argv)
 {
     bool help = argc == 2 && !strcmp(argv[1], "--help");
@@ -1492,8 +1494,12 @@ int main(int argc, char **argv)
     bool recover = argc == 5 && !strcmp(argv[1], "--recover-remove");
     bool remove = argc == 5 && (!strcmp(argv[1], "--remove") || recover) && nonce_valid(argv[2]) &&
                   decimal(argv[3], &device) && decimal(argv[4], &inode);
-    if (help) { puts("--help | --validate (read-only stdin) | --install <24hex> | --remove <24hex> <device> <inode> | --recover-remove <24hex> <device> <inode>"); return 0; }
-    if (!validate && !install && !remove) { puts("{\"passed\":false,\"stage\":\"arguments\",\"created_directory\":null}"); return 2; }
+    bool restore = argc == 3 && !strcmp(argv[1], "--restore") && nonce_valid(argv[2]);
+    bool inspect = argc == 5 && !strcmp(argv[1], "--inspect");
+    bool maintenance = restore || (argc == 5 && (inspect || !strcmp(argv[1], "--snapshot")) && nonce_valid(argv[2]) &&
+        decimal(argv[3], &device) && device && decimal(argv[4], &inode) && inode);
+    if (help) { puts("--help | --validate (read-only stdin) | --install <24hex> | --remove <24hex> <device> <inode> | --recover-remove <24hex> <device> <inode> | --snapshot/--inspect <24hex> <device> <inode> | --restore <24hex>"); return 0; }
+    if (!validate && !install && !remove && !maintenance) { puts("{\"passed\":false,\"stage\":\"arguments\",\"created_directory\":null}"); return 2; }
     int flags = fcntl(STDOUT_FILENO, F_GETFL);
     if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) return 3;
     (void)signal(SIGPIPE, SIG_IGN);
@@ -1502,16 +1508,21 @@ int main(int argc, char **argv)
     s.entries = calloc(MAX_ENTRIES, sizeof(*s.entries));
     s.index = calloc(HASH_SIZE, sizeof(*s.index));
     int rc = -1;
+    const char *cleanup = "cleanup_unknown";
     struct sigaction timeout_action = { .sa_handler = on_timeout };
     sigemptyset(&timeout_action.sa_mask);
     int64_t now = monotonic_ms();
     bool ready = now >= 0 && sigaction(SIGALRM, &timeout_action, NULL) == 0;
-    deadline = now + (remove ? 90000 : 30000);
+    deadline = now + (remove || inspect ? 90000 : maintenance ? 1800000 : 30000);
     if (ready && !remove) {
         int input_flags = fcntl(STDIN_FILENO, F_GETFL);
         ready = input_flags >= 0 && fcntl(STDIN_FILENO, F_SETFL, input_flags | O_NONBLOCK) == 0;
     }
     (void)umask(0077);
+    if (maintenance) {
+        if (ready && s.entries && s.index) rc = snapshot_main(&s, argv[2], device, inode, restore, inspect);
+        goto finish;
+    }
     if (ready && s.entries && s.index) {
         if (install || remove) (void)snprintf(s.name, sizeof(s.name), "%s%s", PREFIX, argv[2]);
         if (remove) {
@@ -1529,7 +1540,7 @@ int main(int argc, char **argv)
     }
     int saved = errno;
     if (remove && rc < 0 && saved == EBUSY) stage = "recovery_busy";
-    const char *cleanup = remove ? (rc == 0 ? "removed" : "cleanup_unknown") :
+    cleanup = remove ? (rc == 0 ? "removed" : "cleanup_unknown") :
         (s.base_created ? "installed" : "not_created");
     if (rc < 0 && s.base_created && !remove) {
         timed_out = 0;
@@ -1541,6 +1552,7 @@ int main(int argc, char **argv)
            rc == 0 ? 0 : saved, s.count, s.bytes, cleanup,
            (uintmax_t)(s.installed_device ? s.installed_device : (uint64_t)s.base_stat.st_dev), (uintmax_t)s.base_stat.st_ino);
     if (s.base_created) printf("\"/data/local/%s\"}\n", s.name); else puts("null}");
+finish:
     if (s.entries) for (uint32_t i = 0; i < s.count; ++i) free(s.entries[i].path);
     free(s.entries); free(s.index); free(s.proc_targets);
     if (s.receipt >= 0) close(s.receipt);
@@ -1549,5 +1561,6 @@ int main(int argc, char **argv)
     if (s.root >= 0) close(s.root);
     if (s.base >= 0) close(s.base);
     if (s.local >= 0) close(s.local);
+    if (maintenance) return rc == 0 ? 0 : rc == 5 ? 5 : 3;
     return rc == 0 ? 0 : (!strcmp(cleanup, "cleanup_unknown") ? 5 : 3);
 }

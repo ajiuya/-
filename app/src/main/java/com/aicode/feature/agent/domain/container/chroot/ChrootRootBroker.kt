@@ -129,7 +129,7 @@ internal class ChrootRootBroker internal constructor(
             }
             requireCurrent(expected)
             val nonce = ByteArray(32).also(SecureRandom()::nextBytes)
-            val hex = nonce.joinToString("") { "%02x".format(it.toInt() and 255) }
+            val hex = nonce.toHexString()
             val pid = AndroidProcess.myPid()
             val uid = AndroidProcess.myUid()
             val startTime = processStartTime(pid)

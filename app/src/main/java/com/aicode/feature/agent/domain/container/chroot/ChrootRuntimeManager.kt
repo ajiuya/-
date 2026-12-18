@@ -19,6 +19,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
@@ -87,6 +89,8 @@ internal class ChrootRuntimeManager internal constructor(
     private class Execution(val lease: Lease, val spec: ChrootLaunch, val checkSource: () -> Unit,
         val checkMountAccess: (() -> Unit)?, clock: () -> Long) {
         val stopAudit = ChrootStopAuditRecorder(clock)
+        val resources = ChrootResources()
+        var watchedAt = -1L
         lateinit var handle: ChrootLaunchHandle
         val prepared = CompletableDeferred<Unit>()
         val inputLock = ReentrantLock()
@@ -134,6 +138,40 @@ internal class ChrootRuntimeManager internal constructor(
     private var exhausted = false
     private var journalMaintenance = false
     val stateRevision = MutableStateFlow(0L)
+    private val observers = mutableMapOf<String, Int>()
+
+    private fun watchLocked(task: Execution, now: Long, enable: Boolean) {
+        if (!task.go || task.exitReceived || task.finished || task.stopOnly || !canRunLocked(task)) return
+        if (enable && task.watchedAt >= 0 && now - task.watchedAt in 0 until 6000L) return
+        val sent = runCatching {
+            task.control?.trySend(ChrootFrameType.WATCH, byteArrayOf(if (enable) 1 else 0))
+        }.getOrNull()
+        task.watchedAt = if (enable && sent == true) now else -1L
+    }
+
+    internal fun observeResources(instanceId: String) = flow {
+        authority.withLock { observers[instanceId] = (observers[instanceId] ?: 0) + 1 }
+        try {
+            while (true) {
+                val samples = authority.withLock {
+                    val now = clock()
+                    active.values.filter { it.spec.instanceId == instanceId && it.go && !it.exitReceived && !it.stopOnly && !it.finished }
+                        .map { task -> watchLocked(task, now, true); task.resources.current(now) }
+                }
+                emit(ChrootResources.aggregate(samples))
+                delay(1000L)
+            }
+        } finally {
+            authority.withLock {
+                val remaining = observers.getValue(instanceId) - 1
+                if (remaining > 0) observers[instanceId] = remaining else {
+                    observers.remove(instanceId)
+                    active.values.filter { it.spec.instanceId == instanceId && it.watchedAt >= 0 }
+                        .forEach { watchLocked(it, clock(), false) }
+                }
+            }
+        }
+    }.flowOn(dispatcher)
 
     private fun changedLocked() {
         stateRevision.value = if (stateRevision.value == Long.MAX_VALUE) 0L else stateRevision.value + 1L
@@ -462,6 +500,7 @@ internal class ChrootRuntimeManager internal constructor(
                             // EXIT is consumed under the same authority gate. Publish successful
                             // startup before a fast task can complete and resolve readiness false.
                             execution.handle.markReady()
+                            if (execution.spec.instanceId in observers) watchLocked(execution, clock(), true)
                         }
                     }
                 }
@@ -791,6 +830,10 @@ internal class ChrootRuntimeManager internal constructor(
                                 execution.prepared.complete(Unit)
                                 true
                             }
+                        }
+                        ChrootFrameType.STATS -> if (!execution.go || execution.exitReceived) false else {
+                            execution.resources.accept(frame.body, clock())
+                            true
                         }
                         ChrootFrameType.WRITE_REVIEW -> beginWriteReviewLocked(execution, ChrootWireProtocol.writeReview(frame.body))
                         ChrootFrameType.STDOUT, ChrootFrameType.STDERR -> execution.go && !execution.exitReceived &&

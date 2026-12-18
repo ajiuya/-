@@ -2,6 +2,14 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import android.os.Process as AndroidProcess
 import android.system.Os
 import android.system.OsConstants
@@ -41,6 +49,84 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         appContext.assets.open(path).bufferedReader().use { it.readText() }
     }
 
+    private class LiveDns(val sources: ChrootAppSources, val check: () -> Unit) {
+        val id = checkNotNull(sources.profile.chrootInstance).id
+    }
+    private val listeners = mutableSetOf<LiveDns>()
+    private val stale = mutableSetOf<String>()
+    private var callback: ConnectivityManager.NetworkCallback? = null
+    private var refresh: Job? = null
+
+    fun dnsStale(instanceId: String) = synchronized(listeners) { instanceId in stale }
+
+    fun track(sources: ChrootAppSources, scope: CoroutineScope, check: () -> Unit): AutoCloseable {
+        val entry = LiveDns(sources, check)
+        synchronized(listeners) {
+            listeners.add(entry)
+            if (callback == null) {
+                val listener = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = schedule(scope, this)
+                    override fun onLost(network: Network) = schedule(scope, this)
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = schedule(scope, this)
+                    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) = schedule(scope, this)
+                }
+                try {
+                    connectivity.registerDefaultNetworkCallback(listener)
+                    callback = listener
+                } catch (_: Exception) { stale.add(entry.id) }
+            }
+            callback?.let { schedule(scope, it) }
+        }
+        return AutoCloseable {
+            synchronized(listeners) {
+                listeners.remove(entry)
+                if (listeners.none { it.id == entry.id }) stale.remove(entry.id)
+                if (listeners.isEmpty()) {
+                    refresh?.cancel()
+                    refresh = null
+                    val old = callback
+                    callback = null
+                    if (old != null) runCatching { connectivity.unregisterNetworkCallback(old) }
+                }
+            }
+        }
+    }
+
+    private fun schedule(scope: CoroutineScope, source: ConnectivityManager.NetworkCallback) {
+        synchronized(listeners) {
+            if (callback !== source) return
+            refresh?.cancel()
+            refresh = scope.launch(Dispatchers.IO) {
+                delay(250)
+                val job = coroutineContext[Job]
+                val targets = synchronized(listeners) { listeners.groupBy { it.id } }
+                for ((id, entries) in targets) {
+                    val ok = entries.any { entry ->
+                        runCatching {
+                            val snapshot = entry.sources
+                            val dns = snapshot.mounts.single { it.target == "/etc/resolv.conf" }
+                            fun current() {
+                                check(synchronized(listeners) { entry in listeners && source === callback && job === refresh })
+                                entry.check()
+                            }
+                            current()
+                            synchronized(resolverLock) {
+                                val contents = ChrootNetworkConfig.currentResolvConf(connectivity) ?: throw IOException("No resolver")
+                                refreshMountedResolver(File(dns.source), checkNotNull(snapshot.profile.chrootInstance).homeMarker(), contents,
+                                    snapshot.appIdentity.uid, dns.identity, ::current)
+                            }
+                        }.isSuccess
+                    }
+                    synchronized(listeners) {
+                        if (source === callback && job === refresh && entries.any { it in listeners }) {
+                            if (ok) stale.remove(id) else stale.add(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun capture(profile: ContainerProfile, workspacePath: String): ChrootAppSources {
         if (!profile.isChroot || profile.extraBindings.isNotEmpty() || profile.extraArgs.isNotEmpty()) {
             throw IOException("CHROOT requires a dedicated profile without PRoot arguments or bindings")
@@ -62,7 +148,11 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
         val expectedMarker = instance.homeMarker()
         if (readBounded(marker, 256) != expectedMarker) throw IOException("CHROOT home identity does not match the instance")
         val dnsFile = File(filesDir, "chroot-dns/${instance.id}/resolv.conf")
-        ChrootNetworkConfig.currentResolvConf(connectivity)?.let { refreshResolver(dnsFile, expectedMarker, it, identity.uid) }
+        synchronized(resolverLock) {
+            if (synchronized(listeners) { listeners.none { it.id == instance.id } }) {
+                ChrootNetworkConfig.currentResolvConf(connectivity)?.let { refreshResolver(dnsFile, expectedMarker, it, identity.uid) }
+            }
+        }
         val proxyEnvironment = AppProxy.proxyEnv(appContext)
         refreshAptRuntimeConfig(File(home, ".aicode/apt-runtime.conf"), proxyEnvironment, identity.uid, expectedMarker)
         val mounts = mutableListOf(
@@ -90,7 +180,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             extraArgs = Collections.unmodifiableList(profile.extraArgs.toList()),
             env = Collections.unmodifiableMap(profile.env.toMap())
         )
-        val dns = readBounded(dnsFile, 4096)
+        val dns = synchronized(resolverLock) { readBounded(dnsFile, 4096) }
         ChrootLaunch.freeze(instance.id, "000000000000000000000000", "capture:validation",
             ByteArray(32) { 1 }, ChrootFileIdentity(instance.device, instance.inode), identity,
             ChrootIoMode.STDIO, 15_000, 0, "/root/workspace", listOf(profile.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"),
@@ -99,7 +189,7 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             Collections.unmodifiableMap(proxyEnvironment.toMap()), checkDirectories)
     }
 
-    private fun refreshResolver(file: File, expectedMarker: String, contents: String, uid: Int) = synchronized(resolverLock) {
+    private fun resolverSource(file: File, expectedMarker: String, contents: String, uid: Int): Pair<ChrootFileIdentity, ChrootFileIdentity> {
         val parent = checkNotNull(file.parentFile)
         val parentIdentity = captureIdentity(parent, true, uid, owned = true)
         val marker = File(parent, ".instance")
@@ -111,11 +201,64 @@ internal class ChrootAppSourceCapture @Inject constructor(@ApplicationContext co
             throw IOException("Android network supplied an invalid DNS configuration")
         }
         val oldIdentity = captureIdentity(file, false, uid, owned = true)
-        if (Os.lstat(file.path).st_mode and 0x1ff != 0x180) throw IOException("CHROOT DNS source mode is invalid")
-        if (readBounded(file, 4096) == contents) return@synchronized
-        publishPrivateConfig(file, contents, uid, parentIdentity, oldIdentity) {
+        val stat = Os.lstat(file.path)
+        if (stat.st_mode and 0xfff != 0x180 || stat.st_nlink != 1L) throw IOException("CHROOT DNS source mode is invalid")
+        return parentIdentity to oldIdentity
+    }
+
+    private fun refreshResolver(file: File, expectedMarker: String, contents: String, uid: Int) {
+        val (parent, identity) = resolverSource(file, expectedMarker, contents, uid)
+        if (readBounded(file, 4096) == contents) return
+        publishPrivateConfig(file, contents, uid, parent, identity) {
+            val marker = File(file.parentFile, ".instance")
+            captureIdentity(marker, false, uid, owned = true)
             if (readBounded(marker, 256) != expectedMarker) throw IOException("CHROOT DNS source identity changed during refresh")
         }
+    }
+
+    // A live file bind follows the original inode, not a rename at its source path.
+    internal fun refreshMountedResolver(file: File, expectedMarker: String, contents: String, uid: Int,
+        expected: ChrootFileIdentity, current: () -> Unit) = synchronized(resolverLock) {
+        val parent = checkNotNull(file.parentFile)
+        val marker = File(parent, ".instance")
+        val (parentIdentity, oldIdentity) = resolverSource(file, expectedMarker, contents, uid)
+        if (oldIdentity != expected) throw IOException("CHROOT DNS mount changed")
+        val fd = Os.open(file.path, OsConstants.O_RDWR or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
+        try {
+            fun verify() {
+                val st = Os.fstat(fd)
+                captureIdentity(marker, false, uid, owned = true)
+                if (st.st_mode and 0xfff != 0x180 || st.st_uid != uid || st.st_nlink != 1L || !OsConstants.S_ISREG(st.st_mode) ||
+                    st.st_dev != oldIdentity.device || st.st_ino != oldIdentity.inode || st.st_size !in 1L..4096L ||
+                    captureIdentity(parent, true, uid, true) != parentIdentity || captureIdentity(file, false, uid, true) != oldIdentity ||
+                    readBounded(marker, 256) != expectedMarker) throw IOException("CHROOT DNS source changed")
+            }
+            fun publish(bytes: ByteArray) {
+                var offset = 0
+                while (offset < bytes.size) {
+                    current()
+                    val n = Os.pwrite(fd, bytes, offset, bytes.size - offset, offset.toLong())
+                    if (n <= 0) throw IOException("Incomplete DNS refresh")
+                    offset += n
+                }
+                Os.ftruncate(fd, bytes.size.toLong())
+                verify()
+            }
+            current()
+            verify()
+            val old = readBounded(file, 4096)
+            if (old != contents) {
+                current()
+                verify()
+                try {
+                    publish(contents.toByteArray(Charsets.US_ASCII))
+                    if (readBounded(file, 4096) != contents) throw IOException("DNS refresh mismatch")
+                } catch (failure: Exception) {
+                    runCatching { current(); verify(); publish(old.toByteArray(Charsets.US_ASCII)) }
+                    throw failure
+                }
+            }
+        } finally { Os.close(fd) }
     }
 
     private fun publishPrivateConfig(

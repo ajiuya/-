@@ -128,8 +128,14 @@ class ChrootSettingsUiTest {
             for (unknown in listOf(available.copy(recoveryRequired = true), available.copy(journalHealthy = false), available.copy(busy = true))) {
                 state = unknown
                 pump()
-                assertTrue(nodes().none { it.config.contains(SemanticsActions.OnClick) })
+                assertOnlyPreflightClickable()
             }
+            clickText(text(R.string.container_chroot_preflight))
+            pump()
+            assertTrue(allText().contains(text(R.string.container_chroot_preflight_scope)))
+            clickText(text(R.string.common_close))
+            pump()
+            assertOnlyPreflightClickable()
             assertTrue(authorizations.isEmpty())
             assertEquals(listOf(ChrootInstanceAction.CREATE), actions)
         }
@@ -604,7 +610,7 @@ class ChrootSettingsUiTest {
             assertTrue(allText().contains(text(R.string.container_chroot_status_repairing)))
             assertTrue(!allText().contains(text(R.string.container_chroot_status_unknown)))
             assertTrue(!allText().contains(text(R.string.container_chroot_status_removal_pending)))
-            assertTrue(nodes().none { it.config.contains(SemanticsActions.OnClick) })
+            assertOnlyPreflightClickable()
             action = ChrootInstanceAction.RECOVER_REMOVE
             pump()
             assertTrue(allText().contains(text(R.string.container_chroot_status_cleanup)))
@@ -632,12 +638,17 @@ class ChrootSettingsUiTest {
         render(content = { Column { ContainerChrootAddNotice(currentRoot) } }) {
             assertTrue(allText().contains(text(R.string.container_chroot_add_create_notice)))
             assertTrue(allText().contains(text(R.string.container_chroot_root_disabled)))
-            assertTrue(nodes().none { it.config.contains(SemanticsActions.OnClick) })
+            assertOnlyPreflightClickable()
+            clickText(text(R.string.container_chroot_preflight))
+            pump()
+            assertTrue(allText().contains(text(R.string.container_chroot_preflight_scope)))
+            clickText(text(R.string.common_close))
+            pump()
             currentRoot = root
             pump()
             assertTrue(allText().contains(text(R.string.container_chroot_add_create_notice)))
             assertTrue(!allText().contains(text(R.string.container_chroot_root_disabled)))
-            assertTrue(nodes().none { it.config.contains(SemanticsActions.OnClick) })
+            assertOnlyPreflightClickable()
         }
     }
 
@@ -744,6 +755,10 @@ class ChrootSettingsUiTest {
         fun text(resource: Int): String = view.context.getString(resource)
         fun allText(): String = nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
             .joinToString("\n") { it.text }
+        fun assertOnlyPreflightClickable() {
+            assertEquals(1, nodes().count { it.config.contains(SemanticsActions.OnClick) })
+            assertTrue(textEnabled(R.string.container_chroot_preflight))
+        }
         fun textEnabled(resource: Int): Boolean = nodes().any {
             it.config.contains(SemanticsActions.OnClick) && !it.config.contains(SemanticsProperties.Disabled) &&
                 it.config.getOrNull(SemanticsProperties.Text)?.any { label -> label.text == text(resource) } == true

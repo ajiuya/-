@@ -46,7 +46,10 @@ enum ajiu_broker_operation {
     AJIU_BROKER_RUNTIME = 1,
     AJIU_BROKER_INSTALL = 2,
     AJIU_BROKER_REMOVE = 3,
-    AJIU_BROKER_RECOVER_REMOVE = 4
+    AJIU_BROKER_RECOVER_REMOVE = 4,
+    AJIU_BROKER_SNAPSHOT = 5,
+    AJIU_BROKER_RESTORE = 6,
+    AJIU_BROKER_INSPECT = 7
 };
 
 enum ajiu_broker_failure {

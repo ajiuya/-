@@ -113,6 +113,7 @@ import com.aicode.feature.settings.presentation.ChrootInstanceAction
 import com.aicode.feature.settings.presentation.ChrootSettingsUiState
 import com.aicode.feature.settings.presentation.chrootRemovalAction
 import com.aicode.feature.settings.presentation.isAvailable
+import com.aicode.feature.agent.domain.container.runtime.ChrootVitals
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
 import com.aicode.feature.settings.data.repository.DownloadedImageRecord
 import com.aicode.feature.workspace.domain.model.RemoteConnection
@@ -236,6 +237,10 @@ internal fun ContainerSection(
     onChrootInstanceAction: (String, ChrootInstanceAction) -> Unit = { _, _ -> },
     onChrootAuthorization: (LocalRuntimeAuthorization) -> Unit = {},
     onChrootConfirm: () -> Unit = {},
+    onChrootRestore: (String) -> Unit = {},
+    onChrootTransfer: (Uri, CharArray) -> Unit = { _, _ -> },
+    onChrootCancelTransfer: () -> Unit = {},
+    observeChroot: ((ContainerProfile) -> kotlinx.coroutines.flow.Flow<ChrootVitals>)? = null,
     onChrootCancel: () -> Unit = {},
     onChrootClearError: () -> Unit = {},
     onCancelAddition: () -> Unit = {},
@@ -260,6 +265,7 @@ internal fun ContainerSection(
     Column(Modifier.fillMaxSize()) {
         ExecutionBackendSelector(backendChoices, backendError, onSelectBackend)
         ContainerAdditionFeedback(chrootUiState.addition, onCancelAddition, onClearAdditionResult)
+        ChrootRestoreButton(chrootUiState, onChrootRestore)
         if (profiles.isEmpty()) {
             Column(
                 modifier = Modifier
@@ -403,6 +409,7 @@ internal fun ContainerSection(
                 chrootUiState = chrootUiState,
                 onChrootInstanceAction = onChrootInstanceAction,
                 onChrootAuthorization = onChrootAuthorization,
+                observeChroot = observeChroot,
                 onDismiss = { editingProfile = null },
                 onReset = { pendingReset = editing },
                 onConfirm = { profile, setDefault, _ ->
@@ -413,7 +420,7 @@ internal fun ContainerSection(
         }
     }
 
-    ChrootSettingsDialogs(chrootUiState, onChrootConfirm, onChrootCancel, onChrootClearError)
+    ChrootSettingsDialogs(chrootUiState, onChrootConfirm, onChrootCancel, onChrootClearError, onChrootTransfer, onChrootCancelTransfer)
 
     deletingProfile?.let { deleting ->
         AlertDialog(
@@ -526,6 +533,7 @@ internal fun ContainerChrootAddNotice(root: RootAccessState) {
             color = MaterialTheme.colorScheme.error
         )
     }
+    ChrootPreflightButton(root)
 }
 
 /** Shared by Container and Downloads; results are state, not replayable creation events. */
@@ -756,6 +764,7 @@ private fun ProfileEditSheet(
     chrootUiState: ChrootSettingsUiState = ChrootSettingsUiState(),
     onChrootInstanceAction: (String, ChrootInstanceAction) -> Unit = { _, _ -> },
     onChrootAuthorization: (LocalRuntimeAuthorization) -> Unit = {},
+    observeChroot: ((ContainerProfile) -> kotlinx.coroutines.flow.Flow<ChrootVitals>)? = null,
     onDismiss: () -> Unit,
     onReset: (() -> Unit)? = null,
     onConfirm: (ContainerProfile, Boolean, RootAccessState) -> Unit
@@ -931,7 +940,7 @@ private fun ProfileEditSheet(
                         )
                         if (initial?.isChroot == true) {
                             ChrootProfileSettings(initial, chrootUiState, onChrootInstanceAction, onChrootAuthorization,
-                                actionsEnabled = !importing && hostDraft.pending == null)
+                                actionsEnabled = !importing && hostDraft.pending == null, observeChroot = observeChroot)
                         }
                         if (runtime == LocalContainerRuntime.CHROOT) {
                             Text(

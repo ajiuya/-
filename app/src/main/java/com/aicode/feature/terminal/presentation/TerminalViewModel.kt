@@ -20,6 +20,7 @@ import com.aicode.feature.terminal.domain.TerminalTaskRecord
 import com.aicode.feature.terminal.domain.TerminalTaskScopeResolver
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.terminal.domain.TerminalSessionManager
+import com.aicode.feature.terminal.domain.TerminalTab
 import com.aicode.feature.terminal.presentation.component.TerminalKeyModifiers
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -200,6 +201,14 @@ class TerminalViewModel @Inject constructor(
 
     val terminalSettings: StateFlow<TerminalSettings> = terminalSettingsRepository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TerminalSettings())
+
+    internal fun setAdaptiveWifi(tab: TerminalTab, enabled: Boolean) {
+        if (modeHolder.currentMode() == ExecutionMode.LOCAL_PROOT) localManager.setAdaptiveWifi(tab, enabled)
+    }
+
+    internal fun setLongTaskProtection(tab: TerminalTab, enabled: Boolean) {
+        if (modeHolder.currentMode() == ExecutionMode.LOCAL_PROOT) localManager.setLongTaskProtection(tab, enabled)
+    }
 
     fun setTheme(themeId: String) {
         viewModelScope.launch { terminalSettingsRepository.setThemeId(themeId) }

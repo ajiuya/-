@@ -147,11 +147,23 @@ class ChrootBrokerWireTest {
     }
 
     @Test
+    fun snapshotAndInspectionRequireAnExistingIdentityButRestoreRequiresAFreshOne() {
+        for (op in listOf(ChrootBrokerWire.SNAPSHOT, ChrootBrokerWire.INSPECT)) {
+            val msg = ChrootBrokerWire.start(3, op, instanceId, 4, 5)
+            assertEquals(op, ByteBuffer.wrap(msg).getInt(8))
+            assertThrows(IllegalArgumentException::class.java) { ChrootBrokerWire.start(3, op, instanceId) }
+            assertThrows(IllegalArgumentException::class.java) { ChrootBrokerWire.start(3, op, instanceId, 0, 1) }
+        }
+        assertEquals(6, ByteBuffer.wrap(ChrootBrokerWire.start(3, ChrootBrokerWire.RESTORE, instanceId)).getInt(8))
+        assertThrows(IllegalArgumentException::class.java) { ChrootBrokerWire.start(3, ChrootBrokerWire.RESTORE, instanceId, 4, 5) }
+    }
+
+    @Test
     fun startRejectsInvalidRequestIdsOperationsAndAnyRuntimeInstanceOrIdentity() {
         for (id in listOf(Long.MIN_VALUE, -1L, 0L)) {
             assertThrows(IllegalArgumentException::class.java) { ChrootBrokerWire.start(id, 1) }
         }
-        for (operation in listOf(Int.MIN_VALUE, -1, 0, 5, Int.MAX_VALUE)) {
+        for (operation in listOf(Int.MIN_VALUE, -1, 0, 8, Int.MAX_VALUE)) {
             assertThrows(IllegalArgumentException::class.java) { ChrootBrokerWire.start(1, operation, instanceId, 1, 1) }
         }
         for (candidate in listOf("", instanceId, "/bin/sh", "sh -c anything")) {
@@ -164,11 +176,11 @@ class ChrootBrokerWireTest {
 
     @Test
     fun instanceOperationsRejectNonHexNamesCommandArgumentsAndInvalidDeviceOrInode() {
-        for (operation in listOf(ChrootBrokerWire.INSTALL, ChrootBrokerWire.REMOVE, ChrootBrokerWire.RECOVER_REMOVE)) {
+        for (operation in ChrootBrokerWire.INSTALL..ChrootBrokerWire.INSPECT) {
             for (candidate in listOf(null, "", instanceId.dropLast(1), instanceId + "0", instanceId.uppercase(),
                 "g".repeat(24), "../$instanceId", "$instanceId --remove", "/bin/sh -c anything")) {
                 assertThrows(IllegalArgumentException::class.java) {
-                    val identity = if (operation == ChrootBrokerWire.INSTALL) 0L else 1L
+                    val identity = if (operation == ChrootBrokerWire.INSTALL || operation == ChrootBrokerWire.RESTORE) 0L else 1L
                     ChrootBrokerWire.start(1, operation, candidate, device = identity, inode = identity)
                 }
             }

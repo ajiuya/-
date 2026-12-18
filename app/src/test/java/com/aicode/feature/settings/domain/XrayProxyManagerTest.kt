@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModelStore
 import com.aicode.core.net.LoopbackProxy
 import com.aicode.core.net.NetworkStatus
 import com.aicode.feature.settings.data.remote.XrayCore
+import com.aicode.feature.settings.data.remote.XrayProbe
 import com.aicode.feature.settings.data.repository.ProxyConfig
 import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.data.repository.XrayNodeStore
@@ -91,6 +92,7 @@ class XrayProxyManagerTest {
     private val stopCalls = listOf("stopXray", "getXrayState")
     private var running = false
     private var reply: (String) -> String? = { null }
+    private val probeTargets = mutableListOf<XrayProbe>()
     private var probe: suspend () -> Long = { 27L }
     private var batch: (List<String>) -> Flow<IntArray> = { throw AssertionError("Unexpected batch probe") }
 
@@ -143,8 +145,9 @@ class XrayProxyManagerTest {
                 events += if (it == null) "release" else "publish"
                 onPublish(it)
             },
-            measure = { route, _ ->
+            measure = { route, _, target ->
                 assertTrue(route === proxy)
+                probeTargets += target
                 events += "measure"
                 probe()
             },
@@ -576,7 +579,7 @@ class XrayProxyManagerTest {
             assertEquals(ids, requested)
             runs++
             flow {
-                emit(intArrayOf(0, 186, XrayCore.TIMED_OUT, XrayCore.FAILED, 19))
+                emit(intArrayOf(0, 186, XrayCore.TIMED_OUT, XrayCore.FAILED, XrayCore.BAD_RESPONSE))
                 next.await()
                 throw IOException(detail)
             }
@@ -587,7 +590,7 @@ class XrayProxyManagerTest {
         testScheduler.runCurrent()
         val partial = mapOf(
             ids[0] to XrayLatency.Measured(0), ids[1] to XrayLatency.Measured(186),
-            ids[2] to XrayLatency.Timeout, ids[3] to XrayLatency.Failed, ids[4] to XrayLatency.Measured(19)
+            ids[2] to XrayLatency.Timeout, ids[3] to XrayLatency.Failed, ids[4] to XrayLatency.BadResponse
         )
         assertSettled(manager, before.copy(busy = true, testing = true, testingAll = true, latencies = partial))
         manager.select(ids[1])
@@ -1054,7 +1057,7 @@ class XrayProxyManagerTest {
     }
 
     @Test
-    fun manualSuccessResetsAutomaticProbePeriodAndLateNetworkResultIsDiscarded() = runTest {
+    fun manualHttpSuccessDoesNotReplaceScheduledHttpsCheckAndLateResultsAreDiscarded() = runTest {
         val network = MutableStateFlow(NetworkStatus.Snapshot())
         val manager = manager(network = network)
         manager.start()
@@ -1066,7 +1069,7 @@ class XrayProxyManagerTest {
         assertSettled(manager, active.copy(routeChecks = true, latencyMs = 27L))
         testScheduler.advanceTimeBy(31_000L)
         testScheduler.runCurrent()
-        assertEquals(1, events.count { it == "measure" })
+        assertEquals(listOf(XrayProbe.LATENCY, XrayProbe.ROUTE), probeTargets)
         val done = CompletableDeferred<Long>()
         probe = { done.await() }
         manager.testLatency()
@@ -1074,7 +1077,7 @@ class XrayProxyManagerTest {
         network.value = network.value.copy(isOnline = false)
         done.complete(42L)
         assertSettled(manager, active.copy(routeChecks = true, health = XrayHealth.OFFLINE))
-        assertEquals(2, events.count { it == "measure" })
+        assertEquals(listOf(XrayProbe.LATENCY, XrayProbe.ROUTE, XrayProbe.LATENCY), probeTargets)
     }
 
     @Test
@@ -1199,6 +1202,38 @@ class XrayProxyManagerTest {
         assertEquals(null, manager.state.value.latencyMs)
         assertTrue(manager.state.value.running)
         assertEquals("beta.example.test", startedAddresses.last())
+    }
+
+    @Test
+    fun manualSuccessBetweenFailedRouteChecksNeitherResetsFailuresNorSelectsBackup() = runTest {
+        var backupChecks = 0
+        val manager = manager(
+            network = MutableStateFlow(NetworkStatus.Snapshot()),
+            probeBackup = { backupChecks++; true }
+        )
+        manager.start()
+        testScheduler.runCurrent()
+        manager.add(betaLink)
+        testScheduler.runCurrent()
+        val backup = manager.state.value.nodes.last().id
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        manager.setBackup(backup)
+        testScheduler.runCurrent()
+        probe = { throw IOException(detail) }
+        advanceUntil(150_000L) { probeTargets.size == 2 }
+        assertEquals(listOf(XrayProbe.ROUTE, XrayProbe.ROUTE), probeTargets)
+        probe = { 17L }
+        manager.testLatency()
+        testScheduler.runCurrent()
+        assertEquals(17L, manager.state.value.latencyMs)
+        assertEquals(XrayHealth.DEGRADED, manager.state.value.health)
+        assertEquals(legacyId, manager.state.value.selectedId)
+        assertEquals(0, backupChecks)
+        probe = { throw IOException(detail) }
+        advanceUntil(20_000L) { manager.state.value.selectedId == backup }
+        assertEquals(listOf(XrayProbe.ROUTE, XrayProbe.ROUTE, XrayProbe.LATENCY, XrayProbe.ROUTE), probeTargets)
+        assertEquals(1, backupChecks)
     }
 
     @Test

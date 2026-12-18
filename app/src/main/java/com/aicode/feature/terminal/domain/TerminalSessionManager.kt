@@ -1,6 +1,11 @@
 package com.aicode.feature.terminal.domain
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.session.SessionExecutionGeneration
 import kotlinx.coroutines.currentCoroutineContext
@@ -448,7 +453,10 @@ class TerminalSessionManager @Inject constructor(
         if (task.taskState.value != null) finishTab(tab, task.exitValue())
         monitorScope.launch(Dispatchers.Main.immediate) {
             task.awaitCleanup()
-            if (tab(id) === tab) bumpRevision()
+            if (tab(id) === tab) {
+                if (tab.longTaskProtection != null) releaseKeepalive(tab)
+                bumpRevision()
+            }
         }
         return id
     }
@@ -803,6 +811,72 @@ class TerminalSessionManager @Inject constructor(
         if (_tabs.value.any { it.id == id }) _activeTabId.value = id
     }
 
+    internal fun setLongTaskProtection(tab: TerminalTab, enabled: Boolean) {
+        val task = tab.runtimeTask ?: return
+        if (activeTab !== tab || tab.longTaskProtection == null || tab.longTaskProtection == enabled ||
+            tab.runState !is RunState.Running || task.taskState.value != null || task.cleanupState.value != null
+        ) return
+        if (enabled) {
+            val execution = tab.capturedExecution ?: return
+            try {
+                execution.checkCurrent()
+                checkLocalBackendAdmission(execution)
+            } catch (_: Exception) {
+                return
+            }
+        }
+        tab.longTaskProtection = enabled
+        tab.adaptiveWifi = false
+        tab.powerMonitor?.cancel()
+        tab.powerMonitor = null
+        TaskKeepaliveController.updateInputNetwork(appContext, "${keepaliveOwner(tab.id)}:input", true)
+        TaskKeepaliveController.acquire(appContext, keepaliveOwner(tab.id), cpu = enabled, network = enabled)
+        bumpRevision()
+    }
+
+    internal fun setAdaptiveWifi(tab: TerminalTab, enabled: Boolean) {
+        val task = tab.runtimeTask ?: return
+        val execution = tab.capturedExecution ?: return
+        fun live() = tab.longTaskProtection == true && tab.runState is RunState.Running &&
+            task.taskState.value == null && task.cleanupState.value == null && _tabs.value.any { it === tab } &&
+            runCatching { execution.checkCurrent(); checkLocalBackendAdmission(execution) }.isSuccess
+        if (activeTab !== tab || tab.adaptiveWifi == enabled || !live()) return
+        tab.powerMonitor?.cancel()
+        tab.adaptiveWifi = enabled
+        bumpRevision()
+        val owner = keepaliveOwner(tab.id)
+        if (!enabled) {
+            tab.powerMonitor = null
+            TaskKeepaliveController.updateInputNetwork(appContext, "$owner:input", true)
+            TaskKeepaliveController.acquire(appContext, owner, cpu = true, network = true)
+            return
+        }
+        tab.powerMonitor = monitorScope.launch(Dispatchers.Main.immediate) {
+            var previous: Boolean? = null
+            var output = tab.outputRevision
+            while (tab.adaptiveWifi && live()) {
+                val now = SystemClock.elapsedRealtime()
+                if (output != tab.outputRevision) {
+                    output = tab.outputRevision
+                    tab.lastActivity = now
+                }
+                val network = runCatching {
+                    val cm = appContext.getSystemService(ConnectivityManager::class.java)
+                    val wifi = cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val hot = Build.VERSION.SDK_INT >= 29 && (appContext.getSystemService(PowerManager::class.java)?.currentThermalStatus
+                        ?: PowerManager.THERMAL_STATUS_SEVERE) >= PowerManager.THERMAL_STATUS_SEVERE
+                    adaptiveChrootWifi(now, tab.lastActivity, wifi, hot)
+                }.getOrDefault(false)
+                if (network != previous) {
+                    TaskKeepaliveController.updateInputNetwork(appContext, "$owner:input", network)
+                    TaskKeepaliveController.acquire(appContext, owner, cpu = true, network = network)
+                    previous = network
+                }
+                delay(10_000)
+            }
+        }
+    }
+
     /** 关闭并销毁标签（用户主动关 / AI close）。从列表移除并杀会话。 */
     override fun closeTab(id: String): Boolean {
         val tab = tab(id) ?: return false
@@ -821,7 +895,7 @@ class TerminalSessionManager @Inject constructor(
                 }
             }
         }
-        releaseKeepalive(id)
+        releaseKeepalive(tab)
         tab.onUserInput = {}
         tab.session.setRawOutputListener(null)
         runCatching { tab.session.finishIfRunning() }
@@ -963,7 +1037,7 @@ class TerminalSessionManager @Inject constructor(
         if (!tab.finish(exitCode)) return
         val completed = tab.runState as RunState.Finished
         val completedExitCode = completed.exitCode
-        releaseKeepalive(tab.id)
+        releaseKeepalive(tab)
         bumpRevision()
         val notify = tab.ownerPluginId == null && tab.notifyOnExit && !tab.finishedNotified
         if (notify) {
@@ -1127,13 +1201,22 @@ class TerminalSessionManager @Inject constructor(
     private fun keepaliveOwner(id: String): String = "local:$id"
 
     private fun protectInput(tab: TerminalTab) {
-        if (tab.runState is RunState.Running) {
-            TaskKeepaliveController.acquireForInput(appContext, "${keepaliveOwner(tab.id)}:input")
+        val task = tab.runtimeTask
+        if (tab.runState is RunState.Running && task?.taskState?.value == null && task?.cleanupState?.value == null) {
+            tab.lastActivity = SystemClock.elapsedRealtime()
+            TaskKeepaliveController.acquireForInput(appContext, "${keepaliveOwner(tab.id)}:input", network = !tab.adaptiveWifi)
         }
     }
 
-    private fun releaseKeepalive(id: String) {
-        TaskKeepaliveController.release(appContext, keepaliveOwner(id))
-        TaskKeepaliveController.release(appContext, "${keepaliveOwner(id)}:input")
+    private fun releaseKeepalive(tab: TerminalTab) {
+        tab.longTaskProtection = null
+        tab.adaptiveWifi = false
+        tab.powerMonitor?.cancel()
+        tab.powerMonitor = null
+        TaskKeepaliveController.release(appContext, keepaliveOwner(tab.id))
+        TaskKeepaliveController.release(appContext, "${keepaliveOwner(tab.id)}:input")
     }
 }
+
+internal fun adaptiveChrootWifi(now: Long, lastActivity: Long, wifi: Boolean, hot: Boolean): Boolean =
+    wifi && !hot && lastActivity >= 0 && now - lastActivity in 0..120_000L

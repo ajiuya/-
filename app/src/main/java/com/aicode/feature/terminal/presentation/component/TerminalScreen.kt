@@ -233,8 +233,16 @@ fun TerminalScreen(
         }
 
         if (showToolsSheet) {
+            val target = remember { tabs.firstOrNull { it.id == activeTabId } }
+            val current = target?.takeIf { tab ->
+                executionMode == ExecutionMode.LOCAL_PROOT && tab.id == activeTabId && tabs.any { it === tab }
+            }
             TerminalSettingsSheet(
                 settings = terminalSettings,
+                longTaskProtection = remember(current, revision) { current?.longTaskProtection },
+                adaptiveWifi = remember(current, revision) { current?.adaptiveWifi == true },
+                onAdaptiveWifiChange = { enabled -> current?.let { viewModel.setAdaptiveWifi(it, enabled) } },
+                onLongTaskProtectionChange = { enabled -> current?.let { viewModel.setLongTaskProtection(it, enabled) } },
                 onDismiss = { showToolsSheet = false },
                 onSelectTheme = { viewModel.setTheme(it) },
                 onChangeFontSize = { viewModel.setFontSize(it) },

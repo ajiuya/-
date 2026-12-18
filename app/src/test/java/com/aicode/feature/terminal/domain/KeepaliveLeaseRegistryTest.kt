@@ -10,6 +10,46 @@ class KeepaliveLeaseRegistryTest {
     private val registry = KeepaliveLeaseRegistry { now }
 
     @Test
+    fun adaptiveWifiLeavesCpuOtherOwnersAndOriginalInputExpiryIntact() {
+        assertTrue(adaptiveChrootWifi(120000, 0, true, false))
+        assertFalse(adaptiveChrootWifi(120001, 0, true, false))
+        assertFalse(adaptiveChrootWifi(1, 1, true, true))
+        assertFalse(adaptiveChrootWifi(1, 1, false, false))
+        assertFalse(adaptiveChrootWifi(1, -1, true, false))
+        registry.acquire("local:a", true, false)
+        val end = registry.acquireTimed("local:a:input", 60000)
+        registry.updateInputNetwork("local:a:input", false)
+        assertTrue(registry.snapshot().cpuRequired)
+        assertFalse(registry.snapshot().wifiRequired)
+        registry.acquire("local:b", true, true)
+        registry.updateInputNetwork("local:b", false)
+        assertTrue(registry.snapshot().wifiRequired)
+        registry.release("local:b")
+        now = end
+        assertTrue(registry.expire("local:a:input", end))
+        registry.updateInputNetwork("local:a:input", true)
+        assertEquals(1, registry.snapshot().ownerCount)
+        assertFalse(registry.snapshot().wifiRequired)
+    }
+
+    @Test
+    fun adaptiveInputRenewalStartsCpuOnlyAndPreservesItsOwnExpiry() {
+        val owner = "local:tab:input"
+        val old = registry.acquireTimed(owner, 100)
+        now = 50
+        val expiry = registry.acquireTimed(owner, 100, network = false)
+        assertTrue(registry.snapshot().cpuRequired)
+        assertFalse(registry.snapshot().wifiRequired)
+        now = old
+        assertFalse(registry.expire(owner, old))
+        registry.updateInputNetwork(owner, true)
+        assertTrue(registry.snapshot().wifiRequired)
+        now = expiry
+        assertTrue(registry.expire(owner, expiry))
+        assertFalse(registry.snapshot().activeRequired)
+    }
+
+    @Test
     fun repeatedAcquireAndReleaseAreIdempotent() {
         repeat(20) { registry.acquire("job:a", cpu = true, network = true) }
         assertEquals(1, registry.snapshot().ownerCount)
@@ -117,6 +157,25 @@ class KeepaliveLeaseRegistryTest {
         assertFalse(registry.snapshot().wifiRequired)
         assertEquals(1, registry.snapshot().ownerCount)
         assertTrue(registry.snapshot().serviceRequired)
+    }
+
+    @Test
+    fun interactiveProtectionOutlastsTimedInputAndTurningItOffKeepsFreshInput() {
+        val tab = "local:term-1"
+        val hour = 60 * 60 * 1000L
+        registry.acquire(tab, cpu = true, network = true)
+        registry.acquireTimed("$tab:input", hour)
+        now = hour + 1
+        assertEquals(1, registry.snapshot().ownerCount)
+        assertTrue(registry.snapshot().cpuRequired && registry.snapshot().wifiRequired)
+        registry.acquireTimed("$tab:input", hour)
+        registry.acquire(tab, cpu = false, network = false)
+        assertTrue(registry.snapshot().cpuRequired && registry.snapshot().wifiRequired)
+        now += hour
+        assertFalse(registry.snapshot().activeRequired)
+        assertTrue(registry.snapshot().serviceRequired)
+        registry.release(tab)
+        assertFalse(registry.snapshot().serviceRequired)
     }
 
     @Test

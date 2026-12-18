@@ -228,6 +228,22 @@ class ChrootLaunchTest {
     }
 
     @Test
+    fun argumentAndEnvironmentLimitsApplyToEncodedBytes() {
+        val body = "界".repeat(21_844)
+        val argument = body + "\ud800\udc00"
+        val variable = "KEY=$body"
+        val launch = freeze(argv = listOf("/bin/sh", "", argument), env = listOf(variable))
+        assertEquals(argument, launch.argv.last())
+        assertEquals(variable, launch.environment.single())
+        rejects { freeze(argv = listOf("/bin/sh", argument + "x")) }
+        rejects { freeze(env = listOf(variable + "x")) }
+        rejects { freeze(env = listOf("KEY=\u0000")) }
+        org.junit.Assert.assertThrows(java.nio.charset.CharacterCodingException::class.java) {
+            freeze(env = listOf("KEY=\udfff"))
+        }
+    }
+
+    @Test
     fun rejectsMalformedUnicodeAndPayloadBeyondFrameBudget() {
         try {
             freeze(argv = listOf("/bin/echo", "\ud800"))
