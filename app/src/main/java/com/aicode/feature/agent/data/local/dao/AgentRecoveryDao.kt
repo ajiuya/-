@@ -15,6 +15,8 @@ import com.aicode.feature.agent.data.local.entity.RecoveryRequestEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryRunEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
+import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
 import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
@@ -480,6 +482,51 @@ interface AgentRecoveryDao {
         deleteDraftRow(run.id)
         updateRunRow(run.copy(revision = next.revision, updatedAt = now))
         return next
+    }
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id = :sessionId AND parentId IS NULL
+            AND (goalStatus IS NULL OR goalStatus != 'ACTIVE')
+            AND (workflowId IS NULL OR workflowId = :builtinWorkflow))
+    """)
+    suspend fun isMainChat(sessionId: String, builtinWorkflow: String): Boolean
+
+    @Transaction
+    suspend fun reserveStreamContinuation(
+        runId: String, ownerFence: String, marker: RecoveryStep, inputId: String, text: String,
+        resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long
+    ): RecoveryStep? {
+        val run = ownedRunning(runId, ownerFence) ?: return null
+        if (!run.matches(marker) || run.step != run.committedStep + 1 || run.resumeSnapshotJson != null) return null
+        val request = requestRow(run.requestId) ?: return null
+        if (inputId != request.inputMessageId || limit !in 1..3 || request.continuationCount >= limit ||
+            !isMainChat(run.sessionId, AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID)) return null
+        val payload = runCatching { recoverySnapshotJson.decodeFromString<RecoveryRequestPayload>(request.payloadJson) }
+            .getOrNull() ?: return null
+        if (payload.origin != RecoveryOrigin.USER || payload.isAutoTrigger || !payload.persistUserMessage ||
+            payload.notificationSeqs.isNotEmpty() || payload.subAgentInstructionId != null) return null
+        val input = messageRow(inputId) ?: return null
+        if (input.sessionId != run.sessionId || input.role != "USER" || input.isContextExcluded) return null
+        val encoded = input.modelInputSnapshotJson ?: return null
+        val snapshot = runCatching { recoverySnapshotJson.decodeFromString<ModelInputSnapshot>(encoded) }.getOrNull()
+        if (snapshot?.version != 1) return null
+        val draft = run.currentDraft(draftRow(runId))
+        if (draft?.text.orEmpty() != text) return null
+        val tools = toolsForRequest(request.id)
+        if (tools.size != resultIds.size || text.isBlank() && tools.isEmpty()) return null
+        for (tool in tools) {
+            if (tool.runId != runId || tool.status != "FINISHED" || tool.step > run.committedStep ||
+                tool.assistantMessageId == null || tool.toolCallId !in resultIds) return null
+            val result = messageRow(tool.resultMessageId ?: return null) ?: return null
+            if (result.sessionId != run.sessionId || result.role != "TOOL" || result.toolCallId != tool.toolCallId ||
+                result.toolName != tool.toolName || result.isError || result.isContextExcluded) return null
+        }
+        if (!incrementRecoveryBudget(runId, ownerFence, outputTokens, text.length, now)) return null
+        // 预留后旧流的迟到回调必须失效，但在片段落库之前仍要保留可手动续接的草稿。
+        val reserved = marker.copy(revision = marker.revision + 1)
+        updateRunRow(run.copy(revision = reserved.revision, updatedAt = now))
+        if (draft != null) storeDraftRow(draft.copy(revision = reserved.revision, updatedAt = now))
+        return reserved
     }
 
     @Transaction

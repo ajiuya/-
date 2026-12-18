@@ -3,6 +3,8 @@ package com.aicode.feature.settings.domain
 import androidx.lifecycle.ViewModelStore
 import com.aicode.core.net.LoopbackProxy
 import com.aicode.core.net.NetworkStatus
+import com.aicode.core.net.ModelTraffic
+import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.settings.data.remote.XrayCore
 import com.aicode.feature.settings.data.remote.XrayProbe
 import com.aicode.feature.settings.data.repository.ProxyConfig
@@ -133,6 +135,8 @@ class XrayProxyManagerTest {
         probeBackup: suspend (String) -> Boolean = { false },
         settings: XrayRuntimeSettings? = null,
         blockRoute: () -> Unit = {},
+        traffic: ModelTraffic = ModelTraffic(),
+        checks: Flow<StreamRecoverySettings>? = null,
         onPublish: (LoopbackProxy?) -> Unit = {}
     ): XrayProxyManager {
         if (seed) file.writeBytes("$link#Alpha".encodeToByteArray().reversedArray())
@@ -156,8 +160,71 @@ class XrayProxyManagerTest {
             protect = protect,
             probeBackup = probeBackup,
             settings = settings,
-            blockRoute = blockRoute
+            blockRoute = blockRoute, traffic = traffic, failureSettings = checks
         ).also { testScheduler.runCurrent() }
+    }
+
+    @Test
+    fun modelFailuresCoalesceAndOnlyProbeWhenBothChecksEnabled() = runTest {
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val preferences = MutableStateFlow(StreamRecoverySettings())
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, checks = preferences)
+        manager.start()
+        assertSettled(manager, active)
+        events.clear()
+        repeat(5) { traffic.report(proxy, null) }
+        testScheduler.runCurrent()
+        assertEquals(listOf("getXrayState"), events)
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        testScheduler.advanceTimeBy(10_000)
+        repeat(4) { traffic.report(proxy, null) }
+        testScheduler.runCurrent()
+        assertEquals(listOf(XrayProbe.ROUTE), probeTargets)
+        preferences.value = preferences.value.copy(checkProxy = false)
+        testScheduler.advanceTimeBy(10_000)
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(1, probeTargets.size)
+        manager.stop()
+        testScheduler.runCurrent()
+        preferences.value = StreamRecoverySettings()
+        testScheduler.advanceTimeBy(20_000)
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertFalse(manager.state.value.running)
+        assertEquals(1, probeTargets.size)
+    }
+
+    @Test
+    fun independentChecksRequireIdleRouteAndVerifiedBackupBeforeSwitching() = runTest {
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, probeBackup = { true })
+        manager.start()
+        assertSettled(manager, active)
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        probe = { throw SSLHandshakeException("connection closed") }
+        traffic.report(proxy, null)
+        testScheduler.advanceTimeBy(31_000)
+        assertEquals(3, probeTargets.size)
+        assertEquals(XrayHealth.DEGRADED, manager.state.value.health)
+        assertEquals(0, events.count { it == "stopXray" })
+        manager.add(betaLink)
+        testScheduler.runCurrent()
+        val beta = manager.state.value.nodes.last().id
+        manager.setBackup(beta)
+        testScheduler.runCurrent()
+        val token = Any()
+        traffic.enter(proxy, token)
+        traffic.report(proxy, null)
+        testScheduler.advanceTimeBy(31_000)
+        assertEquals(legacyId, manager.state.value.selectedId)
+        assertEquals(0, events.count { it == "stopXray" })
+        traffic.leave(token)
+        testScheduler.advanceTimeBy(15_000)
+        assertEquals(beta, manager.state.value.selectedId)
+        assertEquals(1, events.count { it == "stopXray" })
     }
 
     private fun TestScope.advanceUntil(timeoutMillis: Long, condition: () -> Boolean) {

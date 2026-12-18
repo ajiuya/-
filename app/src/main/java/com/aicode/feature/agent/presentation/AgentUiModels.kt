@@ -174,7 +174,10 @@ data class LlmCallEvent(
  * 与 [AgentUIState] 解耦：重试是 Streaming 的子状态，不改变顶层 agent 状态机。
  */
 @Immutable
-data class RetryState(val attempt: Int, val maxRetries: Int, val error: RetryErrorInfo? = null)
+data class RetryState(
+    val attempt: Int, val maxRetries: Int, val error: RetryErrorInfo? = null,
+    val recovery: com.aicode.feature.agent.domain.workflow.AgentEvent.StreamRecovery? = null
+)
 
 /**
  * 多 Key 自动切换状态（仅用于 UI 实时展示「已切换到第 N/M 个 Key」提示）。

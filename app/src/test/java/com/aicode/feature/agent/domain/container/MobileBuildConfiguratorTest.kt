@@ -19,6 +19,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -56,9 +57,12 @@ class MobileBuildConfiguratorTest {
         assertEquals("false", parsed.getProperty("org.gradle.parallel"))
         assertEquals("1", parsed.getProperty("org.gradle.workers.max"))
         assertEquals("false", parsed.getProperty("org.gradle.configuration-cache"))
+        assertEquals("warn", parsed.getProperty("org.gradle.configuration-cache.problems"))
+        assertEquals("false", parsed.getProperty("kotlin.compiler.runViaBuildToolsApi"))
         assertEquals("in-process", parsed.getProperty("kotlin.compiler.execution.strategy"))
         assertEquals("true", parsed.getProperty("aicodeMobileBuild"))
         assertEquals("3072m", parsed.getProperty("aicodeMobileTestHeap"))
+        assertEquals("1", parsed.getProperty("aicodeMobileTestForks"))
         assertEquals(original, MobileBuildGradleFiles.properties(updated, enabled.copy(enabled = false)))
     }
 
@@ -162,7 +166,10 @@ class MobileBuildConfiguratorTest {
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 4,
-            testHeapMb = 4096
+            testHeapMb = 4096,
+            kotlinIncrementalEnabled = true,
+            configurationCacheEnabled = true,
+            testMaxParallelForks = 2
         )
 
         val updated = MobileBuildGradleFiles.properties(first, next)
@@ -177,6 +184,11 @@ class MobileBuildConfiguratorTest {
         assertEquals("true", parsed.getProperty("org.gradle.parallel"))
         assertEquals("4", parsed.getProperty("org.gradle.workers.max"))
         assertEquals("4096m", parsed.getProperty("aicodeMobileTestHeap"))
+        assertEquals("true", parsed.getProperty("org.gradle.configuration-cache"))
+        assertEquals("warn", parsed.getProperty("org.gradle.configuration-cache.problems"))
+        assertEquals("true", parsed.getProperty("kotlin.compiler.runViaBuildToolsApi"))
+        assertEquals("in-process", parsed.getProperty("kotlin.compiler.execution.strategy"))
+        assertEquals("2", parsed.getProperty("aicodeMobileTestForks"))
         assertEquals(original, MobileBuildGradleFiles.properties(updated, next.copy(enabled = false)))
     }
 
@@ -209,6 +221,48 @@ class MobileBuildConfiguratorTest {
     }
 
     @Test
+    fun completeEndMarkerAtEofCanBeDisabledOrNormalizedIdempotently() {
+        val begin = MobileBuildGradleFiles.BEGIN
+        val end = MobileBuildGradleFiles.END
+        val disabled = enabled.copy(enabled = false)
+        val normalized = MobileBuildGradleFiles.properties("key=value", enabled)
+        for (input in listOf("key=value\n\n$begin\n$end", normalized.removeSuffix("\n"))) {
+            val restored = MobileBuildGradleFiles.properties(input, disabled)
+            assertEquals("key=value", restored)
+            assertEquals(restored, MobileBuildGradleFiles.properties(restored, disabled))
+            val updated = MobileBuildGradleFiles.properties(input, enabled)
+            assertEquals(normalized, updated)
+            assertEquals(updated, MobileBuildGradleFiles.properties(updated, enabled))
+            assertEquals(restored, MobileBuildGradleFiles.properties(updated, disabled))
+        }
+    }
+
+    @Test
+    fun missingFinalNewlinePreservesUserBytesAcrossFileSynchronization() {
+        val rootfs = temporary.newFolder()
+        val file = propertiesFile(rootfs)
+        val original = "# 构建\r\ncustom=".toByteArray() + byteArrayOf(0xFF.toByte()) + "\\".toByteArray()
+        file.parentFile!!.mkdirs()
+        file.writeBytes(original)
+        MobileBuildGradleFiles.changes(rootfs, enabled).forEach { it.write(it.after) }
+        val managed = file.readBytes()
+        assertTrue(managed.toString(Charsets.ISO_8859_1).endsWith(MobileBuildGradleFiles.END + "\n"))
+        val withoutFinalNewline = managed.copyOf(managed.size - 1)
+
+        file.writeBytes(withoutFinalNewline)
+        MobileBuildGradleFiles.changes(rootfs, enabled).forEach { it.write(it.after) }
+        assertArrayEquals(managed, file.readBytes())
+        assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled).isEmpty())
+
+        file.writeBytes(withoutFinalNewline)
+        val disabled = enabled.copy(enabled = false)
+        MobileBuildGradleFiles.changes(rootfs, disabled).forEach { it.write(it.after) }
+        assertArrayEquals(original, file.readBytes())
+        assertFalse(initFile(rootfs).exists())
+        assertTrue(MobileBuildGradleFiles.changes(rootfs, disabled).isEmpty())
+    }
+
+    @Test
     fun malformedDuplicateAndReversedMarkersAreRejectedEvenWhenDisabling() {
         val begin = MobileBuildGradleFiles.BEGIN
         val end = MobileBuildGradleFiles.END
@@ -221,7 +275,10 @@ class MobileBuildConfiguratorTest {
             "\n\n$end\n$begin\n",
             "$begin\nkey=value\n$end\n",
             "key=value\n$begin\n$end\n",
-            "key=value\n\n$begin\n$end",
+            "key=value\n\n$begin\n${end.dropLast(1)}",
+            "key=value\n\n$begin\n${end}user=value",
+            "key=value\n\n$begin\n$end\r",
+            "key=value\n\n$begin\n$end\n$end",
             "key=value\r\n$begin\n$end\n"
         )
 
@@ -235,30 +292,129 @@ class MobileBuildConfiguratorTest {
     }
 
     @Test
-    fun generatedInitScriptConfiguresTestHeapAndOneForkForEveryProject() {
+    fun generatedInitScriptConfiguresValidatedTestHeapAndConfiguredForksForEveryProject() {
         val rootfs = temporary.newFolder("rootfs")
-        val changes = MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560))
+        val changes = MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560, testMaxParallelForks = 2))
         val script = changes.single { it.file == initFile(rootfs) }
         val properties = changes.single { it.file == propertiesFile(rootfs) }
 
         assertEquals(null, script.before)
         assertEquals(null, properties.before)
-        assertTrue(script.after.contains("import org.gradle.api.tasks.testing.Test"))
-        assertTrue(script.after.contains("gradle.projectsEvaluated"))
-        assertTrue(script.after.contains("root.findProperty('aicodeMobileBuild')?.toString() == 'true'"))
-        assertTrue(script.after.contains("root.findProperty('aicodeMobileTestHeap')"))
-        assertTrue(Regex("root\\.allprojects\\s*\\{").containsMatchIn(script.after))
-        assertTrue(Regex("tasks\\.withType\\(Test\\)\\.configureEach\\s*\\{").containsMatchIn(script.after))
-        assertTrue(Regex("maxHeapSize\\s*=\\s*heap").containsMatchIn(script.after))
-        assertTrue(Regex("maxParallelForks\\s*=\\s*1\\b").containsMatchIn(script.after))
-        assertEquals("2560m", loadProperties(properties.after).getProperty("aicodeMobileTestHeap"))
+        val scriptContent = checkNotNull(script.after)
+        assertTrue(scriptContent.contains("import org.gradle.api.tasks.testing.Test"))
+        assertTrue(scriptContent.contains("gradle.projectsEvaluated"))
+        val panelEnabled = "root.findProperty('aicodeMobileBuild')?.toString() == 'true'"
+        val modernGradle = "org.gradle.util.GradleVersion.current() >= org.gradle.util.GradleVersion.version('6.2')"
+        val modernCheck = "root.providers.gradleProperty('mobileBuild').orNull != 'true'"
+        val legacyCheck = "root.findProperty('mobileBuild')?.toString() != 'true'"
+        assertTrue(scriptContent.contains("if ($panelEnabled && ($modernGradle ? $modernCheck : $legacyCheck)) {"))
+        assertEquals(1, occurrences(scriptContent, "root.providers.gradleProperty('mobileBuild')"))
+        assertEquals(1, occurrences(scriptContent, "root.findProperty('mobileBuild')"))
+        assertTrue(scriptContent.contains("root.findProperty('aicodeMobileTestHeap')"))
+        assertTrue(scriptContent.contains("Invalid mobile test heap"))
+        assertTrue(scriptContent.contains("!(heap ==~ /[1-9][0-9]*[mMgG]/)"))
+        assertTrue(scriptContent.contains("root.findProperty('aicodeMobileTestForks')"))
+        assertTrue(scriptContent.contains("Invalid mobile test forks"))
+        assertTrue(scriptContent.contains("!(forks ==~ /[1-2]/)"))
+        assertTrue(Regex("root\\.allprojects\\s*\\{").containsMatchIn(scriptContent))
+        assertTrue(Regex("tasks\\.withType\\(Test\\)\\.configureEach\\s*\\{").containsMatchIn(scriptContent))
+        assertTrue(Regex("maxHeapSize\\s*=\\s*heap").containsMatchIn(scriptContent))
+        assertTrue(Regex("maxParallelForks\\s*=\\s*forks\\.toInteger\\(\\)").containsMatchIn(scriptContent))
+        assertFalse(Regex("maxParallelForks\\s*=\\s*1\\b").containsMatchIn(scriptContent))
+        assertEquals("2560m", loadProperties(checkNotNull(properties.after)).getProperty("aicodeMobileTestHeap"))
+        assertEquals("2", loadProperties(checkNotNull(properties.after)).getProperty("aicodeMobileTestForks"))
         assertTrue(fileSnapshot(rootfs).isEmpty())
 
         changes.forEach { it.write(it.after) }
 
         assertEquals(script.after, initFile(rootfs).readText())
         assertEquals(properties.after, propertiesFile(rootfs).readText())
-        assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560)).isEmpty())
+        assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(testHeapMb = 2560, testMaxParallelForks = 2)).isEmpty())
+    }
+
+    @Test
+    fun explicitMobileBuildKeepsTheManagedGradleSettingsAndUserProperty() {
+        val original = "mobileBuild=true\r\nuser=keep"
+        val updated = MobileBuildGradleFiles.properties(original, enabled.copy(gradleHeapMb = 2560, maxWorkers = 3))
+        val parsed = loadProperties(updated)
+
+        assertEquals("true", parsed.getProperty("mobileBuild"))
+        assertTrue(parsed.getProperty("org.gradle.jvmargs").startsWith("-Xmx2560m "))
+        assertEquals("3", parsed.getProperty("org.gradle.workers.max"))
+        assertEquals("true", parsed.getProperty("aicodeMobileBuild"))
+        assertEquals(original, MobileBuildGradleFiles.properties(updated, enabled.copy(enabled = false)))
+    }
+
+    @Test
+    fun knownLegacyInitScriptsAreUpgraded() {
+        val scripts = MobileBuildGradleFiles.LEGACY_INIT_SCRIPTS
+        assertEquals(3, scripts.size)
+        val unguarded = scripts.filterNot { it.contains("'mobileBuild'") }
+        assertEquals(2, unguarded.size)
+        assertTrue(unguarded.any { it.contains("maxParallelForks = 1") })
+        val configurable = unguarded.single { it.contains("maxParallelForks = forks.toInteger()") }
+        val panelEnabled = "root.findProperty('aicodeMobileBuild')?.toString() == 'true'"
+        assertEquals(
+            configurable.replace(panelEnabled, "$panelEnabled && root.providers.gradleProperty('mobileBuild').orNull != 'true'"),
+            scripts.single { it.contains("'mobileBuild'") }
+        )
+        for (legacy in scripts) {
+            val rootfs = temporary.newFolder()
+            writeFile(initFile(rootfs), legacy)
+            val changes = MobileBuildGradleFiles.changes(rootfs, enabled.copy(testMaxParallelForks = 2))
+
+            val scriptChange = changes.single { it.file == initFile(rootfs) }
+            assertEquals(legacy, scriptChange.before)
+            assertEquals(MobileBuildGradleFiles.INIT_SCRIPT, scriptChange.after)
+            assertTrue(checkNotNull(changes.single { it.file == propertiesFile(rootfs) }.after).contains("aicodeMobileTestForks=2"))
+            changes.forEach { it.write(it.after) }
+            assertEquals(MobileBuildGradleFiles.INIT_SCRIPT, initFile(rootfs).readText())
+            assertEquals(2, changes.size)
+            assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(testMaxParallelForks = 2)).isEmpty())
+            val disabling = MobileBuildGradleFiles.changes(rootfs, enabled.copy(enabled = false))
+            assertTrue(disabling.any { it.file == initFile(rootfs) && it.after == null })
+            disabling.forEach { it.write(it.after) }
+            assertFalse(initFile(rootfs).exists())
+        }
+    }
+
+    @Test
+    fun editedInitScriptsAreNeverOverwrittenOrDeleted() {
+        for (script in MobileBuildGradleFiles.LEGACY_INIT_SCRIPTS + MobileBuildGradleFiles.INIT_SCRIPT) {
+            for (edited in listOf(script + "// user edit\n", script.removeSuffix("\n"))) {
+                val rootfs = temporary.newFolder()
+                writeFile(initFile(rootfs), edited)
+                val before = fileSnapshot(rootfs)
+
+                assertThrows(MobileBuildInitScriptConflict::class.java) { MobileBuildGradleFiles.changes(rootfs, enabled) }
+                assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(enabled = false)).isEmpty())
+                assertEquals(before, fileSnapshot(rootfs))
+            }
+        }
+    }
+
+    @Test
+    fun disablingRemovesOnlyRecognizedInitScriptsAndPreservesUnknownScripts() {
+        for (script in listOf(MobileBuildGradleFiles.INIT_SCRIPT) + MobileBuildGradleFiles.LEGACY_INIT_SCRIPTS) {
+            val rootfs = temporary.newFolder()
+            writeFile(initFile(rootfs), script)
+
+            val changes = MobileBuildGradleFiles.changes(rootfs, MobileBuildSettings())
+
+            assertEquals(listOf(initFile(rootfs)), changes.map { it.file })
+            assertNull(changes.single().after)
+            changes.forEach { it.write(it.after) }
+            assertFalse(initFile(rootfs).exists())
+        }
+
+        val unknownRootfs = temporary.newFolder()
+        val customScript = "// user-owned init script\n"
+        writeFile(initFile(unknownRootfs), customScript)
+        val before = fileSnapshot(unknownRootfs)
+
+        assertTrue(MobileBuildGradleFiles.changes(unknownRootfs, MobileBuildSettings()).isEmpty())
+        assertEquals(before, fileSnapshot(unknownRootfs))
+        assertEquals(customScript, initFile(unknownRootfs).readText())
     }
 
     @Test
@@ -282,11 +438,11 @@ class MobileBuildConfiguratorTest {
         assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled).isEmpty())
         assertEquals(synchronized, fileSnapshot(rootfs))
         val disabling = MobileBuildGradleFiles.changes(rootfs, enabled.copy(enabled = false))
-        assertEquals(1, disabling.size)
-        assertEquals(propertiesFile(rootfs), disabling.single().file)
+        assertEquals(setOf(propertiesFile(rootfs), initFile(rootfs)), disabling.map { it.file }.toSet())
         disabling.forEach { it.write(it.after) }
 
         assertEquals(original, propertiesFile(rootfs).readText())
+        assertFalse(initFile(rootfs).exists())
         assertTrue(MobileBuildGradleFiles.changes(rootfs, enabled.copy(enabled = false)).isEmpty())
     }
 
@@ -472,14 +628,23 @@ class MobileBuildConfiguratorTest {
         val profile = localProfile("old").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
         val homes = mockk<ChrootMobileBuildHomes>()
         val fixture = Fixture(listOf(profile), emptyMap(), chrootHomes = homes)
+        val state = object : MobileBuildTarget {
+            override val file = File(temporary.newFolder(), ".mobile-build")
+            private var content: String? = null
+            override fun read() = content
+            override fun replace(expected: String?, content: String?) {
+                if (this.content != expected) throw IOException("state changed")
+                this.content = content
+            }
+        }
         val preparing = CompletableDeferred<Unit>()
         val releaseLaunch = CompletableDeferred<Unit>()
         val registeringUpdate = CompletableDeferred<Unit>()
         val active = CompletableDeferred<Unit>()
         var accessible = false
-        every { homes.changes(instance, null, enabled, false) } answers {
-            if (!accessible) throw ChrootGradleAccessRequired(instance, IOException("private guest directory"))
-            emptyList()
+        every { homes.changes(instance, null, enabled, any()) } answers {
+            if (!accessible && !arg<Boolean>(3)) throw ChrootGradleAccessRequired(instance, IOException("private guest directory"))
+            if (!accessible) listOf(MobileBuildFileChange(state, null, "pending")) else emptyList()
         }
         fixture.configurator.repairRunningHome = {
             assertEquals(instance, it)
@@ -502,10 +667,36 @@ class MobileBuildConfiguratorTest {
         registeringUpdate.await()
         releaseLaunch.complete(Unit)
         launch.await()
-        update.await()
+        assertEquals(MobileBuildConfigurator.UpdateResult.SAVED, update.await())
         assertTrue(accessible)
         assertEquals(enabled, fixture.state.value)
         verify(exactly = 0) { homes.changes(instance, null, any(), true) }
+        assertNull(state.read())
+    }
+
+    @Test
+    fun updateReturnsPendingWhenAnUnreachableOldChrootHomeDefersSynchronization() = runTest {
+        val instance = ChrootInstance("e".repeat(24), 4, 43, 124)
+        val profile = localProfile("old-pending").copy(localRuntime = LocalContainerRuntime.CHROOT, chrootInstance = instance)
+        val homes = mockk<ChrootMobileBuildHomes>()
+        val fixture = Fixture(listOf(profile), emptyMap(), chrootHomes = homes)
+        val state = object : MobileBuildTarget {
+            override val file = File(temporary.newFolder(), ".mobile-build")
+            private var content: String? = null
+            override fun read() = content
+            override fun replace(expected: String?, content: String?) {
+                if (this.content != expected) throw IOException("state changed")
+                this.content = content
+            }
+        }
+        every { homes.changes(instance, null, enabled, false) } throws
+            ChrootGradleAccessRequired(instance, IOException("private guest directory"))
+        every { homes.changes(instance, null, enabled, true) } returns listOf(MobileBuildFileChange(state, null, "pending"))
+        fixture.configurator.repairRunningHome = { false }
+
+        assertEquals(MobileBuildConfigurator.UpdateResult.CHROOT_PENDING, fixture.configurator.update { enabled })
+        assertEquals("pending", state.read())
+        assertEquals(enabled, fixture.state.value)
     }
 
     @Test
@@ -663,6 +854,27 @@ class MobileBuildConfiguratorTest {
         assertFalse(propertiesFile(roots.getValue(second.id)).exists())
         assertEquals(MobileBuildSettings(), fixture.state.value)
         verify(exactly = 1) { fixture.settingsRepository.save(enabled) }
+    }
+
+    @Test
+    fun disablingPersistenceFailureRestoresManagedPropertiesAndInitScript() = runTest {
+        val profile = localProfile("local")
+        val rootfs = temporary.newFolder("rootfs")
+        val original = "android.aapt2FromMavenOverride=/aapt2\r\norg.gradle.jvmargs=-Xmx6g"
+        writeFile(propertiesFile(rootfs), original)
+        val fixture = Fixture(listOf(profile), mapOf(profile.id to rootfs))
+        fixture.configurator.update { enabled }
+        val managedProperties = propertiesFile(rootfs).readText()
+        val managedScript = initFile(rootfs).readText()
+        val failure = IOException("simulated persistence failure")
+        every { fixture.settingsRepository.save(any()) } throws failure
+
+        val thrown = expectFailure<IOException> { fixture.configurator.update { it.copy(enabled = false) } }
+
+        assertSame(failure, generateSequence<Throwable>(thrown) { it.cause }.firstOrNull { it === failure })
+        assertEquals(managedProperties, propertiesFile(rootfs).readText())
+        assertEquals(managedScript, initFile(rootfs).readText())
+        assertEquals(enabled, fixture.state.value)
     }
 
     @Test

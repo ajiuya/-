@@ -144,9 +144,10 @@ class CompactionCheckpointsTest {
 
     @Test fun checkpointShapeRetainsOnlyHashesCompletedSummariesAndScalarFailureState() {
         fun fields(type: Class<*>) = type.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }.map { it.name }.toSet()
-        assertEquals(setOf("fingerprint", "touchedAt", "blocks", "attempts", "failure"), fields(CompactionCheckpoints.Work::class.java))
+        assertEquals(setOf("fingerprint", "touchedAt", "attempts", "secondary", "independentFrom"), fields(CompactionCheckpoints.Work::class.java))
+        assertEquals(setOf("blocks", "failure"), fields(CompactionCheckpoints.Track::class.java))
         assertEquals(setOf("request", "materialBudget", "summary"), fields(CompactionCheckpoints.Block::class.java))
-        assertEquals(setOf("index", "materialBudget", "retryable", "truncated", "code"), fields(CompactionCheckpoints.Failure::class.java))
+        assertEquals(setOf("index", "materialBudget", "retryable", "truncated", "code", "saturated"), fields(CompactionCheckpoints.Failure::class.java))
         assertEquals(64, hash("history that must not be retained").length)
         assertNotEquals(CompactionFingerprint().add("ab").add("c").finish(), CompactionFingerprint().add("a").add("bc").finish())
         assertEquals(hash("same"), hash("same"))
@@ -172,6 +173,27 @@ class CompactionCheckpointsTest {
         assertEquals(1, work.completedCount)
         assertEquals(1, resumed.attempts)
         assertEquals(1, records.size)
+    }
+
+    @Test fun secondTrackSurvivesFirstTrackFailureAndSharesBudgetAndByteAccounting() = runTest {
+        val store = CompactionCheckpoints(now = { testScheduler.currentTime })
+        val work = store.open("s", "f")
+        val policy = CompactionStreamPolicy(maxAttempts = 3)
+        val first = session(work, policy)
+        val other = first.secondary()
+        val bytes = store.bytes()
+        other.call("right", stream = { complete("RIGHT") })
+        other.commitBlock()
+        assertTrue(store.bytes() > bytes)
+        failure("compaction_missing_stop") { first.call("left", stream = { flowOf(AIStreamChunk.Final(AIResponse("incomplete"))) }) }
+        val resumed = session(work, policy)
+        val right = resumed.secondary()
+        assertFalse(resumed.replaying)
+        assertEquals("RIGHT", right.call("right", stream = { error("Completed independent block must be reused") }))
+        resumed.call("left")
+        resumed.commitBlock()
+        assertEquals(3, work.attempts)
+        failure("compaction_attempt_limit") { right.call("more", stream = { error("shared cap") }) }
     }
 
     @Test fun successfulButUncommittedResponseIsRequestedAgainAfterResume() = runTest {
@@ -304,6 +326,21 @@ class CompactionCheckpointsTest {
         assertEquals(3, records.size)
         assertEquals(1, work.completedCount)
         assertFalse(work.block(0)!!.summary.contains("REJECTED_PARTIAL"))
+    }
+
+    @Test fun repeatedFullOutputsCloseToInputStopBeforeSixExpensiveTruncationsAndStayStopped() = runTest {
+        val work = CompactionCheckpoints().open("session", "request")
+        val records = mutableListOf<CompactionStreamAttempt>()
+        repeat(2) {
+            failure("compaction_truncated") {
+                session(work).call(records = records, stream = { flowOf(AIStreamChunk.Final(AIResponse(
+                    "unfinished", stopReason = "length", inputTokens = 10_014, outputTokens = 8_192))) })
+            }
+        }
+        assertEquals(2, records.size)
+        assertEquals(2, work.attempts)
+        assertEquals(2, work.failure?.truncated)
+        assertEquals(0, work.completedCount)
     }
 
     @Test fun exhaustedTruncationBudgetIsNotResetAcrossResume() = runTest {

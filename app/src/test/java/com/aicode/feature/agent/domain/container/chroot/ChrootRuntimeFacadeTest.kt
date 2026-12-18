@@ -4,6 +4,8 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
+import com.aicode.feature.agent.domain.container.MobileBuildConfigurator
+import com.aicode.feature.agent.domain.container.MobileBuildInitScriptConflict
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorization
@@ -127,7 +129,9 @@ class ChrootRuntimeFacadeTest {
         profile: ContainerProfile = this@ChrootRuntimeFacadeTest.profile,
         recoveryFile: File = File(temporary.newFolder(), "runtime.bin"),
         installerFactory: ((RootAuthorityCoordinator, CoroutineScope) -> ChrootInstanceInstaller)? = null,
-        controlFactory: (ChrootLaunch) -> ChrootControlTransport = { error("No background request may start a control channel") }
+        controlFactory: (ChrootLaunch) -> ChrootControlTransport = { error("No background request may start a control channel") },
+        mobileBuild: MobileBuildConfigurator? = null,
+        startupMessage: (Int) -> String = { "CHROOT runtime could not start the requested task" }
     ): Fixture {
         val rootRepository = RootAccessSettingsRepository(RootMemoryDataStore(), backgroundScope)
         val authority = RootAuthorityCoordinator(rootRepository, backgroundScope)
@@ -208,7 +212,7 @@ class ChrootRuntimeFacadeTest {
             "/data/user/0/com.moli/files/chroot-home/${instance.id}", ChrootAppIdentity(10445, 10445, listOf(3003)),
             emptyList(), "nameserver 223.5.5.5\n")
         return Fixture(ChrootRuntimeFacade(authority, manager, recovery, installer, settings, runtimeFactory, sources::capture,
-            temporary.newFolder(), scope),
+            temporary.newFolder(), scope, mobileBuild, startupMessage = startupMessage),
             manager, authority, factory, sources, scope, revision, { configurationRevocation.get().invoke() },
             runtimeFactory, session, { session.value = null; sessionRevocation.get().invoke() },
             installer, failedInstances, settings, snapshot, unpublishedInstalls, recovery, diagnostics, removalPending, storedProfiles)
@@ -690,6 +694,160 @@ class ChrootRuntimeFacadeTest {
         override fun destroy() = finish()
     }
 
+    private val homeIdentity = ChrootFileIdentity(instance.device, instance.inode)
+
+    private suspend fun TestScope.mobileBuildFixture(
+        configurator: MobileBuildConfigurator,
+        profile: ContainerProfile = this@ChrootRuntimeFacadeTest.profile,
+        controlFactory: (ChrootLaunch) -> ChrootControlTransport = { error("No task should start") }
+    ): Fixture {
+        val mount = ChrootMount(ChrootMountKind.DIRECTORY, false,
+            "/data/user/0/com.moli/files/chroot-home/${instance.id}", "/root", homeIdentity)
+        coEvery { configurator.withChrootLaunch<ChrootLaunchHandle>(any()) } coAnswers {
+            arg<suspend () -> ChrootLaunchHandle>(0)()
+        }
+        return fixture(profile, mobileBuild = configurator, controlFactory = controlFactory, startupMessage = {
+            when (it) {
+                com.aicode.R.string.mobile_build_init_conflict -> "Mobile build conflict"
+                com.aicode.R.string.mobile_build_chroot_sync_failed -> "Sync failed"
+                else -> "CHROOT startup failed"
+            }
+        }).also { fixture ->
+            every { fixture.sources.capture(profile, workspace) } returns ChrootAppSources(profile, workspace,
+                mount.source, ChrootAppIdentity(10445, 10445, listOf(3003)), listOf(mount), "nameserver 223.5.5.5\n")
+        }
+    }
+
+    @Test fun conflictingMobileBuildInitScriptStopsTheChrootTaskBeforeNativeLaunch() = runTest {
+        val configurator = mockk<MobileBuildConfigurator>()
+        every { configurator.prepareMountedHome(profile, homeIdentity) } throws MobileBuildInitScriptConflict()
+        mobileBuildFixture(configurator).use { fixture ->
+            val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+            val failure = awaitIo {
+                runCatching { fixture.facade.startStdio(capture, "/bin/true", emptyList()) }.exceptionOrNull()
+            }
+            assertTrue(failure is ChrootMobileBuildSyncException)
+            assertEquals("Mobile build conflict", failure?.message)
+            assertTrue(failure?.cause is MobileBuildInitScriptConflict)
+            assertNull((failure as ChrootMobileBuildSyncException).recovery)
+            verify(exactly = 0) { fixture.factory.captureHelper() }
+            verify(exactly = 0) { fixture.factory.start(any()) }
+            verify(exactly = 1) { configurator.prepareMountedHome(profile, homeIdentity) }
+        }
+    }
+
+    @Test fun damagedPropertiesAllowOnlyOneFixedRecoveryPtyForTheFailedInteractiveBinding() = runTest {
+        val profile = this@ChrootRuntimeFacadeTest.profile.copy(env = mapOf("ENV" to "/root/auto.sh", "BASH_ENV" to "/root/auto.sh"))
+        val configurator = mockk<MobileBuildConfigurator>()
+        every { configurator.prepareMountedHome(profile, homeIdentity) } throws IOException("Invalid mobile build property block")
+        val process = TaskProcess()
+        val launch = AtomicReference<ChrootLaunch>()
+        mobileBuildFixture(configurator, profile) { spec ->
+            launch.set(spec)
+            object : ChrootControlTransport {
+                override suspend fun awaitHelper() = Unit
+                override fun trySend(type: ChrootFrameType, body: ByteArray) = true
+                override fun close() = Unit
+            }
+        }.use { fixture ->
+            val facade = fixture.facade
+            val terminal = RuntimeOwner(RuntimeOwnerKind.TERMINAL, "term-1")
+            suspend fun capture() = facade.capture(profile, 7, workspace, terminal, "source-1") {}
+            val current = capture()
+            val interactive = ChrootEnvironmentTool.interactiveCommand("/bin/sh")
+            suspend fun rejected(block: suspend () -> LocalRuntimeProcess): ChrootMobileBuildSyncException {
+                val failure = awaitIo { runCatching { block() }.exceptionOrNull() }
+                assertTrue(failure is ChrootMobileBuildSyncException)
+                assertEquals("Sync failed", failure?.message)
+                return failure as ChrootMobileBuildSyncException
+            }
+            val agent = facade.capture(profile, 7, workspace, owner, "source-1") {}
+            assertNull(rejected { facade.startPty(agent, interactive) }.recovery)
+            assertNull(rejected { facade.startPty(current, listOf("/bin/sh", "-c", "true")) }.recovery)
+            assertNull(rejected { facade.startFileWorker(current) }.recovery)
+            val old = checkNotNull(rejected { facade.startPty(current, interactive) }.recovery)
+            val recovery = checkNotNull(rejected { facade.startPty(current, interactive) }.recovery)
+            val different = facade.capture(profile, 7, workspace, terminal, "source-2") {}
+            assertTrue(runCatching { facade.startMobileBuildRecoveryPty(current, old, 80, 24) }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { facade.startMobileBuildRecoveryPty(different, recovery, 80, 24) }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { facade.startMobileBuildRecoveryPty(agent, recovery, 80, 24) }.exceptionOrNull() is IllegalArgumentException)
+            verify(exactly = 0) { fixture.factory.captureHelper() }
+            every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+            every { fixture.factory.start(any()) } answers {
+                process.frame(ChrootFrameType.READY, launch.get().token())
+                process
+            }
+            try {
+                val task = facade.startMobileBuildRecoveryPty(capture(), recovery, 80, 24)
+                task.retainForTerminal(current::checkCurrent)
+                assertEquals(ChrootIoMode.PTY, launch.get().ioMode)
+                assertEquals(60_000, launch.get().leaseMs)
+                assertEquals(listOf("/bin/sh", "-i"), launch.get().argv)
+                assertEquals("/root", launch.get().cwd)
+                assertEquals("/root/auto.sh", current.profile?.env?.get("ENV"))
+                assertTrue("HOME=/root" in launch.get().environment)
+                assertFalse(launch.get().environment.any { it.startsWith("ENV=") || it.startsWith("BASH_ENV=") })
+                assertEquals(terminal.identity, launch.get().ownerIdentity)
+                verify(exactly = 5) { configurator.prepareMountedHome(profile, homeIdentity) }
+                assertTrue(runCatching { facade.startMobileBuildRecoveryPty(current, recovery, 80, 24) }.exceptionOrNull() is IOException)
+                assertNull(rejected { facade.startStdio(current, "/bin/true", emptyList()) }.recovery)
+                process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).array())
+                process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                process.finish()
+                assertEquals(LocalRuntimeCleanup.VERIFIED, awaitIo { task.awaitCleanup() })
+                val stale = checkNotNull(rejected { facade.startPty(current, interactive) }.recovery)
+                facade.revokeOwner(terminal)
+                assertTrue(runCatching { facade.startMobileBuildRecoveryPty(current, stale, 80, 24) }.exceptionOrNull() is CancellationException)
+                assertTrue(runCatching { facade.startMobileBuildRecoveryPty(capture(), stale, 80, 24) }.exceptionOrNull() is IOException)
+                verify(exactly = 1) { fixture.factory.start(any()) }
+            } finally { process.finish() }
+        }
+    }
+
+    @Test fun failureAfterVerifiedGradleAccessRepairStillBlocksTheOriginalTask() = runTest {
+        for (error in listOf(MobileBuildInitScriptConflict(), IOException("invalid block"))) {
+            val configurator = mockk<MobileBuildConfigurator>()
+            every { configurator.prepareMountedHome(profile, homeIdentity) } throws
+                ChrootGradleAccessRequired(instance, IOException("permissions")) andThenThrows error
+            val process = TaskProcess()
+            val launch = AtomicReference<ChrootLaunch>()
+            mobileBuildFixture(configurator) { spec ->
+                launch.set(spec)
+                object : ChrootControlTransport {
+                    override suspend fun awaitHelper() = Unit
+                    override fun trySend(type: ChrootFrameType, body: ByteArray): Boolean {
+                        if (type == ChrootFrameType.GO) {
+                            process.frame(ChrootFrameType.EXIT, ByteBuffer.allocate(8).array())
+                            process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+                            process.finish()
+                        }
+                        return true
+                    }
+                    override fun close() = Unit
+                }
+            }.use { fixture ->
+                every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
+                every { fixture.factory.start(any()) } answers {
+                    process.frame(ChrootFrameType.READY, launch.get().token())
+                    process
+                }
+                try {
+                    val capture = fixture.facade.capture(profile, 7, workspace, owner, "source-1") {}
+                    val failure = awaitIo {
+                        runCatching { fixture.facade.startStdio(capture, "/bin/true", emptyList()) }.exceptionOrNull()
+                    }
+                    assertTrue(failure is ChrootMobileBuildSyncException)
+                    assertSame(error, failure?.cause)
+                    assertEquals(if (error is MobileBuildInitScriptConflict) "Mobile build conflict" else "Sync failed", failure?.message)
+                    assertEquals(chrootGradleAccessCommand(instance, 10445, homeIdentity), launch.get().argv)
+                    assertEquals(5_000, launch.get().commandTimeoutMs)
+                    verify(exactly = 2) { configurator.prepareMountedHome(profile, homeIdentity) }
+                    verify(exactly = 1) { fixture.factory.start(any()) }
+                } finally { process.finish() }
+            }
+        }
+    }
+
     @Test fun defaultAllowChrootCaptureRemainsLaunchableAfterItsIssuanceTicketIsReleased() = runTest {
         val process = TaskProcess()
         val launch = AtomicReference<ChrootLaunch>()
@@ -947,6 +1105,10 @@ class ChrootRuntimeFacadeTest {
                 override fun trySend(type: ChrootFrameType, body: ByteArray) = true
                 override fun close() = Unit
             }
+        }, startupMessage = { resource ->
+            if (resource == com.aicode.R.string.container_chroot_legacy_instance) {
+                "This instance uses the legacy read-only format"
+            } else "CHROOT runtime could not start the requested task"
         }).use { fixture ->
             every { fixture.factory.captureHelper() } returns ChrootHelperIdentity("/trusted/helper", 1, 2, 3, "a".repeat(64))
             every { fixture.factory.start(any()) } answers {

@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container.chroot
 
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.MobileBuildGradleFiles
+import com.aicode.feature.agent.domain.container.MobileBuildInitScriptConflict
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import java.io.File
 import java.io.IOException
@@ -49,10 +50,43 @@ class ChrootAppSourcesTest {
         assertFalse(File(nextHome, ".gradle").exists())
         manager.changes(instance, identity, enabled.copy(enabled = false)).forEach { it.write(it.after) }
         assertArrayEquals(original, prop.readBytes())
+        assertFalse(File(gradle, "init.d/${MobileBuildGradleFiles.INIT_SCRIPT_NAME}").exists())
         manager.changes(replacement, null, enabled).forEach { it.write(it.after) }
         assertTrue(File(nextHome, ".gradle/gradle.properties").readText().contains("aicodeMobileBuild=true"))
         assertArrayEquals(original, prop.readBytes())
         assertFalse(File(files, "rootfs_${instance.id}").exists())
+    }
+
+    @Test
+    fun damagedManagedBlockKeepsTheReceiptAndFilesUntilManualRepairThenOrdinarySyncAndDisableWork() {
+        val files = temporary.newFolder()
+        val home = mobileHome(files, instance)
+        val identity = openHostChrootEntry(home, true).use { it.identity }
+        val manager = ChrootMobileBuildHomes(files, uid(files), ::openHostChrootEntry)
+        val properties = File(home, ".gradle/gradle.properties")
+        assertTrue(properties.parentFile!!.mkdir())
+        val original = "user=keep\r\nother=original".toByteArray()
+        properties.writeBytes(original)
+        val receipt = File(files, "chroot-dns/${instance.id}/.mobile-build")
+        val init = File(home, ".gradle/init.d/${MobileBuildGradleFiles.INIT_SCRIPT_NAME}")
+        manager.changes(instance, identity, enabled).forEach { it.write(it.after) }
+        val backup = properties.readText()
+        val damaged = backup.substringBefore(MobileBuildGradleFiles.END)
+        val receiptBefore = receipt.readBytes()
+        val scriptBefore = init.readBytes()
+        properties.writeText(damaged)
+        assertThrows(IOException::class.java) { manager.changes(instance, identity, enabled) }
+        assertThrows(IOException::class.java) { manager.changes(instance, null, MobileBuildSettings()) }
+        assertEquals(damaged, properties.readText())
+        assertArrayEquals(receiptBefore, receipt.readBytes())
+        assertArrayEquals(scriptBefore, init.readBytes())
+        properties.writeText(backup.removeSuffix("\n"))
+        manager.changes(instance, identity, enabled).forEach { it.write(it.after) }
+        assertEquals(backup, properties.readText())
+        manager.changes(instance, null, MobileBuildSettings()).forEach { it.write(it.after) }
+        assertArrayEquals(original, properties.readBytes())
+        assertFalse(init.exists())
+        assertEquals("", receipt.readText())
     }
 
     @Test
@@ -108,6 +142,52 @@ class ChrootAppSourcesTest {
         guestOwned = false
         manager.changes(instance, null, MobileBuildSettings()).forEach { it.write(it.after) }
         assertEquals("", properties.readText())
+    }
+
+    @Test
+    fun deferredOldHomeSyncReportsUserInitConflictAndPreservesAllOriginalFiles() {
+        val files = temporary.newFolder()
+        val home = mobileHome(files, instance)
+        val gradle = File(home, ".gradle").also { assertTrue(it.mkdir()) }
+        val init = File(gradle, "init.d").also { assertTrue(it.mkdir()) }
+        val properties = File(gradle, "gradle.properties").also { it.writeText("user=keep\n") }
+        val custom = File(init, MobileBuildGradleFiles.INIT_SCRIPT_NAME).also { it.writeText("// user-owned script\n") }
+        val propertiesBefore = properties.readBytes()
+        val customBefore = custom.readBytes()
+        val mounted = openHostChrootEntry(home, true).use { it.identity }
+        val gradleIdentity = openHostChrootEntry(gradle, true).use { it.identity }
+        val receipt = File(files, "chroot-dns/${instance.id}/.mobile-build")
+        val appUid = 10445
+        var guestOwned = true
+        val manager = ChrootMobileBuildHomes(files, appUid) { file, directory ->
+            val entry = openHostChrootEntry(file, directory)
+            val owner = if (guestOwned && entry.identity == gradleIdentity) 0 else appUid
+            PinnedChrootEntry(entry.path, entry.identity, owner, entry.links, entry.size, entry)
+        }
+
+        assertThrows(ChrootGradleAccessRequired::class.java) { manager.changes(instance, null, enabled) }
+        val pending = manager.changes(instance, null, enabled, deferPrivateHome = true).single()
+        assertEquals(receipt, pending.file)
+        pending.write(pending.after)
+        assertEquals("pending\n${instance.homeMarker()}", receipt.readText())
+        assertArrayEquals(propertiesBefore, properties.readBytes())
+        assertArrayEquals(customBefore, custom.readBytes())
+
+        guestOwned = false
+        val conflict = assertThrows(MobileBuildInitScriptConflict::class.java) {
+            manager.changes(instance, mounted, enabled)
+        }
+        assertTrue(conflict.message.orEmpty().contains("init script"))
+        assertArrayEquals(propertiesBefore, properties.readBytes())
+        assertArrayEquals(customBefore, custom.readBytes())
+        assertEquals("pending\n${instance.homeMarker()}", receipt.readText())
+
+        val disabled = enabled.copy(enabled = false)
+        manager.changes(instance, null, disabled).forEach { it.write(it.after) }
+        assertEquals("", receipt.readText())
+        assertTrue(manager.changes(instance, mounted, disabled).isEmpty())
+        assertArrayEquals(propertiesBefore, properties.readBytes())
+        assertArrayEquals(customBefore, custom.readBytes())
     }
 
     @Test

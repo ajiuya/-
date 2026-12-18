@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="chat_compressing_context_progress">Compressing context %1$d%%</string>
+    <string name="compaction_phase_preparing">Preparing history</string>
+    <string name="compaction_phase_summarizing">Blocks summarized: %1$d</string>
+    <string name="compaction_phase_merging">Blocks: %1$d · Merge level %2$d</string>
+    <string name="compaction_phase_validating">Checking summary</string>
+    <string name="compaction_phase_saving">Saving summary</string>
+    <string name="compaction_detail_elapsed">%1$s · %2$d:%3$02d</string>
+    <string name="compaction_detail_stream">Attempts: %1$d/%2$d · Characters received this round: %3$d</string>
+    <string name="compaction_retry_length">Output limit reached. Retrying with a shorter summary.</string>
+    <string name="compaction_retry_network">Connection interrupted. Retrying.</string>
+    <string name="compaction_retry_timeout">Response timed out. Retrying.</string>
+    <string name="compaction_retry_rate">Rate limited. Retrying.</string>
+    <string name="compaction_retry_service">Service temporarily unavailable. Retrying.</string>
 </resources>

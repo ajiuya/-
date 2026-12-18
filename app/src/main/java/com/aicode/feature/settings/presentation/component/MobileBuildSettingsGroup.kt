@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -22,16 +24,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -51,16 +56,16 @@ internal fun MobileBuildSettingsGroup(
     saving: Boolean,
     @StringRes error: Int?,
     optionsSavedVersion: Long,
+    optionsSaveOwnerId: String = "",
     onSetEnabled: (Boolean) -> Unit,
     onSaveOptions: (MobileBuildSettings) -> Unit,
     onClearError: () -> Unit = {}
 ) {
-    var showOptions by rememberSaveable { mutableStateOf(false) }
-    var savedVersionAtOpen by remember { mutableLongStateOf(optionsSavedVersion) }
-
-    LaunchedEffect(showOptions, optionsSavedVersion) {
-        if (showOptions && optionsSavedVersion > savedVersionAtOpen) showOptions = false
-    }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var submittedBy by rememberSaveable { mutableStateOf<String?>(null) }
+    var versionAtSubmit by rememberSaveable { mutableLongStateOf(0L) }
+    val saved = submittedBy == optionsSaveOwnerId && optionsSavedVersion > versionAtSubmit
+    val showOptions = editing && !saved
 
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
         SettingsGroupHeader(text = stringResource(R.string.mobile_build_title))
@@ -89,13 +94,16 @@ internal fun MobileBuildSettingsGroup(
                     stringResource(if (settings.daemonEnabled) R.string.mobile_build_on else R.string.mobile_build_off),
                     stringResource(if (settings.parallelEnabled) R.string.mobile_build_on else R.string.mobile_build_off),
                     settings.maxWorkers,
-                    mobileBuildHeapLabel(settings.testHeapMb)
+                    mobileBuildHeapLabel(settings.testHeapMb),
+                    stringResource(if (settings.kotlinIncrementalEnabled) R.string.mobile_build_on else R.string.mobile_build_off),
+                    stringResource(if (settings.configurationCacheEnabled) R.string.mobile_build_on else R.string.mobile_build_off),
+                    settings.testMaxParallelForks
                 ),
                 enabled = !saving,
                 onClick = {
                     onClearError()
-                    savedVersionAtOpen = optionsSavedVersion
-                    showOptions = true
+                    submittedBy = null
+                    editing = true
                 }
             )
         }
@@ -106,37 +114,87 @@ internal fun MobileBuildSettingsGroup(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (!showOptions) {
-            error?.let {
-                Text(
-                    text = stringResource(it),
-                    modifier = Modifier.padding(horizontal = Spacing.md),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
+            error?.let { MobileBuildMessage(it) }
         }
     }
 
-    if (showOptions) {
-        MobileBuildOptionsSheet(
-            settings = settings,
-            saving = saving,
-            error = error,
-            onSave = onSaveOptions,
-            onDismiss = {
-                if (!saving) {
-                    showOptions = false
-                    onClearError()
-                }
+    if (editing) {
+        val draft = rememberMobileBuildDraft(settings)
+        if (saved) {
+            SideEffect {
+                editing = false
+                submittedBy = null
             }
-        )
+        } else {
+            MobileBuildOptionsSheet(
+                settings = settings,
+                draft = draft,
+                saving = saving,
+                error = error,
+                onSave = {
+                    submittedBy = optionsSaveOwnerId
+                    versionAtSubmit = optionsSavedVersion
+                    onSaveOptions(it)
+                },
+                onDismiss = {
+                    if (!saving) {
+                        editing = false
+                        submittedBy = null
+                        onClearError()
+                    }
+                }
+            )
+        }
     }
 }
+
+@Composable
+private fun MobileBuildMessage(@StringRes message: Int) {
+    val pending = message == R.string.mobile_build_chroot_pending
+    val modifier = if (pending) {
+        val requester = remember { BringIntoViewRequester() }
+        var placed by remember { mutableStateOf(false) }
+        if (placed) LaunchedEffect(requester) { requester.bringIntoView() }
+        Modifier.bringIntoViewRequester(requester).onPlaced { placed = true }
+    } else Modifier
+    Text(
+        text = stringResource(message),
+        modifier = modifier.padding(horizontal = Spacing.md),
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (pending) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+    )
+}
+
+private val MobileBuildDraftSaver = listSaver<MobileBuildSettings, Any>(
+    save = {
+        listOf(
+            it.gradleHeapMb, it.daemonEnabled, it.parallelEnabled, it.maxWorkers,
+            it.testHeapMb, it.kotlinIncrementalEnabled, it.configurationCacheEnabled, it.testMaxParallelForks
+        )
+    },
+    restore = {
+        MobileBuildSettings(
+            gradleHeapMb = it[0] as Int,
+            daemonEnabled = it[1] as Boolean,
+            parallelEnabled = it[2] as Boolean,
+            maxWorkers = it[3] as Int,
+            testHeapMb = it[4] as Int,
+            kotlinIncrementalEnabled = it[5] as Boolean,
+            configurationCacheEnabled = it[6] as Boolean,
+            testMaxParallelForks = it[7] as Int
+        )
+    }
+)
+
+@Composable
+private fun rememberMobileBuildDraft(settings: MobileBuildSettings) =
+    rememberSaveable(stateSaver = MobileBuildDraftSaver) { mutableStateOf(settings) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MobileBuildOptionsSheet(
     settings: MobileBuildSettings,
+    draft: MutableState<MobileBuildSettings>,
     saving: Boolean,
     @StringRes error: Int?,
     onSave: (MobileBuildSettings) -> Unit,
@@ -153,7 +211,7 @@ private fun MobileBuildOptionsSheet(
         sheetState = sheetState,
         sheetGesturesEnabled = !saving
     ) {
-        MobileBuildOptionsForm(settings, saving, error, onSave, onDismiss)
+        MobileBuildOptionsForm(settings, saving, error, onSave, onDismiss, draft)
     }
 }
 
@@ -163,13 +221,10 @@ internal fun MobileBuildOptionsForm(
     saving: Boolean,
     @StringRes error: Int?,
     onSave: (MobileBuildSettings) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    draftState: MutableState<MobileBuildSettings> = rememberMobileBuildDraft(settings)
 ) {
-    var gradleHeapMb by rememberSaveable { mutableIntStateOf(settings.gradleHeapMb) }
-    var daemonEnabled by rememberSaveable { mutableStateOf(settings.daemonEnabled) }
-    var parallelEnabled by rememberSaveable { mutableStateOf(settings.parallelEnabled) }
-    var maxWorkers by rememberSaveable { mutableIntStateOf(settings.maxWorkers) }
-    var testHeapMb by rememberSaveable { mutableIntStateOf(settings.testHeapMb) }
+    var draft by draftState
 
     Column(
         modifier = Modifier
@@ -194,15 +249,15 @@ internal fun MobileBuildOptionsForm(
                 title = gradleHeapTitle,
                 trailing = {
                     Text(
-                        text = mobileBuildHeapLabel(gradleHeapMb),
+                        text = mobileBuildHeapLabel(draft.gradleHeapMb),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             )
             Slider(
-                value = gradleHeapMb / 1024f,
-                onValueChange = { gradleHeapMb = (it * 1024f).roundToInt() },
+                value = draft.gradleHeapMb / 1024f,
+                onValueChange = { draft = draft.copy(gradleHeapMb = (it * 1024f).roundToInt()) },
                 valueRange = MobileBuildSettings.GRADLE_HEAP_OPTIONS.first() / 1024f..
                     MobileBuildSettings.GRADLE_HEAP_OPTIONS.last() / 1024f,
                 steps = MobileBuildSettings.GRADLE_HEAP_OPTIONS.size - 2,
@@ -238,8 +293,8 @@ internal fun MobileBuildOptionsForm(
                 subtitle = stringResource(R.string.mobile_build_daemon_hint),
                 trailing = {
                     AppSwitch(
-                        checked = daemonEnabled,
-                        onCheckedChange = { daemonEnabled = it },
+                        checked = draft.daemonEnabled,
+                        onCheckedChange = { draft = draft.copy(daemonEnabled = it) },
                         enabled = !saving,
                         modifier = Modifier.semantics { contentDescription = daemonTitle }
                     )
@@ -252,10 +307,38 @@ internal fun MobileBuildOptionsForm(
                 subtitle = stringResource(R.string.mobile_build_parallel_hint),
                 trailing = {
                     AppSwitch(
-                        checked = parallelEnabled,
-                        onCheckedChange = { parallelEnabled = it },
+                        checked = draft.parallelEnabled,
+                        onCheckedChange = { draft = draft.copy(parallelEnabled = it) },
                         enabled = !saving,
                         modifier = Modifier.semantics { contentDescription = parallelTitle }
+                    )
+                }
+            )
+            SettingsDivider()
+            val kotlinIncrementalTitle = stringResource(R.string.mobile_build_kotlin_incremental)
+            SettingsRow(
+                title = kotlinIncrementalTitle,
+                subtitle = stringResource(R.string.mobile_build_kotlin_incremental_hint),
+                trailing = {
+                    AppSwitch(
+                        checked = draft.kotlinIncrementalEnabled,
+                        onCheckedChange = { draft = draft.copy(kotlinIncrementalEnabled = it) },
+                        enabled = !saving,
+                        modifier = Modifier.semantics { contentDescription = kotlinIncrementalTitle }
+                    )
+                }
+            )
+            SettingsDivider()
+            val configurationCacheTitle = stringResource(R.string.mobile_build_configuration_cache)
+            SettingsRow(
+                title = configurationCacheTitle,
+                subtitle = stringResource(R.string.mobile_build_configuration_cache_hint),
+                trailing = {
+                    AppSwitch(
+                        checked = draft.configurationCacheEnabled,
+                        onCheckedChange = { draft = draft.copy(configurationCacheEnabled = it) },
+                        enabled = !saving,
+                        modifier = Modifier.semantics { contentDescription = configurationCacheTitle }
                     )
                 }
             )
@@ -264,10 +347,10 @@ internal fun MobileBuildOptionsForm(
                 title = stringResource(R.string.mobile_build_workers),
                 hint = stringResource(R.string.mobile_build_workers_hint),
                 options = MobileBuildSettings.WORKER_OPTIONS,
-                selected = maxWorkers,
+                selected = draft.maxWorkers,
                 enabled = !saving,
                 label = { stringResource(R.string.mobile_build_worker_option, it) },
-                onSelect = { maxWorkers = it }
+                onSelect = { draft = draft.copy(maxWorkers = it) }
             )
             SettingsDivider()
             val testHeapTitle = stringResource(R.string.mobile_build_test_heap)
@@ -275,15 +358,15 @@ internal fun MobileBuildOptionsForm(
                 title = testHeapTitle,
                 trailing = {
                     Text(
-                        text = mobileBuildHeapLabel(testHeapMb),
+                        text = mobileBuildHeapLabel(draft.testHeapMb),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             )
             Slider(
-                value = testHeapMb / 1024f,
-                onValueChange = { testHeapMb = (it * 1024f).roundToInt() },
+                value = draft.testHeapMb / 1024f,
+                onValueChange = { draft = draft.copy(testHeapMb = (it * 1024f).roundToInt()) },
                 valueRange = MobileBuildSettings.TEST_HEAP_OPTIONS.first() / 1024f..
                     MobileBuildSettings.TEST_HEAP_OPTIONS.last() / 1024f,
                 steps = MobileBuildSettings.TEST_HEAP_OPTIONS.size - 2,
@@ -312,13 +395,23 @@ internal fun MobileBuildOptionsForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            SettingsDivider()
+            MobileBuildOptionChoices(
+                title = stringResource(R.string.mobile_build_test_forks),
+                hint = stringResource(R.string.mobile_build_test_forks_hint),
+                options = MobileBuildSettings.TEST_FORK_OPTIONS,
+                selected = draft.testMaxParallelForks,
+                enabled = !saving,
+                label = { stringResource(R.string.mobile_build_worker_option, it) },
+                onSelect = { draft = draft.copy(testMaxParallelForks = it) }
+            )
         }
         Text(
             text = stringResource(R.string.mobile_build_scope_hint),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        error?.let {
+        error?.takeUnless { it == R.string.mobile_build_chroot_pending }?.let {
             Text(
                 text = stringResource(it),
                 style = MaterialTheme.typography.bodyMedium,
@@ -326,19 +419,7 @@ internal fun MobileBuildOptionsForm(
             )
         }
         Button(
-            onClick = {
-                if (!saving) {
-                    onSave(
-                        settings.copy(
-                            gradleHeapMb = gradleHeapMb,
-                            daemonEnabled = daemonEnabled,
-                            parallelEnabled = parallelEnabled,
-                            maxWorkers = maxWorkers,
-                            testHeapMb = testHeapMb
-                        )
-                    )
-                }
-            },
+            onClick = { if (!saving) onSave(draft.copy(enabled = settings.enabled)) },
             enabled = !saving,
             modifier = Modifier.fillMaxWidth()
         ) {

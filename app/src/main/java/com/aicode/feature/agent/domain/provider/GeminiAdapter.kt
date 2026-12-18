@@ -43,6 +43,8 @@ class GeminiAdapter @Inject constructor(
     private val api: GeminiApi
 ) : AIProvider {
 
+    internal fun compactionPeer() = GeminiAdapter(api)
+
     override var apiKey = ""
     override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
@@ -320,6 +322,7 @@ class GeminiAdapter @Inject constructor(
                                         val part = partEl.asJsonObject
                                         val isThought = part.get("thought")?.asBoolean == true
                                         if (part.has("functionCall")) {
+                                            coroutineContext[StreamOutputFence]?.block()
                                             firstContent.receivedContent()
                                             onContent()
                                             budget.add(part.toString())
@@ -343,6 +346,7 @@ class GeminiAdapter @Inject constructor(
                                             }
                                         }
                                         part.inlineImagePart()?.let { img ->
+                                            coroutineContext[StreamOutputFence]?.block()
                                             images.add(img)
                                             firstContent.receivedContent()
                                             onContent()
@@ -546,7 +550,7 @@ class GeminiAdapter @Inject constructor(
                         requestBaseUrl = endpoint
                     }
                     withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
-                    val acc = GeminiInteractionsStreamAccumulator()
+                    val acc = GeminiInteractionsStreamAccumulator(coroutineContext[StreamOutputFence])
 
                     val body = firstContent.awaitBody(api.streamInteraction(
                         url = resolveInteractionsUrl(endpoint, stream = true),

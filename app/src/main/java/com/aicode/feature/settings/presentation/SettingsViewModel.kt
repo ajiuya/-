@@ -81,6 +81,7 @@ import com.aicode.feature.settings.data.repository.SubagentTierSettingsRepositor
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.settings.data.repository.ExecutionModeRepository
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
+import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.settings.data.repository.AgentSoundSettingsRepository
 import com.aicode.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aicode.feature.settings.data.repository.LiveNotificationSettingsRepository
@@ -2456,6 +2457,12 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             generalSettingsRepository.setMaxNetworkRetries(count)
         }
+    }
+
+    val streamRecovery get() = generalSettingsRepository.streamRecoveryFlow
+
+    fun updateStreamRecovery(change: (StreamRecoverySettings) -> StreamRecoverySettings) {
+        viewModelScope.launch { generalSettingsRepository.updateStreamRecovery(change) }
     }
 
     fun setSftpChannelLimit(value: Int): Job = viewModelScope.launch {

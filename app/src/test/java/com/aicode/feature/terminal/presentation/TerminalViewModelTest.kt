@@ -9,6 +9,8 @@ import com.aicode.feature.agent.domain.container.ContainerInitState
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildSyncException
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
@@ -695,6 +697,182 @@ class TerminalViewModelTest {
     }
 
     @Test
+    fun chrootMobileBuildFailureIsShownWithoutReplacingExistingTerminalPreparationState() {
+        val failure = ChrootMobileBuildSyncException("Mobile build conflict", IOException("custom init file"))
+        coEvery { localManager.createInteractiveTab() } throws failure
+        createViewModel()
+        viewModel.newTab()
+        settle()
+        assertFalse(viewModel.creatingTab.value)
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        val event = checkNotNull(viewModel.terminalStartupError.value)
+        assertEquals("Mobile build conflict", event.message)
+        verify(exactly = 1) { FileLogger.e(any(), any(), failure) }
+
+        viewModel.newTab()
+        settle()
+        val next = checkNotNull(viewModel.terminalStartupError.value)
+        assertNotSame(event, next)
+        viewModel.clearTerminalStartupError(event)
+        assertSame(next, viewModel.terminalStartupError.value)
+        viewModel.clearTerminalStartupError(next)
+        assertNull(viewModel.terminalStartupError.value)
+    }
+
+    @Test
+    fun initialSyncFailureOffersExplicitRecoveryOnceWithoutReplayingTheInitialTab() {
+        val recovery = MobileBuildRecovery()
+        val failure = ChrootMobileBuildSyncException("Sync failed", IOException(), recovery)
+        coEvery { localManager.ensureInitialTab() } throws failure
+        coEvery { localManager.createMobileBuildRecoveryTab(recovery) } returns "term-1"
+        createViewModel()
+        assertEquals(TerminalViewModel.PrepareState.Error("Sync failed", recovery), viewModel.prepareState.value)
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        viewModel.openMobileBuildRecovery(MobileBuildRecovery())
+        repeat(2) { viewModel.openMobileBuildRecovery(recovery) }
+        settle()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        coVerify(exactly = 1) { localManager.ensureInitialTab() }
+        coVerify(exactly = 1) { localManager.createMobileBuildRecoveryTab(recovery) }
+        coVerify(exactly = 0) { localManager.createInteractiveTab() }
+    }
+
+    @Test
+    fun closingAVisibleInitialErrorRetiresRecoveryWithoutRestartingAnyTab() {
+        val recovery = MobileBuildRecovery()
+        coEvery { localManager.ensureInitialTab() } throws ChrootMobileBuildSyncException("Sync failed", IOException(), recovery)
+        createViewModel()
+        assertSame(recovery, (viewModel.prepareState.value as TerminalViewModel.PrepareState.Error).recovery)
+        viewModel.onTerminalScreenClosed()
+        viewModel.onTerminalScreenOpened()
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        coVerify(exactly = 1) { localManager.ensureInitialTab() }
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        coVerify(exactly = 0) { localManager.createInteractiveTab() }
+        viewModel.newTab()
+        settle()
+        coVerify(exactly = 1) { localManager.createInteractiveTab() }
+    }
+
+    @Test
+    fun closingBeforeInitialOrNewTabSyncFailureRetiresOnlyThatScreensPrompts() {
+        val initial = lateResult<Unit>()
+        val additional = lateResult<String>()
+        val recovery = MobileBuildRecovery()
+        coEvery { localManager.ensureInitialTab() } coAnswers { initial.await() }
+        coEvery { localManager.createInteractiveTab() } coAnswers { additional.await() }
+        createViewModel()
+        viewModel.onTerminalScreenClosed()
+        assertFalse(initial.job!!.isCancelled)
+        viewModel.onTerminalScreenOpened()
+        initial.fail(ChrootMobileBuildSyncException("Sync failed", IOException(), recovery))
+        settle()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        viewModel.openMobileBuildRecovery(recovery)
+        viewModel.newTab()
+        settle()
+        viewModel.onTerminalScreenClosed()
+        assertFalse(additional.job!!.isCancelled)
+        viewModel.onTerminalScreenOpened()
+        additional.fail(ChrootMobileBuildSyncException("Sync failed", IOException(), recovery))
+        settle()
+        assertNull(viewModel.terminalStartupError.value)
+        assertFalse(viewModel.creatingTab.value)
+        viewModel.openMobileBuildRecovery(recovery)
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        val next = MobileBuildRecovery()
+        coEvery { localManager.createInteractiveTab() } throws ChrootMobileBuildSyncException("Sync failed", IOException(), next)
+        viewModel.newTab()
+        settle()
+        assertSame(next, viewModel.terminalStartupError.value?.recovery)
+    }
+
+    @Test
+    fun changingProfileWhileClosedCannotPublishRecoveryAndFailedRecoveryIsRetired() {
+        createViewModel()
+        viewModel.onTerminalScreenClosed()
+        val recovery = MobileBuildRecovery()
+        coEvery { localManager.ensureInitialTab() } throws ChrootMobileBuildSyncException("Sync failed", IOException(), recovery)
+        profileRevision.value++
+        settle()
+        viewModel.onTerminalScreenOpened()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        profileRevision.value++
+        settle()
+        every { context.getString(R.string.mobile_build_recovery_failed) } returns "Recovery failed"
+        coEvery { localManager.createMobileBuildRecoveryTab(recovery) } throws IOException("unavailable")
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        val failure = viewModel.prepareState.value as TerminalViewModel.PrepareState.Error
+        assertEquals("Recovery failed", failure.message)
+        assertNull(failure.recovery)
+        viewModel.onTerminalScreenClosed()
+        viewModel.onTerminalScreenOpened()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        coVerify(exactly = 1) { localManager.createMobileBuildRecoveryTab(any()) }
+    }
+
+    @Test
+    fun recoveryOnlyUsesCurrentNewTabFailureAndCannotCrossProfileChanges() {
+        val recovery = MobileBuildRecovery()
+        coEvery { localManager.createInteractiveTab() } throws ChrootMobileBuildSyncException("Sync failed", IOException(), recovery)
+        coEvery { localManager.createMobileBuildRecoveryTab(recovery) } returns "term-2"
+        createViewModel()
+        viewModel.newTab()
+        settle()
+        val event = checkNotNull(viewModel.terminalStartupError.value)
+        assertSame(recovery, event.recovery)
+        viewModel.clearTerminalStartupError(event)
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        viewModel.newTab()
+        settle()
+        profileRevision.value++
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        assertNull(viewModel.terminalStartupError.value)
+        coVerify(exactly = 0) { localManager.createMobileBuildRecoveryTab(any()) }
+        viewModel.newTab()
+        settle()
+        repeat(2) { viewModel.openMobileBuildRecovery(recovery) }
+        settle()
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        assertNull(viewModel.terminalStartupError.value)
+        coVerify(exactly = 1) { localManager.createMobileBuildRecoveryTab(recovery) }
+        coVerify(exactly = 0) { remoteManager.createInteractiveTab() }
+    }
+
+    @Test
+    fun failedRecoveryRequiresOrdinaryRetryAndDoesNotCloseExistingTabs() {
+        val recovery = MobileBuildRecovery()
+        every { context.getString(R.string.mobile_build_recovery_failed) } returns "Recovery failed"
+        coEvery { localManager.createInteractiveTab() } throws ChrootMobileBuildSyncException("Sync failed", IOException(), recovery)
+        coEvery { localManager.createMobileBuildRecoveryTab(recovery) } throws IOException("stale")
+        createViewModel()
+        viewModel.newTab()
+        settle()
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        assertFalse(viewModel.creatingTab.value)
+        assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        val error = checkNotNull(viewModel.terminalStartupError.value)
+        assertEquals("Recovery failed", error.message)
+        assertNull(error.recovery)
+        viewModel.openMobileBuildRecovery(recovery)
+        settle()
+        coVerify(exactly = 1) { localManager.createMobileBuildRecoveryTab(any()) }
+        verify(exactly = 0) { localManager.closeTab(any()) }
+    }
+
+    @Test
     fun createFailureKeepsThePreparedStateAndReleasesTheCreatingFlag() {
         coEvery { localManager.createInteractiveTab() } throws IOException("PTY unavailable")
         createViewModel()
@@ -702,6 +880,7 @@ class TerminalViewModelTest {
         settle()
         assertFalse(viewModel.creatingTab.value)
         assertEquals(TerminalViewModel.PrepareState.Ready, viewModel.prepareState.value)
+        assertNull(viewModel.terminalStartupError.value)
         verify(exactly = 1) { FileLogger.e(any(), any(), any()) }
         verify(exactly = 0) { localManager.closeTab(any()) }
     }

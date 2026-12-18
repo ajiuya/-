@@ -43,12 +43,22 @@ internal class CompactionStreamSession(
     val policy: CompactionStreamPolicy = CompactionStreamPolicy(),
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
-    private val started = now()
-    var attempts: Int = 0
-        private set
-    val elapsedMs: Long get() = (now() - started).coerceAtLeast(0)
+    private class Budget(val started: Long) {
+        @Volatile var attempts = 0
+        var work: CompactionCheckpoints.Work? = null
+
+        @Synchronized fun consume(limit: Int) {
+            if (attempts >= limit) throw CompactionStreamException("compaction_attempt_limit")
+            attempts++
+            work?.attempts = attempts
+        }
+    }
+
+    private var budget = Budget(now())
+    val attempts: Int get() = budget.attempts
+    val elapsedMs: Long get() = (now() - budget.started).coerceAtLeast(0)
     private data class Done<T>(val value: T)
-    private var work: CompactionCheckpoints.Work? = null
+    private var work: CompactionCheckpoints.Track? = null
     private var onCheckpoint: () -> Unit = {}
     private var blockIndex = 0
     private var pendingBlock: CompactionCheckpoints.Block? = null
@@ -57,8 +67,15 @@ internal class CompactionStreamSession(
     fun restore(checkpoint: CompactionCheckpoints.Work, onUpdate: () -> Unit) {
         check(attempts == 0 && work == null)
         work = checkpoint
-        attempts = checkpoint.attempts
+        budget.work = checkpoint
+        budget.attempts = checkpoint.attempts
         onCheckpoint = onUpdate
+    }
+
+    fun secondary(): CompactionStreamSession = CompactionStreamSession(policy, now).also {
+        it.budget = budget
+        it.work = budget.work?.secondary
+        it.onCheckpoint = onCheckpoint
     }
 
     fun materialBudget(default: Int): Int = work?.block(blockIndex)?.materialBudget
@@ -100,8 +117,8 @@ internal class CompactionStreamSession(
             return completed.summary
         }
         val previousFailure = work?.failure?.takeIf { it.index == blockIndex }
-        if (previousFailure?.code == "compaction_ws_outcome_unknown" ||
-            (!retryLocalTimeouts && previousFailure?.code in setOf("compaction_first_chunk_timeout", "compaction_idle_timeout"))) {
+        if (previousFailure?.saturated == true || previousFailure?.code == "compaction_ws_outcome_unknown" ||
+            (!retryLocalTimeouts && previousFailure?.code in setOf("compaction_first_chunk_timeout", "compaction_idle_timeout", "compaction_total_timeout"))) {
             throw CompactionStreamException(requireNotNull(previousFailure).code)
         }
         var retryableFailures = previousFailure?.retryable ?: 0
@@ -129,8 +146,8 @@ internal class CompactionStreamSession(
             var lastEmission = Long.MIN_VALUE
             var errorCode: String? = null
             var failure: CompactionStreamException? = null
-            attempts++
-            work?.attempts = attempts
+            var saturated = false
+            budget.consume(policy.maxAttempts)
             onCheckpoint()
             suspend fun update(state: CompactionStreamState, error: String? = null, force: Boolean = false) {
                 val time = now()
@@ -239,9 +256,15 @@ internal class CompactionStreamSession(
             } catch (error: Exception) {
                 failure = CompactionStreamErrors.classify(error)
                 errorCode = failure.code
-                if (failure.code == "compaction_truncated") truncationFailures++ else retryableFailures++
+                if (failure.code == "compaction_truncated") {
+                    truncationFailures++
+                    val input = response?.inputTokens ?: 0
+                    // 已经缩块仍生成大段未完摘要，输入也接近输出时，继续对半切只会生成更多碎块。
+                    saturated = outputTokens >= 4_096 && (truncationFailures >= 3 ||
+                        (truncationFailures >= 2 && input.toLong() in 1L..outputTokens * 2L))
+                } else retryableFailures++
                 work?.failure = CompactionCheckpoints.Failure(blockIndex, materialBudget(), retryableFailures,
-                    truncationFailures, failure.code)
+                    truncationFailures, failure.code, saturated)
                 onCheckpoint()
             } finally {
                 val record = CompactionStreamAttempt(response, outputTokens,
@@ -264,10 +287,7 @@ internal class CompactionStreamSession(
             } else {
                 retryableFailures >= policy.attemptsPerBlock
             }
-            work?.failure = CompactionCheckpoints.Failure(blockIndex, materialBudget(), retryableFailures,
-                truncationFailures, error.code)
-            onCheckpoint()
-            if (!error.retryable || exhausted) throw error
+            if (!error.retryable || exhausted || saturated) throw error
             if (attempts >= policy.maxAttempts) throw CompactionStreamException("compaction_attempt_limit")
             received = 0
             update(CompactionStreamState.RETRYING, error.code, force = true)

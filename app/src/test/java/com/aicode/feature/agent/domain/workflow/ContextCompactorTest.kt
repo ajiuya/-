@@ -5,6 +5,7 @@ import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.dao.RecoveryDaoFixture
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
+import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryStatus
@@ -23,6 +24,7 @@ import com.aicode.feature.agent.domain.provider.AnthropicAdapter
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
 import com.aicode.feature.agent.domain.provider.KeyRoutingWireFixture
 import com.aicode.feature.agent.domain.provider.KeySwitchOutcome
+import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -852,6 +854,74 @@ class ContextCompactorTest {
         assertTrue((0..2).all { CompactionText.tokens(material(requests[it + 1])) < CompactionText.tokens(material(requests[it])) })
         assertTrue(requests.none { (it.single() as AgentMessage.UserMessage).content.contains("REJECTED_PARTIAL") })
         CompactionSummaryFixture.assertComplete(CompactionText.units(listOf(original.first())), requests.drop(3).map(::material))
+    }
+
+    @Test fun nearlyFullHandoffIsMergedOnceInsteadOfRewrittenUntilTruncation() = runTest {
+        prepare(200_000)
+        val previous = "PENDING-42:" + "旧".repeat(7_800)
+        val original = listOf(
+            AgentMessage.UserMessage(content = CONTEXT_COMPACTION_MARKER, isCompactionMarker = true),
+            AgentMessage.AssistantMessage(content = previous, isContextSummary = true),
+        ) + history(100_000)
+        val sent = mutableListOf<String>()
+        every { provider.completeStream(any(), any(), any(), any()) } answers {
+            val content = (secondArg<List<AgentMessage>>().single() as AgentMessage.UserMessage).content
+            sent += content
+            when {
+                "<previous-summary>" in content -> flowOf(AIStreamChunk.Final(AIResponse("PARTIAL", stopReason = "length")))
+                "<summary-material " in content -> complete("PENDING-42 + current work")
+                else -> complete("leaf-${sent.size}")
+            }
+        }
+        val result = compactor.compactIfNeeded(original, provider, force = true)
+        assertTrue(result.compacted)
+        assertEquals(1, sent.count { previous in it })
+        assertTrue(previous in sent.last())
+        assertTrue(sent.none { "PARTIAL" in it || "<previous-summary>" in it })
+        assertTrue(sent.size <= 4)
+        assertRestored()
+    }
+
+    @Test fun largeKnownWindowAllowsBoundedOutputWithoutChangingChatLimits() = runTest {
+        prepare(512_000)
+        provider.maxOutputTokens = 32_768
+        coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("summary", contextTokens = 512_000, outputTokens = 24_000)
+        val caps = mutableListOf<Int?>()
+        every { provider.completeStream(any(), any(), any(), any()) } answers {
+            caps += provider.maxOutputTokens
+            complete()
+        }
+        assertTrue(compactor.compactIfNeeded(history(100_000), provider, force = true).compacted)
+        assertTrue(caps.isNotEmpty())
+        assertEquals(setOf(16_384), caps.toSet())
+        assertRestored(32_768)
+    }
+
+    @Test fun openAIWireAppliesLongHistoryCapToBothLeavesAndMergeAndRestoresProvider() = runTest {
+        val modelId = "gpt-6.3-astra"
+        prepare(512_000, modelId)
+        coEvery { metadata.resolve(any(), any(), modelId) } returns ModelMetadata(modelId, contextTokens = 512_000, outputTokens = 32_768)
+        val reply = KeyRoutingWireFixture.Reply(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", streaming = true)
+        KeyRoutingWireFixture(reply, reply, reply).use { wire ->
+            val adapter = OpenAIAdapter(wire.api(OpenAIApi::class.java)).apply {
+                baseUrl = wire.baseUrl
+                model = modelId
+                maxOutputTokens = 32_768
+                maxConcurrentRequests = 2
+            }
+            val events = mutableListOf<AgentEvent>()
+            val result = compactor.compactIfNeeded(history(100_000), adapter, force = true, onEvent = { events += it })
+            assertTrue(events.filterIsInstance<AgentEvent.CompactionFailed>().toString(), result.compacted)
+            val bodies = wire.requests().map { it.body }
+            assertEquals(3, bodies.size)
+            assertTrue(bodies.all { it["max_completion_tokens"].asInt == 16_384 })
+            assertTrue(bodies.take(2).all { "history-material" in it.toString() })
+            assertTrue("summary-material" in bodies.last().toString())
+            assertEquals(32_768, adapter.maxOutputTokens)
+            assertNull(adapter.requestOutputTokenLimit)
+            coVerify(exactly = 3) { records.insert(match { it.status == "success" }) }
+        }
     }
 
     @Test fun customPromptKeepsFullPreviousSummaryWithinEveryRequestBudget() = runTest {

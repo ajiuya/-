@@ -36,6 +36,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
+import com.aicode.feature.agent.domain.context.CompactionPhase
+import com.aicode.feature.agent.domain.context.CompactionProgress
+import com.aicode.feature.agent.domain.context.CompactionStreamState
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -157,6 +160,26 @@ class CompactionProgressBubbleTest {
                 assertEquals(3f, layout.layoutInput.density.fontScale, 0f)
                 assertEquals(1, layout.layoutInput.maxLines)
             }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun detailsShowVerifiedBlocksTimeAttemptsAndOnlySafeRetryReasons() {
+        val progress = CompactionProgress(phase = CompactionPhase.SUMMARIZING, percent = 45, completedBlocks = 3,
+            elapsedMs = 125_499, receivedCharacters = 827, attempts = 6, maxAttempts = 32,
+            streamState = CompactionStreamState.RETRYING, lastErrorCode = "compaction_truncated")
+        render(width = 300, content = {
+            Column {
+                CompactionProgressBubble(45, progress)
+                CompactionProgressBubble(90, progress.copy(phase = CompactionPhase.MERGING, mergeLevel = 2,
+                    lastErrorCode = "upstream-private-detail"))
+            }
+        }) { root, _ ->
+            val text = textLayouts(root).joinToString("\n") { it.layoutInput.text.text }
+            listOf("已提炼 3 块", "2:05", "6/32", "827", "输出上限", "第 2 层归并").forEach {
+                assertTrue(text, it in text)
+            }
+            assertFalse("upstream-private-detail" in text)
         }
     }
 

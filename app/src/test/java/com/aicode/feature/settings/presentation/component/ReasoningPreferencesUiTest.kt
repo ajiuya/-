@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.feature.settings.data.repository.StartupSessionMode
+import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import java.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -91,12 +92,27 @@ class ReasoningPreferencesUiTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun continuationControlsFollowOptInAndDoNotToggleProxyChecks() = render {
+        assertFalse(hasSetting(R.string.settings_stream_recovery_limit))
+        toggle(R.string.settings_stream_recovery)
+        assertTrue(hasSetting(R.string.settings_stream_recovery_limit))
+        toggle(R.string.settings_stream_recovery_wait)
+        toggle(R.string.settings_stream_recovery_status)
+        assertEquals(StreamRecoverySettings(enabled = true, waitForNetwork = false, showStatus = false), recovery)
+        toggle(R.string.settings_check_proxy_failure)
+        assertFalse(recovery.checkProxy)
+        assertTrue(recovery.enabled)
+        assertTrue(otherChanges.isEmpty())
+    }
+
     private class PreferencesUi(
         private val activity: ComponentActivity,
         private val view: ComposeView,
         private val advanceFrame: () -> Unit
     ) {
         var autoExpandReasoning by mutableStateOf(false)
+        var recovery by mutableStateOf(StreamRecoverySettings())
         val reasoningChanges = mutableListOf<Boolean>()
         val otherChanges = mutableListOf<String>()
         val typewriterSpeed = 173
@@ -108,6 +124,30 @@ class ReasoningPreferencesUiTest {
             .getAllSemanticsNodes(mergingEnabled = false).any {
                 it.config.getOrNull(SemanticsProperties.Text)?.any { value -> value.text == text } == true
             }
+
+        fun hasSetting(label: Int) = hasText(activity.getString(label))
+
+        fun toggle(label: Int) {
+            val title = activity.getString(label)
+            fun control() = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = true).single {
+                it.config.getOrNull(SemanticsProperties.Role) == Role.Switch &&
+                    title in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            }
+            val target = control()
+            val scroll = generateSequence(target.parent) { it.parent }.first {
+                it.config.contains(SemanticsProperties.VerticalScrollAxisRange)
+            }
+            val dy = target.positionInRoot.y - scroll.boundsInRoot.center.y
+            assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action)(0f, dy))
+            pump(40)
+            val node = control()
+            assertTrue("$title must be visible", node.boundsInRoot.height > 0 && node.boundsInRoot.width > 0)
+            assertFalse(node.config.contains(SemanticsProperties.Disabled))
+            val previous = node.config[SemanticsProperties.ToggleableState]
+            assertTrue(requireNotNull(node.config[SemanticsActions.OnClick].action).invoke())
+            pump(4)
+            assertTrue(previous != control().config[SemanticsProperties.ToggleableState])
+        }
 
         private fun reasoningSwitch(merged: Boolean): SemanticsNode {
             val nodes = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = merged)
@@ -185,6 +225,8 @@ class ReasoningPreferencesUiTest {
                             onSetFirstByteTimeoutSec = { ui.otherChanges += "firstByteTimeoutSec:$it" },
                             streamIdleTimeoutSec = 300,
                             onSetStreamIdleTimeoutSec = { ui.otherChanges += "streamIdleTimeoutSec:$it" },
+                            streamRecovery = ui.recovery,
+                            onChangeStreamRecovery = { change -> ui.recovery = change(ui.recovery) },
                             maxNetworkRetries = 6,
                             onSetMaxNetworkRetries = { ui.otherChanges += "maxNetworkRetries:$it" },
                             sftpChannelLimit = 3,

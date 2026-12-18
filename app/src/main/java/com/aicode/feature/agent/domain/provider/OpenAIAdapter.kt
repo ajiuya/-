@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -46,7 +47,7 @@ import com.aicode.feature.agent.data.remote.openai.StreamOptions
 
 class OpenAIAdapter @Inject constructor(
     private val api: OpenAIApi,
-    client: OkHttpClient = OkHttpClient()
+    private val client: OkHttpClient = OkHttpClient()
 ) : AIProvider {
 
     private val responsesWebSocket = ResponsesWebSocketConnection(client)
@@ -55,6 +56,15 @@ class OpenAIAdapter @Inject constructor(
         set(value) { if (field != value) { field = value; responsesWebSocket.clear() } }
 
     var httpHooksActive: () -> Boolean = { false }
+
+    internal fun compactionPeer(): OpenAIAdapter? {
+        if (useResponseWebSocket || httpHooksActive()) return null
+        return OpenAIAdapter(api, client).also {
+            it.chatCacheKeyEnabled = chatCacheKeyEnabled
+            it.speedTierSource = speedTierSource
+            it.httpHooksActive = httpHooksActive
+        }
+    }
 
     override suspend fun close() { responsesWebSocket.clear() }
 
@@ -583,6 +593,7 @@ class OpenAIAdapter @Inject constructor(
                             // id 和 name 为空字符串 ""，不应覆盖已收到的有效值——否则首次 chunk
                             // 收到的完整 id/name 会被后续空值清空，导致 ToolCall 丢失。
                             delta.getAsJsonArray("tool_calls")?.takeIf { it.size() > 0 }?.let {
+                                coroutineContext[StreamOutputFence]?.block()
                                 firstContent.receivedContent()
                                 onContent()
                             }
@@ -607,6 +618,7 @@ class OpenAIAdapter @Inject constructor(
                             delta.getAsJsonArray("images")?.forEach { el ->
                                 val img = el.takeIf { it.isJsonObject }?.asJsonObject ?: return@forEach
                                 img.toOpenAIAgentImage()?.let { image ->
+                                    coroutineContext[StreamOutputFence]?.block()
                                     streamedImages.add(image)
                                     firstContent.receivedContent()
                                     onContent()
@@ -694,7 +706,7 @@ class OpenAIAdapter @Inject constructor(
                         requestBaseUrl = endpoint
                     }
                     withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
-                    val acc = ResponsesStreamAccumulator()
+                    val acc = ResponsesStreamAccumulator(outputFence = coroutineContext[StreamOutputFence])
 
                     val body = firstContent.awaitBody(api.streamResponses(
                         url = resolveApiUrl(endpoint),
@@ -826,8 +838,12 @@ class OpenAIAdapter @Inject constructor(
                             val key = apiKey
                             val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, true, endpoint, chosenSpeedTier)
                             val proxyRouteIdentity = AppProxy.embedded
+                            val url = resolveApiUrl(endpoint)
+                            val protectedRoute = url.toHttpUrlOrNull()?.let(AppProxy::embeddedFor)
+                            AppProxy.modelTraffic.enter(protectedRoute, committed)
+                            AppProxy.modelTraffic.checkAvailable(protectedRoute)
                             val identity = responsesWebSocketIdentity(
-                                resolveApiUrl(endpoint), key, model, logSessionId, extraHeaders(key), proxyRouteIdentity
+                                url, key, model, logSessionId, extraHeaders(key), proxyRouteIdentity
                             )
                             val connected = responsesWebSocket.open(identity)
                             session = connected
@@ -889,6 +905,7 @@ class OpenAIAdapter @Inject constructor(
                         if (session?.sent == true) throw ResponsesWebSocketOutcomeUnknownException(error)
                         throw error
                     } finally {
+                        AppProxy.modelTraffic.leave(committed)
                         if (!committed.get()) {
                             session?.let { responsesWebSocket.discard(it) } ?: responsesWebSocket.clear()
                         }

@@ -1,6 +1,7 @@
 package com.aicode.feature.settings.presentation.component
 
 import android.app.Application
+import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -13,14 +14,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.ViewRootForTest
@@ -31,6 +36,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
@@ -68,6 +74,10 @@ class MobileBuildSettingsUiTest {
         assertTrue(mobileTitle.positionInRoot.y > rootTitle.positionInRoot.y)
         assertEquals(3, hostNodes().count { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch })
         assertToggle(hostToggle(R.string.mobile_build_enable), false)
+        assertTrue(label(R.string.mobile_build_summary,
+            label(R.string.mobile_build_heap_3_gb), label(R.string.mobile_build_off), label(R.string.mobile_build_off),
+            1, label(R.string.mobile_build_heap_3_gb), label(R.string.mobile_build_off), label(R.string.mobile_build_off), 1
+        ) in hostTexts())
         assertTrue(label(R.string.mobile_build_scope_hint) in hostTexts())
         assertTrue(submitted.isEmpty())
         assertTrue(enabledChanges.isEmpty())
@@ -83,17 +93,17 @@ class MobileBuildSettingsUiTest {
                 text.contains("仅为 Gradle JVM 最大堆") ||
                 text.contains("限制 Gradle Test 任务 JVM")
         })
-        assertEquals(4, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
+        assertEquals(6, panelNodes().count { it.config.contains(SemanticsProperties.Selected) })
         assertGradleHeapSlider(3f)
         assertTestHeapSlider(3f)
         selectDraft()
-        assertEquals(MobileBuildSettings(), settings)
+        assertEquals(defaultSettings(), settings)
         assertTrue(submitted.isEmpty())
         assertTrue(enabledChanges.isEmpty())
         clickPanelText(R.string.common_save)
         assertTrue(saving)
         assertEquals(listOf(draft()), submitted)
-        assertEquals(MobileBuildSettings(), settings)
+        assertEquals(defaultSettings(), settings)
         assertPanelOpen()
         finishSave(success = true)
         awaitPanelClosed()
@@ -113,7 +123,7 @@ class MobileBuildSettingsUiTest {
 
         clickPanelText(R.string.common_save)
 
-        assertEquals(listOf(MobileBuildSettings(gradleHeapMb = 4608)), submitted)
+        assertEquals(listOf(draftDefaults().copy(gradleHeapMb = 4608)), submitted)
         finishSave(success = true)
         awaitPanelClosed()
         assertEquals(4608, settings.gradleHeapMb)
@@ -129,7 +139,7 @@ class MobileBuildSettingsUiTest {
 
         clickPanelText(R.string.common_save)
 
-        assertEquals(listOf(MobileBuildSettings(testHeapMb = 4608)), submitted)
+        assertEquals(listOf(draftDefaults().copy(testHeapMb = 4608)), submitted)
         finishSave(success = true)
         awaitPanelClosed()
         assertEquals(4608, settings.testHeapMb)
@@ -141,7 +151,7 @@ class MobileBuildSettingsUiTest {
         selectDraft()
         clickPanelText(R.string.common_cancel)
         awaitPanelClosed()
-        assertEquals(MobileBuildSettings(), settings)
+        assertEquals(defaultSettings(), settings)
         assertTrue(submitted.isEmpty())
         showPanel()
         assertDefaultOptions()
@@ -153,7 +163,7 @@ class MobileBuildSettingsUiTest {
         setTestHeap(2f)
         dismissPanel()
         awaitPanelClosed()
-        assertEquals(MobileBuildSettings(), settings)
+        assertEquals(defaultSettings(), settings)
         assertTrue(submitted.isEmpty())
         showPanel()
         assertDefaultOptions()
@@ -177,6 +187,120 @@ class MobileBuildSettingsUiTest {
     }
 
     @Test(timeout = 90_000)
+    fun pendingChrootSyncClosesTheSavedPanelAndShowsTheNoticeOnThePage(): Unit =
+        render(initial = MobileBuildSettings(enabled = true)) {
+            showPanel()
+            setTestHeap(2.5f)
+            clickPanelText(R.string.common_save)
+            finishSave(success = true, pending = true)
+            awaitPanelClosed()
+            await("Pending CHROOT notice") { label(R.string.mobile_build_chroot_pending) in hostTexts() }
+            assertTrue(settings.enabled)
+            assertEquals(2560, settings.testHeapMb)
+            showPanel()
+            assertTestHeapSlider(2.5f)
+            assertFalse(label(R.string.mobile_build_chroot_pending) in panelTexts())
+            clickPanelText(R.string.common_cancel)
+            awaitPanelClosed()
+            assertFalse(label(R.string.mobile_build_chroot_pending) in hostTexts())
+        }
+
+    @Test(timeout = 90_000)
+    fun resizingAcross600dpKeepsTheDraftThroughConflictRetryAndDiscardsCancelledEdits(): Unit =
+        render(width = 599) {
+            showPanel()
+            selectDraft()
+            resizePanel(600)
+            assertDraftOptions()
+            clickPanelText(R.string.common_save)
+            finishSave(success = false, failure = R.string.mobile_build_init_conflict)
+            assertTrue(label(R.string.mobile_build_init_conflict) in panelTexts())
+            assertEquals(defaultSettings(), settings)
+            assertDraftOptions()
+            setTestHeap(4.5f)
+            resizePanel(599)
+            assertTestHeapSlider(4.5f)
+            assertTrue(label(R.string.mobile_build_init_conflict) in panelTexts())
+            clickPanelText(R.string.common_save)
+            val retried = draft().copy(testHeapMb = 4608)
+            assertEquals(listOf(draft(), retried), submitted)
+            finishSave(success = true)
+            awaitPanelClosed()
+            assertEquals(retried, settings)
+            showPanel()
+            setGradleHeap(5f)
+            resizePanel(600)
+            assertGradleHeapSlider(5f)
+            clickPanelText(R.string.common_cancel)
+            awaitPanelClosed()
+            showPanel()
+            assertGradleHeapSlider(2.5f)
+            assertTestHeapSlider(4.5f)
+            assertEquals(listOf(draft(), retried), submitted)
+        }
+
+    @Test(timeout = 90_000)
+    fun saveCompletedOutsideTheSectionDoesNotReopenThePanelOrRestoreAStaleDraft(): Unit = render {
+        showPanel()
+        setTestHeap(2.5f)
+        clickPanelText(R.string.common_save)
+        val previousDialog = ShadowDialog.getLatestDialog()
+        leaveSection()
+        finishSave(success = true, pending = true)
+        returnToSection()
+        awaitPanelClosed()
+        assertSame(previousDialog, ShadowDialog.getLatestDialog())
+        assertTrue(label(R.string.mobile_build_chroot_pending) in hostTexts())
+        settings = settings.copy(testHeapMb = 4608)
+        pump(8)
+        showPanel()
+        assertTestHeapSlider(4.5f)
+        assertFalse(label(R.string.mobile_build_chroot_pending) in panelTexts())
+        assertEquals(1, submitted.size)
+    }
+
+    @Test(timeout = 90_000)
+    fun aRestoredSavingPanelKeepsItsDraftUntilTheRetainedOwnerReportsSuccess(): Unit = render {
+        showPanel()
+        selectDraft()
+        clickPanelText(R.string.common_save)
+        leaveSection()
+        returnToSection()
+        assertPanelOpen()
+        assertDraftOptions()
+        assertTrue(label(R.string.mobile_build_saving) in panelTexts())
+        reportPendingBeforeVersion()
+        assertFalse(label(R.string.mobile_build_chroot_pending) in panelTexts())
+        finishSave(success = true, pending = true)
+        awaitPanelClosed()
+        assertTrue(label(R.string.mobile_build_chroot_pending) in hostTexts())
+        assertEquals(listOf(draft()), submitted)
+    }
+
+    @Test(timeout = 90_000)
+    fun anotherViewModelsVersionCannotDismissARestoredDraftAndItsFirstSaveStillCloses(): Unit = render {
+        showPanel()
+        setGradleHeap(4f)
+        clickPanelText(R.string.common_save)
+        leaveSection()
+        replaceViewModel("second", version = 7L)
+        returnToSection()
+        assertPanelOpen()
+        assertGradleHeapSlider(4f)
+        setTestHeap(2f)
+        clickPanelText(R.string.common_save)
+        leaveSection()
+        replaceViewModel("third", version = 0L)
+        returnToSection()
+        assertGradleHeapSlider(4f)
+        assertTestHeapSlider(2f)
+        clickPanelText(R.string.common_save)
+        finishSave(success = true)
+        awaitPanelClosed()
+        assertEquals(defaultSettings().copy(gradleHeapMb = 4096, testHeapMb = 2048), settings)
+    }
+
+    @Test(timeout = 90_000)
     fun savingLocksControlsAndDismissWhileFailureKeepsTheDraftOpenForRetry(): Unit = render {
         showPanel()
         selectDraft()
@@ -187,7 +311,7 @@ class MobileBuildSettingsUiTest {
                 node.config.getOrNull(SemanticsProperties.Role) == Role.Switch ||
                 node.config.contains(SemanticsProperties.ProgressBarRangeInfo)
         }
-        assertEquals(8, controls.size)
+        assertEquals(12, controls.size)
         assertTrue(controls.all { it.config.contains(SemanticsProperties.Disabled) })
         assertTrue(actionForText(panelNodes(), R.string.mobile_build_saving).config.contains(SemanticsProperties.Disabled))
         assertTrue(actionForText(panelNodes(), R.string.common_cancel).config.contains(SemanticsProperties.Disabled))
@@ -199,7 +323,7 @@ class MobileBuildSettingsUiTest {
         await("Localized save error") { label(R.string.mobile_build_save_failed) in panelTexts() }
         assertPanelOpen()
         assertDraftOptions()
-        assertEquals(MobileBuildSettings(), settings)
+        assertEquals(defaultSettings(), settings)
         assertFalse(actionForText(panelNodes(), R.string.common_save).config.contains(SemanticsProperties.Disabled))
         clickPanelText(R.string.common_save)
         assertEquals(listOf(draft(), draft()), submitted)
@@ -207,6 +331,33 @@ class MobileBuildSettingsUiTest {
         awaitPanelClosed()
         assertEquals(draft(), settings)
     }
+
+    @Test(timeout = 90_000)
+    fun pendingNoticeScrollsFullyIntoViewOnTheLongPermissionsPageWithoutTakingFocus(): Unit =
+        render(permissions = true, width = 360, height = 480) {
+            val scroller = hostNodes().single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            val range = scroller.config[SemanticsProperties.VerticalScrollAxisRange]
+            assertTrue(range.maxValue() > 0f)
+            assertTrue(requireNotNull(scroller.config[SemanticsActions.ScrollBy].action)(0f, 100_000f))
+            pump(40)
+            val oldScroll = range.value()
+            assertTrue(oldScroll > 0f)
+            showPanel()
+            clickPanelText(R.string.common_save)
+            finishSave(success = true, pending = true)
+            awaitPanelClosed()
+            await("Fully visible CHROOT notice") {
+                if (label(R.string.mobile_build_chroot_pending) !in hostTexts()) return@await false
+                val notice = hostText(R.string.mobile_build_chroot_pending)
+                notice.size.height > 0 && notice.boundsInRoot.height >= notice.size.height - 0.5f
+            }
+            val notice = hostText(R.string.mobile_build_chroot_pending)
+            assertTrue(range.value() > oldScroll)
+            assertTrue(notice.positionInRoot.y >= 0f)
+            assertTrue(notice.positionInRoot.y + notice.size.height <= 480.5f)
+            assertFalse(notice.config.contains(SemanticsProperties.Focused))
+            assertEquals(textColor(hostText(R.string.mobile_build_scope_hint)), textColor(notice))
+        }
 
     @Config(qualifiers = "w360dp-h640dp")
     @Test(timeout = 90_000)
@@ -237,17 +388,26 @@ class MobileBuildSettingsUiTest {
         private val view: ComposeView,
         initial: MobileBuildSettings,
         private val permissions: Boolean,
+        private val windowWidth: MutableIntState,
         val pump: (Int) -> Unit
     ) {
         var settings by mutableStateOf(initial)
         var saving by mutableStateOf(false)
         private var error by mutableStateOf<Int?>(null)
         private var savedVersion by mutableStateOf(0L)
+        private var saveOwnerId by mutableStateOf("first")
+        private var sectionVisible by mutableStateOf(true)
         val submitted = mutableListOf<MobileBuildSettings>()
         val enabledChanges = mutableListOf<Boolean>()
 
         @Composable
         fun Content() {
+            val sections = rememberSaveableStateHolder()
+            if (sectionVisible) sections.SaveableStateProvider("AppPermissions") { Section() }
+        }
+
+        @Composable
+        private fun Section() {
             val setEnabled: (Boolean) -> Unit = {
                 enabledChanges += it
                 settings = settings.copy(enabled = it)
@@ -267,6 +427,7 @@ class MobileBuildSettingsUiTest {
                     mobileBuildSaving = saving,
                     mobileBuildError = error,
                     mobileBuildOptionsSavedVersion = savedVersion,
+                    mobileBuildOptionsSaveOwnerId = saveOwnerId,
                     onSetMobileBuildEnabled = setEnabled,
                     onSaveMobileBuildOptions = save,
                     onClearMobileBuildError = { error = null }
@@ -278,6 +439,7 @@ class MobileBuildSettingsUiTest {
                         saving = saving,
                         error = error,
                         optionsSavedVersion = savedVersion,
+                        optionsSaveOwnerId = saveOwnerId,
                         onSetEnabled = setEnabled,
                         onSaveOptions = save,
                         onClearError = { error = null }
@@ -332,6 +494,40 @@ class MobileBuildSettingsUiTest {
             assertNotSame(findRoot(view), panelRoot())
         }
 
+        fun resizePanel(width: Int) {
+            val previous = requireNotNull(panelRoot())
+            windowWidth.intValue = width
+            await("Replaced adaptive panel at ${width}dp") {
+                panelRoot() !== previous && label(R.string.mobile_build_options_title) in panelTexts()
+            }
+            pump(32)
+            assertPanelOpen()
+        }
+
+        fun leaveSection() {
+            sectionVisible = false
+            await("Removed permissions section") { label(R.string.mobile_build_title) !in hostTexts() && panelRoot() == null }
+        }
+
+        fun returnToSection() {
+            sectionVisible = true
+            await("Restored permissions section") { label(R.string.mobile_build_title) in hostTexts() }
+            pump(32)
+        }
+
+        fun replaceViewModel(ownerId: String, version: Long) {
+            saveOwnerId = ownerId
+            savedVersion = version
+            saving = false
+            error = null
+        }
+
+        fun reportPendingBeforeVersion() {
+            assertTrue(saving)
+            error = R.string.mobile_build_chroot_pending
+            pump(8)
+        }
+
         fun dismissPanel() {
             val dialog = requireNotNull(ShadowDialog.getLatestDialog()) as ComponentDialog
             dialog.onBackPressedDispatcher.onBackPressed()
@@ -345,14 +541,14 @@ class MobileBuildSettingsUiTest {
 
         fun awaitPanelClosed() = await("Options panel dismissal") { panelRoot() == null }
 
-        fun finishSave(success: Boolean) {
+        fun finishSave(success: Boolean, pending: Boolean = false, failure: Int = R.string.mobile_build_save_failed) {
             assertTrue(saving)
             if (success) {
                 settings = submitted.last().copy(enabled = settings.enabled)
                 savedVersion++
-                error = null
+                error = if (pending) R.string.mobile_build_chroot_pending else null
             } else {
-                error = R.string.mobile_build_save_failed
+                error = failure
             }
             saving = false
             pump(32)
@@ -365,7 +561,7 @@ class MobileBuildSettingsUiTest {
             }
         }
 
-        fun selectOption(title: Int, value: Int) = click(option(title, label(value)))
+        fun selectOption(title: Int, value: Int) = click(option(title, label(R.string.mobile_build_worker_option, value)))
 
         fun gradleHeapSlider(): SemanticsNode = panelNodes().single {
             it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label(R.string.mobile_build_gradle_heap)) == true &&
@@ -402,7 +598,8 @@ class MobileBuildSettingsUiTest {
         }
 
         private fun assertOption(title: Int, value: Int) {
-            assertEquals(true, option(title, label(value)).config.getOrNull(SemanticsProperties.Selected))
+            assertEquals(true, option(title, label(R.string.mobile_build_worker_option, value))
+                .config.getOrNull(SemanticsProperties.Selected))
         }
 
         private fun assertWorker(worker: Int) {
@@ -417,6 +614,10 @@ class MobileBuildSettingsUiTest {
             assertWorker(1)
             assertToggle(panelToggle(R.string.mobile_build_daemon), false)
             assertToggle(panelToggle(R.string.mobile_build_parallel), false)
+            assertToggle(panelToggle(R.string.mobile_build_kotlin_incremental), false)
+            assertToggle(panelToggle(R.string.mobile_build_configuration_cache), false)
+            assertEquals(listOf(1, 2), MobileBuildSettings.TEST_FORK_OPTIONS)
+            assertOption(R.string.mobile_build_test_forks, 1)
         }
 
         fun selectDraft() {
@@ -425,6 +626,9 @@ class MobileBuildSettingsUiTest {
             click(option(R.string.mobile_build_workers, label(R.string.mobile_build_worker_option, 3)))
             click(panelToggle(R.string.mobile_build_daemon))
             click(panelToggle(R.string.mobile_build_parallel))
+            click(panelToggle(R.string.mobile_build_kotlin_incremental))
+            click(panelToggle(R.string.mobile_build_configuration_cache))
+            selectOption(R.string.mobile_build_test_forks, 2)
             assertDraftOptions()
         }
 
@@ -434,6 +638,9 @@ class MobileBuildSettingsUiTest {
             assertWorker(3)
             assertToggle(panelToggle(R.string.mobile_build_daemon), true)
             assertToggle(panelToggle(R.string.mobile_build_parallel), true)
+            assertToggle(panelToggle(R.string.mobile_build_kotlin_incremental), true)
+            assertToggle(panelToggle(R.string.mobile_build_configuration_cache), true)
+            assertOption(R.string.mobile_build_test_forks, 2)
         }
 
         fun await(message: String, condition: () -> Boolean) {
@@ -461,13 +668,14 @@ class MobileBuildSettingsUiTest {
             recomposer.runRecomposeAndApplyChanges()
         }
         var frame = 0L
+        val windowWidth = mutableIntStateOf(width)
         fun layout(target: View) {
-            target.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            target.measure(View.MeasureSpec.makeMeasureSpec(windowWidth.intValue, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
             target.layout(0, 0, target.measuredWidth, target.measuredHeight)
             findRoot(target)?.measureAndLayoutForTest()
         }
-        val ui = Ui(activity, view, initial, permissions) { count -> repeat(count) {
+        val ui = Ui(activity, view, initial, permissions, windowWidth) { count -> repeat(count) {
             repeat(4) { shadowOf(Looper.getMainLooper()).runOneTask() }
             testScheduler.advanceTimeBy(16)
             Snapshot.sendApplyNotifications()
@@ -481,7 +689,11 @@ class MobileBuildSettingsUiTest {
             view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             view.setParentCompositionContext(recomposer)
             view.setContent {
-                CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                val config = Configuration(LocalConfiguration.current).apply {
+                    screenWidthDp = windowWidth.intValue
+                    screenHeightDp = height
+                }
+                CompositionLocalProvider(LocalDensity provides Density(1f), LocalConfiguration provides config) {
                     AIEditorTheme(darkTheme = false) { ui.Content() }
                 }
             }
@@ -499,12 +711,30 @@ class MobileBuildSettingsUiTest {
     }
 
     companion object {
+        private fun defaultSettings() = MobileBuildSettings(
+            enabled = false,
+            gradleHeapMb = 3072,
+            daemonEnabled = false,
+            parallelEnabled = false,
+            maxWorkers = 1,
+            testHeapMb = 3072,
+            kotlinIncrementalEnabled = false,
+            configurationCacheEnabled = false,
+            testMaxParallelForks = 1
+        )
+
+        private fun draftDefaults() = defaultSettings()
+
         private fun draft() = MobileBuildSettings(
+            enabled = false,
             gradleHeapMb = 2560,
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 3,
-            testHeapMb = 4096
+            testHeapMb = 4096,
+            kotlinIncrementalEnabled = true,
+            configurationCacheEnabled = true,
+            testMaxParallelForks = 2
         )
 
         private fun nodes(root: ViewRootForTest?): List<SemanticsNode> = root?.semanticsOwner
@@ -512,6 +742,12 @@ class MobileBuildSettingsUiTest {
 
         private fun texts(nodes: List<SemanticsNode>): List<String> = nodes.flatMap { node ->
             node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+        }
+
+        private fun textColor(node: SemanticsNode): androidx.compose.ui.graphics.Color {
+            val results = mutableListOf<TextLayoutResult>()
+            assertTrue(requireNotNull(node.config[SemanticsActions.GetTextLayoutResult].action)(results))
+            return results.single().layoutInput.style.color
         }
 
         private fun assertToggle(node: SemanticsNode, checked: Boolean) {

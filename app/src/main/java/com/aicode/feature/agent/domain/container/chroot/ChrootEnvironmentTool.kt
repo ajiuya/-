@@ -14,6 +14,7 @@ import java.nio.file.attribute.PosixFilePermissions
 internal class ChrootEnvironmentTool(readAsset: (String) -> String) {
     companion object {
         const val BIN = "/root/.aicode/bin/chroot"
+        fun interactiveCommand(shell: String) = listOf("/bin/sh", "$BIN/aicode", "--first-run", shell)
         private val scenarios = listOf("common", "base", "node", "python", "java", "go", "rust", "php")
     }
 

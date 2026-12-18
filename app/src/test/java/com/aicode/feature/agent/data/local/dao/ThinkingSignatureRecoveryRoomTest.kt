@@ -107,6 +107,45 @@ class ThinkingSignatureRecoveryRoomTest {
     }
 
     @Test
+    fun competingContinuationReservationsCannotDoubleChargeOrPublishOldResponse() = runBlocking {
+        val input = AgentMessageEntity("input", "session", "USER", "Synthetic request", 100)
+        assertTrue(repository.commitInput(runId, input))
+        val snapshot = """{"content":"Synthetic request"}"""
+        assertEquals(snapshot, repository.freezeInputSnapshot(runId, snapshot))
+        assertTrue(repository.saveDraft(runId, step, "saved", force = true))
+        val contenders = List(2) {
+            async(Dispatchers.Default) {
+                repository.reserveStreamContinuation(runId, step, "input", "saved", emptySet(), 3, 4)
+            }
+        }
+        val reserved = contenders.mapNotNull { it.await() }.single()
+        assertEquals(1, repository.request("request")?.continuationCount)
+        assertEquals(reserved.revision, dao.draftRow(runId)?.revision)
+        val fragment = AgentMessageEntity("fragment", "session", "ASSISTANT", "saved", 200)
+        assertFalse(repository.commitAssistant(runId, step, fragment))
+        assertTrue(repository.commitAssistant(runId, reserved, fragment))
+        assertNull(dao.draftRow(runId))
+        assertNull(dao.runRow(runId)?.confirmedFinalMessageId())
+        assertEquals(step.step + 1, repository.beginStep(runId)?.step)
+    }
+
+    @Test
+    fun childActiveGoalAndPluginWorkflowCannotReserveStreamContinuation() = runBlocking {
+        val input = AgentMessageEntity("input", "session", "USER", "Synthetic request", 100)
+        assertTrue(repository.commitInput(runId, input))
+        repository.freezeInputSnapshot(runId, """{"content":"Synthetic request"}""")
+        assertTrue(repository.saveDraft(runId, step, "saved", force = true))
+        val main = session("session")
+        for (changed in listOf(main.copy(parentId = "other"), main.copy(goalStatus = "ACTIVE"),
+            main.copy(workflowId = "external"))) {
+            sessions.upsertAll(listOf(changed))
+            assertNull(repository.reserveStreamContinuation(runId, step, "input", "saved", emptySet(), 3, 4))
+        }
+        assertEquals(0, repository.request("request")?.continuationCount)
+        assertEquals("saved", dao.draftRow(runId)?.text)
+    }
+
+    @Test
     fun successfulRepairChangesOnlyTwoSnapshotFieldsAndLeavesAllLedgerRowsUntouched() = runBlocking {
         val before = allMessages()
         val ledger = ledger()

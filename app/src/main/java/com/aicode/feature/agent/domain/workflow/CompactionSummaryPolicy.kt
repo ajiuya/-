@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.settings.domain.model.ModelContextPolicy
+import com.aicode.feature.settings.domain.model.ModelMetadata
 
 internal object CompactionSummaryPolicy {
     const val LEGACY_MATERIAL_TOKENS = 16_384
@@ -13,6 +14,30 @@ internal object CompactionSummaryPolicy {
 
     data class Plan(val instruction: String, val materialBudget: Int, val softTargetTokens: Int)
     data class IndependentPlan(val instruction: String, val materialBudget: Int)
+
+    fun outputLimit(metadata: ModelMetadata, providerLimit: Int?, requestLimit: Int?, materialTokens: Long): Int {
+        val reserve = ModelContextPolicy.outputReserveTokens(metadata)
+        val expanded = if (materialTokens > MAX_MATERIAL_TOKENS && metadata.contextTokens > ModelContextPolicy.DEFAULT_CONTEXT_TOKENS &&
+            (metadata.outputTokens ?: 0) > reserve) {
+            maxOf(reserve, minOf(16_384, metadata.contextTokens / 16))
+        } else reserve
+        return minOf(expanded, metadata.outputTokens?.takeIf { it > 0 } ?: reserve,
+            providerLimit?.takeIf { it > 0 } ?: expanded, requestLimit?.takeIf { it > 0 } ?: expanded)
+    }
+
+    fun preferIndependent(
+        summaryBudget: Int,
+        contextKnown: Boolean,
+        configuredLimit: Int,
+        projectedTokens: Long,
+        previousTokens: Int,
+        outputLimit: Int,
+    ): Boolean {
+        val cap = materialCap(summaryBudget, contextKnown, configuredLimit)
+        return useHierarchicalHistory(summaryBudget, contextKnown, configuredLimit, projectedTokens) ||
+            (summaryBudget >= 2 * LEGACY_MATERIAL_TOKENS &&
+                (projectedTokens > cap || previousTokens * 4L >= outputLimit * 3L))
+    }
 
     fun materialCap(summaryBudget: Int, contextKnown: Boolean, configuredLimit: Int): Int {
         require(configuredLimit > 0)
@@ -50,8 +75,8 @@ internal object CompactionSummaryPolicy {
         }
         val guidance = """
             <summary-guidance>
-            Aim for about $softTarget tokens of summary text. This is a soft target, not a cutoff; exceed it when needed to preserve critical goals, facts, exact IDs, paths, constraints, decisions and unfinished tasks.
-            Merge repeated facts and repeated descriptions of the same operation. Keep one concise statement per fact, preserving distinct details, chronological corrections and unresolved conflicts. Do not delete unique facts from the previous summary merely to meet the target. Prefer handoff facts over repeated narration; do not reproduce the transcript.
+            Aim for about $softTarget tokens of summary text. This is a soft target, not a cutoff. Rewrite concisely, do not append to or quote the previous summary. Start with unresolved work and the latest constraints.
+            Merge repeated facts and repeated descriptions of the same operation. Keep one concise statement per fact, preserving distinct details, exact IDs, paths, chronological corrections and unresolved conflicts. Do not delete unique facts from the previous summary merely to meet the target. Finish the handoff within the response.
             </summary-guidance>
         """.trimIndent()
         val full = "$merge\n\n$guidance"
@@ -63,7 +88,7 @@ internal object CompactionSummaryPolicy {
 
     fun independentInstruction(template: String, kind: String, softTarget: Int): String {
         require(kind == "leaf" || kind == "merge")
-        val full = "Create a self-contained $kind summary. Preserve unique facts, exact IDs, paths, chronological corrections and unresolved conflicts. The target of $softTarget tokens is soft; do not truncate necessary facts."
+        val full = "Create a self-contained $kind summary. Aim for about $softTarget tokens. Consolidate facts by task, not by turn. Keep one account of each outcome. Preserve unique facts, exact IDs, paths, chronological corrections and unresolved conflicts. Finish within the response; do not copy long excerpts."
         return if ("{{INSTRUCTION}}" in template) template.replace("{{INSTRUCTION}}", full) else "$template\n\n$full"
     }
 
@@ -96,7 +121,8 @@ internal object CompactionSummaryPolicy {
         val cap = if (longHistory) longMaterialCap(summaryBudget, contextKnown, configuredLimit)
             else materialCap(summaryBudget, contextKnown, configuredLimit)
         val materialEstimate = minOf(cap.toLong(), remainingSourceCharacters.coerceAtLeast(0))
-        val target = softTargetTokens(materialEstimate, previousSummaryTokens, hardOutputLimit)
+        val target = minOf(softTargetTokens(materialEstimate, previousSummaryTokens, hardOutputLimit),
+            1_536, maxOf(128, cap / 24))
         val instruction = independentInstruction(template, "leaf", target)
         val empty = AgentMessage.UserMessage(content = independentRequestContent(instruction, block, "", 0))
         val overhead = CompactionText.estimateRequest(system, emptyList(), listOf(empty)).toLong() + 64
@@ -118,7 +144,8 @@ internal object CompactionSummaryPolicy {
         previousSummaryTokens: Int = 0,
     ): IndependentPlan {
         require(unitCount > 0)
-        val target = softTargetTokens(materialEstimateTokens, previousSummaryTokens, hardOutputLimit)
+        val target = minOf(softTargetTokens(materialEstimateTokens, previousSummaryTokens, hardOutputLimit),
+            maxOf(128, configuredLimit / 24))
         val instruction = independentInstruction(template, "merge", target)
         val empty = AgentMessage.UserMessage(content = reduceRequestContent(instruction, level, block, List(unitCount) { "" }, offset))
         val overhead = CompactionText.estimateRequest(system, emptyList(), listOf(empty)).toLong() + 64
@@ -141,7 +168,8 @@ internal object CompactionSummaryPolicy {
         val cap = if (longHistory) longMaterialCap(summaryBudget, contextKnown, configuredLimit)
             else materialCap(summaryBudget, contextKnown, configuredLimit)
         val materialEstimate = minOf(cap.toLong(), remainingSourceCharacters.coerceAtLeast(0))
-        val softTarget = softTargetTokens(materialEstimate, previous?.let(CompactionText::tokens) ?: 0, hardOutputLimit)
+        val softTarget = minOf(softTargetTokens(materialEstimate, previous?.let(CompactionText::tokens) ?: 0, hardOutputLimit),
+            maxOf(128, cap / 16))
         val instruction = instruction(template, previous, softTarget)
         val emptyRequest = listOf(AgentMessage.UserMessage(content = requestContent(instruction, block, "")))
         val overhead = CompactionText.estimateRequest(system, emptyList(), emptyRequest).toLong() + 64

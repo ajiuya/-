@@ -42,13 +42,17 @@ class MobileBuildSettingsRepositoryTest {
             daemonEnabled = false,
             parallelEnabled = false,
             maxWorkers = 1,
-            testHeapMb = 3072
+            testHeapMb = 3072,
+            kotlinIncrementalEnabled = false,
+            configurationCacheEnabled = false,
+            testMaxParallelForks = 1
         )
 
         assertEquals(expected, MobileBuildSettings())
         assertEquals(expected, MobileBuildSettingsRepository(context).settings.value)
         assertEquals(listOf(2048, 2560, 3072, 3584, 4096, 4608, 5120), MobileBuildSettings.GRADLE_HEAP_OPTIONS)
         assertEquals(listOf(1, 2, 3, 4), MobileBuildSettings.WORKER_OPTIONS)
+        assertEquals(listOf(1, 2), MobileBuildSettings.TEST_FORK_OPTIONS)
         assertEquals(MobileBuildSettings.GRADLE_HEAP_OPTIONS, MobileBuildSettings.TEST_HEAP_OPTIONS)
         assertTrue(preferences.all.isEmpty())
     }
@@ -60,14 +64,18 @@ class MobileBuildSettingsRepositoryTest {
         for (heap in MobileBuildSettings.GRADLE_HEAP_OPTIONS) {
             for (workers in 1..4) {
                 for (testHeap in MobileBuildSettings.TEST_HEAP_OPTIONS) {
-                    for (flags in 0..7) {
+                    for (forks in MobileBuildSettings.TEST_FORK_OPTIONS) {
+                        for (flags in 0..7) {
                         val expected = MobileBuildSettings(
                             enabled = (flags and 1) != 0,
                             gradleHeapMb = heap,
                             daemonEnabled = (flags and 2) != 0,
                             parallelEnabled = (flags and 4) != 0,
                             maxWorkers = workers,
-                            testHeapMb = testHeap
+                            testHeapMb = testHeap,
+                            kotlinIncrementalEnabled = false,
+                            configurationCacheEnabled = false,
+                            testMaxParallelForks = forks
                         )
 
                         repository.save(expected)
@@ -80,9 +88,24 @@ class MobileBuildSettingsRepositoryTest {
                         assertEquals(expected.parallelEnabled, preferences.getBoolean("parallel_enabled", !expected.parallelEnabled))
                         assertEquals(workers, preferences.getInt("max_workers", -1))
                         assertEquals(testHeap, preferences.getInt("test_heap_mb", -1))
+                        assertEquals(expected.kotlinIncrementalEnabled, preferences.getBoolean("kotlin_incremental_enabled", !expected.kotlinIncrementalEnabled))
+                        assertEquals(expected.configurationCacheEnabled, preferences.getBoolean("configuration_cache_enabled", !expected.configurationCacheEnabled))
+                        assertEquals(forks, preferences.getInt("test_max_parallel_forks", -1))
+                        }
                     }
                 }
             }
+        }
+
+        for (flags in 0..3) {
+            val expected = MobileBuildSettings(
+                kotlinIncrementalEnabled = (flags and 1) != 0,
+                configurationCacheEnabled = (flags and 2) != 0
+            )
+            repository.save(expected)
+            assertEquals(expected, MobileBuildSettingsRepository(context).settings.value)
+            assertEquals(expected.kotlinIncrementalEnabled, preferences.getBoolean("kotlin_incremental_enabled", !expected.kotlinIncrementalEnabled))
+            assertEquals(expected.configurationCacheEnabled, preferences.getBoolean("configuration_cache_enabled", !expected.configurationCacheEnabled))
         }
     }
 
@@ -94,7 +117,10 @@ class MobileBuildSettingsRepositoryTest {
             daemonEnabled = true,
             parallelEnabled = true,
             maxWorkers = 4,
-            testHeapMb = 4096
+            testHeapMb = 4096,
+            kotlinIncrementalEnabled = true,
+            configurationCacheEnabled = true,
+            testMaxParallelForks = 2
         )
         val repository = MobileBuildSettingsRepository(context)
         repository.save(selected)
@@ -124,6 +150,9 @@ class MobileBuildSettingsRepositoryTest {
             listOf(Int.MIN_VALUE, -1, 0, 2047, 2500, 5121, Int.MAX_VALUE).forEach {
                 add(selected.copy(testHeapMb = it))
             }
+            listOf(Int.MIN_VALUE, -1, 0, 3, 4, 5, Int.MAX_VALUE).forEach {
+                add(selected.copy(testMaxParallelForks = it))
+            }
         }
 
         invalid.forEach { settings ->
@@ -144,16 +173,35 @@ class MobileBuildSettingsRepositoryTest {
                 .putBoolean("parallel_enabled", true)
                 .putInt("max_workers", 0)
                 .putInt("test_heap_mb", 1024)
+                .putString("kotlin_incremental_enabled", "invalid")
+                .putInt("configuration_cache_enabled", 1)
+                .putInt("test_max_parallel_forks", 3)
                 .commit()
         )
 
         assertEquals(
-            MobileBuildSettings(enabled = true, daemonEnabled = true, parallelEnabled = true),
+            MobileBuildSettings(
+                enabled = true,
+                daemonEnabled = true,
+                parallelEnabled = true,
+                kotlinIncrementalEnabled = false,
+                configurationCacheEnabled = false,
+                testMaxParallelForks = 1
+            ),
             MobileBuildSettingsRepository(context).settings.value
         )
         assertTrue(preferences.edit().putInt("gradle_heap_mb", 4096).putInt("max_workers", 4).commit())
         assertEquals(
-            MobileBuildSettings(enabled = true, gradleHeapMb = 4096, daemonEnabled = true, parallelEnabled = true, maxWorkers = 4),
+            MobileBuildSettings(
+                enabled = true,
+                gradleHeapMb = 4096,
+                daemonEnabled = true,
+                parallelEnabled = true,
+                maxWorkers = 4,
+                kotlinIncrementalEnabled = false,
+                configurationCacheEnabled = false,
+                testMaxParallelForks = 1
+            ),
             MobileBuildSettingsRepository(context).settings.value
         )
     }

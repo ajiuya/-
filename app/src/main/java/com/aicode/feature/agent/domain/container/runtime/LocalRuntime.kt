@@ -124,6 +124,8 @@ data class LocalRuntimeState(
     val installed: Boolean get() = instance != null && !recoveryRequired && journalHealthy
 }
 
+class MobileBuildRecovery internal constructor()
+
 interface LocalRuntimeCommands {
     suspend fun capture(
         profile: ContainerProfile,
@@ -165,6 +167,13 @@ interface LocalRuntimeCommands {
         extraEnv: Map<String, String> = emptyMap(),
         columns: Int = 80,
         rows: Int = 24
+    ): LocalRuntimeProcess
+
+    suspend fun startMobileBuildRecoveryPty(
+        capture: LocalRuntimeCapture,
+        recovery: MobileBuildRecovery,
+        columns: Int,
+        rows: Int
     ): LocalRuntimeProcess
 
     fun fileAccess(capture: LocalRuntimeCapture): FileAccessProvider

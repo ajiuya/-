@@ -3,6 +3,7 @@ package com.aicode.feature.settings.presentation
 import androidx.lifecycle.ViewModelStore
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.MobileBuildConfigurator
+import com.aicode.feature.agent.domain.container.MobileBuildInitScriptConflict
 import com.aicode.feature.settings.data.repository.MobileBuildSettingsRepository
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import io.mockk.coEvery
@@ -28,7 +29,18 @@ class MobileBuildSettingsViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val repository = mockk<MobileBuildSettingsRepository>()
     private val configurator = mockk<MobileBuildConfigurator>()
-    private val current = MutableStateFlow(MobileBuildSettings())
+    private val defaults = MobileBuildSettings(
+        enabled = false,
+        gradleHeapMb = 3072,
+        daemonEnabled = false,
+        parallelEnabled = false,
+        maxWorkers = 1,
+        testHeapMb = 3072,
+        kotlinIncrementalEnabled = false,
+        configurationCacheEnabled = false,
+        testMaxParallelForks = 1
+    )
+    private val current = MutableStateFlow(defaults)
     private val store = ViewModelStore()
     private lateinit var viewModel: MobileBuildSettingsViewModel
 
@@ -101,6 +113,54 @@ class MobileBuildSettingsViewModelTest {
         assertEquals(1L, viewModel.optionsSavedVersion.value)
     }
 
+    @Test fun deferredSaveShowsPendingAndAnInitConflictNeverSignalsASuccessfulRetry() {
+        current.value = defaults.copy(enabled = true)
+        coEvery { configurator.update(any()) } coAnswers {
+            current.value = firstArg<(MobileBuildSettings) -> MobileBuildSettings>()(current.value)
+            MobileBuildConfigurator.UpdateResult.CHROOT_PENDING
+        }
+        viewModel.saveOptions(options())
+        settle()
+        assertEquals(options().copy(enabled = true), current.value)
+        assertEquals(R.string.mobile_build_chroot_pending, viewModel.error.value)
+        assertEquals(1L, viewModel.optionsSavedVersion.value)
+
+        coEvery { configurator.update(any()) } throws MobileBuildInitScriptConflict()
+        viewModel.saveOptions(defaults)
+        settle()
+        assertEquals(R.string.mobile_build_init_conflict, viewModel.error.value)
+        assertEquals(options().copy(enabled = true), current.value)
+        assertEquals(1L, viewModel.optionsSavedVersion.value)
+        successfulUpdates()
+        viewModel.saveOptions(defaults)
+        settle()
+        assertNull(viewModel.error.value)
+        assertEquals(2L, viewModel.optionsSavedVersion.value)
+    }
+
+    @Test fun saveVersionsBelongToOneViewModelAndOnlyAdvanceWithTheSuccessfulRetry() {
+        val owner = viewModel.optionsSaveOwnerId
+        val replacement = MobileBuildSettingsViewModel(repository, configurator)
+        store.put("replacement", replacement)
+        assertNotEquals(owner, replacement.optionsSaveOwnerId)
+        coEvery { configurator.update(any()) } throws MobileBuildInitScriptConflict()
+        viewModel.saveOptions(options())
+        settle()
+        assertEquals(R.string.mobile_build_init_conflict, viewModel.error.value)
+        assertEquals(0L, viewModel.optionsSavedVersion.value)
+        assertEquals(defaults, current.value)
+
+        successfulUpdates()
+        val revised = options().copy(testHeapMb = 4608, maxWorkers = 4)
+        viewModel.saveOptions(revised)
+        settle()
+        assertEquals(revised, current.value)
+        assertNull(viewModel.error.value)
+        assertEquals(owner, viewModel.optionsSaveOwnerId)
+        assertEquals(1L, viewModel.optionsSavedVersion.value)
+        assertEquals(0L, replacement.optionsSavedVersion.value)
+    }
+
     @Test fun failedEnableDoesNotOptimisticallyFlipTheSwitchOrSignalASavedOptionsPanel() {
         coEvery { configurator.update(any()) } throws IOException("private transport detail")
         viewModel.setEnabled(true)
@@ -119,6 +179,7 @@ class MobileBuildSettingsViewModelTest {
             val transform = firstArg<(MobileBuildSettings) -> MobileBuildSettings>()
             finish.await()
             current.value = transform(current.value)
+            MobileBuildConfigurator.UpdateResult.SAVED
         }
         viewModel.setEnabled(true)
         viewModel.setEnabled(false)
@@ -130,12 +191,12 @@ class MobileBuildSettingsViewModelTest {
         viewModel.saveOptions(options())
         settle()
         coVerify(exactly = 1) { configurator.update(any()) }
-        assertEquals(MobileBuildSettings(), current.value)
+        assertEquals(defaults, current.value)
 
         finish.complete(Unit)
         settle()
         assertFalse(viewModel.saving.value)
-        assertEquals(MobileBuildSettings(enabled = true), current.value)
+        assertEquals(defaults.copy(enabled = true), current.value)
         assertEquals(0L, viewModel.optionsSavedVersion.value)
 
         viewModel.saveOptions(options())
@@ -151,7 +212,7 @@ class MobileBuildSettingsViewModelTest {
         settle()
         assertFalse(viewModel.saving.value)
         assertNull(viewModel.error.value)
-        assertEquals(MobileBuildSettings(), current.value)
+        assertEquals(defaults, current.value)
         assertEquals(0L, viewModel.optionsSavedVersion.value)
     }
 
@@ -159,6 +220,7 @@ class MobileBuildSettingsViewModelTest {
         coEvery { configurator.update(any()) } coAnswers {
             val transform = firstArg<(MobileBuildSettings) -> MobileBuildSettings>()
             current.value = transform(current.value)
+            MobileBuildConfigurator.UpdateResult.SAVED
         }
     }
 
@@ -169,6 +231,9 @@ class MobileBuildSettingsViewModelTest {
         daemonEnabled = true,
         parallelEnabled = true,
         maxWorkers = 3,
-        testHeapMb = 4096
+        testHeapMb = 4096,
+        kotlinIncrementalEnabled = true,
+        configurationCacheEnabled = true,
+        testMaxParallelForks = 2
     )
 }

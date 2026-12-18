@@ -338,7 +338,7 @@ class ChrootRuntimeManagerTest {
             }
             if (timeMillis == 4_000L || timeMillis == 10_000L) {
                 cleanupSchedules.incrementAndGet()
-                cleanupScheduled.complete(timeMillis)
+                cleanupScheduled.complete(timer.at)
             }
         }
 
@@ -2275,6 +2275,20 @@ class ChrootRuntimeManagerTest {
             { control }, { dispatcher.now }, diagnostics, writeReviews = writeReviews, heartbeatDispatcher = dispatcher)
     )
 
+    private fun Fixture.withTestCleanupClock(
+        dispatcher: CleanupClockDispatcher,
+        controlFactory: (ChrootLaunch) -> ChrootControlTransport = { controls.getOrPut(it.launchId) { FakeControl() } }
+    ): Fixture = copy(
+        manager = ChrootRuntimeManager(
+            authority, factory, recovery, scope, dispatcher,
+            controlFactory, { dispatcher.now }, diagnostics,
+            cleanupTimeoutMs = 4_000L,
+            writeReviews = writeReviews,
+            heartbeatDispatcher = dispatcher,
+            heartbeatMountDispatcher = dispatcher
+        )
+    )
+
     @Test
     fun productionCleanupBudgetAcceptsCompleteProofAfterNativeSupervisorGrace() = runTest {
         val dispatcher = CleanupClockDispatcher()
@@ -2285,22 +2299,23 @@ class ChrootRuntimeManagerTest {
             fixture.ready()
             assertTrue(readyResult(handle))
             fixture.factory.process.exit(0)
-            val budget = awaitSignal(dispatcher.cleanupScheduled)
+            val deadline = awaitSignal(dispatcher.cleanupScheduled)
             assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(0, null)), handle.awaitTaskExit())
 
             dispatcher.advanceBy(4_100L)
-            if (budget <= dispatcher.now) cleanupResult(handle)
+            if (deadline <= dispatcher.now) cleanupResult(handle)
             assertNull(handle.cleanupState.value)
             assertNull(handle.failure.value)
             dispatcher.advanceBy(2_400L)
             assertEquals(6_500L, dispatcher.now)
             assertNull(handle.cleanupState.value)
+            eventually { dispatcher.hasPendingDelay(20L) }
             fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
             fixture.factory.process.finish()
             dispatcher.advanceBy(20L)
 
             assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
-            assertEquals(10_000L, budget)
+            assertEquals(10_000L, deadline)
             assertEquals(1, dispatcher.cleanupSchedules.get())
             assertNull(handle.failure.value)
             assertFalse(fixture.manager.instanceState(instance).blocked)
@@ -2318,15 +2333,15 @@ class ChrootRuntimeManagerTest {
             fixture.ready()
             assertTrue(readyResult(handle))
             fixture.factory.process.exit(0)
-            val budget = awaitSignal(dispatcher.cleanupScheduled)
+            val deadline = awaitSignal(dispatcher.cleanupScheduled)
 
             dispatcher.advanceBy(9_999L)
-            if (budget <= dispatcher.now) cleanupResult(handle)
+            if (deadline <= dispatcher.now) cleanupResult(handle)
             assertNull(handle.cleanupState.value)
             dispatcher.advanceBy(1L)
             assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
             assertEquals(10_000L, dispatcher.now)
-            assertEquals(10_000L, budget)
+            assertEquals(10_000L, deadline)
             assertEquals(ChrootRuntimeFailureStage.STOP_DEADLINE, handle.failure.value?.stage)
             assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(0, null)), handle.awaitTaskExit())
             eventually { fixture.diagnostics.latestUnknown(instance)?.completionEvidence != null }
@@ -2348,9 +2363,9 @@ class ChrootRuntimeManagerTest {
             fixture.ready()
             assertTrue(readyResult(handle))
             handle.stop()
-            val budget = awaitSignal(dispatcher.cleanupScheduled)
+            val deadline = awaitSignal(dispatcher.cleanupScheduled)
             dispatcher.advanceBy(6_500L)
-            if (budget <= dispatcher.now) cleanupResult(handle)
+            if (deadline <= dispatcher.now) cleanupResult(handle)
             assertNull(handle.cleanupState.value)
             handle.stop()
             handle.stop()
@@ -2395,9 +2410,9 @@ class ChrootRuntimeManagerTest {
                 assertEquals(ChrootRecoveryPhase.INTENT, fixture.recovery.snapshot().single().phase)
                 assertEquals(0, fixture.factory.starts.get())
                 awaitSignal(dispatcher.observeSubmission { handle.stop() })
-                val budget = awaitSignal(dispatcher.cleanupScheduled)
+                val deadline = awaitSignal(dispatcher.cleanupScheduled)
                 assertNull(handle.cleanupState.value)
-                dispatcher.advanceBy(budget)
+                dispatcher.advanceBy(deadline - dispatcher.now)
                 assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
                 assertEquals(ChrootRuntimeFailureStage.STOP_DEADLINE, handle.failure.value?.stage)
                 assertFalse(manager.instanceState(instance).blocked)
@@ -2540,28 +2555,29 @@ class ChrootRuntimeManagerTest {
 
     @Test
     fun cancelledBornHelperWithoutAuthenticationStillReachesTheOriginalStopDeadlineUnknown() = runTest {
-        fixture().use { fixture ->
-            val dispatcher = StartupIoDispatcher()
-            val control = StartupControl(dispatcher)
-            val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
-                dispatcher, { control }, { System.nanoTime() / 1_000_000L }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
-            val lease = manager.activateFromUser(owner, "profile", 1, instance, rootfs, fixture.root)!!
-            val permit = manager.authorize(lease, spec(), 1)!!
-            val handle = manager.launch(lease, permit, spec()) {}!!
+        val dispatcher = CleanupClockDispatcher()
+        val control = StartupControl(dispatcher)
+        fixture().withTestCleanupClock(dispatcher) { control }.use { fixture ->
+            val lease = fixture.manager.activateFromUser(owner, "profile", 1, instance, rootfs, fixture.root)!!
+            val permit = fixture.manager.authorize(lease, spec(), 1)!!
+            val handle = fixture.manager.launch(lease, permit, spec()) {}!!
             try {
                 awaitSignal(control.awaiting)
                 awaitSignal(dispatcher.observeSubmission { handle.stop() })
                 assertFalse("An unexpired stop grace period must retain the listener", control.closed.get())
                 assertTrue(control.attempts.isEmpty())
                 assertNull(handle.cleanupState.value)
-                // The existing five-second observation budget must see the original four-second stop deadline.
+                val deadline = awaitSignal(dispatcher.cleanupScheduled)
+                dispatcher.advanceBy(deadline - dispatcher.now - 1L)
+                assertNull(handle.cleanupState.value)
+                dispatcher.advanceBy(1L)
                 assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
                 assertEquals(ChrootRuntimeFailureKind.TIMEOUT, handle.failure.value?.kind)
                 assertEquals(ChrootRuntimeFailureStage.STOP_DEADLINE, handle.failure.value?.stage)
                 assertEquals(ChrootTaskResult.Unknown, handle.awaitTaskExit())
                 assertTrue(control.closed.get())
                 assertTrue(control.sent.isEmpty())
-                assertFalse(manager.instanceState(instance).blocked)
+                assertFalse(fixture.manager.instanceState(instance).blocked)
                 assertEquals(setOf(spec().launchId), fixture.recovery.unknownLaunchIds(instance))
                 assertEquals(0, fixture.factory.process.destroys.get())
                 eventually { fixture.diagnostics.latestUnknown(instance)?.completionEvidence != null }
@@ -2572,14 +2588,12 @@ class ChrootRuntimeManagerTest {
 
     @Test
     fun cancelledAuthenticatedHelperWithoutNativeReadyStillReachesTheOriginalStopDeadlineUnknown() = runTest {
-        fixture().use { fixture ->
-            val dispatcher = StartupIoDispatcher()
-            val control = StartupControl(dispatcher)
-            val manager = ChrootRuntimeManager(fixture.authority, fixture.factory, fixture.recovery, fixture.scope,
-                dispatcher, { control }, { System.nanoTime() / 1_000_000L }, fixture.diagnostics, cleanupTimeoutMs = 4_000L)
-            val lease = manager.activateFromUser(owner, "profile", 1, instance, rootfs, fixture.root)!!
-            val permit = manager.authorize(lease, spec(), 1)!!
-            val handle = manager.launch(lease, permit, spec()) {}!!
+        val dispatcher = CleanupClockDispatcher()
+        val control = StartupControl(dispatcher)
+        fixture().withTestCleanupClock(dispatcher) { control }.use { fixture ->
+            val lease = fixture.manager.activateFromUser(owner, "profile", 1, instance, rootfs, fixture.root)!!
+            val permit = fixture.manager.authorize(lease, spec(), 1)!!
+            val handle = fixture.manager.launch(lease, permit, spec()) {}!!
             try {
                 awaitSignal(control.awaiting)
                 control.authentication.complete(Unit)
@@ -2588,15 +2602,19 @@ class ChrootRuntimeManagerTest {
                 assertTrue(control.connected.get())
                 assertFalse(control.closed.get())
                 assertTrue("Authentication without native READY cannot send STOP", control.attempts.isEmpty())
-                assertFalse(readyResult(handle))
+                assertFalse(handle.awaitReady())
                 assertNull(handle.cleanupState.value)
+                val deadline = awaitSignal(dispatcher.cleanupScheduled)
+                dispatcher.advanceBy(deadline - dispatcher.now - 1L)
+                assertNull(handle.cleanupState.value)
+                dispatcher.advanceBy(1L)
                 assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
                 assertEquals(ChrootRuntimeFailureKind.TIMEOUT, handle.failure.value?.kind)
                 assertEquals(ChrootRuntimeFailureStage.STOP_DEADLINE, handle.failure.value?.stage)
                 assertEquals(ChrootTaskResult.Unknown, handle.awaitTaskExit())
                 assertTrue(control.closed.get())
                 assertTrue(control.sent.isEmpty())
-                assertFalse(manager.instanceState(instance).blocked)
+                assertFalse(fixture.manager.instanceState(instance).blocked)
                 assertEquals(setOf(spec().launchId), fixture.recovery.unknownLaunchIds(instance))
                 assertEquals(0, fixture.factory.process.destroys.get())
                 eventually { fixture.diagnostics.latestUnknown(instance)?.completionEvidence != null }
@@ -2927,22 +2945,34 @@ class ChrootRuntimeManagerTest {
                 foreground.onWindowFocusChanged(false)
                 foreground.onWindowFocusChanged(true)
             }
-            fixture(configure = { factory, _ ->
+            val heartbeat = CleanupClockDispatcher().takeIf { step == "heartbeat" }
+            val base = fixture(configure = { factory, _ ->
                 if (step == "capture") factory.onCapture = loseFocus
-            }).use { fixture ->
+            })
+            val scoped = heartbeat?.let { base.withTestCleanupClock(it) } ?: base
+            scoped.use { fixture ->
                 val lease = fixture.lease()
                 val launch = spec()
                 val permit = fixture.manager.authorize(lease, launch, 1L)!!
                 val handle = fixture.manager.launch(lease, permit, launch, foreground::checkCurrent)!!
                 if (step != "capture") {
                     awaitSignal(fixture.control.awaiting)
-                    if (step == "heartbeat") {
+                    if (heartbeat != null) {
                         fixture.factory.process.frame(ChrootFrameType.READY, launch.token())
                         fixture.control.authenticated.complete(Unit)
                         assertTrue(readyResult(handle))
                         eventually { fixture.recovery.snapshot().single().phase == ChrootRecoveryPhase.RUNNING }
+                        // Both the startup watchdog and the first heartbeat have a five-second delay.
+                        eventually { heartbeat.fiveSecondSchedules.get() == 2 && heartbeat.hasPendingDelay(20L) }
                     }
                     loseFocus()
+                    if (heartbeat != null) {
+                        heartbeat.advanceBy(4_999L)
+                        eventually { heartbeat.hasPendingDelay(20L) }
+                        assertNull(handle.failure.value)
+                        assertFalse(fixture.control.sent.contains(ChrootFrameType.STOP))
+                        heartbeat.advanceBy(1L)
+                    }
                     if (step == "before-go") {
                         fixture.factory.process.frame(ChrootFrameType.READY, launch.token())
                         fixture.control.authenticated.complete(Unit)
@@ -2953,6 +2983,11 @@ class ChrootRuntimeManagerTest {
                     eventually { fixture.control.sent.contains(ChrootFrameType.STOP) }
                     fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
                     fixture.factory.process.finish()
+                    if (heartbeat != null) {
+                        assertNull(handle.cleanupState.value)
+                        assertTrue(heartbeat.hasPendingDelay(19L))
+                        heartbeat.advanceBy(19L)
+                    }
                 }
                 assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
                 assertEquals(ChrootTaskResult.Unknown, handle.awaitTaskExit())
@@ -2998,6 +3033,7 @@ class ChrootRuntimeManagerTest {
         val releaseLastCollector = CountDownLatch(1)
         val pausedOnce = AtomicBoolean()
         val helperErrors = BytesPipe { observation.set("stderr-eof") }
+        val clock = CleanupClockDispatcher()
         fixture(
             authorityDecorate = { coordinator ->
                 spyk(coordinator).also { decorated ->
@@ -3040,7 +3076,7 @@ class ChrootRuntimeManagerTest {
                 factory.process.onStdoutEof = { observation.set("stdout-eof") }
                 factory.process.onWrapperExitValue = { observation.set("wrapper-exit") }
             }
-        ).use { fixture ->
+        ).withTestCleanupClock(clock).use { fixture ->
             try {
                 val handle = fixture.start()
                 fixture.ready()
@@ -3055,7 +3091,10 @@ class ChrootRuntimeManagerTest {
                 // releasing the final stderr EOF. No Execution fields are fabricated.
                 fixture.factory.process.stdout.close()
                 assertTrue(awaitSignal(stdoutCollectorIdle))
+                val deadline = awaitSignal(clock.cleanupScheduled)
+                eventually { clock.hasPendingDelay(20L) }
                 fixture.factory.process.alive.set(false)
+                clock.advanceBy(20L)
                 awaitSignal(wrapperCollectorIdle)
                 assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(0, null)), handle.awaitTaskExit())
                 helperErrors.close()
@@ -3066,6 +3105,9 @@ class ChrootRuntimeManagerTest {
 
                 // The unchanged four-second deadline must recheck all published proof
                 // while the last normal tryFinish callback is still paused outside the gate.
+                clock.advanceBy(deadline - clock.now - 1L)
+                assertNull(handle.cleanupState.value)
+                clock.advanceBy(1L)
                 assertEquals(ChrootCleanupResult.VERIFIED, cleanupResult(handle))
                 assertNull(handle.failure.value)
                 assertEquals(ChrootRecoveryPhase.CLOSED, fixture.recovery.snapshot().single().phase)
@@ -3085,7 +3127,10 @@ class ChrootRuntimeManagerTest {
         val wrapperThread = ThreadLocal<Boolean>()
         val wrapperRead = CompletableDeferred<Unit>()
         val wrapperPublished = CompletableDeferred<Unit>()
+        val stdoutPublished = CompletableDeferred<Unit>()
+        val stderrPublished = CompletableDeferred<Unit>()
         val releaseWrapper = CountDownLatch(1)
+        val clock = CleanupClockDispatcher()
         fixture(
             authorityDecorate = { coordinator ->
                 spyk(coordinator).also { decorated ->
@@ -3102,13 +3147,15 @@ class ChrootRuntimeManagerTest {
                 }
             },
             configure = { factory, _ ->
+                factory.process.onStdoutEof = { clock.observeCurrentReturn(stdoutPublished) }
+                factory.process.helperErrorStream = BytesPipe { clock.observeCurrentReturn(stderrPublished) }.apply { close() }
                 factory.process.onWrapperExitValue = {
                     wrapperRead.complete(Unit)
                     check(releaseWrapper.await(10L, TimeUnit.SECONDS))
                     wrapperThread.set(true)
                 }
             }
-        ).use { fixture ->
+        ).withTestCleanupClock(clock).use { fixture ->
             try {
                 val handle = fixture.start()
                 fixture.ready()
@@ -3116,8 +3163,16 @@ class ChrootRuntimeManagerTest {
                 fixture.factory.process.exit(0)
                 fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
                 fixture.factory.process.stdout.close()
+                val deadline = awaitSignal(clock.cleanupScheduled)
+                awaitSignal(stdoutPublished)
+                awaitSignal(stderrPublished)
+                eventually { clock.hasPendingDelay(20L) }
                 fixture.factory.process.alive.set(false)
+                clock.advanceBy(20L)
                 awaitSignal(wrapperRead)
+                clock.advanceBy(deadline - clock.now - 1L)
+                assertNull(handle.cleanupState.value)
+                clock.advanceBy(1L)
                 assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
                 eventually { fixture.diagnostics.latestUnknown(instance)?.completionEvidence != null }
                 val frozen = fixture.diagnostics.latestUnknown(instance)!!.completionEvidence!!
@@ -3145,6 +3200,9 @@ class ChrootRuntimeManagerTest {
     fun deadlineRequiresStdoutEofEvenAfterCleanupAndZeroHelperExitStatus() = runTest {
         val wrapperThread = ThreadLocal<Boolean>()
         val wrapperPublished = CompletableDeferred<Unit>()
+        val cleanupRead = CompletableDeferred<Unit>()
+        val stderrPublished = CompletableDeferred<Unit>()
+        val clock = CleanupClockDispatcher()
         fixture(
             authorityDecorate = { coordinator ->
                 spyk(coordinator).also { decorated ->
@@ -3160,16 +3218,27 @@ class ChrootRuntimeManagerTest {
                     }
                 }
             },
-            configure = { factory, _ -> factory.process.onWrapperExitValue = { wrapperThread.set(true) } }
-        ).use { fixture ->
+            configure = { factory, _ ->
+                factory.process.onWrapperExitValue = { wrapperThread.set(true) }
+                factory.process.helperErrorStream = BytesPipe { clock.observeCurrentReturn(stderrPublished) }.apply { close() }
+            }
+        ).withTestCleanupClock(clock).use { fixture ->
             val handle = fixture.start()
             fixture.ready()
             assertTrue(readyResult(handle))
             fixture.factory.process.exit(0)
-            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0))
+            fixture.factory.process.frame(ChrootFrameType.CLEANUP, byteArrayOf(0)) { cleanupRead.complete(Unit) }
+            awaitSignal(cleanupRead)
+            awaitSignal(stderrPublished)
+            val deadline = awaitSignal(clock.cleanupScheduled)
             assertEquals(ChrootTaskResult.Exited(ChrootProcessExit(0, null)), handle.awaitTaskExit())
+            eventually { clock.hasPendingDelay(20L) }
             fixture.factory.process.alive.set(false)
+            clock.advanceBy(20L)
             awaitSignal(wrapperPublished)
+            clock.advanceBy(deadline - clock.now - 1L)
+            assertNull(handle.cleanupState.value)
+            clock.advanceBy(1L)
             assertEquals(ChrootCleanupResult.UNKNOWN, cleanupResult(handle))
             eventually { fixture.diagnostics.latestUnknown(instance)?.completionEvidence != null }
             val frozen = fixture.diagnostics.latestUnknown(instance)!!.completionEvidence!!
@@ -3356,8 +3425,8 @@ class ChrootRuntimeManagerTest {
             val failure = awaitFailure(handle)
             assertEquals(ChrootRuntimeFailureStage.GO, failure.stage)
             assertFalse(fixture.control.sent.contains(ChrootFrameType.GO))
-            val budget = awaitSignal(dispatcher.cleanupScheduled)
-            dispatcher.advanceBy(budget - 1L)
+            val deadline = awaitSignal(dispatcher.cleanupScheduled)
+            dispatcher.advanceBy(deadline - dispatcher.now - 1L)
             assertNull(handle.cleanupState.value)
             dispatcher.advanceBy(1L)
             assertFalse(readyResult(handle))
@@ -3574,13 +3643,18 @@ class ChrootRuntimeManagerTest {
     @Test
     fun handshakeAndPreparedReadyTimeoutsKeepTheirOriginalFiveSecondDeadline() = runTest {
         for (handshakeComplete in listOf(false, true)) {
-            fixture().use { fixture ->
+            val clock = CleanupClockDispatcher()
+            fixture().withTestCleanupClock(clock).use { fixture ->
                 val handle = fixture.start()
                 awaitSignal(fixture.control.awaiting)
                 if (handshakeComplete) {
                     fixture.control.authenticated.complete(Unit)
                     awaitSignal(fixture.control.accepted)
                 }
+                eventually { clock.hasPendingDelay(5_000L) }
+                clock.advanceBy(4_999L)
+                assertNull(handle.failure.value)
+                clock.advanceBy(1L)
                 val failure = awaitFailure(handle)
                 assertEquals(ChrootRuntimeFailureKind.TIMEOUT, failure.kind)
                 assertEquals(if (handshakeComplete) ChrootRuntimeFailureStage.PREPARED_READY else ChrootRuntimeFailureStage.CONTROL_HANDSHAKE, failure.stage)

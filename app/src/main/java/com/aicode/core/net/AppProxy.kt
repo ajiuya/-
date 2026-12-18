@@ -41,6 +41,22 @@ object AppProxy {
     // 临时监听地址和认证仅在内核运行期间有效，不能写入手动代理配置。
     @Volatile
     internal var embedded: LoopbackProxy? = null
+    internal val modelTraffic = ModelTraffic()
+
+    internal fun embeddedFor(url: HttpUrl): LoopbackProxy? {
+        val local = embedded ?: return null
+        if (local === LoopbackProxy.unavailable || url.host == LoopbackProxy.HOST ||
+            url.host == "localhost" || url.host == "::1" || isNoProxy(url.host, url.port, config().noProxy) ||
+            providerRegistry?.findByUrl(url.host, url.toUri().path)?.valid == true) return null
+        return local
+    }
+
+    internal fun actualEmbedded(url: HttpUrl, proxy: Proxy): LoopbackProxy? {
+        if (proxy.type() == Proxy.Type.DIRECT) return null
+        val target = requestUrl.get() ?: url
+        // 专属代理可与内置监听地址相同，且旧端口可能再分配，不能用 Proxy.equals。
+        return embeddedFor(target)?.takeIf { if (target.isHttps) proxy === it.socks else proxy === it.http }
+    }
 
     // 同步 execute 的 SOCKS 握手在调用线程回调；临时测速不能发布全局路由或凭据。
     private val probeProxy = ThreadLocal<LoopbackProxy>()

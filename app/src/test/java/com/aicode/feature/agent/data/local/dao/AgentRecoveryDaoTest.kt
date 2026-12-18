@@ -717,6 +717,49 @@ class AgentRecoveryDaoTest {
         assertEquals(setOf(1L, 2L, 3L, 4L), fixture.deliveredNotificationSeqs)
     }
 
+    @Test
+    fun streamReservationFencesLateCallbacksPreservesDraftAndChargesOnce() = runTest {
+        val run = ready()
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 3_000))
+        assertTrue(dao.saveRecoveryDraft(run.id, "owner", step, "visible", 4_000, 0, 32768))
+        suspend fun reserve(marker: RecoveryStep = step, text: String = "visible", owner: String = "owner") =
+            dao.reserveStreamContinuation(run.id, owner, marker, input().id, text, emptySet(), 1, 2, 5_000)
+        assertNull(reserve())
+        assertTrue(dao.commitRecoveryInput(run.id, "owner", input().copy(modelInputSnapshotJson = "{}")))
+        assertNull(reserve())
+        fixture.messages[input().id] = input().copy(modelInputSnapshotJson = """{"content":"Original input"}""")
+        assertNull(reserve(text = "changed"))
+        assertNull(reserve(owner = "other"))
+        val reserved = checkNotNull(reserve())
+        assertEquals(step.revision + 1, reserved.revision)
+        assertNull(reserve())
+        assertNull(reserve(reserved))
+        assertFalse(dao.commitRecoveryAssistant(run.id, "owner", step, assistant(), 6_000))
+        assertEquals(1, dao.requestRow(run.requestId)?.continuationCount)
+        dao.initializeRecovery("new", 7_000)
+        assertNull(reserve(reserved))
+        val resumed = fixture.claim(runId = "resumed", owner = "new", confirmed = true)
+        assertEquals("visible", snapshot(resumed).draftText)
+    }
+
+    @Test
+    fun streamReservationRequiresFinishedToolEvidenceAndRefusesNewDeclarations() = runTest {
+        val run = runningTool()
+        assertTrue(dao.commitRecoveryInput(run.id, "owner", input().copy(modelInputSnapshotJson = """{"content":"Original input"}""")))
+        assertTrue(dao.commitRecoveryToolResult(run.id, "owner", toolResult(), 6_000))
+        val step = checkNotNull(dao.beginRecoveryStep(run.id, "owner", 7_000))
+        suspend fun reserve(ids: Set<String> = setOf(call.id), mark: RecoveryStep = step) =
+            dao.reserveStreamContinuation(run.id, "owner", mark, input().id, "", ids, 3, 1, 8_000)
+        assertNull(reserve(emptySet()))
+        val saved = fixture.messages.remove(toolResult().id)!!
+        assertNull(reserve())
+        fixture.messages[saved.id] = saved
+        val reserved = checkNotNull(reserve())
+        assertTrue(dao.declareRecoveryTools(run.id, "owner", reserved, listOf(RecoveryToolCall("half", "Bash")), 9_000))
+        assertNull(reserve(mark = reserved))
+        assertEquals(1, dao.requestRow(run.requestId)?.continuationCount)
+    }
+
     private fun snapshot(run: RecoveryRunEntity): RecoveryResumeSnapshot =
         Json.decodeFromString(checkNotNull(run.resumeSnapshotJson))
 

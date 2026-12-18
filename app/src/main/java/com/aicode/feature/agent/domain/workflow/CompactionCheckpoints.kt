@@ -9,14 +9,14 @@ internal class CompactionCheckpoints(
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     data class Block(val request: String, val materialBudget: Int, val summary: String)
-    data class Failure(val index: Int, val materialBudget: Int, val retryable: Int, val truncated: Int, val code: String)
+    data class Failure(val index: Int, val materialBudget: Int, val retryable: Int, val truncated: Int, val code: String,
+                       val saturated: Boolean = false)
 
-    class Work internal constructor(val fingerprint: String, internal var touchedAt: Long) {
+    open class Track {
         private val blocks = mutableListOf<Block>()
-        @Volatile internal var attempts = 0
         @Volatile internal var failure: Failure? = null
-        internal val bytes: Long @Synchronized get() =
-            256L + blocks.sumOf { 96L + it.request.length * 2L + it.summary.length * 2L }
+        internal val blockBytes: Long @Synchronized get() =
+            blocks.sumOf { 96L + it.request.length * 2L + it.summary.length * 2L }
         internal val completedCount: Int @Synchronized get() = blocks.size
 
         @Synchronized
@@ -28,6 +28,13 @@ internal class CompactionCheckpoints(
             blocks += block
             failure = null
         }
+    }
+
+    class Work internal constructor(val fingerprint: String, internal var touchedAt: Long) : Track() {
+        @Volatile internal var attempts = 0
+        @Volatile internal var independentFrom: Int? = null
+        internal val secondary = Track()
+        internal val bytes: Long get() = 256L + blockBytes + secondary.blockBytes
     }
 
     private val entries = LinkedHashMap<String, Work>(4, 0.75f, true)

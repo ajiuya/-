@@ -20,6 +20,12 @@ import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.model.ContextUsageBreakdown
 import com.aicode.feature.agent.domain.recovery.RecoveryDraftWindow
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
+import com.aicode.core.net.NetworkStatus
+import com.aicode.feature.agent.domain.provider.toRetryErrorInfo
+import com.aicode.feature.agent.domain.provider.StreamOutputFence
+import com.aicode.feature.agent.presentation.hasVisibleContent
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.notification.AgentEventInjector
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
@@ -557,6 +563,8 @@ class StatefulAgentWorkflow @Inject constructor(
         var callCompleted = false
         var callFinishedElapsed: Long? = null
         var contentObserved = false
+        val outputFence = StreamOutputFence()
+        var providerInterrupted = false
         val stream = StreamAccumulator(callStartElapsed, emit = emit)
         val draftWindow = RecoveryDraftWindow()
         lateinit var hookRequestId: String
@@ -592,6 +600,9 @@ class StatefulAgentWorkflow @Inject constructor(
         private var overflowRecoveryAttempted = false
         private var pendingStreamRestartStep: RecoveryStep? = null
         private var thinkingSignatureRecoveryAttempted = false
+        private var recoveryAttempts = 0
+        private var pendingContinuation: AgentMessage.UserMessage? = null
+        private var completedBeforeBreak = emptyList<ToolCall>()
         private var continuationCount = 0
         private var continuationOutputTokens = 0L
         private val rootApprovals = mutableMapOf<String, String>()
@@ -715,6 +726,19 @@ class StatefulAgentWorkflow @Inject constructor(
 
         private suspend fun callLlm() {
             val request = prepareRequest() ?: return
+            val continuation = pendingContinuation
+            if (continuation != null) {
+                pendingContinuation = null
+                val settings = generalSettingsRepository.streamRecoveryFlow.first()
+                currentCoroutineContext().ensureActive()
+                currentContext.projectMemoryCapture?.assertCurrent()
+                if (!settings.enabled || recoveryAttempts > settings.limit || !NetworkStatus.states.value.readyToContinue ||
+                    request.compactedMessages.lastOrNull() != continuation ||
+                    !recoveryRepository.isCurrent(requireNotNull(currentContext.recoveryRunId))) {
+                    actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.chat_recovery_review)))
+                    return
+                }
+            }
             send(AgentEvent.GenerationStarted)
             request.hookRequestId = UUID.randomUUID().toString()
             pluginHooks.observe(PluginHookEvents.AGENT_REQUEST_STARTED, currentContext, buildJsonObject {
@@ -855,7 +879,7 @@ class StatefulAgentWorkflow @Inject constructor(
             } else null
             try {
                 if (provider is AnthropicAdapter) provider.maxOutputTokens = requestOutputLimit
-                coroutineScope {
+                withContext(if (currentContext.allowStreamRecovery) request.outputFence else kotlin.coroutines.EmptyCoroutineContext) {
                     val speedUpdates = launch {
                         while (isActive) {
                             delay(GenerationSpeedTracker.UPDATE_INTERVAL_MS)
@@ -869,7 +893,11 @@ class StatefulAgentWorkflow @Inject constructor(
                         } else {
                             provider.completeStream(systemPrompt, messagesToSend, currentTools, currentContext.reasoningEffort)
                         }
-                        response.collect { chunk -> onStreamChunk(request, chunk) }
+                        response.catch { failure ->
+                            // 协程恢复堆栈时可能复制 IOException；仅在上游记录断流，不把收集端写库错误当作断流。
+                            request.providerInterrupted = failure is Exception && failure.isRecoverableStreamBreak()
+                            throw failure
+                        }.collect { chunk -> onStreamChunk(request, chunk) }
                     } finally {
                         speedUpdates.cancelAndJoin()
                     }
@@ -881,6 +909,9 @@ class StatefulAgentWorkflow @Inject constructor(
 
         private suspend fun onStreamChunk(request: LlmRequest, chunk: AIStreamChunk) {
             currentContext.projectMemoryCapture?.assertCurrent()
+            if (chunk is AIStreamChunk.ToolCallDeclared || chunk is AIStreamChunk.ToolCallArgumentsDelta) {
+                request.outputFence.block()
+            }
             if (when (chunk) {
                 is AIStreamChunk.TextDelta -> chunk.text.isNotEmpty()
                 is AIStreamChunk.ReasoningDelta -> chunk.text.isNotEmpty()
@@ -911,6 +942,11 @@ class StatefulAgentWorkflow @Inject constructor(
             stream.flush()
             val aiResponse = stream.finalResponse
                 ?: throw UnexpectedStreamEndException(appContext.getString(R.string.retry_error_stream_interrupted))
+            if (completedBeforeBreak.isNotEmpty() && aiResponse.toolCalls.any { it.repeatsAction(completedBeforeBreak) }) {
+                actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.chat_recovery_review)))
+                request.callError = "repeated_action_after_recovery"
+                return
+            }
             val terminal = aiResponse.toolCalls.isEmpty() && !aiResponse.isAborted && !aiResponse.isTruncated
             if (terminal && aiResponse.content.isBlank() && aiResponse.images.isEmpty() && stream.text.isNotBlank()) {
                 throw UnexpectedStreamEndException(appContext.getString(R.string.retry_error_stream_interrupted))
@@ -1083,6 +1119,61 @@ class StatefulAgentWorkflow @Inject constructor(
             return true
         }
 
+        private suspend fun continueInterruptedStream(request: LlmRequest, error: Exception, partial: String): Boolean {
+            val runId = currentContext.recoveryRunId ?: return false
+            val marker = request.recoveryStep ?: return false
+            if (!currentContext.allowStreamRecovery || currentContext.isSubagent || currentContext.turn != null ||
+                currentContext.transientInput || request.outputFence.blocked || request.stream.finalResponse != null ||
+                !request.contentObserved || state.batchToolCalls.isNotEmpty() || state.pendingPermissionCalls.isNotEmpty() ||
+                state.approvedToolCalls.isNotEmpty() || !error.isRecoverableStreamBreak() ||
+                (!request.providerInterrupted && error !is UnexpectedStreamEndException) ||
+                (request.providerInUse as? OpenAIAdapter)?.useResponseWebSocket == true ||
+                partial.isNotEmpty() && !partial.hasVisibleContent()) return false
+            val inputIndex = request.compactedMessages.indexOfLast {
+                it is AgentMessage.UserMessage && it.id == currentContext.inputMessageId
+            }
+            if (inputIndex < 0) return false
+            val turnMessages = request.compactedMessages.drop(inputIndex + 1)
+            val results = turnMessages.filterIsInstance<AgentMessage.ToolResultMessage>().mapTo(hashSetOf()) { it.id }
+            val calls = turnMessages.filterIsInstance<AgentMessage.AssistantMessage>().flatMap { it.toolCalls }
+            if (calls.size != results.size || calls.any { it.id !in results }) return false
+            if (partial.isEmpty() && results.isEmpty()) return false
+            val attempt = recoveryAttempts + 1
+            val errorInfo = error.toRetryErrorInfo()
+            val settings = waitForContinuation(attempt, generalSettingsRepository.streamRecoveryFlow, NetworkStatus.states) { limit ->
+                send(AgentEvent.Retrying(attempt, limit, errorInfo, AgentEvent.StreamRecovery.WAITING))
+            } ?: return false
+            currentCoroutineContext().ensureActive()
+            currentContext.projectMemoryCapture?.assertCurrent()
+            val tokens = ModelContextPolicy.estimateTextTokens(partial) +
+                ModelContextPolicy.estimateTextTokens(request.stream.reasoning.toString())
+            val reserved = recoveryRepository.reserveStreamContinuation(runId, marker, currentContext.inputMessageId,
+                partial, results, settings.limit, tokens) ?: return false
+            currentCoroutineContext().ensureActive()
+            currentContext.projectMemoryCapture?.assertCurrent()
+            val messages = state.messages.toMutableList()
+            if (partial.isNotEmpty()) {
+                val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val id = request.stream.messageId
+                send(AgentEvent.AssistantText(partial, messageId = id, persisted = persisted, recoveryStep = reserved))
+                persisted.await()
+                messages.add(AgentMessage.AssistantMessage(id = id, content = partial))
+                lastPersistedAssistantId = id
+            } else {
+                pendingStreamRestartStep = reserved
+            }
+            recoveryAttempts = attempt
+            completedBeforeBreak = calls
+            val input = continuationInput(attempt)
+            pendingContinuation = input
+            messages.add(input)
+            currentContext.sessionId?.let(contextCompactor::discardCheckpoint)
+            send(AgentEvent.Retrying(attempt, settings.limit, errorInfo,
+                if (settings.showStatus) AgentEvent.StreamRecovery.CONTINUING else AgentEvent.StreamRecovery.SILENT))
+            actionQueue.addLast(AgentAction.InitRequest(messages))
+            return true
+        }
+
         private suspend fun handleStreamFailure(request: LlmRequest, e: Exception) {
             request.callError = e.message ?: e.javaClass.simpleName
             if (e is AnthropicAdapter.OutputBudgetExceededException) {
@@ -1107,6 +1198,7 @@ class StatefulAgentWorkflow @Inject constructor(
             if (currentContext.recoveryRunId != null && partial.isNotEmpty()) {
                 recoveryRepository.saveDraft(currentContext.recoveryRunId, requireNotNull(request.recoveryStep), partial, force = true)
             }
+            if (continueInterruptedStream(request, e, partial)) return
             if (currentContext.recoveryRunId == null && (partial.isNotEmpty() || reasoning.isNotBlank())) {
                 val partialEvent = AgentEvent.AssistantText(
                     partial,
@@ -1260,6 +1352,7 @@ class StatefulAgentWorkflow @Inject constructor(
             val toolCalls = effect.toolCalls
             val executionContexts = toolCalls.associate { call ->
                 call.id to currentContext.copy(
+                    requireFreshFileRead = currentContext.requireFreshFileRead || recoveryAttempts > 0,
                     rootApprovalId = rootApprovals[call.id],
                     shizukuApprovalId = shizukuApprovals[call.id]
                 )

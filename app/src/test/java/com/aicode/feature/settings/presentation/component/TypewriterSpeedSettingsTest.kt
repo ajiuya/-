@@ -132,6 +132,8 @@ class TypewriterSpeedSettingsTest {
                             firstByteTimeoutSec = 300, onSetFirstByteTimeoutSec = {},
                             streamIdleTimeoutSec = 300, onSetStreamIdleTimeoutSec = {},
                             maxNetworkRetries = 6, onSetMaxNetworkRetries = {},
+                            streamRecovery = com.aicode.feature.settings.data.repository.StreamRecoverySettings(),
+                            onChangeStreamRecovery = {},
                             sftpChannelLimit = 3, onSetSftpChannelLimit = {},
                             enterToSend = false, onToggleEnterToSend = {},
                             autoExpandReasoning = false, onToggleAutoExpandReasoning = {},

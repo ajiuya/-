@@ -9,10 +9,12 @@ import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.NativeExecutionBackend
+import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildSyncException
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCapture
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCommands
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ContainerProfileSnapshot
@@ -313,6 +315,40 @@ class TerminalLocalBackendSwitchTest {
         val failure = runCatching { manager.closeForBackendSwitch(selection, {}) { commits++ } }.exceptionOrNull()
         assertTrue(failure is IllegalStateException)
         assertEquals(0, commits)
+    }
+
+    @Test
+    fun recoveryRefreezesThePendingInteractiveOwnerAndHandsOffOnlyTheNewPty() = runTest(dispatcher) {
+        val selection = localSelection()
+        val recovery = MobileBuildRecovery()
+        val failed = ChrootMobileBuildSyncException("Sync failed", java.io.IOException(), recovery)
+        val task = TestTerminalRuntimeProcess()
+        val captures = mutableListOf<LocalRuntimeCapture>()
+        coEvery { factory.freeze(any(), any(), any()) } coAnswers {
+            chrootExecution(secondArg()).also { captures.add(requireNotNull(it.localRuntimeCapture)) }
+        }
+        coEvery { runtime.startPty(any(), any(), any(), any(), any(), any()) } throws failed
+        coEvery { runtime.startMobileBuildRecoveryPty(any(), recovery, 80, 24) } returns task
+        assertTrue(runCatching { manager.createMobileBuildRecoveryTab(recovery) }.exceptionOrNull() is IllegalStateException)
+        assertSame(failed, runCatching { manager.ensureInitialTab() }.exceptionOrNull())
+        assertTrue(manager.tabs.value.isEmpty())
+        closeConstructedSession = ChrootSessionBackend(task)::close
+        val id = manager.createMobileBuildRecoveryTab(recovery)
+        val tab = requireNotNull(manager.activeTab)
+        assertEquals(id, tab.id)
+        assertFalse(tab.isBackground)
+        assertNull(tab.command)
+        assertSame(task, tab.runtimeTask)
+        assertEquals(2, captures.size)
+        assertTrue(captures.first() !== captures.last())
+        assertEquals(RuntimeOwner(RuntimeOwnerKind.TERMINAL, id), captures.first().owner)
+        assertEquals(captures.first().owner, captures.last().owner)
+        coVerify(exactly = 1) { runtime.startMobileBuildRecoveryPty(captures.last(), recovery, 80, 24) }
+        coVerify(exactly = 1) { runtime.startPty(any(), any(), any(), any(), any(), any()) }
+        assertTrue(runCatching { manager.createMobileBuildRecoveryTab(recovery) }.exceptionOrNull() is IllegalStateException)
+        task.cleanupState.value = LocalRuntimeCleanup.VERIFIED
+        manager.closeForBackendSwitch(selection) {}
+        assertNull(manager.tab(id))
     }
 
     @Test

@@ -138,6 +138,10 @@ internal class RecoveryDaoFixture {
         override suspend fun holdRecoverySession(sessionId: String, reason: String, now: Long) =
             super<AgentRecoveryDao>.holdRecoverySession(sessionId, reason, now)
         override suspend fun clearRecoveryHold(sessionId: String) = super<AgentRecoveryDao>.clearRecoveryHold(sessionId)
+        override suspend fun reserveStreamContinuation(
+            runId: String, ownerFence: String, marker: RecoveryStep, inputId: String, text: String,
+            resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long
+        ) = super<AgentRecoveryDao>.reserveStreamContinuation(runId, ownerFence, marker, inputId, text, resultIds, limit, outputTokens, now)
         override suspend fun incrementRecoveryBudget(runId: String, ownerFence: String, outputTokens: Int, chars: Int, now: Long) =
             super<AgentRecoveryDao>.incrementRecoveryBudget(runId, ownerFence, outputTokens, chars, now)
         override suspend fun retireRequest(request: RecoveryRequestEntity, status: String, now: Long) =
@@ -161,6 +165,10 @@ internal class RecoveryDaoFixture {
             }
         }
         coEvery { queries.sessionGate(any()) } answers { sessions[firstArg<String>()] }
+        coEvery { queries.isMainChat(any(), any()) } answers {
+            val session = firstArg<String>()
+            session in sessions && sessionLocations[session]?.parentId == null
+        }
         coEvery { queries.requestRow(any()) } answers { requests[firstArg<String>()] }
         coEvery { queries.runRow(any()) } answers { runs[firstArg<String>()] }
         coEvery { queries.runsForRequest(any()) } answers { runs.values.filter { it.requestId == firstArg<String>() } }

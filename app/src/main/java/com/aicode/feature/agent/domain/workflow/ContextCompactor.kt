@@ -19,6 +19,7 @@ import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AnthropicAdapter
+import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.clampedFrom
 import com.aicode.feature.agent.domain.provider.reasoningPlanFor
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
@@ -100,6 +101,8 @@ class ContextCompactor @Inject constructor(
         val expectedGeneration: Long?,
         val expectedHistory: List<AgentMessageEntity>?,
     )
+
+    private class ReplanRemainingHistory : Exception()
 
     private data class SummaryBlock(
         val cursor: CompactionText.Cursor,
@@ -195,6 +198,7 @@ class ContextCompactor @Inject constructor(
         val providerSettings = CompactionStreamProviderSettings(aiProvider)
         val originalOutputLimit = providerSettings.outputLimit
         val streamSession = CompactionStreamSession(streamPolicy)
+        var parallelProvider: AIProvider? = null
         var progress = CompactionProgress()
         var savedResult: CompactionResult? = null
         suspend fun reportProgress(next: CompactionProgress) {
@@ -266,11 +270,12 @@ class ContextCompactor @Inject constructor(
 
                 val summaryMetadata = modelMetadataService.resolve(aiProvider.providerId, inferProviderType(aiProvider), aiProvider.model)
                 val summaryContext = summaryMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
-                val outputLimit = minOf(
-                    8_192,
-                    originalOutputLimit?.takeIf { it > 0 } ?: 8_192,
-                    summaryMetadata.outputTokens?.takeIf { it > 0 } ?: 8_192,
-                    ModelContextPolicy.outputReserveTokens(summaryMetadata)
+                val previousSummary = extractPreviousSummary(head)
+                val previousTokens = previousSummary?.let(CompactionText::tokens) ?: 0
+                val units = CompactionText.units(material)
+                val projectedTokens = units.sumOf { CompactionText.tokens(it).toLong() }
+                val outputLimit = CompactionSummaryPolicy.outputLimit(
+                    summaryMetadata, originalOutputLimit, providerSettings.requestOutputLimit, projectedTokens + previousTokens,
                 )
                 check(outputLimit > 0) { "Summary model has no output budget" }
                 providerSettings.apply(outputLimit, streamPolicy)
@@ -289,22 +294,20 @@ class ContextCompactor @Inject constructor(
                     recordAttempt(aiProvider, sessionId, it, requestedEffort, reasoningPlan)
                 }
                 val summaryBudget = minOf(ModelContextPolicy.effectiveInputBudget(summaryMetadata), summaryContext - outputLimit)
-                val prompt = withContext(Dispatchers.IO) {
-                    systemPromptProvider.resolvePrompt("agent/compact-summary.md").replace(LEADING_COMMENT, "")
+                val (prompt, leafPrompt, mergePrompt) = withContext(Dispatchers.IO) {
+                    fun template(name: String) = systemPromptProvider.resolvePrompt("agent/$name.md").replace(LEADING_COMMENT, "")
+                    Triple(template("compact-summary"), template("compact-leaf"), template("compact-merge"))
                 }
                 currentCoroutineContext().ensureActive()
-                val previousSummary = extractPreviousSummary(head)
-                val units = CompactionText.units(material)
                 val contextKnown = summaryMetadata.contextTokens > 0
-                val projectedTokens = units.sumOf { CompactionText.tokens(it).toLong() }
-                val hierarchicalHistory = CompactionSummaryPolicy.useHierarchicalHistory(
-                    summaryBudget, contextKnown, streamPolicy.materialTokens, projectedTokens,
+                val hierarchicalHistory = CompactionSummaryPolicy.preferIndependent(
+                    summaryBudget, contextKnown, streamPolicy.materialTokens, projectedTokens, previousTokens, outputLimit,
                 )
                 val longHistory = CompactionSummaryPolicy.useLongHistory(
                     summaryBudget, contextKnown, streamPolicy.materialTokens, projectedTokens,
                 )
-                fun restoreCheckpoint(vararg templates: String) {
-                    if (sessionId == null) return
+                if (hierarchicalHistory) parallelProvider = providerSettings.parallelProvider()
+                val checkpoint = sessionId?.let {
                     val fingerprint = CompactionFingerprint()
                         .add(aiProvider.javaClass.name).add(aiProvider.providerId).add(aiProvider.model)
                         .add(aiProvider.baseUrl).add(aiProvider.useFullUrl.toString()).add(aiProvider.useResponseApi.toString())
@@ -313,30 +316,26 @@ class ContextCompactor @Inject constructor(
                         .add(expectedGeneration.toString()).add(inputBudget.toString()).add(summaryBudget.toString())
                         .add(outputLimit.toString()).add(aiProvider.requestOutputTokenLimit.toString())
                         .add(streamPolicy.toString()).add(systemPrompt)
+                        .add(aiProvider.maxConcurrentRequests.toString()).add((parallelProvider != null).toString())
+                        .add((aiProvider as? OpenAIAdapter)?.useResponseWebSocket.toString())
                         .add(hierarchicalHistory.toString()).add(longHistory.toString()).add(previousSummary.orEmpty())
                     aiProvider.customHeaders.toSortedMap().forEach { (key, value) -> fingerprint.add(key).add(value) }
-                    templates.forEach { fingerprint.add(it) }
+                    fingerprint.add(prompt).add(leafPrompt).add(mergePrompt)
                     messages.forEach { fingerprint.add(it.id).add(CompactionText.project(it)) }
                     expectedSource?.toSortedMap()?.forEach { (id, hash) -> fingerprint.add(id).add(hash) }
                     expectedHistory?.forEach { fingerprint.add(it.id).add(CompactionSourceFingerprint.of(it)) }
                     val work = checkpoints.open(sessionId, fingerprint.finish())
                     streamSession.restore(work) { checkpoints.updated(sessionId, work) }
+                    work
                 }
                 val cursor = CompactionText.Cursor(units)
                 reportProgress(CompactionProgressPolicy.summarizing(cursor.totalCharacters))
                 var block = 0
-                val summary: String
-                if (hierarchicalHistory) {
-                    val leafPrompt = withContext(Dispatchers.IO) {
-                        systemPromptProvider.resolvePrompt("agent/compact-leaf.md").replace(LEADING_COMMENT, "")
-                    }
-                    val mergePrompt = withContext(Dispatchers.IO) {
-                        systemPromptProvider.resolvePrompt("agent/compact-merge.md").replace(LEADING_COMMENT, "")
-                    }
-                    restoreCheckpoint(leafPrompt, mergePrompt)
+                suspend fun summarizeRemaining(prefix: String?): String {
                     val result = HierarchicalCompaction.summarize(
                         source = units,
-                        previousSummary = previousSummary,
+                        rootCursor = cursor,
+                        previousSummary = prefix,
                         system = SUMMARY_SYSTEM,
                         leafTemplate = leafPrompt,
                         mergeTemplate = mergePrompt,
@@ -348,6 +347,7 @@ class ContextCompactor @Inject constructor(
                         streamPolicy = streamPolicy,
                         streamSession = streamSession,
                         provider = aiProvider,
+                        parallelProvider = parallelProvider,
                         reasoningEffort = effort,
                         onStreamUpdate = { phase, update ->
                             reportProgress(progress.copy(
@@ -365,8 +365,8 @@ class ContextCompactor @Inject constructor(
                             reportProgress(CompactionProgressPolicy.summarized(
                                 previous = progress,
                                 completedCharacters = characters,
-                                completedBlocks = leafBlocks,
-                                totalBlocks = leafBlocks.takeIf { characters == cursor.totalCharacters },
+                                completedBlocks = block + leafBlocks,
+                                totalBlocks = (block + leafBlocks).takeIf { characters == cursor.totalCharacters },
                             ))
                         },
                         onMergeSuccess = { merges, level ->
@@ -385,17 +385,22 @@ class ContextCompactor @Inject constructor(
                             ))
                         },
                     )
-                    block = result.leafBlocks
-                    summary = result.summary
+                    block += result.leafBlocks
+                    return result.summary
+                }
+                val summary = if (hierarchicalHistory) {
+                    summarizeRemaining(previousSummary)
                 } else {
-                    restoreCheckpoint(prompt)
                     var rollingSummary = previousSummary
                     var materialLimit = streamPolicy.materialTokens
                     while (!cursor.finished) {
                         currentCoroutineContext().ensureActive()
+                        val prefixTokens = rollingSummary?.let(CompactionText::tokens) ?: 0
+                        if (checkpoint?.independentFrom == block || (block > 0 && prefixTokens * 4L >= outputLimit * 3L) ||
+                            prefixTokens >= summaryBudget) break
                         if (!streamSession.replaying && streamSession.attempts >= streamPolicy.maxAttempts) throw CompactionStreamException("compaction_attempt_limit")
                         if (block >= MAX_SUMMARY_BLOCKS) throw CompactionStreamException("compaction_block_limit")
-                        fun prepareBlock(limit: Int): SummaryBlock {
+                        fun prepareBlock(limit: Int): SummaryBlock? {
                             val plan = CompactionSummaryPolicy.plan(
                                 system = SUMMARY_SYSTEM,
                                 template = prompt,
@@ -407,7 +412,8 @@ class ContextCompactor @Inject constructor(
                                 remainingSourceCharacters = cursor.totalCharacters - cursor.consumedCharacters,
                                 block = block + 1,
                             )
-                            check(plan.materialBudget > 0) { "Summary instructions and previous summary exceed the input budget" }
+                            if (prefixTokens > 0 && plan.materialBudget < MIN_RETRY_MATERIAL_TOKENS) return null
+                            if (plan.materialBudget <= 0) throw CompactionStreamException("compaction_budget_unreachable")
                             val candidate = cursor.fork()
                             val chunk = candidate.next(plan.materialBudget)
                             val request = listOf(AgentMessage.UserMessage(
@@ -417,10 +423,10 @@ class ContextCompactor @Inject constructor(
                             return SummaryBlock(candidate, plan.materialBudget, CompactionText.tokens(chunk), request)
                         }
                         var pendingLimit = streamSession.materialBudget(materialLimit)
-                        var pending = prepareBlock(pendingLimit)
-                        rollingSummary = streamSession.summarize(
+                        var pending = prepareBlock(pendingLimit) ?: break
+                        suspend fun summarizeBlock() = streamSession.summarize(
                             stream = { aiProvider.completeStream(SUMMARY_SYSTEM, pending.request, emptyList(), reasoningEffort = effort) },
-                            retryLocalTimeouts = (aiProvider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
+                            retryLocalTimeouts = (aiProvider as? OpenAIAdapter)?.useResponseWebSocket != true,
                             onUpdate = { update ->
                                 reportProgress(progress.copy(
                                     streamState = update.state,
@@ -436,11 +442,14 @@ class ContextCompactor @Inject constructor(
                                 .add((pending.request.single() as AgentMessage.UserMessage).content).finish() },
                             materialBudget = { pendingLimit },
                             onRetry = { error ->
+                                if (error.code == "compaction_truncated" && prefixTokens * 2L >= outputLimit) {
+                                    throw ReplanRemainingHistory()
+                                }
                                 if (error.code == "compaction_http_499" || error.code == "compaction_truncated") {
                                     val halfLimit = maxOf(MIN_RETRY_MATERIAL_TOKENS,
                                         minOf(pending.materialBudget, pending.materialTokens) / 2)
                                     if (halfLimit < pending.materialBudget) {
-                                        val smaller = prepareBlock(halfLimit)
+                                        val smaller = prepareBlock(halfLimit) ?: throw ReplanRemainingHistory()
                                         if (smaller.cursor.consumedCharacters < pending.cursor.consumedCharacters) {
                                             pending = smaller
                                             pendingLimit = halfLimit
@@ -450,6 +459,12 @@ class ContextCompactor @Inject constructor(
                                 }
                             },
                         )
+                        rollingSummary = try {
+                            summarizeBlock()
+                        } catch (_: ReplanRemainingHistory) {
+                            checkpoint?.independentFrom = block
+                            break
+                        }
                         currentCoroutineContext().ensureActive()
                         cursor.commitFrom(pending.cursor)
                         streamSession.commitBlock()
@@ -461,7 +476,7 @@ class ContextCompactor @Inject constructor(
                             totalBlocks = block.takeIf { cursor.finished },
                         ))
                     }
-                    summary = requireNotNull(rollingSummary)
+                    if (cursor.finished) requireNotNull(rollingSummary) else summarizeRemaining(rollingSummary)
                 }
                 PreparedSummary(summary, tail, headIds, block, markerTimestamp, summaryTimestamp, expectedSource, expectedGeneration, expectedHistory)
             }
@@ -558,7 +573,10 @@ class ContextCompactor @Inject constructor(
             return unchanged
         } finally {
             try {
-                withContext(NonCancellable) { runCatching { aiProvider.close() } }
+                withContext(NonCancellable) {
+                    runCatching { parallelProvider?.close() }
+                    runCatching { aiProvider.close() }
+                }
                 providerSettings.restore()
             } finally {
                 notifyBestEffort { onEvent(AgentEvent.CompactionFinished(attemptId)) }
@@ -729,18 +747,18 @@ internal object CompactionText {
         private val units: List<String>,
         private val origin: Cursor?,
         private val originRevision: Long,
+        val totalCharacters: Long,
     ) {
-        constructor(units: List<String>) : this(units.toList(), null, 0)
+        constructor(units: List<String>) : this(units.toList(), null, 0, units.sumOf { it.length.toLong() })
 
         private var index = 0
         private var offset = 0
         private var revision = 0L
-        val totalCharacters: Long = units.sumOf { it.length.toLong() }
         var consumedCharacters: Long = 0
             private set
-        val finished: Boolean get() = index == units.size
+        val finished: Boolean get() = consumedCharacters == totalCharacters
 
-        fun fork(): Cursor = Cursor(units, this, revision).also {
+        fun fork(end: Long = totalCharacters): Cursor = Cursor(units, this, revision, end).also {
             it.index = index
             it.offset = offset
             it.consumedCharacters = consumedCharacters
@@ -762,8 +780,9 @@ internal object CompactionText {
             while (!finished) {
                 val unit = units[index]
                 val label = "[history-unit ${index + 1}, character-offset $offset]\n"
-                val remaining = unit.substring(offset)
-                val fragment = label + remaining + "\n\n"
+                val end = minOf(unit.length.toLong(), offset + totalCharacters - consumedCharacters).toInt()
+                val remaining = unit.substring(offset, end)
+                val fragment = label + remaining + if (end < unit.length) "\n[unit continues]\n" else "\n\n"
                 val fragmentAscii = fragment.count { it.code < 128 }
                 val fragmentOther = fragment.length - fragmentAscii
                 if (ModelContextPolicy.estimateTokens(ascii + fragmentAscii, ModelContextPolicy.COMPACTION_CHARS_PER_TOKEN) + other + fragmentOther <= budget) {
@@ -771,8 +790,10 @@ internal object CompactionText {
                     ascii += fragmentAscii
                     other += fragmentOther
                     consumedCharacters += remaining.length.toLong()
-                    index++
-                    offset = 0
+                    if (end < unit.length) offset = end else {
+                        index++
+                        offset = 0
+                    }
                 } else {
                     if (result.isNotEmpty()) break
                     var low = 0

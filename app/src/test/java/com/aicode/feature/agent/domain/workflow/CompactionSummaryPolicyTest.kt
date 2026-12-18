@@ -52,6 +52,21 @@ class CompactionSummaryPolicyTest {
         assertEquals(16_384, CompactionSummaryPolicy.materialCap(Int.MAX_VALUE, false, Int.MAX_VALUE))
     }
 
+    @Test fun summaryOutputExpansionRequiresLongHistoryAndExplicitCapacity() {
+        val model = ModelMetadata("large", contextTokens = 400_000, outputTokens = 32_768)
+        fun limit(meta: ModelMetadata = model, provider: Int? = null, request: Int? = null, size: Long = 200_000L) =
+            CompactionSummaryPolicy.outputLimit(meta, provider, request, size)
+        assertEquals(16_384, limit())
+        assertEquals(8_192, limit(size = 65_536))
+        assertEquals(8_192, limit(model.copy(outputTokens = null)))
+        assertEquals(8_192, limit(model.copy(contextTokens = 0)))
+        assertEquals(1_600, limit(model.copy(contextTokens = 16_000)))
+        assertEquals(12_500, limit(model.copy(contextTokens = 200_000)))
+        assertEquals(12_000, limit(model.copy(outputTokens = 12_000)))
+        assertEquals(6_144, limit(provider = 6_144))
+        assertEquals(2_048, limit(request = 2_048))
+    }
+
     @Test fun explicitOverrideOnlyTightensAdaptiveCap() {
         assertEquals(16_384, CompactionSummaryPolicy.materialCap(191_808, true, 16_384))
         assertEquals(512, CompactionSummaryPolicy.materialCap(191_808, true, 512))

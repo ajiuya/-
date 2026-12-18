@@ -59,6 +59,8 @@ class AnthropicAdapter @Inject constructor(
     /** 是否启用显式缓存断点（cache_control）。默认开启；第三方兼容网关严格校验未知字段时由设置项关闭。 */
     var cacheBreakpointsEnabled: Boolean = true
 
+    internal fun compactionPeer() = AnthropicAdapter(api).also { it.cacheBreakpointsEnabled = cacheBreakpointsEnabled }
+
     /** 自定义请求头：占位符替换后写出，完全覆盖同名默认头。 */
     override var customHeaders: Map<String, String> = emptyMap()
 
@@ -352,6 +354,7 @@ class AnthropicAdapter @Inject constructor(
                                     val block = obj.getAsJsonObject("content_block")
                                     when (block?.get("type")?.asString) {
                                         "tool_use" -> {
+                                            coroutineContext[StreamOutputFence]?.block()
                                             firstContent.receivedContent()
                                             observeContent()
                                             val name = block.get("name")?.asString ?: ""
@@ -425,6 +428,7 @@ class AnthropicAdapter @Inject constructor(
                                             }
                                         }
                                         "input_json_delta" -> {
+                                            coroutineContext[StreamOutputFence]?.block()
                                             val index = obj.get("index")?.asInt
                                             val partial = delta.get("partial_json")?.asString ?: ""
                                             budget.add(partial)

@@ -65,6 +65,9 @@ import androidx.compose.ui.unit.dp
 import com.aicode.R
 import com.aicode.core.theme.Brand
 import com.aicode.core.theme.Spacing
+import com.aicode.feature.agent.domain.context.CompactionPhase
+import com.aicode.feature.agent.domain.context.CompactionProgress
+import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.presentation.preview.UiWorkEffect
 import com.aicode.feature.agent.domain.provider.RetryErrorInfo
 import com.aicode.feature.agent.domain.provider.RetryErrorKind
@@ -228,19 +231,47 @@ internal fun ThinkingBubble(label: String) {
 
 /** 上下文压缩期间的临时状态行，不落库。 */
 @Composable
-internal fun CompactionProgressBubble(percent: Int) {
-    AgentBusyIndicator(
-        label = stringResource(R.string.chat_compressing_context_progress, percent),
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = ChatStyle.toolRowMinHeight),
-        showDots = true
-    )
+internal fun CompactionProgressBubble(percent: Int, progress: CompactionProgress? = null) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        AgentBusyIndicator(
+            label = stringResource(R.string.chat_compressing_context_progress, percent),
+            modifier = Modifier.fillMaxWidth().heightIn(min = ChatStyle.toolRowMinHeight),
+            showDots = true
+        )
+        if (progress == null || progress.isTerminal) return@Column
+        val phase = when (progress.phase) {
+            CompactionPhase.SUMMARIZING -> stringResource(R.string.compaction_phase_summarizing, progress.completedBlocks)
+            CompactionPhase.MERGING -> stringResource(R.string.compaction_phase_merging, progress.completedBlocks, progress.mergeLevel)
+            CompactionPhase.VALIDATING -> stringResource(R.string.compaction_phase_validating)
+            CompactionPhase.SAVING -> stringResource(R.string.compaction_phase_saving)
+            else -> stringResource(R.string.compaction_phase_preparing)
+        }
+        val seconds = progress.elapsedMs / 1_000
+        val details = stringResource(R.string.compaction_detail_elapsed, phase, seconds / 60, seconds % 60)
+        val stream = if (progress.maxAttempts > 0) stringResource(R.string.compaction_detail_stream,
+            progress.attempts, progress.maxAttempts, progress.receivedCharacters) else null
+        val retry = if (progress.streamState == CompactionStreamState.RETRYING) stringResource(when (progress.lastErrorCode) {
+            "compaction_truncated" -> R.string.compaction_retry_length
+            "compaction_io", "compaction_upstream_interrupted", "compaction_http_499" -> R.string.compaction_retry_network
+            "compaction_first_chunk_timeout", "compaction_idle_timeout", "compaction_http_408" -> R.string.compaction_retry_timeout
+            "compaction_http_429" -> R.string.compaction_retry_rate
+            else -> R.string.compaction_retry_service
+        }) else null
+        Text(
+            text = listOfNotNull(details, stream, retry).joinToString("\n"),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = Spacing.xs)
+        )
+    }
 }
 
 /** 网络重试期间的临时状态行，不落库。首行展示触发重试的具体错误（如 429/500/网络断开），次行展示重试进度。 */
 @Composable
-internal fun RetryingBubble(attempt: Int, maxRetries: Int, error: RetryErrorInfo?) {
+internal fun RetryingBubble(
+    attempt: Int, maxRetries: Int, error: RetryErrorInfo?,
+    recovery: com.aicode.feature.agent.domain.workflow.AgentEvent.StreamRecovery? = null
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -270,7 +301,11 @@ internal fun RetryingBubble(attempt: Int, maxRetries: Int, error: RetryErrorInfo
             horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
             Text(
-                text = stringResource(R.string.chat_retrying, attempt, maxRetries),
+                text = stringResource(when (recovery) {
+                    com.aicode.feature.agent.domain.workflow.AgentEvent.StreamRecovery.WAITING -> R.string.chat_recovery_waiting
+                    com.aicode.feature.agent.domain.workflow.AgentEvent.StreamRecovery.CONTINUING -> R.string.chat_recovery_continuing
+                    else -> R.string.chat_retrying
+                }, attempt, maxRetries),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )

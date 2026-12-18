@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,6 +33,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -63,6 +68,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -105,13 +111,15 @@ fun TerminalScreen(
     val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
     val revision by viewModel.revision.collectAsStateWithLifecycle()
     val creatingTab by viewModel.creatingTab.collectAsStateWithLifecycle()
+    val bottomInset = rememberImeBottomInset()
     val terminalSettings by viewModel.terminalSettings.collectAsStateWithLifecycle()
     val executionMode by viewModel.executionMode.collectAsStateWithLifecycle()
     val historyState by viewModel.historyState.collectAsStateWithLifecycle()
     var showToolsSheet by remember { mutableStateOf(false) }
 
     DisposableEffect(viewModel) {
-        onDispose { viewModel.hideHistory() }
+        viewModel.onTerminalScreenOpened()
+        onDispose { viewModel.onTerminalScreenClosed() }
     }
 
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -129,6 +137,7 @@ fun TerminalScreen(
     }
 
     Scaffold(
+        snackbarHost = { TerminalStartupSnackbarHost(viewModel, bottomInset) },
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
@@ -164,7 +173,7 @@ fun TerminalScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(bottom = rememberImeBottomInset())
+                .padding(bottom = bottomInset)
         ) {
             when (val state = prepareState) {
                 is TerminalViewModel.PrepareState.Loading -> StatusView(
@@ -177,10 +186,11 @@ fun TerminalScreen(
                 )
 
                 is TerminalViewModel.PrepareState.Error -> StatusView(
-                    loading = false,
+                    loading = creatingTab,
                     message = stringResource(R.string.terminal_start_failed, state.message),
                     actionLabel = stringResource(R.string.terminal_retry),
-                    onAction = { viewModel.prepare() }
+                    onAction = viewModel::prepare,
+                    onRecover = state.recovery?.let { { viewModel.openMobileBuildRecovery(it) } }
                 )
 
                 is TerminalViewModel.PrepareState.Ready -> {
@@ -542,14 +552,38 @@ internal class TerminalSurfaceFocus(
 }
 
 @Composable
+internal fun TerminalStartupSnackbarHost(viewModel: TerminalViewModel, bottomInset: Dp) {
+    val error by viewModel.terminalStartupError.collectAsStateWithLifecycle()
+    val host = remember { SnackbarHostState() }
+    val openRecovery = stringResource(R.string.mobile_build_open_recovery)
+    LaunchedEffect(viewModel, error) {
+        val event = error ?: return@LaunchedEffect
+        try {
+            val result = host.showSnackbar(
+                message = event.message,
+                actionLabel = event.recovery?.let { openRecovery },
+                withDismissAction = event.recovery != null
+            )
+            if (result == SnackbarResult.ActionPerformed) event.recovery?.let(viewModel::openMobileBuildRecovery)
+        } finally {
+            viewModel.clearTerminalStartupError(event)
+        }
+    }
+    SnackbarHost(host, Modifier.padding(bottom = bottomInset)) { data ->
+        Snackbar(data, modifier = Modifier.verticalScroll(rememberScrollState()), actionOnNewLine = true)
+    }
+}
+
+@Composable
 private fun StatusView(
     loading: Boolean,
     message: String,
     actionLabel: String? = null,
-    onAction: (() -> Unit)? = null
+    onAction: (() -> Unit)? = null,
+    onRecover: (() -> Unit)? = null
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(Spacing.lg),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.lg),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -568,7 +602,11 @@ private fun StatusView(
         )
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(Spacing.lg))
-            Button(onClick = onAction) { Text(actionLabel) }
+            Button(onClick = onAction, enabled = !loading) { Text(actionLabel) }
+        }
+        if (onRecover != null) {
+            Spacer(Modifier.height(Spacing.md))
+            Button(onClick = onRecover) { Text(stringResource(R.string.mobile_build_open_recovery)) }
         }
     }
 }

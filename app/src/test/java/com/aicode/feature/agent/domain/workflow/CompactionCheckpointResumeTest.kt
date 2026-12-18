@@ -192,6 +192,36 @@ class CompactionCheckpointResumeTest {
         assertEquals(1, f.commits.size)
     }
 
+    @Test fun truncatedRollingHandoffReplansOnlyRemainingMaterialAndReusesItAfterFailedMerge() = runTest {
+        val f = Fixture(this)
+        val original = history(10_000)
+        f.persist(original)
+        val previous = "OPEN-42:" + "旧".repeat(950)
+        f.respond = { sent -> when {
+            sent.ordinal == 1 -> complete(previous)
+            "<previous-summary>" in sent.content -> flowOf(AIStreamChunk.Final(AIResponse("REJECTED", stopReason = "length")))
+            sent.leaf -> complete("NEW_${sent.ordinal}")
+            else -> invalid()
+        } }
+        assertSame(original, f.run(original).messages)
+        assertEquals(1, f.work().independentFrom)
+        assertEquals(1, f.requests.count { "<previous-summary>" in it.content })
+        assertTrue(f.requests.last().mergeText.startsWith(previous))
+        val count = f.requests.size
+        f.rows["s"] = f.rows.getValue("s") + listOf(
+            AgentMessageEntity("failure", "s", "TOOL", "failed", 20, isError = true, isContextExcluded = true),
+            AgentMessageEntity("command", "s", "USER", "/compress", 21, isContextExcluded = true),
+        )
+        f.respond = { complete("OPEN-42 + NEW") }
+        assertTrue(f.run(original).compacted)
+        assertEquals(count + 1, f.requests.size)
+        assertEquals(f.requests[count - 1].key, f.requests.last().key)
+        assertEquals(f.requests.size, f.records.size)
+        assertTrue(f.requests.none { "REJECTED" in it.content })
+        CompactionSummaryFixture.assertComplete(CompactionText.units(listOf(original.first())), f.accepted.filter(Sent::leaf).map(Sent::material))
+        assertEquals(1, f.commits.size)
+    }
+
     @Test fun upstreamOutcomeUnknownRetriesFailedBlockWithoutRepeatingCompletedPrefix() = runTest {
         val f = Fixture(this)
         val original = history()

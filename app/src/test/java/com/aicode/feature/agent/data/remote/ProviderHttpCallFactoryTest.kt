@@ -1,6 +1,14 @@
 package com.aicode.feature.agent.data.remote
 
+import com.aicode.core.net.AppProxy
+import com.aicode.core.net.LoopbackProxy
+import com.aicode.core.net.ModelTraffic
+import com.aicode.core.net.RouteEventListener
+import java.io.DataInputStream
 import java.io.IOException
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
 import java.net.InetAddress
 import java.net.Proxy
 import java.util.concurrent.CompletableFuture
@@ -174,6 +182,106 @@ class ProviderHttpCallFactoryTest {
         assertEquals(1, hookTarget.requestCount)
     }
 
+    @Test(timeout = 30_000)
+    fun sharedEmbeddedStreamCancelChecksOnceAndOnlyNewCallsOnThatRouteUseHttp1() {
+        val origin = server()
+        val url = origin.url("/v1/model").newBuilder().host("model.example.test").build()
+        val proxy = LoopbackProxy.allocate()
+        val previous = AppProxy.embedded
+        val traffic = ModelTraffic { now }
+        var checks = 0
+        traffic.watch(proxy) { checks++ }
+        val routed = client.newBuilder().proxy(null).proxySelector(AppProxy.selector)
+            .eventListenerFactory { RouteEventListener(traffic) }.build()
+        val factory = ProviderHttpCallFactory(routed, nanoTime = { now })
+        fun model() = factory.newCall(Request.Builder().url(url).post(modelBody.toRequestBody()).build())
+        val release = CountDownLatch(1)
+        val partial = object : DuplexResponseBody {
+            override fun onRequest(request: RecordedRequest, http2Stream: Http2Stream) {
+                http2Stream.getSink().buffer().writeUtf8("data: part\n\n").flush()
+                check(release.await(8, TimeUnit.SECONDS))
+                http2Stream.close(ErrorCode.CANCEL, null)
+            }
+        }
+        try {
+            AppProxy.embedded = proxy
+            tunnel(proxy, origin, 2) {
+                repeat(2) { origin.enqueue(MockResponse().setBody(partial).removeHeader("Content-Length")) }
+                val calls = listOf(model(), model())
+                val responses = calls.map { it.execute() }
+                try {
+                    responses.forEach {
+                        assertEquals(Protocol.HTTP_2, it.protocol)
+                        assertEquals("data: part", it.body!!.source().readUtf8LineStrict())
+                    }
+                    assertFalse(traffic.reserveChange(proxy))
+                    release.countDown()
+                    responses.forEach { response ->
+                        val error = assertThrows(IOException::class.java) { response.body!!.string() }
+                        assertEquals("stream was reset: CANCEL", error.message)
+                    }
+                    assertTrue(calls.none { it.isCanceled() })
+                    assertEquals(2, origin.requestCount)
+                    assertEquals(1, checks)
+                    assertEquals(listOf(0, 1), List(2) { takeRequest(origin).sequenceNumber })
+                } finally {
+                    release.countDown()
+                    responses.forEach { it.close() }
+                }
+                origin.enqueue(MockResponse().setBody("ok"))
+                model().execute().use { assertEquals(Protocol.HTTP_1_1, it.protocol) }
+                assertEquals(3, origin.requestCount)
+            }
+            val next = LoopbackProxy.allocate()
+            AppProxy.embedded = next
+            traffic.watch(next) { checks++ }
+            routed.connectionPool.evictAll()
+            tunnel(next, origin, 1) {
+                origin.enqueue(MockResponse().setBody("ok"))
+                model().execute().use { assertEquals(Protocol.HTTP_2, it.protocol) }
+            }
+            assertEquals(4, origin.requestCount)
+            assertEquals(1, checks)
+        } finally {
+            release.countDown()
+            AppProxy.embedded = previous
+            routed.connectionPool.evictAll()
+        }
+    }
+
+    private fun tunnel(proxy: LoopbackProxy, server: MockWebServer, count: Int, block: () -> Unit) {
+        val loopback = InetAddress.getByName(LoopbackProxy.HOST)
+        ServerSocket(proxy.socksPort, count, loopback).use { listener ->
+            listener.soTimeout = 10_000
+            val accepted = CompletableFuture.runAsync {
+                repeat(count) {
+                    val clientSocket = listener.accept()
+                    clientSocket.soTimeout = 10_000
+                    val input = DataInputStream(clientSocket.getInputStream())
+                    val output = clientSocket.getOutputStream()
+                    fun field() = ByteArray(input.readUnsignedByte()).also { input.readFully(it) }
+                    assertEquals(5, input.readUnsignedByte())
+                    field()
+                    output.write(byteArrayOf(5, 0))
+                    assertEquals(0x05010003, input.readInt())
+                    assertEquals("model.example.test", field().decodeToString())
+                    assertEquals(server.port, input.readUnsignedShort())
+                    val local = Socket(Proxy.NO_PROXY).apply { connect(java.net.InetSocketAddress(loopback, server.port)) }
+                    output.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 80))
+                    for ((from, to) in listOf(clientSocket to local, local to clientSocket)) {
+                        thread(isDaemon = true) {
+                            try { from.getInputStream().copyTo(to.getOutputStream()) }
+                            catch (_: IOException) { }
+                            finally { from.close(); to.close() }
+                        }
+                    }
+                }
+            }
+            block()
+            accepted.get(10, TimeUnit.SECONDS)
+        }
+    }
+
     private fun server(protocols: List<Protocol> = negotiatedProtocols): MockWebServer = MockWebServer().apply {
         this.protocols = protocols
         dispatcher = QueueDispatcher().apply { setFailFast(true) }
@@ -222,6 +330,7 @@ class ProviderHttpCallFactoryTest {
         const val modelBody = """{"model":"local","stream":true}"""
         val negotiatedProtocols = listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)
         val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost")
+            .addSubjectAlternativeName("model.example.test")
             .addSubjectAlternativeName("127.0.0.1").build()
         val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
         val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()

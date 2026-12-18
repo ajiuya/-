@@ -21,6 +21,14 @@ private val Context.generalDataStore by preferencesDataStore(
     corruptionHandler = preferencesCorruptionHandler
 )
 
+data class StreamRecoverySettings(
+    val enabled: Boolean = false,
+    val limit: Int = 3,
+    val waitForNetwork: Boolean = true,
+    val showStatus: Boolean = true,
+    val checkProxy: Boolean = true
+)
+
 /** App 启动（含切换工作区）时进入哪个会话。 */
 enum class StartupSessionMode {
     /** 新开会话：复用当前工作区里还没发过消息的空会话，否则新建。 */
@@ -59,6 +67,11 @@ class GeneralSettingsRepository @Inject constructor(
         private val FIRST_BYTE_TIMEOUT_SEC_KEY = intPreferencesKey("first_byte_timeout_sec")
         private val STREAM_IDLE_TIMEOUT_SEC_KEY = intPreferencesKey("stream_idle_timeout_sec")
         private val MAX_NETWORK_RETRIES_KEY = intPreferencesKey("max_network_retries")
+        private val STREAM_RECOVERY = booleanPreferencesKey("stream_recovery")
+        private val STREAM_LIMIT = intPreferencesKey("stream_recovery_limit")
+        private val STREAM_WAIT = booleanPreferencesKey("stream_recovery_wait")
+        private val STREAM_STATUS = booleanPreferencesKey("stream_recovery_status")
+        private val PROXY_FAILURE_CHECK = booleanPreferencesKey("proxy_failure_check")
         private val ENTER_TO_SEND_KEY = booleanPreferencesKey("enter_to_send")
         private val AUTO_EXPAND_REASONING_KEY = booleanPreferencesKey("auto_expand_reasoning")
         private val COMPACTION_THRESHOLD_PERCENT_KEY = intPreferencesKey("compaction_threshold_percent")
@@ -90,6 +103,30 @@ class GeneralSettingsRepository @Inject constructor(
 
         /** goal 自主循环 token 预算默认 500k（按输入+输出累计）。 */
         private const val DEFAULT_GOAL_MAX_TOKENS = 500_000
+    }
+
+    private fun recoverySettings(prefs: androidx.datastore.preferences.core.Preferences): StreamRecoverySettings {
+        val defaults = StreamRecoverySettings()
+        return StreamRecoverySettings(
+            enabled = prefs[STREAM_RECOVERY] ?: defaults.enabled,
+            limit = (prefs[STREAM_LIMIT] ?: defaults.limit).coerceIn(1, 3),
+            waitForNetwork = prefs[STREAM_WAIT] ?: defaults.waitForNetwork,
+            showStatus = prefs[STREAM_STATUS] ?: defaults.showStatus,
+            checkProxy = prefs[PROXY_FAILURE_CHECK] ?: defaults.checkProxy
+        )
+    }
+
+    val streamRecoveryFlow = context.generalDataStore.data.map(::recoverySettings)
+
+    suspend fun updateStreamRecovery(change: (StreamRecoverySettings) -> StreamRecoverySettings) {
+        context.generalDataStore.edit { prefs ->
+            val settings = change(recoverySettings(prefs))
+            prefs[STREAM_RECOVERY] = settings.enabled
+            prefs[STREAM_LIMIT] = settings.limit.coerceIn(1, 3)
+            prefs[STREAM_WAIT] = settings.waitForNetwork
+            prefs[STREAM_STATUS] = settings.showStatus
+            prefs[PROXY_FAILURE_CHECK] = settings.checkProxy
+        }
     }
 
     val sftpChannelLimitFlow: Flow<Int> = context.generalDataStore.data.map {

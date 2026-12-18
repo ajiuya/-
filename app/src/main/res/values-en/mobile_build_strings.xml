@@ -4,10 +4,10 @@
     <string name="mobile_build_enable">Optimize builds for this phone</string>
     <string name="mobile_build_enable_hint">Use phone-friendly memory and concurrency options for local Gradle builds</string>
     <string name="mobile_build_options">Build options</string>
-    <string name="mobile_build_summary">Heap %1$s · Daemon %2$s · Parallel %3$s · Workers %4$d · Tests %5$s</string>
+    <string name="mobile_build_summary">Heap %1$s · Daemon %2$s · Parallel %3$s · Workers %4$d · Test heap %5$s · Kotlin incremental %6$s · Configuration cache %7$s · Test forks %8$d</string>
     <string name="mobile_build_on">On</string>
     <string name="mobile_build_off">Off</string>
-    <string name="mobile_build_scope_hint">Applies to the default Gradle user home in local PRoot and CHROOT containers on the next build. Older CHROOT instances that are stopped sync the next time you open them. Turning this off restores your project and user settings and keeps your selections here. Custom Gradle user homes and explicit build arguments take priority.</string>
+    <string name="mobile_build_scope_hint">Applies to the default Gradle user home in local PRoot and CHROOT on the next build after sync. For some older CHROOT instances, select each instance and start a new regular terminal tab to sync. Turning this off restores the original settings and keeps your selections here. Custom Gradle user homes, explicit arguments, and project test settings from -PmobileBuild=true take priority.</string>
     <string name="mobile_build_options_title">Mobile build options</string>
     <string name="mobile_build_options_hint">Choose options and tap Save. Canceling or dismissing this panel changes nothing. You can save options even while optimization is off.</string>
     <string name="mobile_build_gradle_heap">Gradle heap limit</string>
@@ -15,11 +15,17 @@
     <string name="mobile_build_daemon_hint">Prefer reusing the Gradle process. Survival after PRoot exits or the system reclaims it is not guaranteed.</string>
     <string name="mobile_build_parallel">Parallel builds</string>
     <string name="mobile_build_parallel_hint">Allow eligible project tasks to run concurrently, potentially using more memory.</string>
+    <string name="mobile_build_kotlin_incremental">Enhanced Kotlin incremental compilation</string>
+    <string name="mobile_build_kotlin_incremental_hint">Enable the Kotlin compiler\'s Gradle Build Tools API path while keeping in-process compilation.</string>
+    <string name="mobile_build_configuration_cache">Gradle configuration cache</string>
+    <string name="mobile_build_configuration_cache_hint">Reuse Gradle configuration results; issues in incompatible projects are treated as warnings.</string>
     <string name="mobile_build_workers">Maximum workers</string>
     <string name="mobile_build_workers_hint">Limit the number of concurrent Gradle workers.</string>
     <string name="mobile_build_worker_option">%1$d</string>
     <string name="mobile_build_option_description">%1$s: %2$s</string>
     <string name="mobile_build_test_heap">Unit test heap limit</string>
+    <string name="mobile_build_test_forks">Parallel unit test processes</string>
+    <string name="mobile_build_test_forks_hint">Running two test processes at once in a Gradle Test task requires at least two workers and uses more memory. With -PmobileBuild=true, the project controls the test heap and process count.</string>
     <string name="mobile_build_heap_2_gb">2 GiB</string>
     <string name="mobile_build_heap_2_5_gb">2.5 GiB</string>
     <string name="mobile_build_heap_3_gb">3 GiB</string>
@@ -29,5 +35,11 @@
     <string name="mobile_build_heap_5_gb">5 GiB</string>
     <string name="mobile_build_heap_mb">%1$d MB</string>
     <string name="mobile_build_saving">Saving…</string>
-    <string name="mobile_build_save_failed">Could not save mobile build settings. Check access to the default Gradle user home, symbolic links, and conflicting configuration files. For an older CHROOT, open its terminal and try saving again.</string>
+    <string name="mobile_build_chroot_pending">Settings saved. Some older CHROOT instances still need to sync. Select each one and make sure a new regular terminal tab starts successfully before building. Returning to an existing tab does not sync settings.</string>
+    <string name="mobile_build_init_conflict">Mobile build settings were not applied. Your custom init.d/ajiu-mobile-build.gradle in the default Gradle user home was preserved. Turn off mobile builds, back up and rename the file in the terminal, then turn mobile builds back on.</string>
+    <string name="mobile_build_open_recovery">Open recovery terminal</string>
+    <string name="mobile_build_recovery_tab">Mobile build recovery</string>
+    <string name="mobile_build_recovery_failed">Could not open the recovery terminal. Check the selected CHROOT instance and try starting a new regular terminal tab.</string>
+    <string name="mobile_build_chroot_sync_failed">This CHROOT could not sync mobile build settings. The task did not start. Check permissions and symlinks in /root/.gradle and the managed markers in gradle.properties. Back up the files before fixing them, then start a new regular terminal tab.</string>
+    <string name="mobile_build_save_failed">Could not save mobile build settings. Check access to the default Gradle user home, symbolic links, and conflicting configuration files. For an older CHROOT, select the instance and start a new regular terminal tab. If sync fails, open the recovery terminal to fix the issue and try again.</string>
 </resources>

@@ -3,6 +3,9 @@ package com.aicode.feature.agent.domain.workflow
 import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.AnthropicAdapter
+import com.aicode.feature.agent.domain.provider.GeminiAdapter
+import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.EnrichedHttpException
 import com.aicode.feature.agent.domain.provider.ReasoningLearning
 import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
@@ -164,12 +167,42 @@ internal class CompactionStreamOwners {
 
 internal class CompactionStreamProviderSettings(private val provider: AIProvider) {
     val outputLimit = provider.maxOutputTokens
-    private val requestOutputLimit = provider.requestOutputTokenLimit
+    val requestOutputLimit = provider.requestOutputTokenLimit
     private val retries = provider.maxNetworkRetries
     private val switcher = provider.keySwitcher
     private val firstByte = provider.firstByteTimeoutMs
     private val idle = provider.streamIdleTimeoutMs
     private val reasoningCapability = provider.reasoningCapability
+
+    fun parallelProvider(): AIProvider? {
+        if (provider.maxConcurrentRequests == 1 || provider.keySwitcher != null) return null
+        val peer = when (provider) {
+            is OpenAIAdapter -> provider.compactionPeer() ?: return null
+            is AnthropicAdapter -> provider.compactionPeer()
+            is GeminiAdapter -> provider.compactionPeer()
+            else -> return null
+        }
+        // 沿用已选条目和同一个并发门，不再触发供应商选取或轮换。
+        peer.apiKey = provider.apiKey
+        peer.keyEntry = provider.keyEntry
+        peer.baseUrl = provider.baseUrl
+        peer.useFullUrl = provider.useFullUrl
+        peer.useResponseApi = provider.useResponseApi
+        peer.model = provider.model
+        peer.providerId = provider.providerId
+        peer.logSessionId = provider.logSessionId
+        peer.customHeaders = provider.customHeaders.toMap()
+        peer.requestConcurrencyLimiter = provider.requestConcurrencyLimiter
+        peer.maxConcurrentRequests = provider.maxConcurrentRequests
+        peer.temperature = provider.temperature
+        peer.reasoningCapability = provider.reasoningCapability
+        peer.maxOutputTokens = provider.maxOutputTokens
+        peer.requestOutputTokenLimit = provider.requestOutputTokenLimit
+        peer.maxNetworkRetries = provider.maxNetworkRetries
+        peer.firstByteTimeoutMs = provider.firstByteTimeoutMs
+        peer.streamIdleTimeoutMs = provider.streamIdleTimeoutMs
+        return peer
+    }
 
     fun apply(output: Int, policy: CompactionStreamPolicy) {
         provider.maxOutputTokens = output
