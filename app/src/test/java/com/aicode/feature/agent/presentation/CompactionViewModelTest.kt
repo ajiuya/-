@@ -123,8 +123,11 @@ class CompactionViewModelTest {
         assertHidden(PARENT)
         run.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
         assertCompacting(PARENT, 0)
-        run.send(progress(37))
+        val snapshot = CompactionProgress(phase = CompactionPhase.SUMMARIZING, percent = 37,
+            completedBlocks = 2, attempts = 3, maxAttempts = 32, elapsedMs = 18_250, receivedCharacters = 123)
+        run.send(AgentEvent.CompactionProgress(snapshot, ATTEMPT))
         assertCompacting(PARENT, 37)
+        assertEquals(PARENT to snapshot, vm.compactionProgress.value)
         run.send(progress(12))
         assertCompacting(PARENT, 37)
         run.send(progress(90))
@@ -726,6 +729,7 @@ class CompactionViewModelTest {
         vm.selectSession(PARENT)
         assertCompacting(PARENT, 37)
         assertEquals(listOf(PARENT), persisted.filter { it.role == MessageRole.USER }.map { it.sessionId })
+        assertTrue(persisted.single { it.content == "/compress" }.isContextExcluded)
         verify(exactly = 0) { fixture.workflow.executeEvents(any(), any(), any()) }
         coVerify(exactly = 0) { fixture.workflow.compactSession(OTHER, any(), any(), any()) }
         finish(call, changed = true)
@@ -854,7 +858,7 @@ class CompactionViewModelTest {
                 compressPersistEntered.complete(CommandInvocation(sid, requireNotNull(currentCoroutineContext()[Job])))
                 compressPersistenceGate?.await()
             }
-            persisted += PersistedMessage(sid, role, content, arg(6), arg(8), arg(26))
+            persisted += PersistedMessage(sid, role, content, arg(6), arg(8), arg(26), arg(17))
         }
     }
 
@@ -904,14 +908,15 @@ class CompactionViewModelTest {
     private fun assertCompacting(sid: String, percent: Int) {
         dispatcher.scheduler.runCurrent()
         assertEquals(sid, vm.currentSessionId.value)
-        assertEquals(sid to percent, vm.compactionPercent.value)
+        assertEquals(sid, vm.compactionProgress.value.first)
+        assertEquals(percent, vm.compactionProgress.value.second?.percent)
         assertTrue(vm.isCompacting.value)
     }
 
     private fun assertHidden(sid: String) {
         dispatcher.scheduler.runCurrent()
         assertEquals(sid, vm.currentSessionId.value)
-        assertEquals(sid to 0, vm.compactionPercent.value)
+        assertEquals(sid to null, vm.compactionProgress.value)
         assertFalse(vm.isCompacting.value)
     }
 
@@ -930,7 +935,7 @@ class CompactionViewModelTest {
 
     private fun safeFailure() = PersistedMessage(
         PARENT, MessageRole.TOOL, context.getString(R.string.compaction_error_incomplete),
-        toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true
+        toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true, isContextExcluded = true
     )
 
     private fun progress(percent: Int, attempt: String = ATTEMPT, phase: CompactionPhase = CompactionPhase.SUMMARIZING) =
@@ -942,7 +947,8 @@ class CompactionViewModelTest {
         val content: String,
         val toolName: String? = null,
         val isError: Boolean = false,
-        val requireSession: Boolean = false
+        val requireSession: Boolean = false,
+        val isContextExcluded: Boolean = false
     )
 
     private data class CommandInvocation(val sessionId: String, val owner: Job)

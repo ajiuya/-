@@ -16,7 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal class XrayHealthMonitor(private val network: StateFlow<NetworkStatus.Snapshot>) {
     internal data class Link(val online: Boolean, val generation: Long, val recovery: Long)
-    internal enum class Trigger { START, NETWORK, RETRY, TICK }
+    internal enum class Trigger { START, NETWORK, RETRY, TICK, MODEL_FAILURE }
 
     private fun link(value: NetworkStatus.Snapshot) = Link(
         value.isOnline && value.blocked != true, value.networkGeneration, value.recoveryVersion
@@ -25,9 +25,15 @@ internal class XrayHealthMonitor(private val network: StateFlow<NetworkStatus.Sn
     private val events = Channel<Trigger>(Channel.CONFLATED)
     @Volatile private var enabled = false
     private val retryRequested = AtomicBoolean()
+    private val failureRequested = AtomicBoolean()
+
+    fun modelFailure() {
+        if (enabled && current.online && failureRequested.compareAndSet(false, true)) events.trySend(Trigger.MODEL_FAILURE)
+    }
 
     fun reset(running: Boolean, immediate: Boolean = false) {
         enabled = running
+        failureRequested.set(false)
         retryRequested.set(immediate)
         events.trySend(if (immediate) Trigger.RETRY else Trigger.START)
     }
@@ -55,10 +61,12 @@ internal class XrayHealthMonitor(private val network: StateFlow<NetworkStatus.Sn
                 }
                 // 等待用户操作期间可能换网。拿到内核锁再取快照，并只消费一次手动重试。
                 waitMs = mutex.withLock {
+                    val failure = failureRequested.getAndSet(false)
                     when {
                         !enabled -> null
                         retryRequested.getAndSet(false) -> inspect(current, Trigger.RETRY)
-                        trigger == Trigger.RETRY -> waitMs
+                        failure && trigger != Trigger.NETWORK -> inspect(current, Trigger.MODEL_FAILURE)
+                        trigger == Trigger.RETRY || trigger == Trigger.MODEL_FAILURE -> waitMs
                         trigger == Trigger.START && current.online -> LOCAL_INTERVAL
                         else -> inspect(current, trigger)
                     }

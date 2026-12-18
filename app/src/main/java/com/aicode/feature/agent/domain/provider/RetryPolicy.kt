@@ -490,19 +490,8 @@ fun retryDelayMillis(retryIndex: Int, error: Throwable): Long {
 /** Retry-After 头部值的上限，防止服务端返回过大的值导致无限等待。 */
 private const val MAX_RETRY_AFTER_MILLIS = 60_000L
 
-/**
- * 供重试日志使用的错误描述：非 HTTP 错误保持 `类名 message`；[HttpException] 额外读出并附上
- * 上游错误响应体的可读 detail。
- *
- * 此函数会消费 errorBody，而重试日志只在本异常**即将被丢弃**（未达上限、确定会重试）时打印，
- * 故消费无副作用；勿用于仍要向上抛出的异常，否则后续 enrich 将拿不到响应体。
- */
-private fun Throwable.describeForRetryLog(): String {
-    val base = "${javaClass.simpleName} ${message ?: ""}".trim()
-    if (this !is HttpException) return base
-    val detail = extractHttpErrorDetail(extractRawErrorBody())
-    return if (detail.isBlank()) base else "$base: $detail"
-}
+internal fun Throwable.describeForRetryLog(): String =
+    "kind=${toRetryErrorInfo().kind}" + if (this is HttpException) " status=${code()}" else ""
 
 /**
  * 在指数退避下重试 [block]（保持原方法名），用于非流式请求。

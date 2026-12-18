@@ -16,6 +16,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Recomposer
@@ -24,14 +26,28 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.aicode.R
+import com.aicode.feature.agent.domain.container.ContainerInitState
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
+import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.terminal.data.repository.TerminalSettings
 import com.aicode.feature.terminal.domain.RunState
 import com.aicode.feature.terminal.domain.TerminalTab
 import com.aicode.feature.terminal.domain.model.TerminalThemePreset
+import com.aicode.feature.terminal.presentation.TerminalHistoryUiState
 import com.aicode.feature.terminal.presentation.TerminalViewModel
 import com.termux.terminal.TerminalBuffer
 import com.termux.terminal.TerminalColors
@@ -315,6 +331,72 @@ class TerminalSurfaceFocusTest {
     }
 
     @Test(timeout = 90_000)
+    fun initialRecoveryIsDismissedOnPaneCloseAndDoesNotReappearWithTheSameViewModel(): Unit = render {
+        val model = selection.viewModel
+        val failure = TerminalViewModel.PrepareState.Error("Sync failed", MobileBuildRecovery())
+        val state = MutableStateFlow<TerminalViewModel.PrepareState>(failure)
+        every { model.prepareState } returns state
+        every { model.containerInit } returns MutableStateFlow(ContainerInitState.Idle)
+        every { model.revision } returns MutableStateFlow(0)
+        every { model.creatingTab } returns MutableStateFlow(false)
+        every { model.terminalStartupError } returns MutableStateFlow(null)
+        every { model.terminalSettings } returns MutableStateFlow(TerminalSettings())
+        every { model.executionMode } returns MutableStateFlow(ExecutionMode.LOCAL_PROOT)
+        every { model.historyState } returns MutableStateFlow(TerminalHistoryUiState())
+        selection.tabs.value = emptyList()
+        selection.activeId.value = null
+        shownTab = null
+        every { model.onTerminalScreenClosed() } answers {
+            state.compareAndSet(failure, TerminalViewModel.PrepareState.Ready)
+            Unit
+        }
+        val label = context.getString(R.string.mobile_build_open_recovery)
+        fun hasRecovery() = requireNotNull(findRoot(compose)).semanticsOwner.getAllSemanticsNodes(mergingEnabled = true)
+            .any { node -> node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true }
+        showPreparation = true
+        pump()
+        assertTrue(hasRecovery())
+        showPreparation = false
+        pump()
+        verify(exactly = 1) { model.onTerminalScreenClosed() }
+        showPreparation = true
+        pump()
+        assertFalse(hasRecovery())
+        verify(exactly = 0) { model.openMobileBuildRecovery(any()) }
+        verify(exactly = 0) { model.prepare() }
+    }
+
+    @Test(timeout = 90_000)
+    fun startupErrorStaysAboveImeAndClosingThePaneConsumesOnlyTheVisibleFailure(): Unit = render {
+        val model = selection.viewModel
+        val first = TerminalViewModel.StartupError("Sync failed", MobileBuildRecovery())
+        val errors = MutableStateFlow<TerminalViewModel.StartupError?>(first)
+        every { model.terminalStartupError } returns errors
+        every { model.clearTerminalStartupError(any()) } answers { errors.compareAndSet(firstArg(), null); Unit }
+        val label = context.getString(R.string.mobile_build_open_recovery)
+        fun actions() = requireNotNull(findRoot(compose)).semanticsOwner.getAllSemanticsNodes(mergingEnabled = true)
+            .filter { node -> node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true }
+        showStartupHost = true
+        repeat(6) { pump() }
+        val action = actions().single().boundsInRoot
+        assertTrue(action.height > 0f && action.top >= 0f && action.bottom <= 480f - 160f)
+        showStartupHost = false
+        pump()
+        assertNull(errors.value)
+        showStartupHost = true
+        repeat(6) { pump() }
+        assertTrue(actions().isEmpty())
+        verify(exactly = 0) { model.openMobileBuildRecovery(any()) }
+        val second = MobileBuildRecovery()
+        errors.value = TerminalViewModel.StartupError(first.message, second)
+        repeat(6) { pump() }
+        assertTrue(requireNotNull(actions().single().config[SemanticsActions.OnClick].action).invoke())
+        pump()
+        verify(exactly = 1) { model.openMobileBuildRecovery(second) }
+        assertNull(errors.value)
+    }
+
+    @Test(timeout = 90_000)
     fun realSurfaceKeepsTapKeyboardFallbackAndHardwareAndImeInputRouting(): Unit = render {
         pump()
         val terminal = requireNotNull(original.view)
@@ -448,6 +530,8 @@ class TerminalSurfaceFocusTest {
         val original = tab("term-A")
         val selection = Selection(original)
         val input get() = context.input
+        var showPreparation by mutableStateOf(false)
+        var showStartupHost by mutableStateOf(false)
         var shownTab by mutableStateOf<TerminalTab?>(original)
         var settings by mutableStateOf(TerminalSettings(fontPath = ""))
         fun pump(drainPosted: Boolean = true) = pumpFrames(drainPosted)
@@ -484,6 +568,16 @@ class TerminalSurfaceFocusTest {
                     ui.shownTab?.let { tab ->
                         key(tab.id) {
                             TerminalSurface(tab, ui.selection.viewModel, ui.settings)
+                        }
+                    }
+                    if (ui.showPreparation) {
+                        TerminalScreen(ui.selection.viewModel, onNavigateBack = {}, embedded = true)
+                    }
+                    if (ui.showStartupHost) {
+                        CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                                TerminalStartupSnackbarHost(ui.selection.viewModel, bottomInset = 160.dp)
+                            }
                         }
                     }
                 }

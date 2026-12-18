@@ -20,6 +20,7 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeCleanup
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeProcess
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -164,7 +165,12 @@ class TerminalSessionManager @Inject constructor(
      */
     suspend fun createInteractiveTab(): String = backendSwitchGate.withLock { createInteractiveTabLocked() }
 
-    private suspend fun createInteractiveTabLocked(): String {
+    internal suspend fun createMobileBuildRecoveryTab(recovery: MobileBuildRecovery): String = backendSwitchGate.withLock {
+        check(pendingInteractiveTabId != null)
+        createInteractiveTabLocked(recovery)
+    }
+
+    private suspend fun createInteractiveTabLocked(recovery: MobileBuildRecovery? = null): String {
         checkLocalBackendAdmission()
         val id = pendingInteractiveTabId ?: nextId().also { pendingInteractiveTabId = it }
         val owner = RuntimeOwner(RuntimeOwnerKind.TERMINAL, id)
@@ -173,8 +179,13 @@ class TerminalSessionManager @Inject constructor(
         return withContext(execution) {
             execution.requireMode(ExecutionMode.LOCAL_PROOT)
             if (isChrootExecution(execution)) {
-                createChrootTab(id, null, null, false, null, owner, execution).also { _activeTabId.value = it }
-            } else createTab(id)
+                val title = recovery?.let { appContext.getString(R.string.mobile_build_recovery_tab) }
+                createChrootTab(id, null, title, false, null, owner, execution, recovery = recovery)
+                    .also { _activeTabId.value = it }
+            } else {
+                check(recovery == null)
+                createTab(id)
+            }
         }.also { pendingInteractiveTabId = null }
     }
 
@@ -381,23 +392,28 @@ class TerminalSessionManager @Inject constructor(
         owner: RuntimeOwner,
         execution: WorkspaceExecutionContext,
         pluginOwner: TerminalResourceOwner? = null,
-        onOutput: ((ByteArray) -> Unit)? = null
+        onOutput: ((ByteArray) -> Unit)? = null,
+        recovery: MobileBuildRecovery? = null
     ): String {
         execution.requireMode(ExecutionMode.LOCAL_PROOT)
         require(execution.runtimeOwner == owner) { "Terminal execution owner mismatch" }
         val capture = requireNotNull(execution.localRuntimeCapture) { "CHROOT execution capture required" }
         require(capture.owner == owner) { "Terminal runtime owner mismatch" }
-        val profile = capture.profile ?: execution.profileSnapshot?.activeProfile ?: execution.localMapping?.profile
-        val shell = profile?.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"
-        val argv = when {
-            command == null && owner.kind == RuntimeOwnerKind.TERMINAL ->
-                listOf("/bin/sh", "${ChrootEnvironmentTool.BIN}/aicode", "--first-run", shell)
-            command == null -> listOf(shell, "-i")
-            notify || pluginOwner != null -> listOf(shell, "-c", command)
-            else -> listOf(shell, "-c", "$command\nexec ${shellQuote(shell)} -i")
-        }
         val source = checkLocalBackendAdmission(execution)
-        val task = runtimeCommands.startPty(capture, argv, columns = DEFAULT_COLUMNS, rows = DEFAULT_ROWS)
+        val task = if (recovery != null) {
+            require(owner.kind == RuntimeOwnerKind.TERMINAL && command == null && pluginOwner == null && sourceSessionId == null)
+            runtimeCommands.startMobileBuildRecoveryPty(capture, recovery, DEFAULT_COLUMNS, DEFAULT_ROWS)
+        } else {
+            val profile = capture.profile ?: execution.profileSnapshot?.activeProfile ?: execution.localMapping?.profile
+            val shell = profile?.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"
+            val argv = when {
+                command == null && owner.kind == RuntimeOwnerKind.TERMINAL -> ChrootEnvironmentTool.interactiveCommand(shell)
+                command == null -> listOf(shell, "-i")
+                notify || pluginOwner != null -> listOf(shell, "-c", command)
+                else -> listOf(shell, "-c", "$command\nexec ${shellQuote(shell)} -i")
+            }
+            runtimeCommands.startPty(capture, argv, columns = DEFAULT_COLUMNS, rows = DEFAULT_ROWS)
+        }
         val launch = TerminalLaunch(source, execution, task)
         synchronized(managementGate) { launches.add(launch) }
         var registeredTab: TerminalTab? = null

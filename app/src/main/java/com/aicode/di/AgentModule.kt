@@ -2,7 +2,9 @@ package com.aicode.di
 
 import android.content.Context
 import com.aicode.R
-import com.aicode.core.net.applyTcpKeepAlive
+import com.aicode.core.net.AppProxy
+import com.aicode.core.net.ModelHttpRequest
+import com.aicode.core.net.RouteEventListener
 import androidx.room.Room
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -80,22 +82,15 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import okhttp3.Call
-import okhttp3.Connection
-import okhttp3.EventListener
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
-import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import javax.inject.Named
 import javax.inject.Provider
 import javax.inject.Singleton
 
 import com.aicode.core.db.MigrationLoader
-import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.checkpoint.CheckpointManager
 import com.aicode.feature.agent.domain.notification.AgentEventInjector
 import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
@@ -219,75 +214,13 @@ object AgentModule {
             .readTimeout(0, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
             .pingInterval(30, TimeUnit.SECONDS)
-            .eventListenerFactory(EventListener.Factory { call ->
-                object : EventListener() {
-                    private val callId = Integer.toHexString(System.identityHashCode(call))
-                    private val host = call.request().url.host
-                    private var callStartNanos = 0L
-                    private var connectStartNanos = 0L
-                    private var connectMs: Long? = null
-                    private var connectionId = "none"
-                    private var protocol = "unknown"
-
-                    /** 每次请求只在结束/失败时落一条；中间阶段仅记录状态，不落盘。 */
-                    private fun logResult(stage: String, details: String = "") {
-                        val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callStartNanos)
-                        FileLogger.i(
-                            "OkHttp",
-                            "call=$callId host=$host connection=$connectionId protocol=$protocol " +
-                                "stage=$stage totalMs=$totalMs" +
-                                (connectMs?.let { " connectMs=$it" } ?: "") + details
-                        )
-                    }
-
-                    override fun callStart(call: Call) {
-                        callStartNanos = System.nanoTime()
-                    }
-
-                    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-                        connectStartNanos = System.nanoTime()
-                        connectMs = null
-                        connectionId = "none"
-                        protocol = "unknown"
-                    }
-
-                    override fun connectEnd(
-                        call: Call,
-                        inetSocketAddress: InetSocketAddress,
-                        proxy: Proxy,
-                        protocol: Protocol?
-                    ) {
-                        this.protocol = protocol?.toString() ?: "unknown"
-                        connectMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectStartNanos)
-                    }
-
-                    override fun connectFailed(
-                        call: Call,
-                        inetSocketAddress: InetSocketAddress,
-                        proxy: Proxy,
-                        protocol: Protocol?,
-                        ioe: IOException
-                    ) {
-                        this.protocol = protocol?.toString() ?: "unknown"
-                        connectMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectStartNanos)
-                    }
-
-                    override fun connectionAcquired(call: Call, connection: Connection) {
-                        connectionId = Integer.toHexString(System.identityHashCode(connection))
-                        protocol = connection.protocol().toString()
-                        // 长连接在后台空闲时会被 NAT/路由器回收，缩短 keepalive 探测间隔以维持映射。
-                        connection.socket().applyTcpKeepAlive()
-                    }
-
-                    override fun callFailed(call: Call, ioe: IOException) {
-                        logResult("callFailed", " exception=${ioe.javaClass.name}")
-                    }
-
-                    override fun callEnd(call: Call) {
-                        logResult("callEnd")
-                    }
+            .eventListenerFactory { RouteEventListener() }
+            .addNetworkInterceptor { chain ->
+                if (chain.call().request().tag(ModelHttpRequest::class.java) != null) {
+                    AppProxy.modelTraffic.checkAvailable(AppProxy.embeddedFor(chain.request().url))
                 }
-            })
+                chain.proceed(chain.request())
+            }
             .addInterceptor { chain ->
                 val request = chain.request()
                 val finalRequest = if (request.header("User-Agent") != null) {

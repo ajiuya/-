@@ -4,9 +4,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.MobileBuildConfigurator
+import com.aicode.feature.agent.domain.container.MobileBuildInitScriptConflict
 import com.aicode.feature.settings.data.repository.MobileBuildSettingsRepository
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +29,7 @@ class MobileBuildSettingsViewModel @Inject constructor(
     private val _error = MutableStateFlow<Int?>(null)
     val error: StateFlow<Int?> = _error.asStateFlow()
 
+    internal val optionsSaveOwnerId = UUID.randomUUID().toString()
     private val _optionsSavedVersion = MutableStateFlow(0L)
     val optionsSavedVersion: StateFlow<Long> = _optionsSavedVersion.asStateFlow()
 
@@ -41,7 +44,10 @@ class MobileBuildSettingsViewModel @Inject constructor(
                 daemonEnabled = options.daemonEnabled,
                 parallelEnabled = options.parallelEnabled,
                 maxWorkers = options.maxWorkers,
-                testHeapMb = options.testHeapMb
+                testHeapMb = options.testHeapMb,
+                kotlinIncrementalEnabled = options.kotlinIncrementalEnabled,
+                configurationCacheEnabled = options.configurationCacheEnabled,
+                testMaxParallelForks = options.testMaxParallelForks
             )
         }) {
             _optionsSavedVersion.value += 1
@@ -60,10 +66,15 @@ class MobileBuildSettingsViewModel @Inject constructor(
         _error.value = null
         viewModelScope.launch {
             try {
-                configurator.update(transform)
+                val result = configurator.update(transform)
                 onSuccess()
+                if (result == MobileBuildConfigurator.UpdateResult.CHROOT_PENDING) {
+                    _error.value = R.string.mobile_build_chroot_pending
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: MobileBuildInitScriptConflict) {
+                _error.value = R.string.mobile_build_init_conflict
             } catch (_: Exception) {
                 _error.value = R.string.mobile_build_save_failed
             } finally {

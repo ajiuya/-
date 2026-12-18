@@ -41,6 +41,7 @@ import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.AppSwitch
 import com.aicode.core.ui.AppTextField
 import com.aicode.feature.settings.data.repository.StartupSessionMode
+import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
@@ -80,7 +81,9 @@ internal fun GeneralSettingsSection(
     deleteExternalWorkspaceSessions: Boolean,
     onToggleDeleteExternalWorkspaceSessions: (Boolean) -> Unit,
     typewriterCharsPerSecond: Int,
-    onSetTypewriterCharsPerSecond: (Int) -> Job
+    onSetTypewriterCharsPerSecond: (Int) -> Job,
+    streamRecovery: StreamRecoverySettings,
+    onChangeStreamRecovery: ((StreamRecoverySettings) -> StreamRecoverySettings) -> Unit
 ) {
     var showStartupSessionSheet by remember { mutableStateOf(false) }
     var showTypewriterSpeedSheet by remember { mutableStateOf(false) }
@@ -98,6 +101,7 @@ internal fun GeneralSettingsSection(
     var editingFirstByteTimeout by remember { mutableStateOf(false) }
     var editingStreamIdleTimeout by remember { mutableStateOf(false) }
     var editingMaxNetworkRetries by remember { mutableStateOf(false) }
+    var editingStreamLimit by remember { mutableStateOf(false) }
     var editingSftpChannelLimit by remember { mutableStateOf(false) }
     var editingCompactionThreshold by remember { mutableStateOf(false) }
     var editingSendFileMaxSize by remember { mutableStateOf(false) }
@@ -254,6 +258,67 @@ internal fun GeneralSettingsSection(
                     )
                 }
             )
+            SettingsDivider()
+            val proxyCheckTitle = stringResource(R.string.settings_check_proxy_failure)
+            SettingsRow(
+                title = proxyCheckTitle,
+                subtitle = stringResource(R.string.settings_check_proxy_failure_desc),
+                trailing = {
+                    AppSwitch(
+                        modifier = Modifier.semantics { contentDescription = proxyCheckTitle },
+                        checked = streamRecovery.checkProxy,
+                        onCheckedChange = { enabled -> onChangeStreamRecovery { it.copy(checkProxy = enabled) } }
+                    )
+                }
+            )
+            SettingsDivider()
+            val recoveryTitle = stringResource(R.string.settings_stream_recovery)
+            SettingsRow(
+                title = recoveryTitle,
+                subtitle = stringResource(R.string.settings_stream_recovery_desc),
+                trailing = {
+                    AppSwitch(
+                        modifier = Modifier.semantics { contentDescription = recoveryTitle },
+                        checked = streamRecovery.enabled,
+                        onCheckedChange = { enabled -> onChangeStreamRecovery { it.copy(enabled = enabled) } }
+                    )
+                }
+            )
+            if (streamRecovery.enabled) {
+                SettingsDivider()
+                SettingsRow(
+                    icon = null, title = stringResource(R.string.settings_stream_recovery_limit),
+                    subtitle = stringResource(R.string.settings_stream_recovery_limit_hint),
+                    onClick = { editingStreamLimit = true },
+                    trailing = { Text(stringResource(R.string.settings_retries_count, streamRecovery.limit),
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.semanticColors.subtleText) }
+                )
+                SettingsDivider()
+                val waitTitle = stringResource(R.string.settings_stream_recovery_wait)
+                SettingsRow(
+                    title = waitTitle,
+                    subtitle = stringResource(R.string.settings_stream_recovery_wait_desc),
+                    trailing = {
+                        AppSwitch(
+                            modifier = Modifier.semantics { contentDescription = waitTitle },
+                            checked = streamRecovery.waitForNetwork,
+                            onCheckedChange = { enabled -> onChangeStreamRecovery { it.copy(waitForNetwork = enabled) } }
+                        )
+                    }
+                )
+                SettingsDivider()
+                val statusTitle = stringResource(R.string.settings_stream_recovery_status)
+                SettingsRow(
+                    title = statusTitle,
+                    trailing = {
+                        AppSwitch(
+                            modifier = Modifier.semantics { contentDescription = statusTitle },
+                            checked = streamRecovery.showStatus,
+                            onCheckedChange = { enabled -> onChangeStreamRecovery { it.copy(showStatus = enabled) } }
+                        )
+                    }
+                )
+            }
         }
 
         SettingsGroupHeader(text = stringResource(R.string.settings_general_remote))
@@ -368,6 +433,20 @@ internal fun GeneralSettingsSection(
                 editingStreamIdleTimeout = false
             },
             onDismiss = { editingStreamIdleTimeout = false }
+        )
+    }
+
+    if (editingStreamLimit) {
+        NumberInputDialog(
+            title = stringResource(R.string.settings_stream_recovery_limit),
+            initialValue = streamRecovery.limit,
+            hint = stringResource(R.string.settings_stream_recovery_limit_hint),
+            minValue = 1, maxValue = 3,
+            onConfirm = { limit ->
+                onChangeStreamRecovery { it.copy(limit = limit) }
+                editingStreamLimit = false
+            },
+            onDismiss = { editingStreamLimit = false }
         )
     }
 

@@ -1,6 +1,9 @@
 package com.aicode.feature.agent.data.remote
 
-import com.aicode.core.net.isConnectionReset
+import com.aicode.core.net.AppProxy
+import com.aicode.core.net.ModelHttpRequest
+import com.aicode.core.net.TransportFault
+import com.aicode.core.net.transportFault
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
@@ -14,7 +17,6 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
 import java.io.IOException
-import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
@@ -24,8 +26,8 @@ internal class ProviderHttpCallFactory(
     private val mayRewriteUrl: () -> Boolean = { false },
     private val nanoTime: () -> Long = System::nanoTime
 ) : Call.Factory {
-    private data class Origin(val scheme: String, val host: String, val port: Int) {
-        constructor(url: HttpUrl) : this(url.scheme, url.host, url.port)
+    private data class Origin(val scheme: String, val host: String, val port: Int, val routeId: Any?) {
+        constructor(url: HttpUrl) : this(url.scheme, url.host, url.port, AppProxy.embeddedFor(url)?.routeId)
     }
 
     private class Cooldown(val origin: Origin, val deadline: Long)
@@ -57,9 +59,10 @@ internal class ProviderHttpCallFactory(
         .build()
 
     override fun newCall(request: Request): Call {
-        if (!request.url.isHttps || mayRewriteUrl()) return client.newCall(request)
-        val cooldown = currentCooldown(Origin(request.url)) ?: return automatic.newCall(request)
-        return http1.newCall(request.newBuilder().tag(Cooldown::class.java, cooldown).build())
+        val tagged = request.newBuilder().tag(ModelHttpRequest::class.java, ModelHttpRequest).build()
+        if (!request.url.isHttps || mayRewriteUrl()) return client.newCall(tagged)
+        val cooldown = currentCooldown(Origin(request.url)) ?: return automatic.newCall(tagged)
+        return http1.newCall(tagged.newBuilder().tag(Cooldown::class.java, cooldown).build())
     }
 
     private fun observeExchange(chain: Interceptor.Chain): Response {
@@ -67,8 +70,10 @@ internal class ProviderHttpCallFactory(
         val call = chain.call()
         val origin = Origin(request.url)
         // A hook or redirect can send an exchange to a different origin.
-        if (!request.url.isHttps || chain.connection()?.protocol() != Protocol.HTTP_2 ||
-            origin != Origin(call.request().url)) return chain.proceed(request)
+        val connection = chain.connection()
+        if (!request.url.isHttps || connection?.protocol() != Protocol.HTTP_2 ||
+            origin != Origin(call.request().url) ||
+            origin.routeId !== AppProxy.actualEmbedded(request.url, connection.route().proxy)?.routeId) return chain.proceed(request)
 
         val response = try {
             chain.proceed(request)
@@ -76,6 +81,7 @@ internal class ProviderHttpCallFactory(
             recordFailure(call, origin, error)
             throw error
         }
+        if (!response.isSuccessful) return response
         val body = response.body ?: return response
         val monitoredSource = object : ForwardingSource(body.source()) {
             @Volatile private var closedByCaller = false
@@ -122,7 +128,9 @@ internal class ProviderHttpCallFactory(
     }
 
     private fun recordFailure(call: Call, origin: Origin, error: IOException) {
-        if (!call.isCanceled() && error !is InterruptedIOException && error !is SSLException && error.isConnectionReset()) {
+        if (call.isCanceled() || origin != Origin(call.request().url)) return
+        val fault = error.transportFault()
+        if (fault == TransportFault.RESET || (origin.routeId != null && fault == TransportFault.STREAM_CANCEL)) {
             coolDown(origin)
         }
     }

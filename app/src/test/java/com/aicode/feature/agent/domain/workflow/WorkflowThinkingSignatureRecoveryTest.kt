@@ -28,6 +28,8 @@ import com.aicode.feature.agent.domain.provider.StreamApiException
 import com.aicode.feature.agent.domain.provider.ThinkingSignatureInvalidException
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
+import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
+import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
@@ -120,6 +122,7 @@ class WorkflowThinkingSignatureRecoveryTest {
         val defaultSettings = mockk<DefaultModelSettingsRepository>()
         val sessions = mockk<SessionUseCase>()
         val recovery = mockk<RecoveryRepository>()
+        val settings = mockk<GeneralSettingsRepository>(relaxed = true)
         val persistence = MessagePersistenceUseCase(
             mockk(relaxed = true), mockk<AgentDatabase>(relaxed = true), recovery
         )
@@ -161,7 +164,7 @@ class WorkflowThinkingSignatureRecoveryTest {
             compactionModelSettingsRepository = compactionSettings,
             titleModelSettingsRepository = mockk(),
             defaultModelSettingsRepository = defaultSettings,
-            generalSettingsRepository = mockk(relaxed = true),
+            generalSettingsRepository = settings,
             sessionUseCase = sessions,
             messagePersistenceUseCase = persistence,
             checkpointManager = mockk(relaxed = true),
@@ -293,6 +296,15 @@ class WorkflowThinkingSignatureRecoveryTest {
             }
         }
 
+        fun enableContinuation() {
+            every { settings.streamRecoveryFlow } returns flowOf(StreamRecoverySettings(enabled = true))
+            coEvery { recovery.reserveStreamContinuation("run", any(), "input", any(), any(), any(), any()) } answers {
+                val previous = secondArg<RecoveryStep>()
+                assertEquals(cursors["run"], previous)
+                previous.copy(revision = previous.revision + 1).also { cursors["run"] = it }
+            }
+        }
+
         fun register(tool: AgentTool) {
             every { registry.getTool(tool.name) } returns tool
         }
@@ -370,6 +382,139 @@ class WorkflowThinkingSignatureRecoveryTest {
             if (message is AgentMessage.AssistantMessage && message.id in ids) {
                 message.copy(signature = "", thinkingBlocksJson = "")
             } else message
+        }
+    }
+
+    @Test
+    fun visibleBreakCreatesFreshContextOnlyAfterFragmentPersistence() = runBlocking {
+        val f = Fixture()
+        f.enableContinuation()
+        f.respond = { request ->
+            if (request.ordinal == 1) flow {
+                emit(AIStreamChunk.ReasoningDelta("private interruption"))
+                emit(AIStreamChunk.TextDelta("visible fragment"))
+                throw IOException("stream was reset: CANCEL")
+            } else completed("remaining text")
+        }
+        val events = mutableListOf<AgentEvent>()
+        f.collect(events, f.context.copy(allowStreamRecovery = true)) { event ->
+            if (event is AgentEvent.AssistantText && !event.finalAnswer) {
+                assertEquals(1, f.requests.size)
+                assertEquals("", event.reasoning)
+            }
+            true
+        }
+        assertCompleted(events)
+        assertRecords(f, "error", "success")
+        val messages = f.requests.last().messages
+        assertEquals(f.requests.first().messages, messages.dropLast(2))
+        assertEquals("visible fragment", (messages[messages.lastIndex - 1] as AgentMessage.AssistantMessage).content)
+        assertTrue((messages.last() as AgentMessage.UserMessage).isTransient)
+        assertFalse(messages.toString().contains("private interruption"))
+        assertEquals(AgentEvent.StreamRecovery.CONTINUING, events.filterIsInstance<AgentEvent.Retrying>().single().recovery)
+        assertEquals(listOf(false, true), events.filterIsInstance<AgentEvent.AssistantText>().map { it.finalAnswer })
+    }
+
+    @Test
+    fun continuationCannotOutliveItsSourceOrTheRunningJob() = runBlocking {
+        withTimeout(20_000) {
+            for (cancel in listOf(false, true)) {
+                val f = Fixture()
+                f.enableContinuation()
+                var current = true
+                val capture = ProjectMemoryCapture(
+                    ProjectMemoryIdentity("local_proot", projectRoot = "/project", profileId = "fixture")
+                ) { if (!current) throw CancellationException("expired") }
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                f.respond = { flow {
+                    emit(AIStreamChunk.TextDelta("fragment"))
+                    throw IOException("connection reset")
+                } }
+                coEvery { f.recovery.reserveStreamContinuation(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+                    entered.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                    RecoveryStep(1, 2L)
+                }
+                val events = mutableListOf<AgentEvent>()
+                val job = launch {
+                    f.collect(events, f.context.copy(allowStreamRecovery = true, projectMemoryCapture = capture))
+                }
+                entered.await()
+                if (cancel) job.cancel() else current = false
+                release.complete(Unit)
+                job.join()
+                assertTrue(job.isCancelled)
+                assertEquals(1, f.requests.size)
+                assertAborted(events)
+            }
+        }
+    }
+
+    @Test
+    fun oneContinuationBudgetCannotTurnIntoAReplayLoop() = runBlocking {
+        val f = Fixture()
+        f.enableContinuation()
+        every { f.settings.streamRecoveryFlow } returns flowOf(StreamRecoverySettings(enabled = true, limit = 1))
+        f.respond = { flow {
+            emit(AIStreamChunk.TextDelta("fragment"))
+            throw IOException("broken pipe")
+        } }
+        val events = mutableListOf<AgentEvent>()
+        f.collect(events, f.context.copy(allowStreamRecovery = true))
+        assertEquals(2, f.requests.size)
+        assertEquals(1, events.filterIsInstance<AgentEvent.Retrying>().single().attempt)
+        assertEquals(1, events.filterIsInstance<AgentEvent.Failed>().size)
+        assertTrue(events.filterIsInstance<AgentEvent.AssistantText>().none { it.finalAnswer })
+    }
+
+    @Test
+    fun interruptedAfterToolDoesNotRunAnIdenticalNewProposal() = runBlocking {
+        val f = Fixture()
+        f.enableContinuation()
+        val tool = CountingTool()
+        f.register(tool)
+        val call = ToolCall("original", tool.name, mapOf("path" to JsonPrimitive("/fixture/file")))
+        f.respond = { request ->
+            when (request.ordinal) {
+                1 -> flowOf(AIStreamChunk.Final(AIResponse("", listOf(call))))
+                2 -> flow {
+                    emit(AIStreamChunk.ReasoningDelta("interrupted"))
+                    throw IOException("connection reset")
+                }
+                3 -> flowOf(AIStreamChunk.Final(AIResponse("", listOf(call.copy(id = "new")))))
+                else -> error("unexpected extra generation")
+            }
+        }
+        val events = mutableListOf<AgentEvent>()
+        f.collect(events, f.context.copy(allowStreamRecovery = true), listOf(tool))
+        assertEquals(3, f.requests.size)
+        assertEquals(1, tool.arguments.size)
+        assertEquals(1, events.filterIsInstance<AgentEvent.Failed>().size)
+        assertEquals(1, events.filterIsInstance<AgentEvent.ToolExecutionStarted>().size)
+        assertTrue(f.requests.last().messages.any { it is AgentMessage.ToolResultMessage && it.id == call.id })
+    }
+
+    @Test
+    fun disabledChildIncompleteToolsAndFirstContentFailureStayManual() = runBlocking {
+        for (scenario in listOf("disabled", "child", "tool", "empty", "arguments", "revoked")) {
+            val f = Fixture()
+            f.enableContinuation()
+            if (scenario == "disabled") every { f.settings.streamRecoveryFlow } returns flowOf(StreamRecoverySettings())
+            if (scenario == "revoked") coEvery {
+                f.recovery.reserveStreamContinuation(any(), any(), any(), any(), any(), any(), any())
+            } returns null
+            f.respond = { flow {
+                if (scenario != "empty") emit(AIStreamChunk.TextDelta("partial"))
+                if (scenario == "tool") emit(AIStreamChunk.ToolCallDeclared("Bash"))
+                if (scenario == "arguments") emit(AIStreamChunk.ToolCallArgumentsDelta("c", "Bash", "{"))
+                throw IOException("stream was reset: CANCEL")
+            } }
+            val events = mutableListOf<AgentEvent>()
+            f.collect(events, f.context.copy(allowStreamRecovery = true, isSubagent = scenario == "child"))
+            assertEquals(scenario, 1, f.requests.size)
+            assertTrue(scenario, events.none { it is AgentEvent.Retrying })
+            assertEquals(scenario, 1, events.filterIsInstance<AgentEvent.Failed>().size)
         }
     }
 

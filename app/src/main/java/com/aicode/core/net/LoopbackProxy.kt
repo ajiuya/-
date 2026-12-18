@@ -14,6 +14,7 @@ import okhttp3.Authenticator
 import okhttp3.Credentials
 
 internal class LoopbackProxy private constructor(val httpPort: Int, val socksPort: Int) {
+    val routeId = Any()
     val username = "local"
     val password = UUID.randomUUID().toString()
     val http = Proxy(Proxy.Type.HTTP, InetSocketAddress(HOST, httpPort))

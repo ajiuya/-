@@ -98,6 +98,19 @@ class ProviderStreamTimeoutTest(private val protocol: StreamProtocol) {
     }
 
     @Test(timeout = 10_000)
+    fun unnamedToolOutputBlocksContinuationEvenWithoutPreview() = runBlocking(Dispatchers.IO) {
+        val fence = StreamOutputFence()
+        val unnamed = protocol.outputLine(OutputKind.TOOL_PROPOSAL).replace("\"readFile\"", "\"\"")
+        val harness = Harness { ControlledBody(sse(protocol.textLine("visible"), unnamed)) }
+        val chunks = mutableListOf<AIStreamChunk>()
+        val failure = kotlinx.coroutines.withContext(fence) { collectFailure(harness.provider, chunks) }
+        assertTrue(failure is UnexpectedStreamEndException)
+        assertTrue(fence.blocked)
+        assertEquals(1, harness.calls.size)
+        assertTrue(chunks.none { it is AIStreamChunk.Final || it is AIStreamChunk.Retrying })
+    }
+
+    @Test(timeout = 10_000)
     fun eofWithoutTerminalIsInterruptedRatherThanFalseFinal() = runBlocking(Dispatchers.IO) {
         val contentReceived = CountDownLatch(1)
         val harness = Harness { ControlledBody(sse(protocol.textLine("partial")), beforeEof = contentReceived) }

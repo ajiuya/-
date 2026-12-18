@@ -152,7 +152,10 @@ internal sealed class ResponsesDelta {
  * 终止事件（completed / incomplete）携带完整 response 对象，用于兜底补齐、取 usage 与 status；
  * failed 直接抛 [StreamApiException] 交给重试判定。
  */
-internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean = false) {
+internal class ResponsesStreamAccumulator(
+    private val strictWebSocket: Boolean = false,
+    private val outputFence: StreamOutputFence? = null
+) {
     var responseId: String? = null
         private set
 
@@ -212,6 +215,7 @@ internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean =
                 val item = event.obj("item") ?: return null
                 when (item.str("type")) {
                     ResponsesItem.FUNCTION_CALL -> {
+                        outputFence?.block()
                         val acc = calls.getOrPut(event.callKey()) { CallAcc() }
                         item.str("call_id")?.takeIf { it.isNotEmpty() }?.let { acc.callId = it }
                         item.str("arguments")?.takeIf { it.isNotEmpty() }?.let { budget.add(it); acc.args = StringBuilder(it) }
@@ -234,6 +238,7 @@ internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean =
                         }
                     }
                     ResponsesItem.IMAGE_GENERATION_CALL -> {
+                        outputFence?.block()
                         item.str("result")?.takeIf { it.isNotEmpty() }?.let { result ->
                             val key = item.str("id") ?: event.callKey()
                             receivedContent = true
@@ -244,6 +249,7 @@ internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean =
             }
 
             ResponsesEvent.FUNCTION_CALL_ARGS_DELTA -> {
+                outputFence?.block()
                 val delta = event.str("delta").orEmpty()
                 if (delta.isEmpty()) return null
                 budget.add(delta)
@@ -253,6 +259,7 @@ internal class ResponsesStreamAccumulator(private val strictWebSocket: Boolean =
             }
 
             ResponsesEvent.FUNCTION_CALL_ARGS_DONE -> {
+                outputFence?.block()
                 val full = event.str("arguments").orEmpty()
                 if (full.isEmpty()) return null
                 budget.add(full)

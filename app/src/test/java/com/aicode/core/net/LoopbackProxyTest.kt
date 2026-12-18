@@ -79,6 +79,56 @@ class LoopbackProxyTest {
     }
 
     @Test
+    fun routeEvidenceRejectsEqualExternalProxiesOverridesBypassAndOldInstances() {
+        val url = Request.Builder().url(endpoint.toString()).build().url
+        assertTrue(AppProxy.actualEmbedded(url, proxy.socks) === proxy)
+        assertNull(AppProxy.actualEmbedded(url, Proxy(Proxy.Type.SOCKS, proxy.socks.address())))
+        assertNull(AppProxy.actualEmbedded(url, Proxy.NO_PROXY))
+        assertNull(AppProxy.actualEmbedded(url.newBuilder().host("api.direct.test").build(), proxy.socks))
+        val registry = mockk<ProviderProxyRegistry>()
+        every { registry.findByUrl(any(), any()) } returns ProviderProxyEntry(
+            "provider", ProxyType.SOCKS5, LoopbackProxy.HOST, proxy.socksPort, "", ""
+        )
+        AppProxy.registerProviderProxyRegistry(registry)
+        assertNull(AppProxy.actualEmbedded(url, proxy.socks))
+        every { registry.findByUrl(any(), any()) } returns null
+        AppProxy.embedded = LoopbackProxy.allocate()
+        assertNull(AppProxy.actualEmbedded(url, proxy.socks))
+    }
+
+    @Test
+    fun handshakeClosureSignalsOnlyForLiveUncancelledModels() {
+        var signals = 0
+        var now = 0L
+        val traffic = ModelTraffic { now }
+        traffic.watch(proxy) { signals++ }
+        val client = OkHttpClient()
+        fun fail(error: java.io.IOException, cancel: Boolean = false, model: Boolean = true, stale: Boolean = false) {
+            val builder = Request.Builder().url(endpoint.toString())
+            if (model) builder.tag(ModelHttpRequest::class.java, ModelHttpRequest)
+            val call = client.newCall(builder.build())
+            val listener = RouteEventListener(traffic)
+            listener.callStart(call)
+            listener.connectStart(call, java.net.InetSocketAddress.createUnresolved(endpoint.host, 443), proxy.socks)
+            listener.secureConnectStart(call)
+            if (cancel) call.cancel()
+            if (stale) AppProxy.embedded = LoopbackProxy.allocate()
+            listener.callFailed(call, error)
+            now += TimeUnit.SECONDS.toNanos(11)
+        }
+        val closed = javax.net.ssl.SSLHandshakeException("connection closed")
+        fail(closed)
+        fail(closed, cancel = true)
+        fail(closed, model = false)
+        fail(javax.net.ssl.SSLHandshakeException("connection closed").apply {
+            initCause(java.security.cert.CertificateException("untrusted"))
+        })
+        fail(closed, stale = true)
+        assertEquals(1, signals)
+        assertTrue(traffic.reserveChange(proxy))
+    }
+
+    @Test
     fun temporaryProxyRespectsBypassAndProviderAndLeavesManualConfigurationUntouched() {
         assertEquals(Proxy.Type.SOCKS, AppProxy.selector.select(endpoint).single().type())
         assertEquals(proxy.socks, AppProxy.selector.select(endpoint).single())

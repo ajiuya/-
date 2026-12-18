@@ -167,6 +167,35 @@ class CompactionStreamProviderSettingsTest {
     }
 
     @Test
+    fun parallelProviderUsesTheSameLimiterButIndependentSettingsAndHonorsSerialTransports() {
+        val original = provider(mockk(), null).apply {
+            providerId = "provider"
+            requestConcurrencyLimiter = mockk()
+            maxConcurrentRequests = 2
+            chatCacheKeyEnabled = true
+            useResponseApi = true
+        }
+        val settings = CompactionStreamProviderSettings(original)
+        settings.apply(12_000, CompactionStreamPolicy())
+        val peer = settings.parallelProvider() as OpenAIAdapter
+        assertFalse(original === peer)
+        assertSame(original.requestConcurrencyLimiter, peer.requestConcurrencyLimiter)
+        assertEquals(original.providerId, peer.providerId)
+        assertTrue(peer.useResponseApi && peer.chatCacheKeyEnabled)
+        assertApplied(peer, 12_000, CompactionStreamPolicy())
+        peer.requestOutputTokenLimit = 512
+        assertEquals(12_000, original.requestOutputTokenLimit)
+        original.maxConcurrentRequests = 1
+        assertNull(settings.parallelProvider())
+        original.maxConcurrentRequests = 0
+        original.useResponseWebSocket = true
+        assertNull(settings.parallelProvider())
+        original.useResponseWebSocket = false
+        original.httpHooksActive = { true }
+        assertNull(settings.parallelProvider())
+    }
+
+    @Test
     fun successfulCompactionRestoresNullAndExistingExplicitCap() = runTest {
         for (initialCap in listOf(null, 24_576)) {
             val api = mockk<OpenAIApi>()

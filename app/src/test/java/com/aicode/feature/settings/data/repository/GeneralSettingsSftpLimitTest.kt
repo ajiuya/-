@@ -37,6 +37,18 @@ class GeneralSettingsSftpLimitTest {
     }
 
     @Test
+    fun streamRecoveryRequiresOptInAndDoesNotResetOtherNetworkPreferences() = runBlocking {
+        val repository = GeneralSettingsRepository(context)
+        assertEquals(StreamRecoverySettings(false, 3, true, true, true), repository.streamRecoveryFlow.first())
+        repository.setMaxNetworkRetries(0)
+        repository.updateStreamRecovery { it.copy(enabled = true, limit = 0) }
+        assertEquals(1, repository.streamRecoveryFlow.first().limit)
+        repository.updateStreamRecovery { it.copy(waitForNetwork = false, checkProxy = false, showStatus = false, limit = 8) }
+        assertEquals(StreamRecoverySettings(true, 3, false, false, false), GeneralSettingsRepository(context).streamRecoveryFlow.first())
+        assertEquals(0, repository.maxNetworkRetries())
+    }
+
+    @Test
     fun defaultAndValidLimitsSurviveRepositoryRecreation() = runBlocking {
         assertEquals(3, GeneralSettingsRepository(context).sftpChannelLimitFlow.first())
         val repository = GeneralSettingsRepository(context)

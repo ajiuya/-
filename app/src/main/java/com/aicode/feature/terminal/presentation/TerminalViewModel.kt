@@ -11,6 +11,8 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.chroot.ChrootMobileBuildSyncException
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -179,7 +181,11 @@ class TerminalViewModel @Inject constructor(
     sealed interface PrepareState {
         data object Loading : PrepareState
         data object Ready : PrepareState
-        data class Error(val message: String) : PrepareState
+        data class Error(
+            val message: String,
+            val recovery: MobileBuildRecovery? = null,
+            val mobileBuildFailure: Boolean = recovery != null
+        ) : PrepareState
     }
 
     private val _prepareState = MutableStateFlow<PrepareState>(PrepareState.Loading)
@@ -188,6 +194,30 @@ class TerminalViewModel @Inject constructor(
     /** 正在新建标签：SSH 模式下建立 shell channel 需等服务器响应，UI 据此显示等待动画并拦截重复点击。 */
     private val _creatingTab = MutableStateFlow(false)
     val creatingTab: StateFlow<Boolean> = _creatingTab.asStateFlow()
+
+    internal class StartupError(val message: String, val recovery: MobileBuildRecovery? = null)
+
+    private val _terminalStartupError = MutableStateFlow<StartupError?>(null)
+    internal val terminalStartupError = _terminalStartupError.asStateFlow()
+
+    internal fun clearTerminalStartupError(error: StartupError) {
+        _terminalStartupError.compareAndSet(error, null)
+    }
+
+    // Closing the workbench pane retires its prompts without cancelling the terminal handoff.
+    private var activeScreen: Any? = Any()
+
+    internal fun onTerminalScreenOpened() {
+        if (activeScreen == null) activeScreen = Any()
+    }
+
+    internal fun onTerminalScreenClosed() {
+        activeScreen = null
+        _terminalStartupError.value = null
+        val error = _prepareState.value as? PrepareState.Error
+        if (error?.mobileBuildFailure == true) _prepareState.value = PrepareState.Ready
+        hideHistory()
+    }
 
     /** 容器初始化实时进度（解压/部署/装包），Loading 阶段用它展示细粒度文案。 */
     val containerInit: StateFlow<ContainerInitState> = containerEngine.initProgress
@@ -303,9 +333,11 @@ class TerminalViewModel @Inject constructor(
     private fun startPreparation(environment: PrepareEnvironment) {
         if (environment != capturePrepareEnvironment()) return
         val generation = ++requestGeneration
+        val screen = activeScreen
         prepareEnvironment = environment
         prepareJob?.cancel()
         createJob?.cancel()
+        _terminalStartupError.value = null
         prepareJob = null
         createJob = null
         _creatingTab.value = false
@@ -337,7 +369,15 @@ class TerminalViewModel @Inject constructor(
                 currentCoroutineContext().ensureActive()
                 if (isCurrent(environment, generation)) {
                     FileLogger.e(TAG, "终端准备失败", e)
-                    _prepareState.value = PrepareState.Error(e.message ?: context.getString(R.string.terminal_prepare_error_unknown))
+                    _prepareState.value = if (e is ChrootMobileBuildSyncException && (screen == null || screen !== activeScreen)) {
+                        PrepareState.Ready
+                    } else {
+                        PrepareState.Error(
+                            e.message ?: context.getString(R.string.terminal_prepare_error_unknown),
+                            (e as? ChrootMobileBuildSyncException)?.recovery,
+                            mobileBuildFailure = e is ChrootMobileBuildSyncException
+                        )
+                    }
                 }
             }
         }
@@ -350,24 +390,56 @@ class TerminalViewModel @Inject constructor(
             prepare()
             return
         }
+        createTab(environment)
+    }
+
+    internal fun openMobileBuildRecovery(recovery: MobileBuildRecovery) {
+        val environment = capturePrepareEnvironment()
+        if (activeScreen == null || environment.mode != ExecutionMode.LOCAL_PROOT || environment != prepareEnvironment) return
+        when (val state = _prepareState.value) {
+            PrepareState.Loading -> return
+            PrepareState.Ready -> if (_terminalStartupError.value?.recovery !== recovery) return
+            is PrepareState.Error -> if (state.recovery !== recovery) return
+        }
+        createTab(environment, recovery)
+    }
+
+    private fun createTab(environment: PrepareEnvironment, recovery: MobileBuildRecovery? = null) {
         if (_creatingTab.value || prepareJob?.isActive == true || createJob?.isActive == true) return
         val generation = requestGeneration
         if (!isCurrent(environment, generation)) return
+        val screen = activeScreen
+        val firstFailure = _prepareState.value as? PrepareState.Error
+        if (firstFailure != null) _prepareState.value = firstFailure.copy(recovery = null)
+        _terminalStartupError.value = null
         _creatingTab.value = true
         createJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (!isCurrent(environment, generation)) return@launch
-                if (environment.mode == ExecutionMode.REMOTE_SSH) {
-                    remoteManager.createInteractiveTab()
-                } else {
-                    localManager.createInteractiveTab()
+                when {
+                    recovery != null -> localManager.createMobileBuildRecoveryTab(recovery)
+                    environment.mode == ExecutionMode.REMOTE_SSH -> remoteManager.createInteractiveTab()
+                    else -> localManager.createInteractiveTab()
                 }
                 currentCoroutineContext().ensureActive()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+                if (firstFailure != null && isCurrent(environment, generation)) _prepareState.value = PrepareState.Ready
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (isCurrent(environment, generation)) FileLogger.e(TAG, "新建标签失败", e)
+                if (e is CancellationException && recovery == null) throw e
+                if (isCurrent(environment, generation)) {
+                    FileLogger.e(TAG, "新建标签失败", e)
+                    if (screen == null || screen !== activeScreen) {
+                        if (firstFailure != null) _prepareState.value = PrepareState.Ready
+                    } else if (recovery != null) {
+                        val message = context.getString(R.string.mobile_build_recovery_failed)
+                        if (firstFailure != null) _prepareState.value = PrepareState.Error(message, mobileBuildFailure = true)
+                        else _terminalStartupError.value = StartupError(message)
+                    } else if (e is ChrootMobileBuildSyncException) {
+                        _terminalStartupError.value = StartupError(
+                            e.message ?: context.getString(R.string.mobile_build_chroot_sync_failed), e.recovery
+                        )
+                    }
+                }
             } finally {
                 if (isCurrent(environment, generation)) _creatingTab.value = false
             }

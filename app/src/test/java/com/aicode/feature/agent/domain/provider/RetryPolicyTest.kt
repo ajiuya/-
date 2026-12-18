@@ -36,6 +36,14 @@ import javax.net.ssl.SSLException
 class RetryPolicyTest {
 
     @Test
+    fun retryDiagnosticContainsOnlyClassificationAndHttpStatus() {
+        val failure = HttpException(Response.error<Any>(503, "private error content".toResponseBody()))
+        assertEquals("kind=SERVER_OVERLOADED status=503", failure.describeForRetryLog())
+        assertEquals("private error content", failure.response()?.errorBody()?.string())
+        assertEquals("kind=NETWORK", IOException("private.example.test confidential").describeForRetryLog())
+    }
+
+    @Test
     fun oversizedRequestDoesNotRetryOrQualifyForKeyRotation() = runTest {
         val failure = StreamApiException("request_too_large", "Request exceeds 16 MiB")
         var attempts = 0

@@ -18,6 +18,8 @@ import java.nio.file.StandardCopyOption
 import javax.inject.Inject
 import javax.inject.Singleton
 
+internal class MobileBuildInitScriptConflict : IOException("Mobile build init script conflicts with an existing file")
+
 @Singleton
 class MobileBuildConfigurator @Inject internal constructor(
     private val settingsRepository: MobileBuildSettingsRepository,
@@ -31,14 +33,17 @@ class MobileBuildConfigurator @Inject internal constructor(
 
     internal suspend fun <T> withChrootLaunch(action: suspend () -> T): T = launchMutex.withLock { action() }
 
+    enum class UpdateResult { SAVED, CHROOT_PENDING }
+
     suspend fun update(transform: (MobileBuildSettings) -> MobileBuildSettings) = withContext(Dispatchers.IO) {
         launchMutex.withLock { updateProfiles(transform) }
     }
 
-    private suspend fun updateProfiles(transform: (MobileBuildSettings) -> MobileBuildSettings) {
+    private suspend fun updateProfiles(transform: (MobileBuildSettings) -> MobileBuildSettings): UpdateResult {
         val attempted = mutableSetOf<ChrootInstance>()
         val inactive = mutableSetOf<ChrootInstance>()
         while (true) {
+            var result: UpdateResult? = null
             try {
                 containerSettingsRepository.withMobileBuildProfiles { profiles ->
                     synchronized(lock) {
@@ -46,12 +51,14 @@ class MobileBuildConfigurator @Inject internal constructor(
                         require(next.gradleHeapMb in MobileBuildSettings.GRADLE_HEAP_OPTIONS)
                         require(next.maxWorkers in MobileBuildSettings.WORKER_OPTIONS)
                         require(next.testHeapMb in MobileBuildSettings.TEST_HEAP_OPTIONS)
+                        require(next.testMaxParallelForks in MobileBuildSettings.TEST_FORK_OPTIONS)
                         val changes = (profiles + ContainerProfile.BUILTIN_ALPINE).distinctBy { it.id }
                             .flatMap { changesFor(it, next, deferPrivateHome = it.chrootInstance in inactive) }
                         applyChanges(changes) { settingsRepository.save(next) }
+                        result = if (inactive.isEmpty()) UpdateResult.SAVED else UpdateResult.CHROOT_PENDING
                     }
                 }
-                break
+                return checkNotNull(result)
             } catch (required: ChrootGradleAccessRequired) {
                 if (!attempted.add(required.instance)) throw required
                 if (!repairRunningHome(required.instance)) inactive.add(required.instance)
@@ -153,9 +160,9 @@ internal interface MobileBuildTarget {
     fun replace(expected: String?, content: String?)
 }
 
-internal class MobileBuildFileChange(private val target: MobileBuildTarget, val before: String?, val after: String) {
+internal class MobileBuildFileChange(private val target: MobileBuildTarget, val before: String?, val after: String?) {
     val file: File get() = target.file
-    fun write(content: String) = target.replace(before, content)
+    fun write(content: String?) = target.replace(before, content)
     fun rollback() = target.replace(after, before)
     fun verifyApplied() {
         if (target.read() != after) throw IOException("Gradle configuration changed before publication")
@@ -195,21 +202,56 @@ internal object MobileBuildGradleFiles {
     const val BEGIN = "# >>> Ajiu Workbench mobile build >>>"
     const val END = "# <<< Ajiu Workbench mobile build <<<"
     const val INIT_SCRIPT_NAME = "ajiu-mobile-build.gradle"
-    val INIT_SCRIPT = """
+    private const val PANEL_ENABLED = "root.findProperty('aicodeMobileBuild')?.toString() == 'true'"
+    internal val LEGACY_INIT_SCRIPTS = setOf(
+        """
+            // Ajiu Workbench mobile build
+            import org.gradle.api.tasks.testing.Test
+
+            gradle.projectsEvaluated {
+                def root = gradle.rootProject
+                if (root.findProperty('aicodeMobileBuild')?.toString() == 'true') {
+                    def heap = root.findProperty('aicodeMobileTestHeap')?.toString()
+                    if (heap == null || !(heap ==~ /[1-9][0-9]*[mMgG]/)) {
+                        throw new GradleException('Invalid mobile test heap')
+                    }
+                    root.allprojects { project ->
+                        project.tasks.withType(Test).configureEach {
+                            maxHeapSize = heap
+                            maxParallelForks = 1
+                        }
+                    }
+                }
+            }
+        """.trimIndent() + "\n",
+        testInitScript(PANEL_ENABLED),
+        testInitScript("$PANEL_ENABLED && root.providers.gradleProperty('mobileBuild').orNull != 'true'")
+    )
+    val INIT_SCRIPT = testInitScript(
+        "$PANEL_ENABLED && (org.gradle.util.GradleVersion.current() >= org.gradle.util.GradleVersion.version('6.2') " +
+            "? root.providers.gradleProperty('mobileBuild').orNull != 'true' " +
+            ": root.findProperty('mobileBuild')?.toString() != 'true')"
+    )
+
+    private fun testInitScript(condition: String) = """
         // Ajiu Workbench mobile build
         import org.gradle.api.tasks.testing.Test
 
         gradle.projectsEvaluated {
             def root = gradle.rootProject
-            if (root.findProperty('aicodeMobileBuild')?.toString() == 'true') {
+            if ($condition) {
                 def heap = root.findProperty('aicodeMobileTestHeap')?.toString()
                 if (heap == null || !(heap ==~ /[1-9][0-9]*[mMgG]/)) {
                     throw new GradleException('Invalid mobile test heap')
                 }
+                def forks = root.findProperty('aicodeMobileTestForks')?.toString()
+                if (forks == null || !(forks ==~ /[1-2]/)) {
+                    throw new GradleException('Invalid mobile test forks')
+                }
                 root.allprojects { project ->
                     project.tasks.withType(Test).configureEach {
                         maxHeapSize = heap
-                        maxParallelForks = 1
+                        maxParallelForks = forks.toInteger()
                     }
                 }
             }
@@ -225,14 +267,20 @@ internal object MobileBuildGradleFiles {
         val previous = properties.read()
         val updated = properties(previous.orEmpty(), settings)
         if (!settings.enabled) {
-            return if (previous != null && updated != previous) {
-                listOf(MobileBuildFileChange(properties, previous, updated))
-            } else emptyList()
+            val oldInit = init.read()
+            return buildList {
+                if (oldInit == INIT_SCRIPT || oldInit in LEGACY_INIT_SCRIPTS) {
+                    add(MobileBuildFileChange(init, oldInit, null))
+                }
+                if (previous != null && updated != previous) add(MobileBuildFileChange(properties, previous, updated))
+            }
         }
         val oldInit = init.read()
-        if (oldInit != null && oldInit != INIT_SCRIPT) throw IOException("Mobile build init script conflicts with an existing file")
+        if (oldInit != null && oldInit != INIT_SCRIPT && oldInit !in LEGACY_INIT_SCRIPTS) {
+            throw MobileBuildInitScriptConflict()
+        }
         return buildList {
-            if (oldInit == null) add(MobileBuildFileChange(init, null, INIT_SCRIPT))
+            if (oldInit != INIT_SCRIPT) add(MobileBuildFileChange(init, oldInit, INIT_SCRIPT))
             if (previous != updated) add(MobileBuildFileChange(properties, previous, updated))
         }
     }
@@ -246,12 +294,17 @@ internal object MobileBuildGradleFiles {
             if (starts.size != 1 || ends.size != 1) throw IOException("Invalid mobile build property markers")
             val start = starts.single().range.first
             val end = ends.single().range.last + 1
-            if (start < 2 || original.substring(start - 2, start) != "\n\n" || end <= start || original.getOrNull(end) != '\n') {
+            if (start < 2 || original.substring(start - 2, start) != "\n\n" || end <= start) {
                 throw IOException("Invalid mobile build property block")
             }
+            val removalEnd = when {
+                original.getOrNull(end) == '\n' -> end + 1
+                end == original.length && original.endsWith(END) -> end
+                else -> throw IOException("Invalid mobile build property block")
+            }
             // Later user properties still need the separator when the original prefix had no final newline.
-            val removalStart = if (end + 1 == original.length) start - 2 else start
-            original.removeRange(removalStart, end + 1)
+            val removalStart = if (removalEnd == original.length) start - 2 else start
+            original.removeRange(removalStart, removalEnd)
         }
         if (!settings.enabled) return base
         // Two blank lines also terminate a trailing properties continuation without changing the original bytes.
@@ -261,10 +314,13 @@ internal object MobileBuildGradleFiles {
             org.gradle.daemon=${settings.daemonEnabled}
             org.gradle.parallel=${settings.parallelEnabled}
             org.gradle.workers.max=${settings.maxWorkers}
-            org.gradle.configuration-cache=false
+            org.gradle.configuration-cache=${settings.configurationCacheEnabled}
+            org.gradle.configuration-cache.problems=warn
+            kotlin.compiler.runViaBuildToolsApi=${settings.kotlinIncrementalEnabled}
             kotlin.compiler.execution.strategy=in-process
             aicodeMobileBuild=true
             aicodeMobileTestHeap=${settings.testHeapMb}m
+            aicodeMobileTestForks=${settings.testMaxParallelForks}
             $END
         """.trimIndent() + "\n"
     }

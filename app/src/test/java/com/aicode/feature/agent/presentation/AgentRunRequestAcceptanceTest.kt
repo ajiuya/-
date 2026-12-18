@@ -683,6 +683,7 @@ class AgentRunRequestAcceptanceTest {
         val job = execute("/compress", receipt)
         gate.entered.await()
         assertEquals(listOf("/compress"), rows.map { it.content })
+        assertTrue(rows.single().isContextExcluded)
         fixture.sessionRows.remove(PARENT)
         gate.release.complete(Unit)
         job.join()
@@ -1170,11 +1171,12 @@ class AgentRunRequestAcceptanceTest {
         }
         val persistence = MessagePersistenceUseCase(dao, mockk<AgentDatabase>(relaxed = true))
         coEvery {
-            fixture.persistence.persist(any(), MessageRole.USER, any(), id = any(), requireSession = true, recoveryRunId = null)
+            fixture.persistence.persist(any(), MessageRole.USER, "/compress", id = any(),
+                isContextExcluded = true, requireSession = true, recoveryRunId = null)
         } coAnswers {
             beforePersist?.awaitRelease()
             if (rejectPersist) throw IllegalStateException("Input persistence rejected")
-            persistence.persist(firstArg(), MessageRole.USER, arg(2), id = arg(3), requireSession = true)
+            persistence.persist(firstArg(), MessageRole.USER, arg(2), id = arg(3), isContextExcluded = arg(17), requireSession = true)
             afterPersist?.awaitRelease()
         }
         return rows

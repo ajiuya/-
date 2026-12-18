@@ -1056,6 +1056,10 @@ fun SettingsScreen(
                     onSetStreamIdleTimeoutSec = { viewModel.setStreamIdleTimeoutSec(it) },
                     maxNetworkRetries = maxNetworkRetries,
                     onSetMaxNetworkRetries = { viewModel.setMaxNetworkRetries(it) },
+                    streamRecovery = viewModel.streamRecovery.collectAsStateWithLifecycle(
+                        com.aicode.feature.settings.data.repository.StreamRecoverySettings()
+                    ).value,
+                    onChangeStreamRecovery = viewModel::updateStreamRecovery,
                     sftpChannelLimit = sftpChannelLimit,
                     onSetSftpChannelLimit = viewModel::setSftpChannelLimit,
                     enterToSend = enterToSend,
@@ -1409,6 +1413,7 @@ fun SettingsScreen(
                         mobileBuildSaving = mobileBuildSaving,
                         mobileBuildError = mobileBuildError,
                         mobileBuildOptionsSavedVersion = mobileBuildOptionsSavedVersion,
+                        mobileBuildOptionsSaveOwnerId = mobileBuildViewModel.optionsSaveOwnerId,
                         onSetMobileBuildEnabled = mobileBuildViewModel::setEnabled,
                         onSaveMobileBuildOptions = mobileBuildViewModel::saveOptions,
                         onClearMobileBuildError = mobileBuildViewModel::clearError

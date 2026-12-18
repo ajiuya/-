@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="chat_compressing_context_progress">正在压缩上下文 %1$d%%</string>
+    <string name="compaction_phase_preparing">整理历史</string>
+    <string name="compaction_phase_summarizing">已提炼 %1$d 块</string>
+    <string name="compaction_phase_merging">已提炼 %1$d 块 · 第 %2$d 层归并</string>
+    <string name="compaction_phase_validating">校验摘要</string>
+    <string name="compaction_phase_saving">保存摘要</string>
+    <string name="compaction_detail_elapsed">%1$s · %2$d:%3$02d</string>
+    <string name="compaction_detail_stream">尝试 %1$d/%2$d · 本次接收 %3$d 字符</string>
+    <string name="compaction_retry_length">摘要触及输出上限，正在精简重试</string>
+    <string name="compaction_retry_network">连接中断，正在重试</string>
+    <string name="compaction_retry_timeout">响应超时，正在重试</string>
+    <string name="compaction_retry_rate">请求受限，正在重试</string>
+    <string name="compaction_retry_service">服务暂时不可用，正在重试</string>
 </resources>

@@ -1,11 +1,16 @@
 package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.context.CompactionPhase
+import com.aicode.feature.agent.domain.context.CompactionStreamState
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.ReasoningEffort
 import com.aicode.feature.agent.domain.provider.AIProvider
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal object HierarchicalCompaction {
     data class Result(val summary: String, val leafBlocks: Int, val completedMerges: Int, val mergeLevels: Int)
@@ -34,102 +39,133 @@ internal object HierarchicalCompaction {
         onMergeSuccess: suspend (Int, Int) -> Unit,
         onMergeStarted: suspend (Int) -> Unit = {},
         reasoningEffort: String? = ReasoningEffort.LOW.apiValue,
+        parallelProvider: AIProvider? = null,
+        rootCursor: CompactionText.Cursor = CompactionText.Cursor(source),
     ): Result {
-        require(source.isNotEmpty())
-        val rootCursor = CompactionText.Cursor(source)
+        require(!rootCursor.finished)
         val effectiveConfiguredLimit = if (longHistory) CompactionSummaryPolicy.MAX_LONG_MATERIAL_TOKENS else configuredLimit
         val initialCap = if (longHistory) {
             CompactionSummaryPolicy.longMaterialCap(summaryBudget, contextKnown, effectiveConfiguredLimit)
         } else {
             CompactionSummaryPolicy.materialCap(summaryBudget, contextKnown, effectiveConfiguredLimit)
         }
-        val leaves = mutableListOf<String>()
-        var leafLimit = initialCap
-        var block = 0
-        suspend fun checkLeafBudget(pending: LeafBlock) {
-            if (streamSession.replaying) return
-            val available = streamPolicy.maxAttempts - streamSession.attempts
-            val remaining = pending.cursor.fork()
-            var requiredLeaves = 1
+        fun plan(cursor: CompactionText.Cursor, number: Int, limit: Int) = CompactionSummaryPolicy.planIndependent(
+            system, leafTemplate, summaryBudget, contextKnown, limit, outputLimit,
+            cursor.totalCharacters - cursor.consumedCharacters, number, longHistory,
+        )
+        suspend fun boundaries(from: CompactionText.Cursor, first: Int): List<CompactionText.Cursor> {
+            val ends = mutableListOf<CompactionText.Cursor>()
+            var remaining = from
             while (!remaining.finished) {
                 currentCoroutineContext().ensureActive()
-                if (requiredLeaves >= available) throw CompactionStreamException("compaction_budget_unreachable")
-                val plan = CompactionSummaryPolicy.planIndependent(
-                    system, leafTemplate, summaryBudget, contextKnown, initialCap, outputLimit,
-                    remaining.totalCharacters - remaining.consumedCharacters,
-                    block + requiredLeaves + 1, longHistory,
-                )
-                if (plan.materialBudget <= 0) throw CompactionStreamException("compaction_budget_unreachable")
-                val candidate = remaining.fork()
-                candidate.next(plan.materialBudget)
-                remaining.commitFrom(candidate)
-                requiredLeaves++
+                if (ends.size >= streamPolicy.maxAttempts) throw CompactionStreamException("compaction_budget_unreachable")
+                val limit = plan(remaining, first + ends.size, initialCap).materialBudget
+                if (limit <= 0) throw CompactionStreamException("compaction_budget_unreachable")
+                remaining = remaining.fork().apply { next(limit) }
+                ends += remaining
             }
-            val mergeBudget = available.toLong() - requiredLeaves
+            return ends
+        }
+
+        val secondary = parallelProvider?.let { streamSession.secondary() }
+        val ends = if (secondary == null) emptyList() else boundaries(rootCursor, 1)
+        val split = ends.size / 2
+        val middle = ends.getOrNull(split - 1)
+        val progressLock = Mutex()
+        val streams = arrayOfNulls<CompactionStreamUpdate>(2)
+        var completedCharacters = rootCursor.consumedCharacters
+        var block = 0
+        suspend fun checkLeafBudget(projected: List<String>, requiredLeaves: Int) {
+            val mergeBudget = streamPolicy.maxAttempts.toLong() - streamSession.attempts - requiredLeaves
             if (mergeBudget < 0) throw CompactionStreamException("compaction_budget_unreachable")
-            // 未生成摘要只用最短非空占位，算的是不可达下界，不预留假想重试。
             val minimumMerges = estimateMinimumMergeCalls(
                 buildList {
                     previousSummary?.takeIf(String::isNotBlank)?.let(::add)
-                    addAll(leaves)
+                    addAll(projected)
                     repeat(requiredLeaves) { add("x") }
                 },
                 system, mergeTemplate, summaryBudget, outputLimit, mergeBudget,
             )
             if (minimumMerges > mergeBudget) throw CompactionStreamException("compaction_budget_unreachable")
         }
-        while (!rootCursor.finished) {
-            currentCoroutineContext().ensureActive()
-            if (!streamSession.replaying && streamSession.attempts >= streamPolicy.maxAttempts) throw CompactionStreamException("compaction_budget_unreachable")
-            if (block >= 32) throw CompactionStreamException("compaction_block_limit")
-            fun prepare(limit: Int): LeafBlock {
-                val plan = CompactionSummaryPolicy.planIndependent(
-                    system, leafTemplate, summaryBudget, contextKnown, limit, outputLimit,
-                    rootCursor.totalCharacters - rootCursor.consumedCharacters, block + 1, longHistory,
-                )
-                check(plan.materialBudget > 0) { "Summary instructions leave no input budget for history" }
-                val candidate = rootCursor.fork()
-                val chunk = candidate.next(plan.materialBudget)
-                val request = listOf(AgentMessage.UserMessage(content =
-                    CompactionSummaryPolicy.independentRequestContent(plan.instruction, block + 1, chunk,
-                        rootCursor.consumedCharacters)))
-                check(CompactionText.estimateRequest(system, emptyList(), request) <= summaryBudget) {
-                    "Independent summary block exceeds its input budget"
-                }
-                return LeafBlock(candidate, plan.materialBudget, CompactionText.tokens(chunk), request)
-            }
-            var pendingLimit = streamSession.materialBudget(leafLimit)
-            var pending = prepare(pendingLimit)
-            checkLeafBudget(pending)
-            val summary = streamSession.summarize(
-                stream = { provider.completeStream(system, pending.request, emptyList(), reasoningEffort = reasoningEffort) },
-                retryLocalTimeouts = (provider as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
-                onUpdate = { onStreamUpdate(CompactionPhase.SUMMARIZING, it) },
-                onAttempt = onAttempt,
-                requestFingerprint = { CompactionFingerprint().add(system).add((pending.request.single() as AgentMessage.UserMessage).content).finish() },
-                materialBudget = { pendingLimit },
-                onRetry = { error ->
-                    if (error.code == "compaction_http_499" || error.code == "compaction_truncated") {
-                        val smallerLimit = maxOf(128, minOf(pending.budget, pending.tokens) / 2)
-                        if (smallerLimit < pending.budget) {
-                            val smaller = prepare(smallerLimit)
-                            if (smaller.cursor.consumedCharacters < pending.cursor.consumedCharacters) {
-                                pending = smaller
-                                pendingLimit = smallerLimit
-                                leafLimit = minOf(leafLimit, smallerLimit)
-                            } else throw error
-                        } else throw error
+        suspend fun summarizeRange(cursor: CompactionText.Cursor, lane: Int, session: CompactionStreamSession,
+                                   adapter: AIProvider): List<String> {
+            val summaries = mutableListOf<String>()
+            var leafLimit = initialCap
+            while (!cursor.finished) {
+                currentCoroutineContext().ensureActive()
+                val number = if (middle == null) summaries.size + 1 else summaries.size * 2 + lane + 1
+                fun prepare(limit: Int): LeafBlock {
+                    val planned = plan(cursor, number, limit)
+                    if (planned.materialBudget <= 0) throw CompactionStreamException("compaction_budget_unreachable")
+                    val candidate = cursor.fork()
+                    val chunk = candidate.next(planned.materialBudget)
+                    val request = listOf(AgentMessage.UserMessage(content = CompactionSummaryPolicy.independentRequestContent(
+                        planned.instruction, number, chunk, cursor.consumedCharacters)))
+                    check(CompactionText.estimateRequest(system, emptyList(), request) <= summaryBudget) {
+                        "Independent summary block exceeds its input budget"
                     }
-                    checkLeafBudget(pending)
-                },
-            )
-            currentCoroutineContext().ensureActive()
-            rootCursor.commitFrom(pending.cursor)
-            streamSession.commitBlock()
-            leaves += summary
-            block++
-            onLeafSuccess(rootCursor.consumedCharacters, block)
-            leafLimit = minOf(initialCap, maxOf(leafLimit, pending.tokens).coerceAtLeast(1) * 2)
+                    return LeafBlock(candidate, planned.materialBudget, CompactionText.tokens(chunk), request)
+                }
+                var pendingLimit = session.materialBudget(leafLimit)
+                var pending = prepare(pendingLimit)
+                suspend fun checkRemaining() {
+                    if (!session.replaying) {
+                        checkLeafBudget(summaries, 1 + boundaries(pending.cursor, number + 1).size)
+                    }
+                }
+                checkRemaining()
+                val summary = session.summarize(
+                    stream = { adapter.completeStream(system, pending.request, emptyList(), reasoningEffort = reasoningEffort) },
+                    retryLocalTimeouts = (adapter as? com.aicode.feature.agent.domain.provider.OpenAIAdapter)?.useResponseWebSocket != true,
+                    onUpdate = { update -> progressLock.withLock {
+                        streams[lane] = update
+                        val sibling = streams[1 - lane]
+                        val active = if (sibling?.state == CompactionStreamState.RETRYING) sibling else update
+                        onStreamUpdate(CompactionPhase.SUMMARIZING, active.copy(
+                            attempts = streamSession.attempts, elapsedMs = streamSession.elapsedMs,
+                            receivedCharacters = streams.sumOf { it?.receivedCharacters ?: 0L },
+                        ))
+                    } },
+                    onAttempt = onAttempt,
+                    requestFingerprint = { CompactionFingerprint().add(system).add((pending.request.single() as AgentMessage.UserMessage).content).finish() },
+                    materialBudget = { pendingLimit },
+                    onRetry = { error ->
+                        if (error.code == "compaction_http_499" || error.code == "compaction_truncated") {
+                            val smallerLimit = maxOf(128, minOf(pending.budget, pending.tokens) / 2)
+                            if (smallerLimit >= pending.budget) throw error
+                            val smaller = prepare(smallerLimit)
+                            if (smaller.cursor.consumedCharacters >= pending.cursor.consumedCharacters) throw error
+                            pending = smaller
+                            pendingLimit = smallerLimit
+                            leafLimit = smallerLimit
+                        }
+                        checkRemaining()
+                    },
+                )
+                currentCoroutineContext().ensureActive()
+                val characters = pending.cursor.consumedCharacters - cursor.consumedCharacters
+                cursor.commitFrom(pending.cursor)
+                session.commitBlock()
+                summaries += summary
+                progressLock.withLock {
+                    streams[lane] = null
+                    completedCharacters += characters
+                    onLeafSuccess(completedCharacters, ++block)
+                }
+                leafLimit = minOf(initialCap, pendingLimit * 2)
+            }
+            return summaries
+        }
+        val leaves = if (middle == null || secondary == null) {
+            summarizeRange(rootCursor, 0, streamSession, provider)
+        } else coroutineScope {
+            if (!streamSession.replaying && !secondary.replaying) checkLeafBudget(emptyList(), ends.size)
+            // 固定原文分界，任一侧截断缩块都不能移动另一侧的游标和检查点。
+            val firstRange = rootCursor.fork(middle.consumedCharacters)
+            val right = async { summarizeRange(middle, 1, secondary, parallelProvider) }
+            val left = summarizeRange(firstRange, 0, streamSession, provider)
+            left + right.await()
         }
 
         val nodes = buildList {
@@ -233,6 +269,10 @@ internal object HierarchicalCompaction {
                 }
                 next += outputs
                 first += count
+            }
+            if (next.size >= nodes.size && next.sumOf { CompactionText.tokens(it).toLong() } >=
+                nodes.sumOf { CompactionText.tokens(it).toLong() }) {
+                throw CompactionStreamException("compaction_budget_unreachable")
             }
             nodes.clear()
             nodes.addAll(next)

@@ -7,6 +7,17 @@ import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.settings.domain.model.ProviderKey
 import kotlinx.coroutines.flow.Flow
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+// ID、参数或图片可能先于可展示的工具名到达，不能只根据聊天气泡决定是否接续。
+internal class StreamOutputFence : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<StreamOutputFence>
+    @Volatile var blocked = false
+        private set
+
+    fun block() { blocked = true }
+}
 
 data class AIResponse(
     val content: String,

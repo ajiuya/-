@@ -135,7 +135,7 @@ internal sealed class InteractionsDelta {
  * 所以结束判定看 interaction 的 status 是否已到终态（[TERMINAL_STATUSES]）；只等 completed
  * 会一路读到流尾被误判成断流。
  */
-internal class GeminiInteractionsStreamAccumulator {
+internal class GeminiInteractionsStreamAccumulator(private val outputFence: StreamOutputFence? = null) {
     var receivedContent: Boolean = false
         private set
 
@@ -196,6 +196,7 @@ internal class GeminiInteractionsStreamAccumulator {
                 val step = event.obj("step") ?: return null
                 val acc = steps.getOrPut(event.int("index")) { StepAcc() }
                 acc.type = step.str("type")
+                if (acc.type == InteractionStep.FUNCTION_CALL) outputFence?.block()
                 acc.raw = step
                 step.str("id")?.takeIf { it.isNotBlank() }?.let { acc.id = it }
                 // 函数调用 step 的工具名先于参数到达：让 UI 提前把「正在思考」换成具体场景。
@@ -224,6 +225,7 @@ internal class GeminiInteractionsStreamAccumulator {
                 step.arr("content")?.forEach { block ->
                     val content = block.takeIf { it.isJsonObject }?.asJsonObject ?: return@forEach
                     if (content.str("type") == InteractionContent.IMAGE && content.toAgentImage() != null) {
+                        outputFence?.block()
                         receivedContent = true
                     }
                 }
@@ -255,6 +257,7 @@ internal class GeminiInteractionsStreamAccumulator {
                         delta.str("signature")?.let { acc.signature = it }
 
                     InteractionDelta.ARGUMENTS, InteractionDelta.ARGUMENTS_LEGACY -> {
+                        outputFence?.block()
                         val args = delta.str("arguments") ?: delta.str("partial_arguments").orEmpty()
                         budget.add(args)
                         acc.argsDelta.append(args)

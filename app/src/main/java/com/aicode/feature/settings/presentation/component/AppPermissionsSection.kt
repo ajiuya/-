@@ -82,6 +82,7 @@ internal fun AppPermissionsSection(
     mobileBuildSaving: Boolean = false,
     @StringRes mobileBuildError: Int? = null,
     mobileBuildOptionsSavedVersion: Long = 0L,
+    mobileBuildOptionsSaveOwnerId: String = "",
     onSetMobileBuildEnabled: (Boolean) -> Unit = {},
     onSaveMobileBuildOptions: (MobileBuildSettings) -> Unit = {},
     onClearMobileBuildError: () -> Unit = {}
@@ -240,6 +241,7 @@ internal fun AppPermissionsSection(
             saving = mobileBuildSaving,
             error = mobileBuildError,
             optionsSavedVersion = mobileBuildOptionsSavedVersion,
+            optionsSaveOwnerId = mobileBuildOptionsSaveOwnerId,
             onSetEnabled = onSetMobileBuildEnabled,
             onSaveOptions = onSaveMobileBuildOptions,
             onClearError = onClearMobileBuildError

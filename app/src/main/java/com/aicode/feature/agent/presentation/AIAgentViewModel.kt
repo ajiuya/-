@@ -1337,9 +1337,9 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val compactionPercent: StateFlow<Pair<String?, Int>> = combine(_currentSessionId, agentRunManager.compactionPercents) { id, progress ->
-        id to (progress[id] ?: 0)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null to 0)
+    val compactionProgress = combine(_currentSessionId, agentRunManager.compactionProgress) { id, progress ->
+        id to progress[id]
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null to null)
     val contextUsages: StateFlow<Map<String, AgentEvent.ContextUsage>> = agentRunManager.contextUsages
     val rewindContextUsages = agentRunManager.rewindContextUsages
     val statusGenerations = agentRunManager.statusGenerations

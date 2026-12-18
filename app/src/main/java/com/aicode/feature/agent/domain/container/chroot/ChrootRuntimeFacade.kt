@@ -14,6 +14,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LINE_TRUNCATED_NOTE
 import com.aicode.feature.agent.domain.container.BoundedOutput
 import com.aicode.feature.agent.domain.container.MobileBuildConfigurator
+import com.aicode.feature.agent.domain.container.MobileBuildInitScriptConflict
 import com.aicode.feature.agent.domain.container.ChrootInstance
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandEvent
@@ -31,6 +32,7 @@ import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeStopReason
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeTaskResult
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeUserActions
+import com.aicode.feature.agent.domain.container.runtime.MobileBuildRecovery
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwnerKind
 import com.aicode.feature.agent.domain.root.RootAccessState
@@ -81,6 +83,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
+internal class ChrootMobileBuildSyncException(
+    message: String,
+    cause: IOException,
+    val recovery: MobileBuildRecovery? = null
+) : IOException(message, cause)
+
 @Singleton
 internal class ChrootRuntimeFacade internal constructor(
     private val authority: RootAuthorityCoordinator,
@@ -130,6 +138,8 @@ internal class ChrootRuntimeFacade internal constructor(
 
     private class Binding(val request: Request, val leaseId: String, val session: ChrootRuntimeSession, val sourceCheck: () -> Unit) {
         val valid = AtomicBoolean(true)
+        // Only accessed under MobileBuildConfigurator.withChrootLaunch.
+        var pendingRecovery: MobileBuildRecovery? = null
     }
 
     // All issuance/flight mutations use authority.withLock, also used by synchronous revocations.
@@ -677,9 +687,29 @@ internal class ChrootRuntimeFacade internal constructor(
         extraEnv: Map<String, String>,
         columns: Int,
         rows: Int
+    ): LocalRuntimeProcess = launchPty(capture, argv, cwd, extraEnv, columns, rows)
+
+    override suspend fun startMobileBuildRecoveryPty(
+        capture: LocalRuntimeCapture,
+        recovery: MobileBuildRecovery,
+        columns: Int,
+        rows: Int
+    ): LocalRuntimeProcess {
+        require(capture.owner.kind == RuntimeOwnerKind.TERMINAL && mobileBuild != null)
+        return launchPty(capture, listOf("/bin/sh", "-i"), "/root", emptyMap(), columns, rows, recovery)
+    }
+
+    private suspend fun launchPty(
+        capture: LocalRuntimeCapture,
+        argv: List<String>,
+        cwd: String?,
+        extraEnv: Map<String, String>,
+        columns: Int,
+        rows: Int,
+        recovery: MobileBuildRecovery? = null
     ): LocalRuntimeProcess {
         require(columns in 1..4096 && rows in 1..4096)
-        val process = start(capture, argv, cwd, extraEnv, 0, ChrootIoMode.PTY)
+        val process = start(capture, argv, cwd, extraEnv, 0, ChrootIoMode.PTY, mobileBuildRecovery = recovery)
         try {
             currentCoroutineContext().ensureActive()
             if (!process.resize(columns, rows) && process.isAlive) {
@@ -707,7 +737,8 @@ internal class ChrootRuntimeFacade internal constructor(
         mode: ChrootIoMode,
         prepareGradle: Boolean = true,
         reviewedFile: ChrootReviewedFile? = null,
-        reviewedHostDirectory: Boolean = false
+        reviewedHostDirectory: Boolean = false,
+        mobileBuildRecovery: MobileBuildRecovery? = null
     ): LocalRuntimeProcess {
         val startNanos = System.nanoTime()
         val cancellationOwner = WorkspaceExecutionContext.blockingContext()[Job] ?: currentCoroutineContext()[Job]
@@ -725,12 +756,14 @@ internal class ChrootRuntimeFacade internal constructor(
                     throw CancellationException("CHROOT mounted source identity changed")
                 }
                 val instance = capture.instance
+                // An interactive sh reads ENV before the user can repair the Gradle files.
+                val profileEnv = if (mobileBuildRecovery == null) request.sources.profile.env else emptyMap()
                 val launch = ChrootLaunch.freeze(
                     instance.id, nonce(), request.owner.identity, ByteArray(32).also(random::nextBytes),
                     ChrootFileIdentity(instance.device, instance.inode), request.sources.appIdentity, mode,
                     if (mode == ChrootIoMode.PTY) ChrootRuntimeTimeouts.PTY_LEASE_MS else ChrootRuntimeTimeouts.STDIO_LEASE_MS,
                     if (timeoutMs == 0L) 0 else timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS).toInt(),
-                    cwd(capture, cwd), argv, environment(request.sources.profile, extraEnv, request.sources.proxyEnvironment), request.sources.mounts,
+                    cwd(capture, cwd), argv, chrootEnvironment(profileEnv, extraEnv, request.sources.proxyEnvironment), request.sources.mounts,
                     reviewedFile = reviewedFile, reviewedHostDirectory = reviewedHostDirectory
                 )
                 var dispatchNanos = startNanos
@@ -746,7 +779,20 @@ internal class ChrootRuntimeFacade internal constructor(
                         ?: throw IOException("CHROOT runtime launch was denied")
                 }
                 val handle = if (prepareGradle && mobileBuild != null) mobileBuild.withChrootLaunch {
-                    prepareGradleHome(mobileBuild, capture, fresh.sources)
+                    capture.checkCurrent()
+                    if (mobileBuildRecovery != null) {
+                        if (request.owner.kind != RuntimeOwnerKind.TERMINAL || request.owner != capture.owner ||
+                            binding.pendingRecovery !== mobileBuildRecovery) {
+                            throw IOException("Mobile build recovery is no longer available")
+                        }
+                        binding.pendingRecovery = null
+                    } else {
+                        val shell = request.sources.profile.shellPath?.takeIf(String::isNotBlank) ?: "/bin/sh"
+                        val interactive = mode == ChrootIoMode.PTY && request.owner.kind == RuntimeOwnerKind.TERMINAL &&
+                            cwd == null && extraEnv.isEmpty() && launch.argv == ChrootEnvironmentTool.interactiveCommand(shell)
+                        if (interactive) binding.pendingRecovery = null
+                        prepareGradleHome(mobileBuild, capture, fresh.sources, binding.takeIf { interactive })
+                    }
                     launchAuthorized()
                 } else launchAuthorized()
                 val process = ChrootPublicProcess(handle, scope, cancellationOwner, terminalHandoffAllowed = mode == ChrootIoMode.PTY)
@@ -785,7 +831,12 @@ internal class ChrootRuntimeFacade internal constructor(
         }
     }
 
-    private suspend fun prepareGradleHome(configurator: MobileBuildConfigurator, capture: LocalRuntimeCapture, sources: ChrootAppSources) {
+    private suspend fun prepareGradleHome(
+        configurator: MobileBuildConfigurator,
+        capture: LocalRuntimeCapture,
+        sources: ChrootAppSources,
+        interactiveBinding: Binding?
+    ) {
         val home = sources.mounts.single { it.target == "/root" }.identity
         try {
             try {
@@ -796,6 +847,12 @@ internal class ChrootRuntimeFacade internal constructor(
             }
         } catch (failure: IOException) {
             FileLogger.w("ChrootRuntime", "Could not synchronize the instance’s mobile build configuration", failure)
+            val hint = if (failure is MobileBuildInitScriptConflict) R.string.mobile_build_init_conflict
+                else R.string.mobile_build_chroot_sync_failed
+            val recovery = interactiveBinding?.let { binding ->
+                MobileBuildRecovery().also { binding.pendingRecovery = it }
+            }
+            throw ChrootMobileBuildSyncException(startupMessage(hint), failure, recovery)
         }
     }
 
@@ -1136,12 +1193,6 @@ internal class ChrootRuntimeFacade internal constructor(
 
     private fun cwd(capture: LocalRuntimeCapture, path: String?): String =
         if (path.isNullOrBlank()) "/root/workspace" else mapPath(capture, path)
-
-    private fun environment(
-        profile: ContainerProfile,
-        extraEnv: Map<String, String>,
-        proxyEnvironment: Map<String, String>
-    ): List<String> = chrootEnvironment(profile.env, extraEnv, proxyEnvironment)
 
     private companion object {
         const val GUEST_POLICY = "root-guest-rw-git-auth-v2"

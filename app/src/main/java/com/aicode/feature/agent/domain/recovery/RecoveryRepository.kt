@@ -418,6 +418,13 @@ class RecoveryRepository private constructor(
 
     suspend fun clearExplicitHold(sessionId: String): Boolean = recoveryDao.clearRecoveryHold(sessionId)
 
+    suspend fun reserveStreamContinuation(
+        runId: String, step: RecoveryStep, inputId: String, text: String,
+        resultIds: Set<String>, limit: Int, outputTokens: Int
+    ): RecoveryStep? = recoveryDao.reserveStreamContinuation(
+        runId, ownerFence, step, inputId, text, resultIds, limit, outputTokens, System.currentTimeMillis()
+    )
+
     suspend fun incrementContinuationBudget(runId: String, outputTokens: Int, chars: Int): Boolean =
         recoveryDao.incrementRecoveryBudget(runId, ownerFence, outputTokens, chars, System.currentTimeMillis())
 

@@ -4,10 +4,10 @@
     <string name="mobile_build_enable">启用手机构建优化</string>
     <string name="mobile_build_enable_hint">为本机 Gradle 使用适合手机的内存与并发参数</string>
     <string name="mobile_build_options">构建参数</string>
-    <string name="mobile_build_summary">堆 %1$s · Daemon %2$s · 并行 %3$s · %4$d worker · 单测 %5$s</string>
+    <string name="mobile_build_summary">堆 %1$s · Daemon %2$s · 并行 %3$s · %4$d worker · 单测 %5$s · Kotlin 增量 %6$s · 配置缓存 %7$s · 测试进程 %8$d</string>
     <string name="mobile_build_on">开</string>
     <string name="mobile_build_off">关</string>
-    <string name="mobile_build_scope_hint">应用于本机 PRoot 和 CHROOT 的默认 Gradle 用户目录，下次构建生效。未运行的旧 CHROOT 会在下次打开时同步。关闭后恢复项目和用户的原设置，并保留本页选择。自定义 Gradle 用户目录和显式构建参数优先。</string>
+    <string name="mobile_build_scope_hint">应用于本机 PRoot 和 CHROOT 的默认 Gradle 用户目录，在同步后的下一次构建生效。部分旧 CHROOT 需要选中对应实例并成功新建普通终端标签才能同步。关闭后恢复原设置并保留本页选择。自定义 Gradle 用户目录、显式参数以及 -PmobileBuild=true 的项目测试配置优先。</string>
     <string name="mobile_build_options_title">手机构建参数</string>
     <string name="mobile_build_options_hint">调整后点击保存；取消或关闭面板不会更改设置。未启用时也可先保存选项。</string>
     <string name="mobile_build_gradle_heap">Gradle 堆上限</string>
@@ -15,11 +15,17 @@
     <string name="mobile_build_daemon_hint">偏好复用 Gradle 构建进程，不保证在 PRoot 退出或系统回收后存活</string>
     <string name="mobile_build_parallel">并行构建</string>
     <string name="mobile_build_parallel_hint">允许可并行的项目任务同时执行，可能增加内存占用</string>
+    <string name="mobile_build_kotlin_incremental">Kotlin 增量编译增强</string>
+    <string name="mobile_build_kotlin_incremental_hint">启用 Kotlin 编译器的 Gradle Build Tools API 路径；编译仍使用进程内策略</string>
+    <string name="mobile_build_configuration_cache">Gradle 配置缓存</string>
+    <string name="mobile_build_configuration_cache_hint">复用 Gradle 配置结果；不兼容的项目问题按警告处理</string>
     <string name="mobile_build_workers">最大 worker 数</string>
     <string name="mobile_build_workers_hint">限制 Gradle 并发 worker 数量</string>
     <string name="mobile_build_worker_option">%1$d</string>
     <string name="mobile_build_option_description">%1$s：%2$s</string>
     <string name="mobile_build_test_heap">单元测试堆上限</string>
+    <string name="mobile_build_test_forks">单元测试并行进程</string>
+    <string name="mobile_build_test_forks_hint">每个 Gradle Test 任务要同时运行 2 个测试进程，最大 worker 数至少要设为 2，内存占用也会增加。使用 -PmobileBuild=true 时采用项目设置的测试堆和进程数。</string>
     <string name="mobile_build_heap_2_gb">2 GiB</string>
     <string name="mobile_build_heap_2_5_gb">2.5 GiB</string>
     <string name="mobile_build_heap_3_gb">3 GiB</string>
@@ -29,5 +35,11 @@
     <string name="mobile_build_heap_5_gb">5 GiB</string>
     <string name="mobile_build_heap_mb">%1$d MB</string>
     <string name="mobile_build_saving">正在保存…</string>
-    <string name="mobile_build_save_failed">无法保存手机构建设置。请检查默认 Gradle 目录的访问权限、符号链接和同名配置文件。旧 CHROOT 可先打开该实例的终端，再回这里重试。</string>
+    <string name="mobile_build_chroot_pending">设置已保存，部分旧 CHROOT 尚未同步。请逐一选中对应实例，成功新建普通终端标签后再构建。切回已有标签不会同步。</string>
+    <string name="mobile_build_init_conflict">手机构建未生效：默认 Gradle 目录的 init.d/ajiu-mobile-build.gradle 已有自定义内容，原文件已保留。请先关闭手机构建，在终端备份并重命名该文件，再重新启用。</string>
+    <string name="mobile_build_open_recovery">打开修复终端</string>
+    <string name="mobile_build_recovery_tab">手机构建修复</string>
+    <string name="mobile_build_recovery_failed">无法打开修复终端。请核对当前 CHROOT 实例后重新尝试新建普通终端标签。</string>
+    <string name="mobile_build_chroot_sync_failed">此 CHROOT 无法同步手机构建设置，任务未启动。请检查 /root/.gradle 的权限、符号链接和 gradle.properties 中的受管标记。先备份再修复，然后新建普通终端标签。</string>
+    <string name="mobile_build_save_failed">无法保存手机构建设置。请检查默认 Gradle 目录的访问权限、符号链接和同名配置文件。请选中对应的旧 CHROOT 并新建普通终端标签。若同步失败，可打开修复终端处理后重试。</string>
 </resources>

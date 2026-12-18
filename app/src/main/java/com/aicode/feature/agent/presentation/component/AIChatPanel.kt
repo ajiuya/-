@@ -1060,8 +1060,6 @@ fun AIChatPanel(
     }?.markers.orEmpty()
     val runningToolActivity by viewModel.runningToolActivity.collectAsStateWithLifecycle()
     val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
-    val compactionProgressSnapshot by viewModel.compactionPercent.collectAsStateWithLifecycle()
-    val compactionPercent = compactionProgressSnapshot.takeIf { it.first == currentSessionId }?.second ?: 0
     val retryState by viewModel.retryState.collectAsStateWithLifecycle()
     val keySwitchState by viewModel.keySwitchState.collectAsStateWithLifecycle()
     val requestQueueState by viewModel.requestQueueState.collectAsStateWithLifecycle()
@@ -2363,13 +2361,17 @@ fun AIChatPanel(
                                 when (tailKind) {
                                     TailKind.THINKING -> ThinkingBubble(label = thinkingLabel)
                                     TailKind.STREAMING -> Unit
-                                    TailKind.COMPACTING -> CompactionProgressBubble(compactionPercent)
+                                    TailKind.COMPACTING -> {
+                                        val snapshot by viewModel.compactionProgress.collectAsStateWithLifecycle()
+                                        val progress = snapshot.takeIf { it.first == currentSessionId }?.second
+                                        CompactionProgressBubble(progress?.percent ?: 0, progress)
+                                    }
                                     TailKind.REQUEST_QUEUED -> ThinkingBubble(label = stringResource(
                                         R.string.chat_status_request_queued, requestQueueState?.requestsAhead ?: 0
                                     ))
                                     TailKind.RETRYING -> {
                                         val rs = retryState
-                                        if (rs != null) RetryingBubble(rs.attempt, rs.maxRetries, rs.error) else Box(Modifier)
+                                        if (rs != null) RetryingBubble(rs.attempt, rs.maxRetries, rs.error, rs.recovery) else Box(Modifier)
                                     }
                                     TailKind.KEY_SWITCHED -> {
                                         val ks = keySwitchState

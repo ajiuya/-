@@ -18,6 +18,7 @@ import com.aicode.feature.agent.domain.command.SlashCommandContext
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry
 import com.aicode.feature.agent.domain.command.SlashCommandRegistry.ResolvedCommand
 import com.aicode.feature.agent.domain.context.CompactionPhase
+import com.aicode.feature.agent.domain.context.CompactionProgress
 import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.RemoteConnectionIdentity
 import com.aicode.feature.agent.domain.container.runtime.RuntimeOwner
@@ -467,8 +468,8 @@ class AgentRunManager internal constructor(
     private val compressionCommandOwners = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val commandOwners = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val localCommandJobs = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Job>>()
-    private val _compactionPercents = MutableStateFlow<Map<String, Int>>(emptyMap())
-    val compactionPercents: StateFlow<Map<String, Int>> = _compactionPercents.asStateFlow()
+    private val _compactionProgress = MutableStateFlow<Map<String, CompactionProgress>>(emptyMap())
+    val compactionProgress = _compactionProgress.asStateFlow()
     private val _contextUsages = MutableStateFlow<Map<String, AgentEvent.ContextUsage>>(emptyMap())
     val contextUsages: StateFlow<Map<String, AgentEvent.ContextUsage>> = _contextUsages.asStateFlow()
     private val _rewindContextUsages = MutableStateFlow<Map<String, RewindContextUsage>>(emptyMap())
@@ -747,11 +748,11 @@ class AgentRunManager internal constructor(
 
     private fun setCompacting(sessionId: String, compacting: Boolean) {
         if (compacting) {
-            _compactionPercents.value += sessionId to 0
+            _compactionProgress.value += sessionId to CompactionProgress()
             _compactingSessions.value += sessionId to true
         } else {
             compactionOwners.remove(sessionId)
-            _compactionPercents.value -= sessionId
+            _compactionProgress.value -= sessionId
             _compactingSessions.value -= sessionId
         }
     }
@@ -776,7 +777,10 @@ class AgentRunManager internal constructor(
             is AgentEvent.CompactionProgress -> {
                 if (active.phase in setOf(CompactionPhase.COMPLETED, CompactionPhase.UNCHANGED, CompactionPhase.FAILED, CompactionPhase.CANCELLED)) return false
                 compactionOwners[sessionId] = active.copy(phase = event.progress.phase)
-                _compactionPercents.value += sessionId to maxOf(_compactionPercents.value[sessionId] ?: 0, event.progress.percent)
+                val previous = _compactionProgress.value[sessionId]
+                _compactionProgress.value += sessionId to event.progress.copy(
+                    percent = maxOf(previous?.percent ?: 0, event.progress.percent),
+                )
             }
             is AgentEvent.CompactionFinished -> {
                 if (active.phase == CompactionPhase.COMPLETED) _contextUsages.value -= sessionId
@@ -1951,8 +1955,9 @@ class AgentRunManager internal constructor(
                 capture.assertCurrent()
                 checkCommandState()
                 val inputId = accepted?.inputMessageId ?: UUID.randomUUID().toString()
+                // 压缩命令和失败提示仅用于界面与对账，不能改变重试时的原文指纹。
                 messagePersistenceUseCase.persist(sessionId, MessageRole.USER, input, id = inputId,
-                    requireSession = compress, recoveryRunId = recoveryRun?.id)
+                    isContextExcluded = compress, requireSession = compress, recoveryRunId = recoveryRun?.id)
                 checkCommandState()
                 sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
                 checkCommandState()
@@ -2515,6 +2520,8 @@ class AgentRunManager internal constructor(
                     isSubagent = isSubSession,
                     recoveryRunId = ownedRun.id,
                     requireFreshFileRead = resuming || localProfileChanged,
+                    allowStreamRecovery = explicitInput && !isSubSession && !hasCustomWorkflow &&
+                        sessionDomain?.goalStatus != GoalStatus.ACTIVE && !request.trimStart().startsWith('/'),
                     projectMemoryIdentity = frozenCapture.identity,
                     projectMemoryContext = resumeContext,
                     projectMemoryProjectId = projectSelection.projectId,
@@ -2632,6 +2639,7 @@ class AgentRunManager internal constructor(
                             }
                         }
                         is AgentEvent.ToolCallPreparing -> {
+                            if (_retryStates.value[sessionId]?.recovery != null) setRetryState(sessionId, null)
                             startPendingTitle()
                             finishReasoning()
                             setPreparingTool(sessionId, event.toolName)
@@ -2654,7 +2662,10 @@ class AgentRunManager internal constructor(
                             _preparingToolArguments.value -= sessionId
                             currentReasoningStart = null
                             currentReasoningEnd = null
-                            setRetryState(sessionId, RetryState(event.attempt, event.maxRetries, event.error))
+                            if (event.recovery == AgentEvent.StreamRecovery.CONTINUING ||
+                                event.recovery == AgentEvent.StreamRecovery.SILENT) fileVersions.beginRecovery(sessionId)
+                            setRetryState(sessionId, if (event.recovery == AgentEvent.StreamRecovery.SILENT) null else
+                                RetryState(event.attempt, event.maxRetries, event.error, event.recovery))
                             assistantStreams.clearCurrent(sessionId)
                             setKeySwitchState(sessionId, null)
                             setRequestQueueState(sessionId, null)
@@ -2680,9 +2691,10 @@ class AgentRunManager internal constructor(
                         is AgentEvent.CompactionFailed -> {
                             if (!acceptCompactionEvent(sessionId, requestJob, event)) return@collect
                             messagePersistenceUseCase.persist(sessionId, MessageRole.TOOL, compactionFailureMessage(event.reason, event.detail),
-                                toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true)
+                                toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, isContextExcluded = true, requireSession = true)
                         }
                         is AgentEvent.AssistantText -> {
+                            if (_retryStates.value[sessionId]?.recovery != null) setRetryState(sessionId, null)
                             startPendingTitle()
                             finishReasoning()
                             val reasoningDuration = currentReasoningStart?.let { start -> currentReasoningEnd?.minus(start) }
@@ -3239,7 +3251,7 @@ class AgentRunManager internal constructor(
         _retryStates.value = emptyMap()
         _requestQueueStates.value = emptyMap()
         compactionOwners.clear()
-        _compactionPercents.value = emptyMap()
+        _compactionProgress.value = emptyMap()
         _compactingSessions.value = emptyMap()
     }
 
@@ -4216,7 +4228,8 @@ class AgentRunManager internal constructor(
                     if (event is AgentEvent.CompactionFailed) {
                         failed = true
                         if (writable()) messagePersistenceUseCase.persist(sessionId = sid, role = MessageRole.TOOL,
-                            content = compactionFailureMessage(event.reason, event.detail), toolName = COMPACTION_FAILURE_TOOL_NAME, isError = true, requireSession = true)
+                            content = compactionFailureMessage(event.reason, event.detail), toolName = COMPACTION_FAILURE_TOOL_NAME,
+                            isError = true, isContextExcluded = true, requireSession = true)
                     }
                 }
                 capture.assertCurrent()
