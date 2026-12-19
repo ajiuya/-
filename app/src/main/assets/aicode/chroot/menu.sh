@@ -304,7 +304,60 @@ chroot_entry() {
     PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin chroot_menu "$1" 9< "$CHROOT_HOME"
 }
 
+chroot_gradle_groups() {
+    group=0
+    # for 固定原始参数序列，set -- 只收集当前组，保留空格、通配符和空参数。
+    for arg in --next "$@" --next; do
+        if [ "$arg" != --next ]; then
+            set -- "$@" "$arg"
+            continue
+        fi
+        if [ "$group" -gt 0 ]; then
+            read -r started unused 2>/dev/null </proc/uptime || started=
+            ./gradlew "$@"
+            status=$?
+            elapsed='?'
+            if [ -n "$started" ] && read -r ended unused 2>/dev/null </proc/uptime; then
+                elapsed=$(LC_ALL=C command -p awk -v a="$started" -v b="$ended" 'BEGIN {printf "%.2fs", b-a}') || elapsed='?'
+            fi
+            printf '[gradle %s] %s exit=%s\n' "$group" "$elapsed" "$status" >&2
+            [ "$status" = 0 ] || return "$status"
+        fi
+        group=$((group + 1))
+        set --
+    done
+}
+
+chroot_gradle() {
+    warm=no
+    if [ "${1:-}" = --warm ]; then warm=yes; shift; fi
+    has_args=no
+    for arg in "$@" --next; do
+        case "$arg" in
+            --next) [ "$has_args" = yes ] || { printf '用法：aicode gradle [--warm] 任务及参数 [--next 任务及参数 ...]\n' >&2; return 2; }
+                    has_args=no ;;
+            --warm) printf '%s\n' '--warm 只能紧跟 aicode gradle。' >&2; return 2 ;;
+            *) has_args=yes ;;
+        esac
+    done
+    if [ "$warm" = yes ] && { [ ! -t 0 ] || [ ! -x /bin/bash ]; }; then
+        printf '%s\n' '--warm 需要交互终端和 /bin/bash。' >&2
+        return 2
+    fi
+    if [ ! -f ./gradlew ] || [ ! -x ./gradlew ]; then
+        printf '请在包含可执行 ./gradlew 的可信项目根目录运行。\n' >&2
+        return 126
+    fi
+    while :; do
+        chroot_gradle_groups "$@" || return $?
+        [ "$warm" = yes ] || return 0
+        printf '输入 r 回车重复全部构建，q 退出（等待 5 分钟）：' >&2
+        command -p env -i /bin/bash --noprofile --norc -c 'IFS= read -r -t 300 answer && [ "$answer" = r ]' || return 0
+    done
+}
+
 case "${1:-}" in
+    gradle) shift; chroot_gradle "$@" ;;
     --first-run)
         [ "$#" = 2 ] || exit 2
         first_shell=$2
@@ -316,5 +369,5 @@ case "${1:-}" in
         chroot_android_env
         exec "$first_shell" -i ;;
     ''|--env) chroot_entry --env ;;
-    *) printf '用法：aicode\n' >&2; exit 2 ;;
+    *) printf '用法：aicode 或 aicode gradle [--warm] 任务及参数 [--next 任务及参数 ...]\n' >&2; exit 2 ;;
 esac
