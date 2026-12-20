@@ -293,7 +293,6 @@ internal fun AgentMessageItem(
     reasoningDurationMs: Long? = null,
     /** 是否为分块的末块（渲染操作行、底部圆角、与下一条列表 item 的间距）；非分块消息恒为 true。 */
     isChunkFooter: Boolean = true,
-    nextIsTool: Boolean = false,
     onCompactContext: (() -> Unit)? = null,
     contextCompactionEnabled: Boolean = true,
     toolDurationMs: Long? = null,
@@ -383,11 +382,7 @@ internal fun AgentMessageItem(
             // LazyColumn 不再统一 spacedBy：末块（或非分块消息）自带与下一条 item 的间距，
             // 相邻分块之间零间距无缝衔接，整段长回复在外观上仍是连续的一整段。
             // 扁平文档流下正文之间没有气泡边框兜底，紧凑排布分清「轮次」。
-            .padding(bottom = when {
-                !isChunkFooter -> 0.dp
-                message.role == MessageRole.TOOL && nextIsTool && toolExpandedOverride != true && !hasAttachments -> Spacing.xs
-                else -> Spacing.sm
-            }),
+            .padding(bottom = if (isChunkFooter) Spacing.sm else 0.dp),
         verticalArrangement = Arrangement.spacedBy(Spacing.xs)
     ) {
         if (hasReasoning && isChunkHeader && reasoningVisible) {

@@ -285,7 +285,7 @@ class ToolCapsuleLayoutTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun onlyConsecutiveToolsUseThe4DpGap() {
+    fun consecutiveToolsKeepAn8DpGap() {
         lateinit var standaloneBody: Rect
         lateinit var first: Rect
         lateinit var second: Rect
@@ -295,7 +295,7 @@ class ToolCapsuleLayoutTest {
                     ToolMessageBody(message("standalone"), expandedOverride = false, durationMs = 100)
                 }
                 Box(Modifier.onGloballyPositioned { first = it.boundsInRoot() }) {
-                    AgentMessageItem(message("first"), nextIsTool = true, toolExpandedOverride = false, toolDurationMs = 100)
+                    AgentMessageItem(message("first"), toolExpandedOverride = false, toolDurationMs = 100)
                 }
                 Box(Modifier.onGloballyPositioned { second = it.boundsInRoot() }) {
                     AgentMessageItem(message("second"), toolExpandedOverride = false, toolDurationMs = 100)
@@ -304,11 +304,11 @@ class ToolCapsuleLayoutTest {
         }
 
         assertEquals("body=$standaloneBody; ${describeTexts(texts)}", 32f, standaloneBody.height, 0.01f)
-        assertEquals(36f, first.height, 0.01f)
+        assertEquals(40f, first.height, 0.01f)
         assertEquals(40f, second.height, 0.01f)
-        assertEquals(4f, first.height - standaloneBody.height, 0.01f)
+        assertEquals(8f, first.height - standaloneBody.height, 0.01f)
         assertEquals(8f, second.height - standaloneBody.height, 0.01f)
-        assertEquals(4f, second.top - (first.top + standaloneBody.height), 0.01f)
+        assertEquals(8f, second.top - (first.top + standaloneBody.height), 0.01f)
     }
 
     @Test
