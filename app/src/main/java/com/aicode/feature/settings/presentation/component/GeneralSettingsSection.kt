@@ -284,7 +284,20 @@ internal fun GeneralSettingsSection(
                     )
                 }
             )
-            if (streamRecovery.enabled) {
+            SettingsDivider()
+            val subagentRecoveryTitle = stringResource(R.string.settings_subagent_stream_recovery)
+            SettingsRow(
+                title = subagentRecoveryTitle,
+                subtitle = stringResource(R.string.settings_subagent_stream_recovery_desc),
+                trailing = {
+                    AppSwitch(
+                        modifier = Modifier.semantics { contentDescription = subagentRecoveryTitle },
+                        checked = streamRecovery.subagentsEnabled,
+                        onCheckedChange = { enabled -> onChangeStreamRecovery { it.copy(subagentsEnabled = enabled) } }
+                    )
+                }
+            )
+            if (streamRecovery.enabled || streamRecovery.subagentsEnabled) {
                 SettingsDivider()
                 SettingsRow(
                     icon = null, title = stringResource(R.string.settings_stream_recovery_limit),

@@ -11,11 +11,16 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.data.local.entity.RecoveryDraftEntity
+import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
+import com.aicode.feature.agent.domain.model.ModelInputSnapshot
+import com.aicode.feature.agent.domain.recovery.ChildStreamBinding
+import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
 import com.aicode.feature.agent.domain.recovery.RecoveryToolCall
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +63,7 @@ class ThinkingSignatureRecoveryRoomTest {
     private val dao get() = database.agentRecoveryDao()
     private val messages get() = database.agentMessageDao()
     private val sessions get() = database.chatSessionDao()
+    private val interactions get() = database.subAgentInteractionDao()
     private val target = snapshot("assistant")
     private val second = snapshot("second").copy(
         isError = true, isCompacted = true, isContextSummary = true, isCompactionMarker = true,
@@ -143,6 +149,164 @@ class ThinkingSignatureRecoveryRoomTest {
         }
         assertEquals(0, repository.request("request")?.continuationCount)
         assertEquals("saved", dao.draftRow(runId)?.text)
+    }
+
+    @Test
+    fun ordinaryChildReservesOnceAndRequiresItsOriginalInputAndSnapshotBeforeSending() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        assertNull(repository.reserveStreamContinuation(runId, step, "child-input", "saved", emptySet(), 3, 4))
+        assertChildRejected(child.copy(startId = "missing"))
+        assertChildRejected(child.copy(spawnId = "unexpected"))
+        val reserved = assertChildReserved(child)
+
+        val input = checkNotNull(dao.messageRow("child-input"))
+        for (changed in listOf(
+            input.copy(content = "Changed request"), input.copy(modelInputSnapshotJson = null),
+            input.copy(modelInputSnapshotJson = Json.encodeToString(ModelInputSnapshot(input.content)))
+        )) {
+            dao.storeMessageRow(changed)
+            assertChildRejected(child, reserved)
+        }
+        messages.deleteMessageById(input.id)
+        assertChildRejected(child, reserved)
+    }
+
+    @Test
+    fun firstDispatchRequiresItsExactParentSpawnAndCannotCarryNotificationSequences() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.NOTIFICATION)
+        assertChildRejected(child.copy(spawnId = null))
+        assertChildRejected(child.copy(spawnId = "missing"))
+        val request = checkNotNull(dao.requestRow("child-request"))
+        val payload = checkNotNull(repository.payload(request.id))
+        dao.updateRequestRow(request.copy(payloadJson = Json.encodeToString(payload.copy(notificationSeqs = listOf(9L)))))
+        assertChildRejected(child)
+        dao.updateRequestRow(request)
+        val reserved = assertChildReserved(child)
+
+        val start = checkNotNull(interactions.getById(child.startId))
+        val spawn = checkNotNull(interactions.getById(checkNotNull(child.spawnId)))
+        for (changed in listOf(
+            spawn.copy(origin = "USER"), spawn.copy(kind = "MESSAGE_FROM_PARENT"),
+            spawn.copy(content = "Different dispatch"), spawn.copy(timestamp = start.timestamp + 1)
+        )) {
+            replaceChildInteractions(start, changed)
+            assertChildRejected(child, reserved)
+        }
+    }
+
+    @Test
+    fun cardRequiresTheAcceptedUserInstructionBoundToBothPayloadAndStart() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.CARD)
+        val start = checkNotNull(interactions.getById(child.startId))
+        val instruction = checkNotNull(interactions.getById(checkNotNull(start.instructionId)))
+        replaceChildInteractions(start.copy(instructionId = "another-instruction"), instruction)
+        assertChildRejected(child)
+        replaceChildInteractions(start, instruction)
+        val reserved = assertChildReserved(child)
+
+        for (changed in listOf(
+            instruction.copy(id = "unbound"), instruction.copy(origin = "PARENT"),
+            instruction.copy(content = "Different instruction"), instruction.copy(kind = "MESSAGE_FROM_SUB")
+        )) {
+            replaceChildInteractions(start, changed)
+            assertChildRejected(child, reserved)
+        }
+    }
+
+    @Test
+    fun childStartMustBeTheSystemEventForThisRunGenerationAndInstruction() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        val start = checkNotNull(interactions.getById(child.startId))
+        assertTrue(repository.isChildStreamCurrent(runId, child))
+        for (changed in listOf(
+            start.copy(runId = "another-run"), start.copy(origin = "USER"), start.copy(kind = "SPAWNED"),
+            start.copy(generation = checkNotNull(start.generation) + 1), start.copy(instructionId = "unexpected")
+        )) {
+            replaceChildInteractions(changed)
+            assertChildRejected(child)
+        }
+    }
+
+    @Test
+    fun reservedChildRechecksParentGenerationWorkspaceAndSessionGatesBeforeSending() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        val reserved = assertChildReserved(child)
+        val parent = checkNotNull(sessions.getById("session"))
+        val sub = checkNotNull(sessions.getById("child"))
+        val other = WorkspaceRef.nativeLocal("another-profile", parent.workspacePath)
+        for (changed in listOf(
+            parent.copy(executionGeneration = parent.executionGeneration + 1),
+            parent.copy(backendInstanceId = other.backendInstanceId), parent.copy(workspaceId = "/another/workspace"),
+            parent.copy(workspacePath = "/another/workspace"), parent.copy(autoDispatchBlockedReason = "USER_STOPPED"),
+            sub.copy(goalStatus = "ACTIVE"), sub.copy(workflowId = "external")
+        )) {
+            sessions.upsert(changed)
+            assertChildRejected(child, reserved)
+            sessions.upsert(if (changed.id == parent.id) parent else sub)
+        }
+        assertTrue(repository.isChildStreamCurrent(runId, child))
+    }
+
+    @Test
+    fun childCannotSendAfterCompletedToolEvidenceIsLost() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        val call = ToolCall("child-call", "readFile", emptyMap())
+        val assistant = AgentMessageEntity("child-assistant", "child", "ASSISTANT", "", 1,
+            toolCallsJson = Json.encodeToString(listOf(call)))
+        val ids = setOf(call.id)
+        assertTrue(repository.commitAssistant(runId, step, assistant))
+        assertTrue(repository.markToolStarted(runId, call.id))
+        assertFalse(repository.isChildStreamCurrent(runId, child, ids))
+        val result = AgentMessageEntity("tool_${call.id}", "child", "TOOL", "result", 2,
+            toolCallId = call.id, toolName = call.name)
+        assertTrue(repository.commitToolResult(runId, result))
+        step = checkNotNull(repository.beginStep(runId))
+        checkNotNull(repository.reserveStreamContinuation(runId, step, "child-input", "", ids, 3, 1, child))
+        assertTrue(repository.isChildStreamCurrent(runId, child, ids))
+        assertFalse(repository.isChildStreamCurrent(runId, child, emptySet()))
+        dao.storeMessageRow(result.copy(isContextExcluded = true))
+        assertFalse(repository.isChildStreamCurrent(runId, child, ids))
+        dao.storeMessageRow(result)
+        messages.deleteMessageById(assistant.id)
+        assertFalse(repository.isChildStreamCurrent(runId, child, ids))
+    }
+
+    @Test
+    fun deletionBeforeSessionRemovalBlocksContinuationEvenWithoutARunId() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        val start = checkNotNull(interactions.getById(child.startId))
+        val deleted = start.copy(id = "deletion", kind = "DELETED", origin = "PARENT", runId = null,
+            timestamp = start.timestamp + 1)
+        replaceChildInteractions(start, deleted)
+        assertTrue(repository.isCurrent(runId))
+        assertChildRejected(child)
+        replaceChildInteractions(start, deleted.copy(generation = checkNotNull(start.generation) - 1))
+        val reserved = assertChildReserved(child)
+        replaceChildInteractions(start, deleted)
+        assertChildRejected(child, reserved)
+    }
+
+    @Test
+    fun sameRunTerminalEventsOrAStoppedChildBlockSendingAndFurtherReservations() = runBlocking {
+        val child = startChildStream(RecoveryOrigin.USER)
+        val start = checkNotNull(interactions.getById(child.startId))
+        val stop = start.copy(id = "stop", kind = "STOPPED", origin = "PARENT", timestamp = start.timestamp + 1)
+        assertTrue(interactions.insertIgnore(stop.copy(runId = "previous-run")) != -1L)
+        val reserved = assertChildReserved(child)
+
+        for (terminal in listOf(
+            stop, stop.copy(kind = "FAILED", origin = "SUB"), stop.copy(kind = "COMPLETED", origin = "SUB"),
+            stop.copy(kind = "INTERRUPTED", origin = "SYSTEM")
+        )) {
+            replaceChildInteractions(start, terminal)
+            assertTrue(repository.isCurrent(runId))
+            assertChildRejected(child, reserved)
+        }
+        replaceChildInteractions(start)
+        assertTrue(repository.isChildStreamCurrent(runId, child))
+        assertTrue(repository.holdSession(start.subSessionId, "USER_STOPPED"))
+        assertFalse(repository.isCurrent(runId))
+        assertChildRejected(child, reserved)
     }
 
     @Test
@@ -435,6 +599,74 @@ class ThinkingSignatureRecoveryRoomTest {
         assertEquals("synthetic_hold", dao.sessionGate("session")?.autoDispatchBlockedReason)
         assertEquals("INTERRUPTED", dao.runRow(runId)?.status)
         assertEquals("INTERRUPTED", dao.requestRow("request")?.status)
+    }
+
+    private suspend fun startChildStream(origin: RecoveryOrigin): ChildStreamBinding {
+        val workspace = WorkspaceRef.nativeLocal("profile", "/synthetic/workspace")
+        val parent = session("session").copy(workspacePath = workspace.workspaceId,
+            backendInstanceId = workspace.backendInstanceId, workspaceId = workspace.workspaceId)
+        val sub = parent.copy(id = "child", parentId = parent.id, subagentType = "tester", executionGeneration = 3)
+        sessions.upsertAll(listOf(parent, sub))
+        val binding = ChildStreamBinding("start", "spawn".takeIf { origin == RecoveryOrigin.NOTIFICATION })
+        val payload = RecoveryRequestPayload("Child request", sub.workspacePath,
+            modelRequest = if (origin == RecoveryOrigin.USER) "Child request\n\nSelected code" else "Child request",
+            origin = origin, subAgentInstructionId = "instruction".takeIf { origin == RecoveryOrigin.CARD })
+        val request = repository.enqueue(sub.id, payload, "local", "child-request", "child-input")
+        val run = checkNotNull(repository.claim(request.id, request.environment))
+        runId = run.id
+        val start = SubAgentInteractionEntity(binding.startId, parent.id, sub.id, "STARTED", "", run.createdAt,
+            instructionId = payload.subAgentInstructionId, generation = run.generation,
+            parentGeneration = parent.executionGeneration, runId = runId)
+        val sourceId = binding.spawnId ?: payload.subAgentInstructionId
+        if (sourceId != null) {
+            val spawn = binding.spawnId != null
+            val source = start.copy(id = sourceId, kind = if (spawn) "SPAWNED" else "MESSAGE_FROM_PARENT",
+                content = payload.request, timestamp = start.timestamp - 1, origin = if (spawn) "PARENT" else "USER",
+                instructionId = null, runId = null)
+            assertTrue(interactions.insertIgnore(source) != -1L)
+        }
+        assertTrue(interactions.insertIgnore(start) != -1L)
+        val input = AgentMessageEntity(request.inputMessageId, sub.id, "USER", payload.request, run.createdAt)
+        assertTrue(repository.commitInput(runId, input))
+        val snapshot = Json.encodeToString(ModelInputSnapshot(payload.modelRequest))
+        assertEquals(snapshot, repository.freezeInputSnapshot(runId, snapshot))
+        step = checkNotNull(repository.beginStep(runId))
+        assertTrue(repository.saveDraft(runId, step, "saved", force = true))
+        return binding
+    }
+
+    private suspend fun replaceChildInteractions(vararg rows: SubAgentInteractionEntity) {
+        interactions.deleteByParent("session")
+        assertTrue(interactions.insertAllIgnore(rows.toList()).none { it == -1L })
+    }
+
+    private suspend fun assertChildReserved(child: ChildStreamBinding): RecoveryStep {
+        assertTrue(repository.isChildStreamCurrent(runId, child))
+        assertNull(repository.reserveStreamContinuation(runId, step, "child-input", "changed", emptySet(), 3, 4, child))
+        val reserved = checkNotNull(repository.reserveStreamContinuation(runId, step, "child-input", "saved", emptySet(), 3, 4, child))
+        assertEquals(step.copy(revision = step.revision + 1), reserved)
+        assertNull(repository.reserveStreamContinuation(runId, step, "child-input", "saved", emptySet(), 3, 4, child))
+        assertTrue(repository.isChildStreamCurrent(runId, child))
+        val request = checkNotNull(dao.requestRow("child-request"))
+        assertEquals(1, request.continuationCount)
+        assertEquals(4L, request.continuationOutputTokens)
+        assertEquals(5L, request.continuationChars)
+        val draft = checkNotNull(dao.draftRow(runId))
+        assertEquals("saved", draft.text)
+        assertEquals(reserved.revision, draft.revision)
+        return reserved
+    }
+
+    private suspend fun assertChildRejected(child: ChildStreamBinding, marker: RecoveryStep = step) {
+        val run = checkNotNull(dao.runRow(runId))
+        val request = checkNotNull(dao.requestRow(run.requestId))
+        val draft = checkNotNull(dao.draftRow(runId))
+        assertEquals(marker, RecoveryStep(run.step, run.revision))
+        assertFalse(repository.isChildStreamCurrent(runId, child))
+        assertNull(repository.reserveStreamContinuation(runId, marker, "child-input", "saved", emptySet(), 3, 4, child))
+        assertEquals(request, dao.requestRow(run.requestId))
+        assertEquals(run, dao.runRow(runId))
+        assertEquals(draft, dao.draftRow(runId))
     }
 
     private suspend fun assertRejected(

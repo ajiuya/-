@@ -2,6 +2,7 @@ package com.aicode.feature.agent.data.remote
 
 import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
+import com.aicode.core.net.ModelHttpRequest
 import com.aicode.core.net.ModelTraffic
 import com.aicode.core.net.RouteEventListener
 import java.io.DataInputStream
@@ -14,6 +15,9 @@ import java.net.Proxy
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -37,6 +41,8 @@ import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -63,6 +69,150 @@ class ProviderHttpCallFactoryTest {
         client.connectionPool.evictAll()
         client.dispatcher.executorService.shutdown()
         servers.forEach(MockWebServer::close)
+    }
+
+    @Test(timeout = 20_000)
+    fun isolatedModelPoolsFollowCoroutineDispatchAndEvictOnlyTheirOwnIdleSockets() = runBlocking {
+        val origin = server()
+        val endpoint = origin.url("/v1/model")
+        val sockets = mutableListOf<Socket>()
+        val observed = client.newBuilder().addNetworkInterceptor { chain ->
+            assertTrue(client.dispatcher.runningCalls().contains(chain.call()))
+            sockets += requireNotNull(chain.connection()).socket()
+            chain.proceed(chain.request())
+        }.build()
+        val calls = ProviderHttpCallFactory(observed, mayRewriteUrl = { rewriteTo != null })
+        val token = Any()
+        val request = Request.Builder().url(endpoint).tag(token).post(modelBody.toRequestBody()).build()
+        fun post(sequence: Int, isolated: Boolean, model: Boolean = true): Socket {
+            origin.enqueue(MockResponse().setBody("reply"))
+            val call = if (model) calls.newCall(request) else observed.newCall(request)
+            assertSame(token, call.request().tag())
+            assertEquals(model, call.request().tag(ModelHttpRequest::class.java) != null)
+            assertEquals(isolated, call.request().tag(ModelHttpRequest.Isolated::class.java) != null)
+            call.execute().use { response ->
+                assertEquals(Protocol.HTTP_2, response.protocol)
+                assertEquals("reply", response.body!!.string())
+            }
+            val recorded = takeRequest(origin)
+            assertEquals(sequence, recorded.sequenceNumber)
+            assertEquals((rewriteTo ?: endpoint).encodedPath, recorded.path)
+            assertEquals("observed", recorded.getHeader("X-Provider-Hook"))
+            return sockets.last()
+        }
+
+        val main = post(0, isolated = false)
+        val first = SubagentHttpPool().use { a ->
+            withContext(a.context) {
+                val socket = withContext(Dispatchers.IO) { post(0, isolated = true) }
+                assertNotSame(main, socket)
+                assertSame(main, post(1, isolated = false, model = false))
+                val second = SubagentHttpPool().use { b ->
+                    withContext(b.context + Dispatchers.IO) { post(0, isolated = true) }
+                }
+                assertNotSame(main, second)
+                assertNotSame(socket, second)
+                assertTrue(second.isClosed)
+                assertFalse(socket.isClosed)
+                rewriteTo = origin.url("/hook/model")
+                assertSame(socket, post(1, isolated = true))
+                socket
+            }
+        }
+        assertTrue(first.isClosed)
+        assertFalse(main.isClosed)
+        rewriteTo = null
+        assertSame(main, withContext(Dispatchers.IO) { post(2, isolated = false) })
+        assertEquals(6, origin.requestCount)
+    }
+
+    @Test(timeout = 30_000)
+    fun isolatedRunNeverReusesAnIdleSocketFromThePreviousEmbeddedRoute() = runBlocking {
+        val origin = server()
+        val endpoint = origin.url("/v1/model").newBuilder().host("model.example.test").build()
+        val previous = AppProxy.embedded
+        val proxies = mutableListOf<Proxy>()
+        val routed = client.newBuilder().proxy(null).proxySelector(AppProxy.selector)
+            .addNetworkInterceptor { chain ->
+                proxies += requireNotNull(chain.connection()).route().proxy
+                chain.proceed(chain.request())
+            }.build()
+        val calls = ProviderHttpCallFactory(routed)
+        val request = Request.Builder().url(endpoint).post(modelBody.toRequestBody()).build()
+        try {
+            SubagentHttpPool().use { child ->
+                withContext(child.context + Dispatchers.IO) {
+                    var pending: Call? = null
+                    repeat(2) {
+                        val route = LoopbackProxy.allocate()
+                        AppProxy.embedded = route
+                        routed.connectionPool.evictAll()
+                        pending?.let { delayed ->
+                            assertThrows(java.net.ProtocolException::class.java) { delayed.execute().close() }
+                            assertEquals(2, origin.requestCount)
+                        }
+                        tunnel(route, origin, 1) {
+                            repeat(2) { index ->
+                                origin.enqueue(MockResponse().setBody("ok"))
+                                calls.newCall(request).execute().use { assertEquals("ok", it.body!!.string()) }
+                                assertSame(route.socks, proxies.last())
+                                assertEquals(index, takeRequest(origin).sequenceNumber)
+                            }
+                            if (pending == null) pending = calls.newCall(request)
+                        }
+                    }
+                }
+            }
+            assertEquals(4, origin.requestCount)
+        } finally {
+            AppProxy.embedded = previous
+        }
+    }
+
+    @Test(timeout = 20_000)
+    fun isolatedResetAndPoolClosePreserveLiveMainAndSiblingStreamsWithoutReplay() = runBlocking {
+        val origin = server()
+        val endpoint = origin.url("/v1/model")
+        val release = CountDownLatch(1)
+        val streaming = object : DuplexResponseBody {
+            override fun onRequest(request: RecordedRequest, http2Stream: Http2Stream) {
+                http2Stream.getSink().buffer().use { sink ->
+                    sink.writeUtf8("data: part\n").flush()
+                    check(release.await(6, TimeUnit.SECONDS))
+                    sink.writeUtf8("data: end\n")
+                }
+            }
+        }
+        SubagentHttpPool().use { sibling ->
+            val main = modelCall(endpoint)
+            val other = withContext(sibling.context + Dispatchers.IO) { modelCall(endpoint) }
+            repeat(2) { origin.enqueue(MockResponse().setBody(streaming).removeHeader("Content-Length")) }
+            main.execute().use { mainResponse ->
+                other.execute().use { siblingResponse ->
+                    val responses = listOf(mainResponse, siblingResponse)
+                    try {
+                        responses.forEach { response ->
+                            assertEquals(Protocol.HTTP_2, response.protocol)
+                            assertEquals("data: part", response.body!!.source().readUtf8LineStrict())
+                            assertEquals(0, takeRequest(origin).sequenceNumber)
+                        }
+                        SubagentHttpPool().use { failing ->
+                            withContext(failing.context + Dispatchers.IO) {
+                                assertStreamReset(origin, endpoint, ErrorCode.PROTOCOL_ERROR)
+                                assertEquals(3, origin.requestCount)
+                                assertExchange(origin, endpoint, Protocol.HTTP_1_1)
+                            }
+                        }
+                    } finally {
+                        release.countDown()
+                    }
+                    responses.forEach { assertEquals("data: end\n", it.body!!.string()) }
+                    assertFalse(main.isCanceled())
+                    assertFalse(other.isCanceled())
+                }
+            }
+        }
+        assertEquals(4, origin.requestCount)
     }
 
     @Test(timeout = 20_000)
@@ -180,6 +330,56 @@ class ProviderHttpCallFactoryTest {
         assertExchange(origin, endpoint, Protocol.HTTP_2)
         assertEquals(3, origin.requestCount)
         assertEquals(1, hookTarget.requestCount)
+    }
+
+    @Test(timeout = 20_000)
+    fun resetWhileReadingAnIsolatedHttpErrorDoesNotSignalEmbeddedFailure() {
+        val origin = server()
+        val url = origin.url("/v1/model").newBuilder().host("model.example.test").build()
+        val proxy = LoopbackProxy.allocate()
+        val previous = AppProxy.embedded
+        val traffic = ModelTraffic { now }
+        var checks = 0
+        traffic.watch(proxy) { checks++ }
+        val routed = client.newBuilder().proxy(null).proxySelector(AppProxy.selector)
+            .eventListenerFactory { RouteEventListener(traffic) }.build()
+        val calls = ProviderHttpCallFactory(routed)
+        val reset = CountDownLatch(1)
+        val failure = object : DuplexResponseBody {
+            override fun onRequest(request: RecordedRequest, http2Stream: Http2Stream) {
+                http2Stream.getSink().buffer().writeUtf8("error\n").flush()
+                check(reset.await(5, TimeUnit.SECONDS))
+                http2Stream.close(ErrorCode.CANCEL, null)
+            }
+        }
+        origin.enqueue(MockResponse().setResponseCode(503).setBody(failure).removeHeader("Content-Length"))
+        try {
+            AppProxy.embedded = proxy
+            tunnel(proxy, origin, 1) {
+                SubagentHttpPool().use { pool ->
+                    runBlocking(pool.context) {
+                        val call = calls.newCall(Request.Builder().url(url).post(modelBody.toRequestBody()).build())
+                        call.execute().use { response ->
+                            assertEquals(503, response.code)
+                            assertEquals(Protocol.HTTP_2, response.protocol)
+                            assertFalse(traffic.reserveChange(proxy))
+                            val source = response.body!!.source()
+                            assertEquals("error", source.readUtf8LineStrict())
+                            reset.countDown()
+                            val error = assertThrows(IOException::class.java) { source.readByte() }
+                            assertEquals("stream was reset: CANCEL", error.message)
+                        }
+                        assertFalse(call.isCanceled())
+                    }
+                }
+            }
+            assertEquals(1, origin.requestCount)
+            assertEquals(0, checks)
+            assertTrue(traffic.reserveChange(proxy))
+        } finally {
+            reset.countDown()
+            AppProxy.embedded = previous
+        }
     }
 
     @Test(timeout = 30_000)

@@ -128,7 +128,9 @@ private fun SubAgentExecutionRecords(subSessionId: String, page: SubAgentExecuti
     }
     SubAgentRecordNavigation(window,
         onOlder = { fromLatest = window.pageFromLatest + 1 }, onNewer = { fromLatest = window.pageFromLatest - 1 })
-    window.records.forEach { record -> key(record.message.id) { SubAgentExecutionRecordContent(subSessionId, record) } }
+    CompositionLocalProvider(LocalInlineHtmlSession provides subSessionId) {
+        window.records.forEach { record -> key(record.message.id) { SubAgentExecutionRecordContent(subSessionId, record) } }
+    }
 }
 
 @Composable
@@ -158,7 +160,8 @@ private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgen
     if (message.attachments.isNotEmpty() &&
         (message.role != MessageRole.TOOL || record.running != null || !canRenderSubAgentToolBody(message))) {
         val opener = LocalAttachmentOpener.current
-        MessageAttachmentList(message.attachments, onClick = { opener.open(it) })
+        MessageAttachmentList(message.attachments, inlineMessageId = message.inlineHtmlMessageId(record.running != null),
+            onClick = { opener.open(it) })
     }
 }
 

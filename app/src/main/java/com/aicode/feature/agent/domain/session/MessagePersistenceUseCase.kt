@@ -139,7 +139,7 @@ class MessagePersistenceUseCase @Inject constructor(
             reasoning = reasoning?.let { sanitizeContent(it) },
             signature = signature?.let { capBytes(it, MAX_SNAPSHOT_BYTES) },
             thinkingBlocksJson = thinkingBlocksJson?.let { capBytes(it, MAX_SNAPSHOT_BYTES) },
-            attachmentsJson = if (attachments.isNotEmpty()) capBytes(json.encodeToString(attachments), MAX_ATTACHMENTS_BYTES) else null,
+            attachmentsJson = encodeAttachments(attachments),
             inputTokens = inputTokens,
             outputTokens = outputTokens,
             cachedInputTokens = cachedInputTokens,
@@ -182,6 +182,14 @@ class MessagePersistenceUseCase @Inject constructor(
             return
         }
         agentMessageDao.insertToolMessagePreservingMetadata(message)
+    }
+
+    private fun encodeAttachments(attachments: List<AgentAttachment>): String? {
+        if (attachments.isEmpty()) return null
+        encodeAttachmentsIfFits(attachments)?.let { return it }
+        if (attachments.none { it.inlineHtmlId != null }) return null
+        // 截断 JSON 会让整批卡片解码失败，预算不足时只舍弃可选的预览标识。
+        return encodeAttachmentsIfFits(attachments.map { it.copy(inlineHtmlId = null) })
     }
 
     suspend fun loadAttachmentImages(attachments: List<AgentAttachment>): List<com.aicode.feature.agent.domain.model.AgentImage> =
@@ -275,6 +283,10 @@ class MessagePersistenceUseCase @Inject constructor(
         /** 内嵌 base64 图片 data URL（`data:image/...;base64,...`）。 */
         private val INLINE_BASE64_IMAGE = Regex("""data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+""")
 
+        internal fun encodeAttachmentsIfFits(items: List<AgentAttachment>): String? = Json.encodeToString(items).takeIf {
+            definitelyFits(it, MAX_ATTACHMENTS_BYTES) || it.length <= MAX_ATTACHMENTS_BYTES && it.toByteArray().size <= MAX_ATTACHMENTS_BYTES
+        }
+
         internal fun orderHistoryEntities(entities: List<AgentMessageEntity>): List<AgentMessageEntity> {
             // 聊天按压缩触发时间展示；模型必须先读摘要，再读保留历史。
             val (compaction, retained) = entities.partition { it.isCompactionMarker || it.isContextSummary }
@@ -300,9 +312,9 @@ class MessagePersistenceUseCase @Inject constructor(
         }
 
         /**
-         * 落库前对 JSON 快照字段（toolCallsJson / thinkingBlocksJson / attachmentsJson）与
+         * 落库前对 JSON 快照字段（toolCallsJson / thinkingBlocksJson）与
          * 思考签名等非展示文本按 UTF-8 字节截断。截断后 JSON 不再可解析，读取方经 runCatching
-         * 降级为「无工具调用 / 无思考快照 / 无附件」，而非崩溃；不带截断标记，避免给解析方徒增无意义内容。
+         * 降级为「无工具调用 / 无思考快照」，而非崩溃；不带截断标记，避免给解析方徒增无意义内容。
          * 截断按码点边界进行，不切出半个代理对。
          */
         internal fun capBytes(raw: String, maxBytes: Int): String {

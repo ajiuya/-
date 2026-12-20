@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.view.ContextThemeWrapper
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.ClientCertRequest
 import android.webkit.CookieManager
@@ -68,20 +69,30 @@ internal fun PreviewWebView(
     onExternalLink: (String) -> Unit,
     onError: () -> Unit,
     mimeType: String = "",
+    inline: Boolean = false,
 ) {
     val context = LocalContext.current
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val localLink by rememberUpdatedState(onLocalLink)
     val externalLink by rememberUpdatedState(onExternalLink)
     val error by rememberUpdatedState(onError)
-    val session = remember(source, path, markdown, mimeType) {
-        PreviewWebSession(
-            context, source, path, markdown, dark,
-            onLocalLink = { localLink(it) },
-            onExternalLink = { externalLink(it) },
-            onError = { error() },
-            mimeType = mimeType,
-        )
+    val session = remember(source, path, markdown, mimeType, inline) {
+        try {
+            PreviewWebSession(
+                context, source, path, markdown, dark,
+                onLocalLink = { localLink(it) },
+                onExternalLink = { externalLink(it) },
+                onError = { error() },
+                mimeType = mimeType,
+                inline = inline,
+            )
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+    if (session == null) {
+        LaunchedEffect(source, path) { error() }
+        return
     }
 
     DisposableEffect(session) {
@@ -93,6 +104,34 @@ internal fun PreviewWebView(
     }
     key(session) {
         AndroidView(factory = { session.webView }, modifier = modifier, update = {})
+    }
+}
+
+private class InlinePreviewWebView(context: Context) : WebView(context) {
+    private var lastX = 0f
+    private var lastY = 0f
+
+    init {
+        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(event)
+        val dx = lastX - event.x
+        val dy = lastY - event.y
+        lastX = event.x
+        lastY = event.y
+        val retain = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> canScrollVertically(-1) || canScrollVertically(1) ||
+                canScrollHorizontally(-1) || canScrollHorizontally(1)
+            MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                canScrollHorizontally(dx.compareTo(0f))
+            } else canScrollVertically(dy.compareTo(0f))
+            else -> false
+        }
+        parent?.requestDisallowInterceptTouchEvent(handled && retain)
+        return handled
     }
 }
 
@@ -108,6 +147,7 @@ internal class PreviewWebSession(
     private val onError: () -> Unit,
     mimeType: String = "",
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    inline: Boolean = false,
 ) : AutoCloseable {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val closed = AtomicBoolean(false)
@@ -117,9 +157,8 @@ internal class PreviewWebSession(
     private var started = false
     private var networkGuard: ScriptHandler? = null
     internal val assets = PreviewWebAssets(source, path, markdown, context.assets, dark, mimeType, ::fail)
-    internal val webView = WebView(
-        ContextThemeWrapper(context, if (dark) R.style.Theme_AICode_WebView_Dark else R.style.Theme_AICode_WebView)
-    ).apply {
+    private val themedContext = ContextThemeWrapper(context, if (dark) R.style.Theme_AICode_WebView_Dark else R.style.Theme_AICode_WebView)
+    internal val webView = (if (inline) InlinePreviewWebView(themedContext) else WebView(themedContext)).apply {
         settings.apply {
             javaScriptEnabled = false
             javaScriptCanOpenWindowsAutomatically = false
@@ -134,9 +173,9 @@ internal class PreviewWebSession(
             cacheMode = WebSettings.LOAD_NO_CACHE
             setGeolocationEnabled(false)
             mediaPlaybackRequiresUserGesture = true
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            builtInZoomControls = true
+            useWideViewPort = !inline
+            loadWithOverviewMode = !inline
+            builtInZoomControls = !inline
             displayZoomControls = false
             saveFormData = false
             loadsImagesAutomatically = true

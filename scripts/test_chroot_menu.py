@@ -6,6 +6,7 @@ import signal
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -110,6 +111,95 @@ done''')
             self.assertEqual(0, proc.returncode, output)
             self.assertIn('SHELL:-i', output)
         return output
+
+    def gradle_project(self):
+        self.project = self.root / 'project dir'
+        self.project.mkdir()
+        return self.tool('gradlew', r'''printf '%s\0' "$#" "$@" >> "$REQUESTS"
+case "$1" in fail) exit 37 ;; esac''').rename(self.project / 'gradlew')
+
+    def gradle(self, *args, keys=None):
+        self.log.write_text('')
+        command = ['/bin/sh', self.entry, 'gradle', *args]
+        options = dict(cwd=self.project, env=self.env, capture_output=True, text=True, timeout=5)
+        if keys is None:
+            return subprocess.run(command, input='r\nq\n', **options)
+        master, slave = pty.openpty()
+        with os.fdopen(master, 'wb', buffering=0) as keyboard, os.fdopen(slave, 'rb') as tty:
+            keyboard.write(keys)
+            return subprocess.run(command, stdin=tty, **options)
+
+    def assert_gradle_calls(self, *groups):
+        expected = ''.join('\0'.join([str(len(group)), *group, '']) for group in groups)
+        self.assertEqual(expected.encode(), self.log.read_bytes())
+
+    def test_gradle_preserves_grouped_argv_and_reports_status_on_stderr(self):
+        self.gradle_project()
+        (self.project / 'SampleTest').touch()
+        first = ['test', '--profile', '--tests', '*Test', '-Pname=two words']
+        second = ['assembleDebug', '$( : > injected )', 'a\nb', "'quoted'", '"$HOME"', '', 'a;b|c&d']
+        result = self.gradle(*first, '--next', *second)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertFalse((self.project / 'injected').exists())
+        self.assert_gradle_calls(first, second)
+        self.assertNotIn('[gradle ', result.stdout)
+        for index in (1, 2):
+            self.assertRegex(result.stderr, rf'(?m)^\[gradle {index}\](?=.*\bexit=0\b).*\d+\s*(?:ms|s|秒)')
+
+    def test_gradle_rejects_invalid_groups_before_running(self):
+        self.gradle_project()
+        for args in [(), ('--warm',), ('--next', 'test'), ('test', '--next'), ('test', '--next', '--next', 'build'),
+                     ('test', '--warm'), ('test', '--next', '--warm', 'build'), ('--warm', '--warm', 'test')]:
+            with self.subTest(args=args):
+                result = self.gradle(*args, keys=b'q\n\x04')
+                self.assertNotEqual(0, result.returncode, result.stderr)
+                self.assert_gradle_calls()
+
+    def test_gradle_requires_executable_wrapper_in_current_directory(self):
+        wrapper = self.gradle_project()
+        fallback = self.tool('gradle', 'echo fallback >> "$REQUESTS"')
+        (self.bin / 'gradlew').symlink_to(fallback)
+        (self.root / 'gradlew').symlink_to(fallback)
+        wrapper.chmod(0o644)
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    wrapper.unlink()
+                result = self.gradle('test')
+                self.assertNotEqual(0, result.returncode, result.stderr)
+                self.assert_gradle_calls()
+
+    def test_gradle_stops_at_first_failure_and_returns_wrapper_status(self):
+        self.gradle_project()
+        for prefix, keys in [((), None), (('--warm',), b'r\nq\n\x04')]:
+            with self.subTest(prefix=prefix):
+                result = self.gradle(*prefix, 'check', '--next', 'fail', '--next', 'build', keys=keys)
+                self.assertEqual(37, result.returncode, result.stderr)
+                self.assertRegex(result.stderr, r'(?m)^\[gradle 2\].*\bexit=37\b')
+                self.assert_gradle_calls(['check'], ['fail'])
+
+    def test_gradle_warm_requires_tty_and_replays_only_on_exact_r(self):
+        self.gradle_project()
+        first, second = ['test', '--tests', '*Test'], ['build', '-Pname=a b', 'a\nb', '$HOME']
+        args = ['--warm', *first, '--next', *second]
+        self.assertNotEqual(0, self.gradle(*args).returncode)
+        self.assert_gradle_calls()
+        for keys, runs in [(b'r\nr\nq\nr\n', 3), (b'R\nr\n', 1), (b' r \nr\n', 1), (b'\nr\n', 1), (b'', 1)]:
+            with self.subTest(keys=keys):
+                result = self.gradle(*args, keys=keys + b'\x04')
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assert_gradle_calls(*([first, second] * runs))
+
+    def test_gradle_warm_stops_after_idle_timeout(self):
+        self.gradle_project()
+        entry = self.entry.read_text()
+        self.assertEqual(1, entry.count('read -r -t 300'))
+        self.entry.write_text(entry.replace('read -r -t 300', 'read -r -t 1'))
+        start = time.monotonic()
+        result = self.gradle('--warm', 'check', keys=b'')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 0.8)
+        self.assert_gradle_calls(['check'])
 
     def test_ubuntu_deb822_and_interrupted_configuration(self):
         self.package_manager('apt-get')

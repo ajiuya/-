@@ -4,6 +4,8 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,6 +26,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -43,7 +47,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -57,6 +64,7 @@ import com.aicode.core.ui.AppSwitch
 import com.aicode.core.ui.AppTextField
 import com.aicode.core.ui.ExpandableChevronIcon
 import com.aicode.core.ui.dialogTextFieldColors
+import com.aicode.core.ui.rememberListSelectionState
 import com.aicode.feature.settings.data.repository.XrayNodeStore
 import com.aicode.feature.settings.domain.XrayError
 import com.aicode.feature.settings.domain.XrayHealth
@@ -66,6 +74,7 @@ import com.aicode.feature.settings.domain.model.XrayNode
 import com.aicode.feature.settings.presentation.canRetry
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
+import compose.icons.feathericons.CheckSquare
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.Server
 import compose.icons.feathericons.Trash2
@@ -89,6 +98,7 @@ internal fun XrayProxyCard(
     onAdd: (String) -> Unit,
     onReplace: (String, String) -> Unit,
     onDelete: (String?) -> Unit,
+    onDeleteNodes: (Set<String>) -> Unit,
     onSelect: (String) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
@@ -105,7 +115,7 @@ internal fun XrayProxyCard(
     val showControls = state.running || selected != null
     val canMeasure = state.health != XrayHealth.FAILED && state.health != XrayHealth.RECOVERING
     var details by remember(state.running, state.selectedId) { mutableStateOf(false) }
-    var dialog by remember(state.nodes, state.selectedId, state.running, state.busy) {
+    var dialog by remember(state.nodes, state.selectedId, state.backupId, state.running, state.unreadable, idle) {
         mutableStateOf<XrayDialog?>(null)
     }
 
@@ -271,6 +281,10 @@ internal fun XrayProxyCard(
                 onDelete = { id ->
                     dismiss()
                     onDelete(id)
+                },
+                onDeleteNodes = { ids ->
+                    dismiss()
+                    onDeleteNodes(ids)
                 }
             ) { it?.let(onSelect) }
         }
@@ -336,7 +350,7 @@ private fun XrayHealthSwitch(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun XrayNodePicker(
     state: XrayState,
@@ -344,9 +358,15 @@ private fun XrayNodePicker(
     backup: Boolean = false,
     onReplace: (() -> Unit)? = null,
     onDelete: ((String) -> Unit)? = null,
+    onDeleteNodes: ((Set<String>) -> Unit)? = null,
     onSelect: (String?) -> Unit
 ) {
     var deleteId by remember { mutableStateOf<String?>(null) }
+    val selection = rememberListSelectionState()
+    val selecting = selection.isActive
+    var pendingBatch by remember { mutableStateOf(emptyList<XrayNodeOption>()) }
+    val activeId = state.selectedId.takeIf { state.running }
+    val deletable = remember(state.nodes, activeId) { state.nodes.filterNot { it.id == activeId } }
     val selectedId = if (backup) state.backupId else state.selectedId
     val options = remember(state.nodes, state.selectedId, backup) {
         if (backup) listOf<XrayNodeOption?>(null) + state.nodes.filterNot { it.id == state.selectedId } else state.nodes
@@ -355,21 +375,52 @@ private fun XrayNodePicker(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm),
-            verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
             Text(
-                text = if (backup) stringResource(R.string.xray_health_backup_title)
-                    else stringResource(R.string.proxy_xray_manage, state.nodes.size),
+                text = when {
+                    backup -> stringResource(R.string.xray_health_backup_title)
+                    selecting -> stringResource(R.string.common_selected_count, selection.selectedCount)
+                    else -> stringResource(R.string.proxy_xray_manage, state.nodes.size)
+                },
                 style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.align(Alignment.CenterVertically).semantics {
+                    if (selecting) liveRegion = LiveRegionMode.Polite
+                }
             )
-            if (onReplace != null && !state.running) {
-                TextButton(onClick = onReplace) { Text(stringResource(R.string.proxy_xray_replace)) }
+            if (selecting) {
+                val allSelected = selection.selectedCount == deletable.size
+                TextButton(onClick = {
+                    if (allSelected) selection.clear() else selection.replaceAll(deletable.map { it.id })
+                }) {
+                    Text(stringResource(if (allSelected) R.string.common_deselect_all else R.string.common_select_all))
+                }
+                TextButton(
+                    modifier = Modifier.testTag("xray-delete-selected"),
+                    enabled = selection.selectedCount > 0,
+                    onClick = { pendingBatch = deletable.filter { selection.isSelected(it.id) } },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text(stringResource(R.string.common_batch_delete)) }
+                TextButton(onClick = selection::exit) { Text(stringResource(R.string.proxy_xray_exit_selection)) }
+            } else {
+                if (onReplace != null && !state.running) {
+                    TextButton(onClick = onReplace) { Text(stringResource(R.string.proxy_xray_replace)) }
+                }
+                if (onDeleteNodes != null) {
+                    TextButton(onClick = selection::enter, enabled = deletable.isNotEmpty()) {
+                        Icon(FeatherIcons.CheckSquare, null, Modifier.size(Spacing.lg))
+                        Spacer(Modifier.size(Spacing.xs))
+                        Text(stringResource(R.string.common_select_mode))
+                    }
+                }
             }
         }
         Text(
             text = stringResource(when {
                 backup -> R.string.xray_health_backup_summary
+                selecting -> R.string.proxy_xray_selection_hint
                 state.running -> R.string.proxy_xray_active_hint
                 else -> R.string.proxy_xray_select_hint
             }),
@@ -378,18 +429,34 @@ private fun XrayNodePicker(
             color = MaterialTheme.semanticColors.subtleText
         )
         LazyColumn(
-            modifier = Modifier.weight(1f, fill = false).selectableGroup(),
+            modifier = Modifier.weight(1f, fill = false).then(if (selecting) Modifier else Modifier.selectableGroup()),
             state = rememberLazyListState(
                 initialFirstVisibleItemIndex = options.indexOfFirst { it?.id == selectedId }.coerceAtLeast(0)
             ),
             contentPadding = PaddingValues(bottom = Spacing.lg)
         ) {
             items(options, key = { it?.id ?: "xray-backup-none" }) { node ->
+                val locked = node != null && node.id == activeId
+                val subtitle = if (!backup && node?.id == state.backupId) stringResource(R.string.xray_health_backup_title) else null
+                if (selecting && node != null) {
+                    val checked = selection.isSelected(node.id)
+                    SettingsRow(
+                        title = node.label,
+                        subtitle = if (locked) stringResource(R.string.proxy_xray_running) else subtitle,
+                        enabled = !locked,
+                        modifier = Modifier.heightIn(min = Spacing.xl * 2).testTag("xray-check-${node.id}")
+                            .toggleable(value = checked, enabled = !locked, role = Role.Checkbox) {
+                                if (!locked) selection.toggle(node.id)
+                            },
+                        trailing = { Checkbox(checked = checked, onCheckedChange = null, enabled = !locked) }
+                    )
+                    return@items
+                }
                 val selected = node?.id == selectedId
                 Row(Modifier.fillMaxWidth().padding(end = Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
                     SettingsRow(
                         title = node?.label ?: stringResource(R.string.xray_health_backup_none),
-                        subtitle = if (!backup && node?.id == state.backupId) stringResource(R.string.xray_health_backup_title) else null,
+                        subtitle = subtitle,
                         modifier = Modifier.weight(1f).heightIn(min = Spacing.xl * 2)
                             .selectable(selected = selected, role = Role.RadioButton) {
                                 onDismiss()
@@ -401,7 +468,6 @@ private fun XrayNodePicker(
                         }
                     )
                     if (onDelete != null && node != null) {
-                        val locked = state.running && selected
                         IconButton(
                             modifier = Modifier.testTag("xray-delete-${node.id}"),
                             enabled = !locked,
@@ -415,8 +481,21 @@ private fun XrayNodePicker(
             }
         }
     }
-    val target = state.nodes.firstOrNull { it.id == deleteId }
-    if (target != null && onDelete != null && !(state.running && target.id == state.selectedId)) {
+    val targets = pendingBatch
+    if (targets.isNotEmpty() && onDeleteNodes != null) {
+        XrayDeleteDialog(
+            message = stringResource(R.string.proxy_xray_batch_delete_message),
+            onDismiss = { pendingBatch = emptyList() },
+            nodes = targets
+        ) {
+            if (pendingBatch === targets) {
+                pendingBatch = emptyList()
+                onDeleteNodes(targets.mapTo(mutableSetOf()) { it.id })
+            }
+        }
+    }
+    val target = deletable.firstOrNull { it.id == deleteId }
+    if (target != null && onDelete != null) {
         XrayDeleteDialog(stringResource(R.string.proxy_xray_delete_selected_message, target.label), { deleteId = null }) {
             deleteId = null
             onDelete(target.id)
@@ -425,12 +504,28 @@ private fun XrayNodePicker(
 }
 
 @Composable
-private fun XrayDeleteDialog(message: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+private fun XrayDeleteDialog(
+    message: String,
+    onDismiss: () -> Unit,
+    nodes: List<XrayNodeOption> = emptyList(),
+    onConfirm: () -> Unit
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(Radius.xl),
-        title = { Text(stringResource(R.string.proxy_xray_delete_title)) },
-        text = { Text(message) },
+        title = {
+            Text(if (nodes.isEmpty()) stringResource(R.string.proxy_xray_delete_title)
+                else stringResource(R.string.proxy_xray_batch_delete_title, nodes.size))
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Text(message)
+                nodes.forEach { Text(it.label) }
+            }
+        },
         confirmButton = {
             TextButton(onClick = onConfirm) {
                 Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
@@ -560,4 +655,7 @@ private fun xrayErrorResource(error: XrayError): Int = when (error) {
     XrayError.RESPONSE -> R.string.proxy_xray_error_response
     XrayError.TIMEOUT -> R.string.proxy_xray_error_timeout
     XrayError.PROBE -> R.string.proxy_xray_error_probe
+    XrayError.BATCH_INCOMPLETE -> R.string.proxy_xray_batch_incomplete
+    XrayError.NETWORK_CHANGED -> R.string.proxy_xray_test_network_changed
+    XrayError.OFFLINE -> R.string.xray_health_status_offline
 }

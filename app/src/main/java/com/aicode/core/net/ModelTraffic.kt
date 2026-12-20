@@ -2,9 +2,11 @@ package com.aicode.core.net
 
 import com.aicode.core.util.FileLogger
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
@@ -13,7 +15,9 @@ import okhttp3.EventListener
 import okhttp3.Protocol
 import okhttp3.Response
 
-internal object ModelHttpRequest
+internal object ModelHttpRequest {
+    object Isolated
+}
 
 internal class ModelTraffic(private val now: () -> Long = System::nanoTime) {
     private var route: LoopbackProxy? = null
@@ -78,6 +82,8 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
     private var connecting = 0L
     private var connectMs: Long? = null
     private var connection: Connection? = null
+    private var reuse = "unknown"
+    private var status: Int? = null
     private var protocol: Protocol? = null
     private var route = "unknown"
     private var local: LoopbackProxy? = null
@@ -96,6 +102,7 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
             else -> "other_${proxy.type()}"
         }
         if (call.request().tag(ModelHttpRequest::class.java) != null) traffic.enter(local, token)
+        status = null
         accepted = true
     }
 
@@ -103,6 +110,7 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
         connecting = System.nanoTime()
         connectMs = null
         connection = null
+        reuse = "unknown"
         protocol = null
         phase = "connect"
         bind(call, proxy)
@@ -121,6 +129,8 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
 
     override fun connectionAcquired(call: Call, connection: Connection) {
         this.connection = connection
+        val previous = seenConnections.put(connection, WeakReference(connection))
+        reuse = if (previous?.get() === connection) "confirmed" else "first_seen"
         protocol = connection.protocol()
         phase = "exchange"
         bind(call, connection.route().proxy)
@@ -129,6 +139,7 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
 
     override fun responseHeadersEnd(call: Call, response: Response) {
         phase = "body"
+        status = response.code
         accepted = response.isSuccessful
     }
 
@@ -148,8 +159,14 @@ internal class RouteEventListener(private val traffic: ModelTraffic = AppProxy.m
         val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
         val stage = if (error == null) "callEnd" else "callFailed"
         val connectionId = connection?.let { System.identityHashCode(it).toString(16) } ?: "none"
+        val isolated = call.request().tag(ModelHttpRequest.Isolated::class.java) != null
         FileLogger.i("OkHttp", "call=${System.identityHashCode(call).toString(16)} route=$route connection=$connectionId " +
+            "isolated=$isolated reuse=$reuse status=${status ?: "none"} " +
             "protocol=${protocol ?: "unknown"} phase=$phase stage=$stage canceled=$canceled totalMs=$elapsed" +
             (connectMs?.let { " connectMs=$it" } ?: "") + if (error == null) "" else " fault=${fault ?: "other"}")
+    }
+
+    private companion object {
+        val seenConnections = Collections.synchronizedMap(WeakHashMap<Connection, WeakReference<Connection>>())
     }
 }

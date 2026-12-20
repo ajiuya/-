@@ -4,7 +4,9 @@ import com.aicode.core.net.AppProxy
 import com.aicode.core.net.ModelHttpRequest
 import com.aicode.core.net.TransportFault
 import com.aicode.core.net.transportFault
+import kotlinx.coroutines.asContextElement
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -17,8 +19,43 @@ import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
 import java.io.IOException
+import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import kotlin.coroutines.CoroutineContext
+
+private val subagentConnections = ThreadLocal<SubagentHttpPool?>()
+
+internal class SubagentHttpPool : AutoCloseable {
+    private var routeId = AppProxy.embedded?.routeId
+    private var pool = ConnectionPool(1, 30, TimeUnit.SECONDS)
+    val context: CoroutineContext = subagentConnections.asContextElement(this)
+
+    @Synchronized
+    fun scopedClient(client: OkHttpClient): OkHttpClient {
+        // OkHttp 可在调用动态 ProxySelector 前复用已有连接，不能只清理主池。
+        val current = AppProxy.embedded?.routeId
+        if (current !== routeId) {
+            pool.evictAll()
+            pool = ConnectionPool(1, 30, TimeUnit.SECONDS)
+            routeId = current
+        }
+        return client.newBuilder().connectionPool(pool).addNetworkInterceptor { chain ->
+            if (current !== AppProxy.embedded?.routeId && client.proxy == null && client.proxySelector === AppProxy.selector) {
+                val url = chain.request().url
+                val actual = chain.connection()?.route()?.proxy
+                val selected = AppProxy.withRequestUrl(url) { AppProxy.selector.select(url.toUri()).single() }
+                if (actual != selected || AppProxy.embeddedFor(url) != null && actual !== selected) {
+                    throw ProtocolException("Proxy route changed")
+                }
+            }
+            chain.proceed(chain.request())
+        }.build()
+    }
+
+    @Synchronized
+    override fun close() = pool.evictAll()
+}
 
 /** Selects a protocol for each new model call. Selecting a transport never submits an extra request. */
 internal class ProviderHttpCallFactory(
@@ -59,10 +96,21 @@ internal class ProviderHttpCallFactory(
         .build()
 
     override fun newCall(request: Request): Call {
-        val tagged = request.newBuilder().tag(ModelHttpRequest::class.java, ModelHttpRequest).build()
-        if (!request.url.isHttps || mayRewriteUrl()) return client.newCall(tagged)
-        val cooldown = currentCooldown(Origin(request.url)) ?: return automatic.newCall(tagged)
-        return http1.newCall(tagged.newBuilder().tag(Cooldown::class.java, cooldown).build())
+        val manageProtocol = request.url.isHttps && !mayRewriteUrl()
+        val cooldown = if (manageProtocol) currentCooldown(Origin(request.url)) else null
+        val selected = when {
+            !manageProtocol -> client
+            cooldown != null -> http1
+            else -> automatic
+        }
+        val pool = subagentConnections.get()
+        val tagged = request.newBuilder()
+            .tag(ModelHttpRequest::class.java, ModelHttpRequest)
+            .tag(ModelHttpRequest.Isolated::class.java, if (pool != null) ModelHttpRequest.Isolated else null)
+            .tag(Cooldown::class.java, cooldown)
+            .build()
+        val scoped = pool?.scopedClient(selected) ?: selected
+        return scoped.newCall(tagged)
     }
 
     private fun observeExchange(chain: Interceptor.Chain): Response {

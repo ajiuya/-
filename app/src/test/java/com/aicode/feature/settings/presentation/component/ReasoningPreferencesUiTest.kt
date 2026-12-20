@@ -106,6 +106,19 @@ class ReasoningPreferencesUiTest {
         assertTrue(otherChanges.isEmpty())
     }
 
+    @Test(timeout = 30_000)
+    fun subagentRecoveryDoesNotTurnOnMainChatOrChangeProxyPreferences() = render {
+        assertFalse(hasSetting(R.string.settings_stream_recovery_limit))
+        toggle(R.string.settings_subagent_stream_recovery)
+        assertEquals(StreamRecoverySettings(subagentsEnabled = true), recovery)
+        assertTrue(hasSetting(R.string.settings_stream_recovery_limit))
+        toggle(R.string.settings_stream_recovery)
+        toggle(R.string.settings_subagent_stream_recovery)
+        assertEquals(StreamRecoverySettings(enabled = true), recovery)
+        assertTrue(hasSetting(R.string.settings_stream_recovery_limit))
+        assertTrue(otherChanges.isEmpty())
+    }
+
     private class PreferencesUi(
         private val activity: ComponentActivity,
         private val view: ComposeView,

@@ -76,6 +76,37 @@ class XrayShareLinkTest {
     }
 
     @Test
+    fun omittedSniUsesTheFirstTransportDomainWithoutChangingTheDialAddress() {
+        for (server in listOf("192.0.2.8", "[2001:db8::8]", address)) {
+            val outbound = XrayNode.parse(vmessLink {
+                put("add", server); put("net", "tcp"); put("type", "http"); put("tls", "tls")
+                put("host", "edge.example.test, other.example.test")
+            }).outbound()
+            assertEquals(JsonPrimitive(server.removeSurrounding("[", "]")), outbound.getValue("settings").jsonObject["address"])
+            val stream = outbound.getValue("streamSettings").jsonObject
+            assertEquals(JsonPrimitive("edge.example.test"), stream.getValue("tlsSettings").jsonObject["serverName"])
+        }
+        val numericHost = XrayNode.parse(vmessLink {
+            put("net", "tcp"); put("type", "http"); put("tls", "tls"); put("host", "192.0.2.1, other.example.test")
+        }).outbound().getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive(address), numericHost.getValue("tlsSettings").jsonObject["serverName"])
+    }
+
+    @Test
+    fun realityUsesTransportAuthorityForMissingSniButNeverOverridesExplicitSni() {
+        val base = "vless://$id@192.0.2.9:443?security=reality&pbk=${"A".repeat(43)}"
+        for (transport in listOf("type=grpc&authority=edge.example.test", "type=xhttp&host=edge.example.test")) {
+            for (extra in listOf("", "&sni=$sni")) {
+                val outbound = XrayNode.parse("$base&$transport$extra").outbound()
+                val stream = outbound.getValue("streamSettings").jsonObject
+                assertEquals(JsonPrimitive(if (extra.isEmpty()) "edge.example.test" else sni),
+                    stream.getValue("realitySettings").jsonObject["serverName"])
+                assertEquals(JsonPrimitive("192.0.2.9"), outbound.getValue("settings").jsonObject["address"])
+            }
+        }
+    }
+
+    @Test
     fun httpHeaderRejectsUnsafeFieldsAndConflictingTransports() {
         for (host in listOf("invalid host", "a.test,,b.test", "host.test\r\nX: 1", "a.test/extra", "user@host.test")) {
             assertRejected(vmessLink { put("net", "tcp"); put("type", "http"); put("host", host) })

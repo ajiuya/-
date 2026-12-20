@@ -211,6 +211,27 @@ ANDROID_HOME=/root/android/sdk \
 Gradle 最大堆只是 Gradle JVM 的堆上限，不是总内存上限；测试 JVM、原生工具和系统自身仍会额外占用内存。增加 worker、测试进程数、开启并行或常驻都会增加占用，请按设备余量选择参数，避免同时启动多次构建。配置缓存兼容性问题按警告处理，启用后仍可能影响既有项目的构建行为。
 :::
 
+### CHROOT 热构建
+
+在可信项目根目录运行 `aicode gradle`，它只调用当前目录下可执行的 `./gradlew`，沿用项目、手机构建面板和命令行参数。请先准备好该项目通常需要的 JDK、SDK 和依赖。以下任务名以本仓库为例，其他项目请换成自己的任务名。
+
+```bash
+# 一次提交单测和打包，共享同一个 Gradle 任务图
+aicode gradle :app:testUniversalDebugUnitTest :app:assembleUniversalDebug
+
+# 必须先通过指定测试再打包：分两次调用 Wrapper，各组参数独立
+aicode gradle --profile :app:testUniversalDebugUnitTest --tests '*ChrootRuntimeManagerTest' \
+  --next --profile :app:assembleUniversalDebug
+
+# 在交互终端中反复检查编译
+aicode gradle --warm :app:compileUniversalDebugKotlin
+```
+
+- `--next` 前后各是一组完整参数。各组在同一任务内串行运行，任一组失败就返回该组退出码，不执行后续组。`--tests` 只筛选执行的用例，不会缩小测试源码的编译范围。
+- `--warm` 必须紧跟 `gradle`，需要交互终端和 `/bin/bash`。首次构建成功后，改完代码输入小写 `r` 并回车，才会用相同参数重跑全部组。输入 `q`、其他内容、收到 EOF 或等待 5 分钟都会结束等待；不会自动监视文件或重试失败的任务。
+- 每组结束后，`[gradle 1]` 等状态行会显示该次调用耗时和退出码。需要拆分编译、KSP、单测、DEX 和打包耗时时，在对应组加 `--profile`，查看 Gradle 提示的 `build/reports/profile/` 报告。`UP-TO-DATE` 和 `FROM-CACHE` 不代表重新执行了测试。
+- 启用常驻 Gradle 进程且 JDK、JVM 参数兼容时，同一任务内的后续组有机会复用进程。独立 CHROOT 任务结束后会清理该任务的进程组，不能保证下次还能复用。退出 `--warm` 只结束等待，不会主动停止其他构建进程。
+
 ### 本仓库的测试运行环境
 
 测试依赖采用官方 Robolectric 4.18，原生 SQLite 与原生图形运行时支持 Linux ARM64。旧 4.15.1 在该架构缺少原生运行时，可能在进入 Room 业务断言前就失败；仅升级 Java 不能补齐该原生库。首次运行新版测试需要从项目既有仓库准备对应测试依赖与 Android SDK JAR，不需要为此更换系统或安装非官方原生补丁。

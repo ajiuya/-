@@ -67,6 +67,7 @@ private val AttachmentThumbSize = 44.dp
 @Composable
 internal fun MessageAttachmentList(
     attachments: List<AgentAttachment>,
+    inlineMessageId: String? = null,
     onClick: ((AgentAttachment) -> Unit)? = null
 ) {
     Column(
@@ -75,14 +76,18 @@ internal fun MessageAttachmentList(
             .padding(top = Spacing.xs),
         verticalArrangement = Arrangement.spacedBy(Spacing.xs)
     ) {
-        attachments.forEach { attachment ->
-            MessageAttachmentRow(attachment = attachment, onClick = onClick)
+        attachments.forEachIndexed { index, attachment ->
+            if (inlineMessageId != null && attachment.inlineHtmlId != null) {
+                InlineHtmlAttachment(inlineMessageId, index, attachment, onClick)
+            } else {
+                MessageAttachmentRow(attachment, onClick)
+            }
         }
     }
 }
 
 @Composable
-private fun MessageAttachmentRow(
+internal fun MessageAttachmentRow(
     attachment: AgentAttachment,
     onClick: ((AgentAttachment) -> Unit)? = null
 ) {

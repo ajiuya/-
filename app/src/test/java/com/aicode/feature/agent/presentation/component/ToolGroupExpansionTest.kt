@@ -22,6 +22,22 @@ class ToolGroupExpansionTest {
     private fun List<ChatRenderItem>.header() = first { it.turnHeader != null }
 
     @Test
+    fun htmlCardsAndPreviewsKeepOneAttachmentItemAndOriginalMessageIdentity() {
+        val html = AgentAttachment("sent", "~/page.html", "/tmp/page", "text/plain", 42, false, "a".repeat(64))
+        val text = AgentAttachment("note.txt", "~/note.txt", "/tmp/note", "text/plain", 10, false)
+        val attachments = listOf(text, html, html.copy(containerPath = "~/next.htm", inlineHtmlId = "b".repeat(64)))
+        val sent = tool("tool_send").copy(toolName = "sendFile", attachments = attachments)
+        val messages = listOf(user("u0"), sent, assistant("answer"))
+        for (expanded in listOf(true, false)) {
+            val rendered = flattenChatProcesses(items(messages, mapOf("turn:u0" to expanded)))
+            val item = rendered.single { it.message.attachments.isNotEmpty() }
+            assertEquals("tool_send#attachments", item.key)
+            assertEquals(sent.id, item.message.inlineHtmlMessageId())
+            assertEquals(attachments, item.message.attachments)
+        }
+    }
+
+    @Test
     fun runningToolsAreIndependentRowsWithoutProcessHeader() {
         val rendered = flattenChatProcesses(items(
             listOf(user("u0"), tool("t1"), tool("t2")), activeTurnKey = "turn:u0"

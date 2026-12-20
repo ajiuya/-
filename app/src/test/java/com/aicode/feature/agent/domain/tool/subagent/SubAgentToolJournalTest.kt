@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.tool.subagent
 import android.content.Context
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
+import com.aicode.feature.agent.domain.memory.ProjectMemoryCapture
+import com.aicode.feature.agent.domain.memory.ProjectMemoryIdentity
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.subagent.AgentDefinitionRepository
 import com.aicode.feature.agent.domain.subagent.SubAgentEvent
@@ -20,7 +22,9 @@ import io.mockk.mockkObject
 import io.mockk.Runs
 import io.mockk.unmockkObject
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -126,8 +130,11 @@ class SubAgentToolJournalTest {
                 received += it
             }
         }
-        val result = boundary.task.executeWithContext(mapOf("prompt" to JsonPrimitive(prompt)), context("parent"))
+        val capture = ProjectMemoryCapture(ProjectMemoryIdentity("remote_ssh", projectRoot = "/work"), "channel") {}
+        val result = boundary.task.executeWithContext(mapOf("prompt" to JsonPrimitive(prompt)),
+            context("parent").copy(projectMemoryCapture = capture))
         assertTrue(result is ToolResult.Success)
+        assertEquals("channel", received.single().spawnChannelGeneration)
         val stored = fixture.interactions.getAllOnce().single()
         assertEquals("SPAWNED", stored.kind)
         assertEquals("PARENT", stored.origin)
@@ -135,6 +142,43 @@ class SubAgentToolJournalTest {
         assertEquals(stored.subSessionId, received.single().subSessionId)
         assertEquals(setOf(stored.subSessionId), fixture.bus.activeSubSessionIds.value)
         assertEquals(1, fixture.bus.activeCount)
+    }
+
+    @Test
+    fun cancelledSpawnWithFullBufferRejectsWaitersAndPreservesOtherReservations() = runTest {
+        val boundary = Boundary()
+        val bus = boundary.fixture.bus
+        val unblock = CompletableDeferred<Unit>()
+        val received = mutableListOf<SubAgentEventType>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            bus.events.collect {
+                received += it.type
+                unblock.await()
+            }
+        }
+        repeat(65) { bus.emit(SubAgentEvent("child", "parent", SubAgentEventType.MESSAGE_FROM_PARENT, "queued")) }
+        assertEquals(1, received.size)
+        assertTrue(bus.tryReserveSlots(1))
+        val dispatch = launch {
+            boundary.task.executeWithContext(mapOf("prompt" to JsonPrimitive("pending")), context("parent"))
+        }
+        testScheduler.runCurrent()
+        assertTrue(dispatch.isActive)
+        val child = bus.activeSubSessionIds.value.single()
+        val registration = requireNotNull(bus.pendingSpawn(child)?.spawnRegistration)
+        assertFalse(registration.isCompleted)
+        assertEquals(2, bus.activeCount)
+        dispatch.cancelAndJoin()
+        assertTrue(bus.activeSubSessionIds.value.isEmpty())
+        assertEquals(null, bus.pendingSpawn(child))
+        assertTrue(registration.isCompleted)
+        assertFalse(registration.await())
+        assertEquals(1, bus.activeCount)
+        bus.releaseSlots(1)
+        assertEquals(0, bus.activeCount)
+        unblock.complete(Unit)
+        testScheduler.runCurrent()
+        assertEquals(List(65) { SubAgentEventType.MESSAGE_FROM_PARENT }, received)
     }
 
     @Test

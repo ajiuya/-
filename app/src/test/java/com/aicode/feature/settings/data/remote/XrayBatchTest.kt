@@ -3,12 +3,17 @@ package com.aicode.feature.settings.data.remote
 import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
 import com.aicode.feature.settings.domain.model.XrayNode
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.ProtocolException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +44,7 @@ class XrayBatchTest {
         var running = false
         var stopped = 0
         var rejectStop = false
+        var rejectStart = false
         val configs = mutableListOf<JsonObject>()
         val core = XrayCore { request ->
             val message = Json.parseToJsonElement(request).jsonObject
@@ -47,6 +53,7 @@ class XrayBatchTest {
                     assertFalse(running)
                     val config = message.getValue("payload").jsonObject.getValue("xrayJson").jsonPrimitive.content
                     configs += Json.parseToJsonElement(config).jsonObject
+                    check(!rejectStart)
                     running = true
                 }
                 "getXrayState" -> Unit
@@ -66,7 +73,7 @@ class XrayBatchTest {
         val nodes = listOf(XrayNode.parse("vmess://" + Base64.getEncoder().encodeToString(vmess.toByteArray()))) + List(63, ::node)
         val fixture = ProbeCore()
         val results = mutableListOf<Int>()
-        val barrier = CountDownLatch(5)
+        val barrier = CountDownLatch(8)
         fixture.core.pingGroups(nodes, XrayProbe.LATENCY, probe = { proxy ->
             val settings = fixture.configs.last()
             val inbounds = settings.getValue("inbounds").jsonArray.map { it.jsonObject }
@@ -100,8 +107,101 @@ class XrayBatchTest {
             assertEquals(index + 1, fixture.stopped)
             results += group.toList()
         }
-        assertEquals(List(12) { 5 } + 4, fixture.configs.map { it.getValue("inbounds").jsonArray.size })
+        assertEquals(List(8) { 8 }, fixture.configs.map { it.getValue("inbounds").jsonArray.size })
         assertEquals(listOf(0, XrayCore.TIMED_OUT, XrayCore.BAD_RESPONSE, XrayCore.FAILED) + (4..63), results)
+    }
+
+    @Test(timeout = 10000)
+    fun fastResultsArriveBeforeTheSlowNodeAndOnlyCommitAfterShutdown() = runBlocking {
+        val fixture = ProbeCore()
+        val waiting = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val quick = CountDownLatch(4)
+        val started = AtomicInteger()
+        val positions = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+        val final = mutableListOf<Int>()
+        val job = launch(Dispatchers.IO) {
+            fixture.core.pingGroups(List(5, ::node), XrayProbe.LATENCY, probe = {
+                if (started.incrementAndGet() == 1) {
+                    waiting.complete(Unit)
+                    release.await()
+                    900L
+                } else 35L
+            }, onProgress = { position, result ->
+                assertTrue(fixture.running)
+                check(positions.put(position, result) == null)
+                if (result == 35) quick.countDown()
+            }) { _, group ->
+                assertFalse(fixture.running)
+                final += group.toList()
+            }
+        }
+        waiting.await()
+        try {
+            assertTrue(quick.await(4, TimeUnit.SECONDS))
+            assertEquals(4, positions.size)
+            assertTrue(final.isEmpty())
+        } finally {
+            release.complete(Unit)
+            job.join()
+        }
+        assertEquals(5, final.size)
+        assertEquals(final, (0..4).map { positions[it] })
+        assertEquals(1, fixture.stopped)
+    }
+
+    @Test
+    fun coreStartFailureIsNotAttributedToRemoteConnections() = runBlocking {
+        val fixture = ProbeCore().apply { rejectStart = true }
+        val results = mutableListOf<Int>()
+        fixture.core.pingGroups(List(9, ::node), XrayProbe.LATENCY, probe = { 85L }) { index, group ->
+            assertFalse(fixture.running)
+            if (index == 0) fixture.rejectStart = false
+            results += group.toList()
+        }
+        assertEquals(List(8) { XrayCore.START_FAILED } + 85, results)
+        assertEquals(2, fixture.stopped)
+    }
+
+    @Test
+    fun transientManualFailuresCanRetryOnceButNeverExtendTheDeadline() = runTest {
+        val proxy = LoopbackProxy.allocateProbes(1).single()
+        for (failure in listOf(EOFException(), ConnectException(), SocketException("Connection reset"),
+            SocketException("SOCKS: Connection refused"))) {
+            val timeouts = mutableListOf<Long>()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            val latency = probeManualLatency(proxy, deadline, 1) { current, timeout, target ->
+                assertTrue(proxy === current)
+                assertEquals(XrayProbe.LATENCY, target)
+                timeouts += timeout
+                if (timeouts.size == 1) throw failure
+                37L
+            }
+            assertEquals(37L, latency)
+            assertEquals(2, timeouts.size)
+            assertTrue(timeouts.first() in 1L..5000L && timeouts.last() in 1L..timeouts.first())
+        }
+        for (failure in listOf(SocketTimeoutException(), ProtocolException(), SocketException("SOCKS authentication failed"),
+            SSLHandshakeException("connection reset"), IOException("unclassified"), EOFException())) {
+            var attempts = 0
+            val result = runCatching {
+                probeManualLatency(proxy, System.nanoTime() + TimeUnit.SECONDS.toNanos(5), 1) { _, _, _ ->
+                    attempts++
+                    throw failure
+                }
+            }
+            assertTrue(result.exceptionOrNull() === failure)
+            assertEquals(if (failure is EOFException) 2 else 1, attempts)
+        }
+        var attempts = 0
+        val result = runCatching {
+            probeManualLatency(proxy, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100), 1) { _, _, _ ->
+                attempts++
+                throw EOFException()
+            }
+        }
+        assertTrue(result.exceptionOrNull() is EOFException)
+        assertEquals(1, attempts)
     }
 
     @Test(timeout = 10000)
@@ -109,7 +209,7 @@ class XrayBatchTest {
         val fixture = ProbeCore()
         val entered = CompletableDeferred<Unit>()
         val job = launch {
-            fixture.core.pingGroups(List(6, ::node), XrayProbe.LATENCY, probe = {
+            fixture.core.pingGroups(List(9, ::node), XrayProbe.LATENCY, probe = {
                 entered.complete(Unit)
                 awaitCancellation()
             }) { _, _ -> throw AssertionError("Late result") }
@@ -126,13 +226,36 @@ class XrayBatchTest {
         val fixture = ProbeCore().apply { rejectStop = true }
         assertThrows(IllegalStateException::class.java) {
             runBlocking {
-                fixture.core.pingGroups(List(6, ::node), XrayProbe.LATENCY, probe = { 7L }) { _, _ ->
+                fixture.core.pingGroups(List(9, ::node), XrayProbe.LATENCY, probe = { 7L }) { _, _ ->
                     throw AssertionError("Cleanup not confirmed")
                 }
             }
         }
         assertEquals(1, fixture.configs.size)
         assertEquals(1, fixture.stopped)
+        val replacement = ProbeCore()
+        try {
+            for (target in XrayProbe.entries) {
+                assertThrows(IllegalStateException::class.java) {
+                    runBlocking {
+                        replacement.core.pingGroups(listOf(node(1)), target, probe = { 11L }) { _, _ ->
+                            throw AssertionError("Previous core is still running")
+                        }
+                    }
+                }
+            }
+            assertTrue(replacement.configs.isEmpty())
+            assertTrue(fixture.running)
+        } finally {
+            fixture.rejectStop = false
+            runBlocking {
+                replacement.core.pingGroups(listOf(node(1)), XrayProbe.LATENCY, probe = { 11L }) { _, delays ->
+                    assertArrayEquals(intArrayOf(11), delays)
+                }
+            }
+        }
+        assertFalse(fixture.running)
+        assertEquals(1, replacement.configs.size)
     }
 
     @Test

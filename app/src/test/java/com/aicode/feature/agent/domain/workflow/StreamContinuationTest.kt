@@ -63,6 +63,23 @@ class StreamContinuationTest {
     }
 
     @Test
+    fun childUsesItsOwnOptInIncludingDuringNetworkWait() = runTest {
+        assertNull(waitForContinuation(1, settings, network, subagent = true) {})
+        settings.value = StreamRecoverySettings(subagentsEnabled = true)
+        assertNull(waitForContinuation(1, settings, network) {})
+        var waits = 0
+        val pending = async { waitForContinuation(1, settings, network, subagent = true) { waits++ } }
+        testScheduler.runCurrent()
+        assertEquals(1, waits)
+        settings.value = StreamRecoverySettings(enabled = true)
+        assertNull(pending.await())
+        assertEquals(0L, testScheduler.currentTime)
+        network.value = NetworkStatus.Snapshot()
+        settings.value = StreamRecoverySettings(subagentsEnabled = true)
+        assertEquals(settings.value, waitForContinuation(1, settings, network, subagent = true) {})
+    }
+
+    @Test
     fun stoppingOrDisablingWhileWaitingDoesNotSendAfterNetworkReturns() = runTest {
         var sends = 0
         suspend fun attempt() {

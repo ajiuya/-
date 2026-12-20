@@ -23,6 +23,9 @@ import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
@@ -352,6 +355,31 @@ class LoopbackProxyTest {
             }
         }
         assertNull(AppProxy.embedded)
+    }
+
+    @Test(timeout = 20000)
+    fun concurrentManualChecksUseOnlyTheirOwnAuthenticatedSocksListener() = runBlocking {
+        val routes = LoopbackProxy.allocateProbes(XrayProbe.LATENCY.batchSize)
+        assertEquals(8, routes.map { it.socksPort }.distinct().size)
+        val responses = routes.mapIndexed { index, route ->
+            async(Dispatchers.IO) {
+                val status = if (index % 2 == 0) "204 No Content" else "200 OK\r\nContent-Length: 0"
+                var accepted = false
+                withSocksServer(URI(XrayProbe.LATENCY.url), status, route) { builder ->
+                    runBlocking {
+                        route.awaitReady(System.nanoTime() + TimeUnit.SECONDS.toNanos(2))
+                        accepted = try {
+                            measureXrayLatency(route, 4000, XrayProbe.LATENCY, builder) >= 1L
+                        } catch (_: ProtocolException) {
+                            false
+                        }
+                    }
+                }
+                accepted
+            }
+        }.awaitAll()
+        assertEquals(List(8) { it % 2 == 0 }, responses)
+        assertTrue(AppProxy.embedded === proxy)
     }
 
     @Test(timeout = 10000)

@@ -26,8 +26,11 @@ data class StreamRecoverySettings(
     val limit: Int = 3,
     val waitForNetwork: Boolean = true,
     val showStatus: Boolean = true,
-    val checkProxy: Boolean = true
-)
+    val checkProxy: Boolean = true,
+    val subagentsEnabled: Boolean = false
+) {
+    fun enabledFor(subagent: Boolean): Boolean = if (subagent) subagentsEnabled else enabled
+}
 
 /** App 启动（含切换工作区）时进入哪个会话。 */
 enum class StartupSessionMode {
@@ -68,6 +71,7 @@ class GeneralSettingsRepository @Inject constructor(
         private val STREAM_IDLE_TIMEOUT_SEC_KEY = intPreferencesKey("stream_idle_timeout_sec")
         private val MAX_NETWORK_RETRIES_KEY = intPreferencesKey("max_network_retries")
         private val STREAM_RECOVERY = booleanPreferencesKey("stream_recovery")
+        private val SUBAGENT_STREAM_RECOVERY = booleanPreferencesKey("subagent_stream_recovery")
         private val STREAM_LIMIT = intPreferencesKey("stream_recovery_limit")
         private val STREAM_WAIT = booleanPreferencesKey("stream_recovery_wait")
         private val STREAM_STATUS = booleanPreferencesKey("stream_recovery_status")
@@ -109,6 +113,7 @@ class GeneralSettingsRepository @Inject constructor(
         val defaults = StreamRecoverySettings()
         return StreamRecoverySettings(
             enabled = prefs[STREAM_RECOVERY] ?: defaults.enabled,
+            subagentsEnabled = prefs[SUBAGENT_STREAM_RECOVERY] ?: defaults.subagentsEnabled,
             limit = (prefs[STREAM_LIMIT] ?: defaults.limit).coerceIn(1, 3),
             waitForNetwork = prefs[STREAM_WAIT] ?: defaults.waitForNetwork,
             showStatus = prefs[STREAM_STATUS] ?: defaults.showStatus,
@@ -122,6 +127,7 @@ class GeneralSettingsRepository @Inject constructor(
         context.generalDataStore.edit { prefs ->
             val settings = change(recoverySettings(prefs))
             prefs[STREAM_RECOVERY] = settings.enabled
+            prefs[SUBAGENT_STREAM_RECOVERY] = settings.subagentsEnabled
             prefs[STREAM_LIMIT] = settings.limit.coerceIn(1, 3)
             prefs[STREAM_WAIT] = settings.waitForNetwork
             prefs[STREAM_STATUS] = settings.showStatus

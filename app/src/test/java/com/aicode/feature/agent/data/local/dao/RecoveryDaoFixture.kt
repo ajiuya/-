@@ -140,8 +140,9 @@ internal class RecoveryDaoFixture {
         override suspend fun clearRecoveryHold(sessionId: String) = super<AgentRecoveryDao>.clearRecoveryHold(sessionId)
         override suspend fun reserveStreamContinuation(
             runId: String, ownerFence: String, marker: RecoveryStep, inputId: String, text: String,
-            resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long
-        ) = super<AgentRecoveryDao>.reserveStreamContinuation(runId, ownerFence, marker, inputId, text, resultIds, limit, outputTokens, now)
+            resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long,
+            child: com.aicode.feature.agent.domain.recovery.ChildStreamBinding?
+        ) = super<AgentRecoveryDao>.reserveStreamContinuation(runId, ownerFence, marker, inputId, text, resultIds, limit, outputTokens, now, child)
         override suspend fun incrementRecoveryBudget(runId: String, ownerFence: String, outputTokens: Int, chars: Int, now: Long) =
             super<AgentRecoveryDao>.incrementRecoveryBudget(runId, ownerFence, outputTokens, chars, now)
         override suspend fun retireRequest(request: RecoveryRequestEntity, status: String, now: Long) =

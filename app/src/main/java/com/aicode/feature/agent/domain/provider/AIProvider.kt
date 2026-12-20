@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.model.ReasoningCapability
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.settings.domain.model.ProviderKey
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -16,8 +17,11 @@ internal class StreamOutputFence : AbstractCoroutineContextElement(Key) {
     @Volatile var blocked = false
         private set
 
+    var verifyAdmission: (suspend () -> Boolean)? = null
     fun block() { blocked = true }
 }
+
+internal class StreamContinuationExpiredException : IllegalStateException()
 
 data class AIResponse(
     val content: String,
@@ -183,11 +187,19 @@ interface AIProvider {
         block: suspend () -> T
     ): T {
         val limiter = requestConcurrencyLimiter
+        // 等待并发名额期间，父子关系、用户设置或本轮运行可能已失效。
+        val verify = currentCoroutineContext()[StreamOutputFence]?.verifyAdmission
+        val admit: suspend () -> Unit = if (verify == null) onAdmitted else {
+            {
+                if (!verify()) throw StreamContinuationExpiredException()
+                onAdmitted()
+            }
+        }
         if (limiter == null) {
-            onAdmitted()
+            admit()
             return block()
         }
-        return limiter.withPermit(providerId, maxConcurrentRequests, onQueued, onAdmitted, block)
+        return limiter.withPermit(providerId, maxConcurrentRequests, onQueued, admit, block)
     }
 
     /**

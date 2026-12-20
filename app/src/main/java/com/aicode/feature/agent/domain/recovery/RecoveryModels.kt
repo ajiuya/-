@@ -87,6 +87,9 @@ data class RecoveryRun(
 @Serializable
 data class RecoveryStep(val step: Int, val revision: Long)
 
+// 只在当前运行内传递；普通通知和从历史恢复的请求不能自行推导派发身份。
+data class ChildStreamBinding(val startId: String, val spawnId: String? = null)
+
 @Serializable
 data class RecoveryToolCall(val toolCallId: String, val toolName: String)
 

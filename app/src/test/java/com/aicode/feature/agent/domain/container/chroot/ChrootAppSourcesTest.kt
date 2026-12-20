@@ -256,6 +256,7 @@ class ChrootAppSourcesTest {
         assertTrue(script.contains("install_scenario_node()"))
         assertTrue(script.contains("chroot_android_install()"))
         assertTrue(script.contains("chroot_mirror_menu()"))
+        assertTrue(script.contains("chroot_gradle()"))
         assertTrue(script.contains("--first-run"))
         assertFalse(script.contains("provision.sh"))
         assertTrue(entry.canExecute())

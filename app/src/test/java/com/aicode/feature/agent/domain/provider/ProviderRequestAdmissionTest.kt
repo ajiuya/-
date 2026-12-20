@@ -120,6 +120,27 @@ class ProviderRequestAdmissionTest(private val protocol: ProviderStreamTimeoutTe
         assertEquals(1, harness.calls.size)
     }
 
+    @Test fun revokedContinuationWhileQueuedCannotReachApiOrConsumeNextPermit() = runTest {
+        val holder = launch(start = CoroutineStart.UNDISPATCHED) {
+            limiter.withPermit("shared", 1) { awaitCancellation() }
+        }
+        val events = CopyOnWriteArrayList<AIStreamChunk>()
+        val harness = Harness()
+        var current = true
+        val fence = StreamOutputFence().apply { verifyAdmission = { current } }
+        val queued = async(fence, start = CoroutineStart.UNDISPATCHED) {
+            runCatching { harness.provider.completeStream("", emptyList()).toList(events) }.exceptionOrNull()
+        }
+        assertEquals(listOf(AIStreamChunk.RequestQueued(1)), events.toList())
+        current = false
+        holder.cancelAndJoin()
+        assertTrue(queued.await() is StreamContinuationExpiredException)
+        assertTrue(harness.calls.isEmpty())
+        assertEquals(listOf(AIStreamChunk.RequestQueued(1)), events.toList())
+        assertEquals(AIStreamChunk.RequestStarted, harness.provider.completeStream("", emptyList()).toList().first())
+        assertEquals(1, harness.calls.size)
+    }
+
     @Test fun keyFailoverKeepsLogicalPermitWithoutReadmission() = runTest {
         val switching = CompletableDeferred<Unit>()
         val switchAllowed = CompletableDeferred<Unit>()

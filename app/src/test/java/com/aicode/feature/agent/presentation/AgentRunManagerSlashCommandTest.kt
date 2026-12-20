@@ -33,6 +33,7 @@ import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -57,6 +58,7 @@ import kotlin.time.Duration.Companion.seconds
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -181,7 +183,7 @@ class AgentRunManagerSlashCommandTest {
         val seq = notification.fixture.notifications.enqueue(PARENT, PendingNotification(
             AgentNotificationKind.BACKGROUND_TASK, "terminal", "Finished", NotificationOutcome.COMPLETED))
         notification.manager.executeAgentRequestStream("/usage", projectRoot = ROOT, targetSessionId = PARENT, notificationSeqs = listOf(seq)).join()
-        notification.assertWorkflow("/usage")
+        assertFalse(notification.assertWorkflow("/usage").context.allowStreamRecovery)
         notification.assertUser("/usage")
         notification.assertPayload("/usage", seqs = listOf(seq))
         coVerify(exactly = 1) { notification.fixture.persistence.persist(PARENT, MessageRole.USER, "/usage",
@@ -222,6 +224,7 @@ class AgentRunManagerSlashCommandTest {
         assertTrue(body.contains("partial draft"))
         val turn = h.assertWorkflow(body, original = "/usage")
         assertTrue(turn.context.requireFreshFileRead)
+        assertFalse(turn.context.allowStreamRecovery)
         assertEquals("resume_resumed", turn.context.inputMessageId)
         h.assertUser("/usage")
         coVerify(exactly = 1) { h.fixture.persistence.persist(PARENT, MessageRole.USER, "/usage", id = "resume_resumed",
@@ -240,6 +243,8 @@ class AgentRunManagerSlashCommandTest {
         h.starts.receive().owner.join()
         val turn = h.assertWorkflow("/usage", session = CHILD)
         assertTrue(turn.context.isSubagent)
+        assertTrue(turn.context.allowStreamRecovery)
+        assertEquals(event.eventId, turn.context.childStreamBinding?.spawnId)
         h.assertUser("/usage", CHILD)
         h.assertPayload("/usage", session = CHILD, origin = RecoveryOrigin.NOTIFICATION)
         coVerify(exactly = 1) { h.fixture.journal.record(match {
@@ -249,12 +254,170 @@ class AgentRunManagerSlashCommandTest {
     }
 
     @Test
+    fun cardDuringReservedSpawnRunsSecondWithItsOwnStartedEventAndStreamBinding() = runTest(dispatcher, timeout = 20.seconds) {
+        val h = harness()
+        val consumeSpawn = CompletableDeferred<Unit>()
+        val receipts = Channel<String?>(Channel.UNLIMITED)
+        val spawn = h.enqueueCardDuringReservedSpawn(consumeSpawn, receipts)
+        val firstRequestId = requireNotNull(h.fixture.events.spawnTarget(spawn)?.requestId)
+        val finishFirst = CompletableDeferred<Unit>().also { h.holds[spawn.detail] = it }
+        consumeSpawn.complete(Unit)
+        val first = h.starts.receive()
+        assertEquals(spawn.detail, first.request)
+        assertEquals(CHILD, receipts.receive())
+        val queued = h.manager.queuedRequests.value[CHILD].orEmpty().single()
+        assertEquals("/usage", queued.request)
+        assertEquals("instruction", queued.subAgentInstructionId)
+        h.assertUser(spawn.detail, CHILD)
+        finishFirst.complete(Unit)
+        first.owner.join()
+        val card = h.starts.receive()
+        card.owner.join()
+        dispatcher.scheduler.runCurrent()
+
+        val bodies = listOf(spawn.detail, "/usage")
+        assertEquals(bodies, h.turns.map { it.request })
+        assertEquals(bodies, h.turns.map { it.context.originalUserRequest })
+        assertEquals(bodies.map { Persisted(CHILD, MessageRole.USER, it) }, h.persisted.filter { it.role == MessageRole.USER })
+        assertTrue(first.context.inputMessageId != card.context.inputMessageId)
+        coVerify(exactly = 2) { h.fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+        coVerifyOrder {
+            h.fixture.recoveryRepository.enqueue(CHILD, RecoveryRequestPayload(spawn.detail, ROOT,
+                origin = RecoveryOrigin.NOTIFICATION), any(), firstRequestId, first.context.inputMessageId)
+            h.fixture.recoveryRepository.enqueue(CHILD, RecoveryRequestPayload("/usage", ROOT,
+                origin = RecoveryOrigin.CARD, subAgentInstructionId = "instruction"), any(), queued.id, card.context.inputMessageId)
+        }
+        val journal = mutableListOf<SubAgentEvent>()
+        coVerify { h.fixture.journal.record(capture(journal), any()) }
+        val starts = journal.filter { it.type == SubAgentEventType.STARTED }
+        assertEquals(listOf(null, "instruction"), starts.map { it.instructionId })
+        assertTrue(starts.all { it.subSessionId == CHILD && it.parentSessionId == PARENT && it.generation == spawn.generation })
+        assertEquals(spawn.parentGeneration, starts.first().parentGeneration)
+        assertEquals(h.turns.map { requireNotNull(it.context.recoveryRunId) }, starts.map { it.runId })
+        assertTrue(first.context.recoveryRunId != card.context.recoveryRunId)
+        assertTrue(h.turns.all { it.context.sessionId == CHILD && it.context.isSubagent && it.context.allowStreamRecovery })
+        val bindings = h.turns.map { requireNotNull(it.context.childStreamBinding) }
+        assertEquals(starts.map { it.eventId }, bindings.map { it.startId })
+        assertTrue(bindings.first().startId != bindings.last().startId)
+        assertEquals(listOf(spawn.eventId, null), bindings.map { it.spawnId })
+        assertEquals(0, h.fixture.events.activeCount)
+        assertTrue(h.manager.queuedRequests.value[CHILD].isNullOrEmpty())
+        assertTrue(receipts.tryReceive().isFailure)
+        h.assertNoLocalEffects()
+    }
+
+    @Test
+    fun stopAllReleasesCardWaitingOnReservedSpawnWithoutReplayingEitherInput() = runTest(dispatcher, timeout = 20.seconds) {
+        assertReservedSpawnStopped { manager.stopAllAgents() }
+    }
+
+    @Test
+    fun stoppingOnlyTheChildCancelsItsReservedSpawnAndPendingCard() = runTest(dispatcher, timeout = 20.seconds) {
+        assertReservedSpawnStopped { manager.stopAgentSession(CHILD) }
+    }
+
+    private suspend fun assertReservedSpawnStopped(stop: Harness.() -> Unit) {
+        val h = harness()
+        val consumeSpawn = CompletableDeferred<Unit>()
+        val receipts = Channel<String?>(Channel.UNLIMITED)
+        val spawn = h.enqueueCardDuringReservedSpawn(consumeSpawn, receipts)
+        h.stop()
+        assertEquals(null, receipts.receive())
+        assertEquals(null, h.fixture.events.spawnTarget(spawn))
+        assertEquals(0, h.fixture.events.activeCount)
+        consumeSpawn.complete(Unit)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(h.manager.isSessionRunning(CHILD))
+        assertTrue(h.manager.queuedRequests.value[CHILD].isNullOrEmpty())
+        assertTrue(receipts.tryReceive().isFailure)
+        assertTrue(h.persisted.isEmpty())
+        coVerify(exactly = 0) { h.fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+        coVerify(exactly = 0) { h.fixture.journal.record(match { it.type == SubAgentEventType.STARTED }, any()) }
+        verify(exactly = 0) { h.fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun unclaimedReservedSpawnCannotAcceptItsWaitingCardOnJobCompletion() = runTest(dispatcher, timeout = 20.seconds) {
+        val h = harness()
+        val consume = CompletableDeferred<Unit>()
+        val receipts = Channel<String?>(Channel.UNLIMITED)
+        val spawn = h.enqueueCardDuringReservedSpawn(consume, receipts)
+        val target = requireNotNull(h.fixture.events.spawnTarget(spawn))
+        coEvery { h.fixture.recoveryRepository.claim(any(), any(), any()) } returns null
+        consume.complete(Unit)
+        assertEquals(null, receipts.receive())
+        dispatcher.scheduler.runCurrent()
+        assertFalse(requireNotNull(target.spawnRegistration).await())
+        assertTrue(receipts.tryReceive().isFailure)
+        assertTrue(h.manager.queuedRequests.value[CHILD].isNullOrEmpty())
+        assertEquals(0, h.fixture.events.activeCount)
+        coVerify(exactly = 1) { h.fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+        coVerify(exactly = 1) { h.fixture.recoveryRepository.claim(requireNotNull(target.requestId), any(), any()) }
+        verify(exactly = 0) { h.fixture.workflow.executeEvents(any(), any(), any()) }
+    }
+
+    @Test
+    fun failedSpawnLookupRejectsWaitingCardAndDoesNotDisableLaterDispatch() = runTest(dispatcher, timeout = 20.seconds) {
+        val h = harness()
+        val lookup = CompletableDeferred<Unit>()
+        val receipts = Channel<String?>(Channel.UNLIMITED)
+        val spawn = h.enqueueCardDuringReservedSpawn(lookup, receipts)
+        lookup.completeExceptionally(IllegalStateException("session lookup failed"))
+        assertEquals(null, receipts.receive())
+        assertEquals(null, h.fixture.events.pendingSpawn(CHILD))
+        assertEquals(0, h.fixture.events.activeCount)
+        assertTrue(h.persisted.isEmpty())
+        coVerify(exactly = 0) { h.fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+        val next = spawn.copy(detail = "new dispatch", eventId = "new-spawn")
+        h.fixture.events.emit(next)
+        h.starts.receive().owner.join()
+        assertEquals(next.eventId, h.assertWorkflow(next.detail, session = CHILD).context.childStreamBinding?.spawnId)
+        assertTrue(receipts.tryReceive().isFailure)
+    }
+
+    @Test
+    fun delayedSpawnFromAnEarlierChannelCannotEnableContinuation() = runTest(dispatcher, timeout = 20.seconds) {
+        val h = harness()
+        h.fixture.events.emit(SubAgentEvent(CHILD, PARENT, SubAgentEventType.SPAWNED, "review",
+            generation = h.fixture.sessionRows.getValue(CHILD).executionGeneration,
+            parentGeneration = h.fixture.sessionRows.getValue(PARENT).executionGeneration,
+            spawnChannelGeneration = "previous"))
+        h.starts.receive().owner.join()
+        val context = h.assertWorkflow("review", session = CHILD).context
+        assertFalse(context.allowStreamRecovery)
+        assertEquals(null, context.childStreamBinding)
+    }
+
+    @Test
+    fun ordinaryChildAndCardBodiesCarryTheirOwnStartedEvent() = runTest(dispatcher, timeout = 20.seconds) {
+        for (instruction in listOf(null, "instruction")) {
+            val h = harness()
+            val body = if (instruction == null) "review" else "/usage"
+            h.manager.executeAgentRequestStream(body, projectRoot = ROOT, targetSessionId = CHILD,
+                subAgentInstructionId = instruction).join()
+            val context = h.assertWorkflow(body, session = CHILD).context
+            assertTrue(context.allowStreamRecovery)
+            val binding = requireNotNull(context.childStreamBinding)
+            assertEquals(null, binding.spawnId)
+            h.assertPayload(body, session = CHILD, instruction = instruction,
+                origin = if (instruction == null) RecoveryOrigin.USER else RecoveryOrigin.CARD)
+            coVerify(exactly = 1) { h.fixture.journal.record(match {
+                it.type == SubAgentEventType.STARTED && it.eventId == binding.startId &&
+                    it.runId == context.recoveryRunId && it.instructionId == instruction
+            }, any()) }
+            h.assertNoLocalEffects()
+        }
+    }
+
+    @Test
     fun initBodiesStartingWithUsageOrGoalAreNotParsedAgain() = runTest(dispatcher, timeout = 20.seconds) {
         for (body in listOf("/usage", "/goal replace goal")) {
             val h = harness(initBody = body)
             h.fixture.sessionRows[PARENT] = h.fixture.sessionRows.getValue(PARENT).copy(goal = "existing goal", goalStatus = "PAUSED")
             h.submit("/init").join()
-            assertEquals("existing goal", h.assertWorkflow(body).context.goal)
+            val turn = h.assertWorkflow(body)
+            assertEquals("existing goal", turn.context.goal)
+            assertFalse(turn.context.allowStreamRecovery)
             h.assertUser("/init", delegated = body)
             h.assertPayload(body, auto = true)
             h.assertNoLocalEffects("/init")
@@ -268,7 +431,9 @@ class AgentRunManagerSlashCommandTest {
             val h = harness(skillBody = body)
             h.fixture.sessionRows[PARENT] = h.fixture.sessionRows.getValue(PARENT).copy(goal = "existing goal", goalStatus = "PAUSED")
             h.submit(command).join()
-            assertEquals("existing goal", h.assertWorkflow(expected).context.goal)
+            val turn = h.assertWorkflow(expected)
+            assertEquals("existing goal", turn.context.goal)
+            assertFalse(turn.context.allowStreamRecovery)
             h.assertUser(command, delegated = expected)
             h.assertPayload(expected, auto = true)
             h.assertNoLocalEffects(command)
@@ -277,15 +442,39 @@ class AgentRunManagerSlashCommandTest {
 
     @Test
     fun unknownSlashAbsolutePathAndUsageWithArgumentsFallBackWithoutLosingInput() = runTest(dispatcher, timeout = 20.seconds) {
-        for (raw in listOf("/unknown arg", "/work/src/Main.kt", "/usage extra")) {
+        for (raw in listOf("/unknown arg", "/work/src/Main.kt", "  /src/Foo.kt review", "/usage extra")) {
             val h = harness()
             val model = "$raw\nattachment manifest"
             h.manager.executeAgentRequestStream(raw, modelRequest = model, projectRoot = ROOT, targetSessionId = PARENT).join()
-            h.assertWorkflow(model, original = raw)
+            assertTrue(h.assertWorkflow(model, original = raw).context.allowStreamRecovery)
             h.assertUser(raw)
-            h.assertPayload(raw, model = model)
+            h.assertPayload(raw, model = model, origin = RecoveryOrigin.USER)
             h.assertNoLocalEffects(raw)
         }
+    }
+
+    @Test
+    fun queuedChildPathBecomesOrdinaryInputOnlyWhenDispatched() = runTest(dispatcher, timeout = 20.seconds) {
+        val h = harness()
+        val release = CompletableDeferred<Unit>().also { h.holds["busy"] = it }
+        val busy = h.manager.executeAgentRequestStream("busy", projectRoot = ROOT, targetSessionId = CHILD)
+        h.starts.receive()
+        val accepted = CompletableDeferred<String?>()
+        val body = "/src/Foo.kt review"
+        h.manager.enqueueAgentRequest(body, projectRoot = ROOT, targetSessionId = CHILD, onAcceptance = { accepted.complete(it) })
+        assertEquals(CHILD, accepted.await())
+        val queued = h.manager.queuedRequests.value.getValue(CHILD).single()
+        h.assertResolution()
+        assertEquals(RecoveryOrigin.COMMAND, h.fixture.recoveryRepository.payload(queued.id)?.origin)
+        release.complete(Unit)
+        busy.join()
+        val next = h.starts.receive()
+        next.owner.join()
+        assertEquals(body, next.request)
+        assertTrue(next.context.allowStreamRecovery)
+        assertTrue(next.context.childStreamBinding != null)
+        assertEquals(RecoveryRequestPayload(body, ROOT), h.fixture.recoveryRepository.payload(queued.id))
+        h.assertNoLocalEffects(body)
     }
 
     @Test
@@ -393,6 +582,29 @@ class AgentRunManagerSlashCommandTest {
         }
 
         fun submit(request: String): Job = manager.executeAgentRequestStream(request, projectRoot = ROOT, targetSessionId = PARENT)
+
+        suspend fun enqueueCardDuringReservedSpawn(consumeSpawn: CompletableDeferred<Unit>, receipts: Channel<String?>): SubAgentEvent {
+            val reading = CompletableDeferred<Unit>()
+            coEvery { fixture.sessions.getSessionById(CHILD) } coAnswers {
+                if (reading.complete(Unit)) consumeSpawn.await()
+                fixture.sessionRows[CHILD]
+            }
+            val spawn = SubAgentEvent(CHILD, PARENT, SubAgentEventType.SPAWNED, "initial task",
+                generation = fixture.sessionRows.getValue(CHILD).executionGeneration,
+                parentGeneration = fixture.sessionRows.getValue(PARENT).executionGeneration,
+                spawnChannelGeneration = fixture.projectCapture.channelGeneration)
+            assertTrue(fixture.events.tryReserveSlots(1))
+            fixture.events.emit(spawn)
+            reading.await()
+            val reserved = requireNotNull(fixture.events.spawnTarget(spawn))
+            manager.enqueueAgentRequest("/usage", projectRoot = ROOT, targetSessionId = CHILD,
+                subAgentInstructionId = "instruction", onAcceptance = { receipts.trySend(it) })
+            dispatcher.scheduler.runCurrent()
+            assertSame(reserved, fixture.events.spawnTarget(spawn))
+            assertTrue(receipts.tryReceive().isFailure)
+            coVerify(exactly = 0) { fixture.recoveryRepository.enqueue(CHILD, any(), any(), any(), any()) }
+            return spawn
+        }
 
         fun assertUser(raw: String, session: String = PARENT, delegated: String? = null) {
             assertEquals(listOfNotNull(raw, delegated).map { Persisted(session, MessageRole.USER, it) }, persisted.filter { it.role == MessageRole.USER })

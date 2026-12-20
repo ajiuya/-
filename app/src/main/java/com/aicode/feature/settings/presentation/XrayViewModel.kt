@@ -27,6 +27,7 @@ internal class XrayViewModel @Inject constructor(
     fun add(links: String) = manager.add(links)
     fun replace(id: String, link: String) = manager.replace(id, link)
     fun delete(id: String?) = manager.delete(id)
+    fun deleteNodes(ids: Set<String>) = manager.deleteNodes(ids)
     fun select(id: String) = manager.select(id)
     fun start() = manager.start()
     fun stop() = manager.stop()

@@ -349,6 +349,126 @@ class XrayNodeImportTest {
     }
 
     @Test
+    fun batchDeleteByIdPreservesOrderSelectionAndBackupWithOneSaveDespiteEqualNames() = runTest {
+        var saves = 0
+        val manager = openManager(encrypt = {
+            saves++
+            it.reversedArray()
+        })
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Alpha\n${numberedNode(2)}\n${numberedNode(1)}")
+        val (a, b, c, d, e) = settled(manager, imported = 5).nodes
+        assertEquals(a.name, c.name)
+        manager.select(c.id)
+        settled(manager)
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(b.id)
+        assertEquals(b.id, settled(manager).backupId)
+        val before = saves
+
+        manager.deleteNodes(setOf(d.id, a.id))
+        val remaining = settled(manager)
+        assertEquals(1, saves - before)
+        assertEquals(listOf(b.id, c.id, e.id), remaining.nodes.map { it.id })
+        assertEquals(c.id, remaining.selectedId)
+        assertEquals(b.id, remaining.backupId)
+        val restored = settled(openManager())
+        assertSameNodes(remaining, restored)
+        assertEquals(b.id, restored.backupId)
+    }
+
+    @Test
+    fun batchDeleteOfStoppedSelectionPicksFirstSurvivorAndClearsPromotedBackup() = runTest {
+        val manager = openManager()
+        manager.add((1..5).joinToString("\n", transform = ::numberedNode))
+        val (a, b, c, d, e) = settled(manager, imported = 5).nodes
+        manager.select(c.id)
+        assertEquals(c.id, settled(manager).selectedId)
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(d.id)
+        assertEquals(d.id, settled(manager).backupId)
+
+        manager.deleteNodes(setOf(a.id, c.id))
+        val remaining = settled(manager)
+        assertEquals(listOf(b, d, e), remaining.nodes)
+        assertEquals(b.id, remaining.selectedId)
+        assertEquals(d.id, remaining.backupId)
+
+        manager.deleteNodes(setOf(b.id, e.id))
+        val last = settled(manager)
+        assertEquals(listOf(d), last.nodes)
+        assertEquals(d.id, last.selectedId)
+        assertNull(last.backupId)
+        val restored = settled(openManager())
+        assertSameNodes(last, restored)
+        assertNull(restored.backupId)
+    }
+
+    @Test
+    fun batchDeleteRejectsEmptyAndPartlyUnknownSetsWithoutWriting() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val (a, _, c) = settled(manager, imported = 3).nodes
+        manager.select(c.id)
+        val initial = settled(manager)
+        val before = file.readBytes()
+        rejectWrite = true
+        for (ids in listOf(emptySet<String>(), setOf(a.id, UUID(0L, 2L).toString(), c.id))) {
+            manager.deleteNodes(ids)
+            assertEquals(initial, settled(manager))
+            assertArrayEquals(before, file.readBytes())
+        }
+    }
+
+    @Test
+    fun batchDeleteOfSelectionAndBackupUpdatesMemoryAndDiskOnlyAfterSuccessfulWrite() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val (a, b, c) = settled(manager, imported = 3).nodes
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(b.id)
+        val initial = settled(manager)
+        assertEquals(b.id, initial.backupId)
+        val before = file.readBytes()
+        val ids = setOf(a.id, b.id)
+
+        rejectWrite = true
+        manager.deleteNodes(ids)
+        assertEquals(initial.copy(error = XrayError.STORAGE), settled(manager, XrayError.STORAGE))
+        assertArrayEquals(before, file.readBytes())
+
+        rejectWrite = false
+        manager.deleteNodes(ids)
+        val remaining = settled(manager)
+        assertEquals(listOf(c), remaining.nodes)
+        assertNull(remaining.backupId)
+        val restored = settled(openManager())
+        assertSameNodes(remaining, restored)
+        assertNull(restored.backupId)
+    }
+
+    @Test
+    fun batchDeleteAllClearsStorageAndStaysStopped() = runTest {
+        val manager = openManager()
+        manager.add("$vless#Alpha\n$vmess\n$trojan#Gamma")
+        val nodes = settled(manager, imported = 3).nodes
+        manager.setRouteChecks(true)
+        settled(manager)
+        manager.setBackup(nodes.last().id)
+        assertEquals(nodes.last().id, settled(manager).backupId)
+
+        rejectWrite = true
+        manager.deleteNodes(nodes.map { it.id }.toSet())
+        val cleared = settled(manager)
+        assertTrue(cleared.nodes.isEmpty())
+        assertNull(cleared.backupId)
+        assertFalse(file.exists())
+        assertTrue(settled(openManager()).nodes.isEmpty())
+    }
+
+    @Test
     fun decryptionFailureBlocksImportAndPreservesCiphertextUntilExplicitClear() = runTest {
         val original = "$vless#Alpha".encodeToByteArray().reversedArray()
         file.writeBytes(original)

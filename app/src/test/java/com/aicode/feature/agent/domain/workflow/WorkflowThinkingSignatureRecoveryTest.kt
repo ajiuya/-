@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.workflow
 
 import android.os.SystemClock
+import com.aicode.R
 import com.aicode.core.network.HttpRequestBodyTransformed
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
@@ -26,6 +27,7 @@ import com.aicode.feature.agent.domain.provider.RetryErrorInfo
 import com.aicode.feature.agent.domain.provider.RetryErrorKind
 import com.aicode.feature.agent.domain.provider.StreamApiException
 import com.aicode.feature.agent.domain.provider.ThinkingSignatureInvalidException
+import com.aicode.feature.agent.domain.recovery.ChildStreamBinding
 import com.aicode.feature.agent.domain.recovery.RecoveryRepository
 import com.aicode.feature.agent.domain.recovery.RecoveryStep
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
@@ -59,6 +61,7 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import java.io.EOFException
 import java.io.IOException
 import java.sql.SQLException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -172,7 +175,14 @@ class WorkflowThinkingSignatureRecoveryTest {
             agentNotificationCenter = notifications,
             eventInjector = mockk<AgentEventInjector>(),
             fileAccess = mockk(),
-            appContext = mockk { every { getString(any()) } returns "Deferred until plan approval" },
+            appContext = mockk {
+                every { getString(any()) } returns "Deferred until plan approval"
+                every { getString(R.string.agent_error_stream_eof) } returns "unexpected EOF"
+                every { getString(R.string.chat_recovery_review) } returns "review required"
+                every { getString(R.string.agent_llm_call_failed, any<String>()) } answers {
+                    "LLM 调用失败: ${secondArg<Array<*>>().single()}"
+                }
+            },
             rootCommandManager = mockk(),
             shizukuManager = mockk(),
             recoveryRepository = recovery,
@@ -296,9 +306,11 @@ class WorkflowThinkingSignatureRecoveryTest {
             }
         }
 
-        fun enableContinuation() {
-            every { settings.streamRecoveryFlow } returns flowOf(StreamRecoverySettings(enabled = true))
-            coEvery { recovery.reserveStreamContinuation("run", any(), "input", any(), any(), any(), any()) } answers {
+        fun enableContinuation(child: ChildStreamBinding? = null) {
+            every { settings.streamRecoveryFlow } returns flowOf(
+                StreamRecoverySettings(enabled = child == null, subagentsEnabled = child != null)
+            )
+            coEvery { recovery.reserveStreamContinuation("run", any(), "input", any(), any(), any(), any(), child) } answers {
                 val previous = secondArg<RecoveryStep>()
                 assertEquals(cursors["run"], previous)
                 previous.copy(revision = previous.revision + 1).also { cursors["run"] = it }
@@ -329,6 +341,7 @@ class WorkflowThinkingSignatureRecoveryTest {
         every { SystemClock.elapsedRealtime() } returns 1_000L
         mockkObject(FileLogger)
         every { FileLogger.memoryCheckpoint(any(), any(), any(), any()) } returns Unit
+        every { FileLogger.w(any(), any(), any()) } returns Unit
     }
 
     @After
@@ -413,6 +426,53 @@ class WorkflowThinkingSignatureRecoveryTest {
         assertFalse(messages.toString().contains("private interruption"))
         assertEquals(AgentEvent.StreamRecovery.CONTINUING, events.filterIsInstance<AgentEvent.Retrying>().single().recovery)
         assertEquals(listOf(false, true), events.filterIsInstance<AgentEvent.AssistantText>().map { it.finalAnswer })
+    }
+
+    @Test
+    fun childContinuationRequiresItsOwnSettingAndCurrentStartAfterFragmentCommit() = runBlocking {
+        for (scenario in listOf("active", "parent-stopped", "main-only", "missing-source", "missing-start")) {
+            val f = Fixture()
+            val binding = ChildStreamBinding("start", "spawn")
+            f.enableContinuation(binding)
+            if (scenario == "main-only") {
+                every { f.settings.streamRecoveryFlow } returns flowOf(StreamRecoverySettings(enabled = true))
+            }
+            val capture = ProjectMemoryCapture(
+                ProjectMemoryIdentity("local_proot", projectRoot = "/project", profileId = "fixture")
+            ) {}
+            var current = true
+            coEvery { f.recovery.freezeInputSnapshot("run", any(), "input") } answers { secondArg<String>() }
+            coEvery { f.recovery.isChildStreamCurrent("run", binding) } answers { current }
+            f.respond = { request ->
+                if (request.ordinal == 1) flow {
+                    emit(AIStreamChunk.TextDelta("child fragment"))
+                    throw EOFException()
+                } else completed("done")
+            }
+            val events = mutableListOf<AgentEvent>()
+            f.collect(events, f.context.copy(
+                isSubagent = true, allowStreamRecovery = true, persistInputSnapshot = true,
+                projectMemoryCapture = capture.takeUnless { scenario == "missing-source" },
+                childStreamBinding = binding.takeUnless { scenario == "missing-start" }
+            )) { event ->
+                if (event is AgentEvent.AssistantText && !event.finalAnswer && scenario == "parent-stopped") current = false
+                true
+            }
+            assertEquals("kind=EOF", f.statistics.first().errorMessage)
+            assertEquals(scenario, if (scenario == "active") 2 else 1, f.requests.size)
+            if (scenario == "active") {
+                assertCompleted(events)
+                val sent = f.requests.last().messages
+                assertTrue((sent.last() as AgentMessage.UserMessage).isTransient)
+                assertEquals("child fragment", (sent[sent.lastIndex - 1] as AgentMessage.AssistantMessage).content)
+            } else {
+                val expected = if (scenario == "parent-stopped") "review required" else "LLM 调用失败: unexpected EOF"
+                assertEquals(scenario, expected, events.filterIsInstance<AgentEvent.Failed>().single().error)
+            }
+            coVerify(exactly = if (scenario in listOf("active", "parent-stopped")) 1 else 0) {
+                f.recovery.reserveStreamContinuation("run", any(), "input", "child fragment", emptySet(), any(), any(), binding)
+            }
+        }
     }
 
     @Test
@@ -843,7 +903,12 @@ class WorkflowThinkingSignatureRecoveryTest {
                 assertTrue(f.restarted.isEmpty())
                 assertTrue(f.compactions.none { it.force })
                 assertRecords(f, "error")
-                assertEquals(error.message, f.statistics.single().errorMessage)
+                val kind = when (error) {
+                    is StreamApiException -> "STREAM_API_ERROR"
+                    is IOException -> "NETWORK"
+                    else -> "UNKNOWN"
+                }
+                assertEquals("kind=$kind", f.statistics.single().errorMessage)
             }
         }
     }

@@ -34,6 +34,24 @@ class SubAgentEventBusTest {
     }
 
     @Test
+    fun stoppedReservationCanBeRetiredWithoutReleasingItsSuccessor() = runTest {
+        val bus = SubAgentEventBus()
+        val event = SubAgentEvent("child", "parent", SubAgentEventType.SPAWNED)
+        bus.emit(event)
+        val first = requireNotNull(bus.spawnTarget(event))
+        bus.emit(SubAgentEvent("child", "parent", SubAgentEventType.STOPPED, origin = "PARENT", stopTarget = first))
+        assertFalse(requireNotNull(first.spawnRegistration).await())
+        assertEquals(null, bus.spawnTarget(event))
+        bus.releaseSpawn(event)
+        assertEquals(null, bus.pendingSpawn("child"))
+        val next = event.copy(eventId = "another-spawn")
+        bus.emit(next)
+        bus.releaseSpawn(event)
+        assertTrue(bus.spawnTarget(next) != null)
+        assertEquals(1, bus.activeCount)
+    }
+
+    @Test
     fun terminalEvents_freeSlot() = runTest {
         listOf(
             SubAgentEventType.COMPLETED,

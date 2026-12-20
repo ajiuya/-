@@ -2,6 +2,7 @@ package com.aicode.feature.settings.domain
 
 import com.aicode.core.net.NetworkStatus
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -25,15 +26,20 @@ internal class XrayHealthMonitor(private val network: StateFlow<NetworkStatus.Sn
     private val events = Channel<Trigger>(Channel.CONFLATED)
     @Volatile private var enabled = false
     private val retryRequested = AtomicBoolean()
-    private val failureRequested = AtomicBoolean()
+    private val failureRequested = AtomicReference<Link?>()
 
     fun modelFailure() {
-        if (enabled && current.online && failureRequested.compareAndSet(false, true)) events.trySend(Trigger.MODEL_FAILURE)
+        val link = current
+        if (enabled && link.online && failureRequested.getAndSet(link) == null) events.trySend(Trigger.MODEL_FAILURE)
+    }
+
+    fun discardModelFailure() {
+        failureRequested.set(null)
     }
 
     fun reset(running: Boolean, immediate: Boolean = false) {
         enabled = running
-        failureRequested.set(false)
+        discardModelFailure()
         retryRequested.set(immediate)
         events.trySend(if (immediate) Trigger.RETRY else Trigger.START)
     }
@@ -61,14 +67,17 @@ internal class XrayHealthMonitor(private val network: StateFlow<NetworkStatus.Sn
                 }
                 // 等待用户操作期间可能换网。拿到内核锁再取快照，并只消费一次手动重试。
                 waitMs = mutex.withLock {
-                    val failure = failureRequested.getAndSet(false)
+                    val link = current
+                    val failure = failureRequested.getAndSet(null) == link
                     when {
                         !enabled -> null
-                        retryRequested.getAndSet(false) -> inspect(current, Trigger.RETRY)
-                        failure && trigger != Trigger.NETWORK -> inspect(current, Trigger.MODEL_FAILURE)
-                        trigger == Trigger.RETRY || trigger == Trigger.MODEL_FAILURE -> waitMs
-                        trigger == Trigger.START && current.online -> LOCAL_INTERVAL
-                        else -> inspect(current, trigger)
+                        retryRequested.getAndSet(false) -> inspect(link, Trigger.RETRY)
+                        failure && trigger != Trigger.NETWORK -> inspect(link, Trigger.MODEL_FAILURE)
+                        trigger == Trigger.RETRY -> waitMs
+                        // 故障唤醒可能覆盖 START；作废后仍需保留本机巡检。
+                        trigger == Trigger.MODEL_FAILURE -> waitMs ?: LOCAL_INTERVAL.takeIf { link.online }
+                        trigger == Trigger.START && link.online -> LOCAL_INTERVAL
+                        else -> inspect(link, trigger)
                     }
                 }
             }

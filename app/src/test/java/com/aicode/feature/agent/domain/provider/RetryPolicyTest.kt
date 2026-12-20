@@ -1,7 +1,12 @@
 package com.aicode.feature.agent.domain.provider
 
+import android.content.Context
+import com.aicode.R
+import com.aicode.core.util.FileLogger
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -23,6 +28,7 @@ import retrofit2.Call
 import retrofit2.Callback
 import retrofit2.HttpException
 import retrofit2.Response
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -41,6 +47,107 @@ class RetryPolicyTest {
         assertEquals("kind=SERVER_OVERLOADED status=503", failure.describeForRetryLog())
         assertEquals("private error content", failure.response()?.errorBody()?.string())
         assertEquals("kind=NETWORK", IOException("private.example.test confidential").describeForRetryLog())
+    }
+
+    private fun failureContext() = mockk<Context> {
+        every { getString(any()) } answers { "resource:${firstArg<Int>()}" }
+        every { getString(any(), *anyVararg()) } answers {
+            "resource:${firstArg<Int>()} ${secondArg<Array<Any?>>().single()}"
+        }
+    }
+
+    @Test
+    fun modelFailuresDistinguishEofStreamCancelResetMissingTerminalAndTimeouts() {
+        val context = failureContext()
+        val cases = listOf(
+            Triple(EOFException(), R.string.agent_error_stream_eof, "kind=EOF"),
+            Triple(EOFException("private content"), R.string.agent_error_stream_eof, "kind=EOF"),
+            Triple(IOException("unexpected end of stream on private host"), R.string.agent_error_stream_eof, "kind=EOF"),
+            Triple(IOException("stream was reset: CANCEL"), R.string.agent_error_http2_cancel, "kind=HTTP2_STREAM_CANCEL"),
+            Triple(IOException("Connection reset by peer"), R.string.retry_error_connection_reset, "kind=CONNECTION_RESET"),
+            Triple(IOException("stream was reset: PROTOCOL_ERROR"), R.string.retry_error_connection_reset, "kind=CONNECTION_RESET"),
+            Triple(UnexpectedStreamEndException("private content"), R.string.agent_error_stream_no_terminal, "kind=MISSING_TERMINAL"),
+            Triple(FirstContentTimeoutException(400), R.string.retry_error_first_content_timeout, "kind=FIRST_CONTENT_TIMEOUT timeoutMs=400"),
+            Triple(StreamIdleTimeoutException(500), R.string.retry_error_stream_idle_timeout, "kind=STREAM_IDLE_TIMEOUT timeoutMs=500")
+        )
+        for ((cause, reason, diagnostic) in cases) {
+            for (error in listOf(cause, IllegalStateException("private wrapper", cause))) {
+                assertEquals("resource:${R.string.agent_llm_call_failed} resource:$reason", error.modelFailureMessage(context))
+                assertEquals(diagnostic, error.modelFailureDiagnostic())
+            }
+        }
+    }
+
+    @Test
+    fun modelHttpServerErrorsDoNotExposeOrConsumeTheResponseBody() {
+        val context = failureContext()
+        val raw = """{"error":{"message":"private content"}}"""
+        for ((status, reason, kind) in listOf(
+            Triple(502, R.string.agent_error_bad_gateway, "BAD_GATEWAY"),
+            Triple(503, R.string.agent_error_service_unavailable, "SERVICE_UNAVAILABLE"),
+            Triple(500, R.string.agent_error_http_server, "SERVER_ERROR"),
+            Triple(599, R.string.agent_error_http_server, "SERVER_ERROR")
+        )) {
+            val original = HttpException(Response.error<Any>(status, raw.toResponseBody()))
+            val enriched = EnrichedHttpException("HTTP $status: private content", status, raw, original)
+            for (error in listOf(original, enriched, IllegalStateException("private wrapper", enriched))) {
+                assertEquals("resource:${R.string.agent_llm_call_failed} resource:$reason $status", error.modelFailureMessage(context))
+                assertEquals("kind=$kind status=$status", error.modelFailureDiagnostic())
+            }
+            assertEquals(raw, original.response()?.errorBody()?.string())
+        }
+    }
+
+    @Test
+    fun webSocketOutcomeUnknownTakesPriorityOverStatusAndResetWithoutAnOuterPrefix() {
+        val context = failureContext()
+        val unknown = ResponsesWebSocketOutcomeUnknownException(httpError(503))
+        for (error in listOf(unknown, IOException("stream was reset: CANCEL", unknown))) {
+            assertEquals("resource:${R.string.provider_response_websocket_outcome_unknown}", error.modelFailureMessage(context))
+            assertEquals("kind=WEBSOCKET_OUTCOME_UNKNOWN", error.modelFailureDiagnostic())
+        }
+    }
+
+    @Test
+    fun meaningfulBusinessAndClientErrorsAreOnlyShownInTheMessage() {
+        val context = failureContext()
+        val signature = ThinkingSignatureInvalidException(listOf("id"), "id", "private content", httpError(500))
+        val clientError = EnrichedHttpException("HTTP 400: invalid model", 400, "private content", httpError(400))
+        for ((error, diagnostic) in listOf(
+            signature to "kind=THINKING_SIGNATURE_INVALID",
+            clientError to "kind=HTTP_ERROR status=400",
+            httpError(429) to "kind=HTTP_ERROR status=429",
+            StreamApiException("private code", "connection reset") to "kind=STREAM_API_ERROR",
+            IOException("fixture connection failure") to "kind=NETWORK",
+            IllegalStateException("private detail") to "kind=UNKNOWN"
+        )) {
+            assertEquals("resource:${R.string.agent_llm_call_failed} ${error.message}", error.modelFailureMessage(context))
+            assertEquals(diagnostic, error.modelFailureDiagnostic())
+        }
+        for (error in listOf(Exception(), Exception(""), Exception(" \t"), Exception("null"))) {
+            assertEquals("resource:${R.string.agent_llm_call_failed} resource:${R.string.common_error_unknown}", error.modelFailureMessage(context))
+            assertEquals("kind=UNKNOWN", error.modelFailureDiagnostic())
+        }
+    }
+
+    @Test
+    fun streamFailureLogUsesSafeDiagnosticInsteadOfThrowableDetails() = runTest {
+        val logs = mutableListOf<String>()
+        val error = UnexpectedStreamEndException("private content")
+        mockkObject(FileLogger)
+        try {
+            every { FileLogger.w("RetryPolicy", capture(logs), null) } returns Unit
+            val failure = runCatching {
+                streamWithStaircaseRetry(maxRetries = 0, attemptOnce = { onContent -> onContent(); throw error })
+            }
+            assertEquals(error, failure.exceptionOrNull())
+            val log = logs.single()
+            assertTrue(log.contains("kind=MISSING_TERMINAL"))
+            assertTrue(log.contains("receivedContent=true"))
+            assertTrue("private content" !in log && "UnexpectedStreamEndException" !in log && "exception=" !in log)
+        } finally {
+            unmockkObject(FileLogger)
+        }
     }
 
     @Test

@@ -419,6 +419,13 @@
     <string name="agent_input_budget_exceeded">上下文超过当前模型的可用输入预算，请缩短输入或减少工具定义。</string>
     <string name="agent_output_budget_insufficient">当前模型的剩余输出预算不足以容纳所选思考预算和正文，请缩短上下文或调整模型/思考档位后重试。</string>
     <string name="agent_response_storage_truncated">回复过长，只保存了部分正文。请先查看已保存的内容，再决定是否继续。</string>
+    <string name="agent_llm_call_failed">LLM 调用失败: %1$s</string>
+    <string name="agent_error_stream_eof">数据流意外结束（EOF）</string>
+    <string name="agent_error_http2_cancel">HTTP/2 响应流被重置（CANCEL）</string>
+    <string name="agent_error_stream_no_terminal">响应流已结束，但未收到结束标记</string>
+    <string name="agent_error_bad_gateway">网关错误（HTTP %1$d）</string>
+    <string name="agent_error_service_unavailable">服务暂不可用（HTTP %1$d）</string>
+    <string name="agent_error_http_server">服务端错误（HTTP %1$d）</string>
 
     <!-- 设置页菜单标题 -->
     <string name="settings_title">设置</string>
@@ -452,6 +459,8 @@
     <string name="settings_check_proxy_failure_desc">检查内核与本机端口。仅开启线路检测时额外检查出口</string>
     <string name="settings_stream_recovery">自动安全续接</string>
     <string name="settings_stream_recovery_desc">主会话断流后，依据已保存的文字或工具结果发起新的接续请求，可能额外计费。停止或未决工具不会自动续接</string>
+    <string name="settings_subagent_stream_recovery">子代理自动安全续接</string>
+    <string name="settings_subagent_stream_recovery_desc">核实当前子任务的进度后发起新的接续请求，可能额外计费。可独立于主会话开启</string>
     <string name="settings_stream_recovery_limit">最大自动续接次数</string>
     <string name="settings_stream_recovery_limit_hint">每次用户请求 1–3 次，与截断续写共用预算</string>
     <string name="settings_stream_recovery_wait">等待网络恢复后继续</string>
@@ -954,6 +963,10 @@
     <string name="chat_open_apk_permission">安装应用需要授权，请在跳转的设置中允许来自此来源的应用</string>
     <string name="chat_attachment_preview">预览 %1$s</string>
     <string name="chat_attachment_open">打开 %1$s</string>
+    <string name="chat_html_preview">预览</string>
+    <string name="chat_html_source">源码</string>
+    <string name="chat_html_fullscreen">全屏查看 %1$s</string>
+    <string name="chat_html_activate">点击显示此预览</string>
     <string name="chat_no_model_selected">未选择模型</string>
     <string name="chat_open_git">打开 Git</string>
     <string name="chat_open_terminal">打开终端</string>
@@ -2543,6 +2556,10 @@
     <string name="proxy_menu_timeout">超时</string>
     <string name="proxy_menu_bad_response">响应异常</string>
     <string name="proxy_menu_failed">连接失败</string>
+    <string name="proxy_menu_interrupted">连接中断</string>
+    <string name="proxy_menu_unavailable">未测成</string>
+    <string name="proxy_menu_listener">端口异常</string>
+    <string name="proxy_menu_core_error">启动失败</string>
     <string name="proxy_menu_busy">处理中…</string>
     <string name="proxy_menu_switching">切换中…</string>
     <string name="proxy_menu_stopped">已停止</string>
@@ -2553,6 +2570,10 @@
     <string name="proxy_xray_manage">节点管理（%1$d）</string>
     <string name="proxy_xray_protection">连接保护</string>
     <string name="proxy_xray_delete_node">删除节点「%1$s」</string>
+    <string name="proxy_xray_exit_selection">退出多选</string>
+    <string name="proxy_xray_selection_hint">勾选要删除的节点，不会切换线路。运行中的节点不可选。</string>
+    <string name="proxy_xray_batch_delete_title">删除选中的 %1$d 个节点？</string>
+    <string name="proxy_xray_batch_delete_message">请核对以下节点，删除后无法恢复。</string>
     <string name="proxy_xray_active_hint">点选节点会切换线路。要删除当前节点，请先切换或停止代理。</string>
     <string name="proxy_xray_select_hint">点选节点不会启动代理。启动后会暂停手动代理。</string>
     <string name="proxy_xray_add">添加节点</string>
@@ -2595,6 +2616,8 @@
     <string name="proxy_xray_error_tls">测试连接的 TLS 握手或证书校验失败，请检查系统时间和节点配置。</string>
     <string name="proxy_xray_error_response">测试地址未返回预期的 HTTP 204，请检查节点和网络。</string>
     <string name="proxy_xray_error_probe">经节点发送的 HTTP 测试请求失败，请检查网络和节点是否可用。</string>
+    <string name="proxy_xray_batch_incomplete">测速服务异常，部分节点未完成检测，请重试。</string>
+    <string name="proxy_xray_test_network_changed">网络已变化，请重新测速。</string>
 
     <!-- 供应商编辑：代理（可选） -->
     <string name="provider_proxy_section">代理（可选）</string>

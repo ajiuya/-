@@ -6,7 +6,10 @@ import android.util.Base64
 import com.aicode.R
 import com.aicode.core.network.HttpRequestBodyTransformed
 import com.aicode.core.util.FileLogger
-import com.aicode.core.util.toUserMessage
+import com.aicode.feature.agent.data.remote.SubagentHttpPool
+import com.aicode.feature.agent.domain.provider.StreamContinuationExpiredException
+import com.aicode.feature.agent.domain.provider.modelFailureDiagnostic
+import com.aicode.feature.agent.domain.provider.modelFailureMessage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
@@ -45,6 +48,7 @@ import com.aicode.feature.agent.domain.provider.UnexpectedStreamEndException
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.container.ExecuteCommandTool
+import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostViewInvocation
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -580,6 +584,7 @@ class StatefulAgentWorkflow @Inject constructor(
         private val currentTools: List<AgentTool>,
         private val send: suspend (AgentEvent) -> Unit
     ) {
+        private val childPool = if (currentContext.isSubagent && currentContext.turn == null) SubagentHttpPool() else null
         private val turnStartedElapsed = SystemClock.elapsedRealtime()
         private val toolTimer = ToolCallTimer(System::currentTimeMillis, SystemClock::elapsedRealtime)
         private var lastPersistedAssistantId: String? = null
@@ -633,6 +638,7 @@ class StatefulAgentWorkflow @Inject constructor(
                         withContext(NonCancellable) { runCatching { aiProvider.close() } }
                     }
                 } finally {
+                    childPool?.close()
                     recordRunFinished()
                 }
             }
@@ -724,20 +730,35 @@ class StatefulAgentWorkflow @Inject constructor(
             }
         }
 
+        private suspend fun canSendContinuation(): Boolean {
+            val runId = currentContext.recoveryRunId ?: return false
+            val child = currentContext.childStreamBinding
+            if (currentContext.isSubagent != (child != null)) return false
+            val current = if (child != null) {
+                recoveryRepository.isChildStreamCurrent(runId, child, completedBeforeBreak.mapTo(hashSetOf()) { it.id })
+            } else recoveryRepository.isCurrent(runId)
+            if (!current) return false
+            val settings = generalSettingsRepository.streamRecoveryFlow.first()
+            currentCoroutineContext().ensureActive()
+            currentContext.projectMemoryCapture?.assertCurrent()
+            return settings.enabledFor(currentContext.isSubagent) && recoveryAttempts <= settings.limit &&
+                NetworkStatus.states.value.readyToContinue
+        }
+
         private suspend fun callLlm() {
-            val request = prepareRequest() ?: return
             val continuation = pendingContinuation
+            if (continuation != null && !canSendContinuation()) {
+                actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.chat_recovery_review)))
+                return
+            }
+            val request = prepareRequest() ?: return
             if (continuation != null) {
                 pendingContinuation = null
-                val settings = generalSettingsRepository.streamRecoveryFlow.first()
-                currentCoroutineContext().ensureActive()
-                currentContext.projectMemoryCapture?.assertCurrent()
-                if (!settings.enabled || recoveryAttempts > settings.limit || !NetworkStatus.states.value.readyToContinue ||
-                    request.compactedMessages.lastOrNull() != continuation ||
-                    !recoveryRepository.isCurrent(requireNotNull(currentContext.recoveryRunId))) {
+                if (request.compactedMessages.lastOrNull() != continuation || !canSendContinuation()) {
                     actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.chat_recovery_review)))
                     return
                 }
+                request.outputFence.verifyAdmission = ::canSendContinuation
             }
             send(AgentEvent.GenerationStarted)
             request.hookRequestId = UUID.randomUUID().toString()
@@ -879,7 +900,8 @@ class StatefulAgentWorkflow @Inject constructor(
             } else null
             try {
                 if (provider is AnthropicAdapter) provider.maxOutputTokens = requestOutputLimit
-                withContext(if (currentContext.allowStreamRecovery) request.outputFence else kotlin.coroutines.EmptyCoroutineContext) {
+                val fence = if (currentContext.allowStreamRecovery) request.outputFence else kotlin.coroutines.EmptyCoroutineContext
+                withContext(fence + (childPool?.context ?: kotlin.coroutines.EmptyCoroutineContext)) {
                     val speedUpdates = launch {
                         while (isActive) {
                             delay(GenerationSpeedTracker.UPDATE_INTERVAL_MS)
@@ -1122,7 +1144,10 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun continueInterruptedStream(request: LlmRequest, error: Exception, partial: String): Boolean {
             val runId = currentContext.recoveryRunId ?: return false
             val marker = request.recoveryStep ?: return false
-            if (!currentContext.allowStreamRecovery || currentContext.isSubagent || currentContext.turn != null ||
+            val child = currentContext.childStreamBinding
+            if (!currentContext.allowStreamRecovery || currentContext.isSubagent != (child != null) ||
+                child != null && (currentContext.projectMemoryCapture == null || !currentContext.persistInputSnapshot) ||
+                currentContext.turn != null ||
                 currentContext.transientInput || request.outputFence.blocked || request.stream.finalResponse != null ||
                 !request.contentObserved || state.batchToolCalls.isNotEmpty() || state.pendingPermissionCalls.isNotEmpty() ||
                 state.approvedToolCalls.isNotEmpty() || !error.isRecoverableStreamBreak() ||
@@ -1140,7 +1165,8 @@ class StatefulAgentWorkflow @Inject constructor(
             if (partial.isEmpty() && results.isEmpty()) return false
             val attempt = recoveryAttempts + 1
             val errorInfo = error.toRetryErrorInfo()
-            val settings = waitForContinuation(attempt, generalSettingsRepository.streamRecoveryFlow, NetworkStatus.states) { limit ->
+            val settings = waitForContinuation(attempt, generalSettingsRepository.streamRecoveryFlow, NetworkStatus.states,
+                subagent = currentContext.isSubagent) { limit ->
                 send(AgentEvent.Retrying(attempt, limit, errorInfo, AgentEvent.StreamRecovery.WAITING))
             } ?: return false
             currentCoroutineContext().ensureActive()
@@ -1148,7 +1174,7 @@ class StatefulAgentWorkflow @Inject constructor(
             val tokens = ModelContextPolicy.estimateTextTokens(partial) +
                 ModelContextPolicy.estimateTextTokens(request.stream.reasoning.toString())
             val reserved = recoveryRepository.reserveStreamContinuation(runId, marker, currentContext.inputMessageId,
-                partial, results, settings.limit, tokens) ?: return false
+                partial, results, settings.limit, tokens, child) ?: return false
             currentCoroutineContext().ensureActive()
             currentContext.projectMemoryCapture?.assertCurrent()
             val messages = state.messages.toMutableList()
@@ -1175,7 +1201,12 @@ class StatefulAgentWorkflow @Inject constructor(
         }
 
         private suspend fun handleStreamFailure(request: LlmRequest, e: Exception) {
-            request.callError = e.message ?: e.javaClass.simpleName
+            val diagnostic = e.modelFailureDiagnostic()
+            request.callError = if (e is ThinkingSignatureInvalidException) e.message else diagnostic
+            if (e is StreamContinuationExpiredException) {
+                actionQueue.addLast(AgentAction.LlmError(appContext.getString(R.string.chat_recovery_review)))
+                return
+            }
             if (e is AnthropicAdapter.OutputBudgetExceededException) {
                 actionQueue.addLast(AgentAction.LlmError(
                     appContext.getString(R.string.agent_output_budget_insufficient), "output_budget_insufficient"
@@ -1186,10 +1217,7 @@ class StatefulAgentWorkflow @Inject constructor(
             val stream = request.stream
             if (!overflowRecoveryAttempted && stream.text.isEmpty() && stream.reasoning.isEmpty() && isContextOverflow(e)) {
                 overflowRecoveryAttempted = true
-                if (recoverOverflow(request)) {
-                    request.callError = e.message
-                    return
-                }
+                if (recoverOverflow(request)) return
             }
             val partial = stream.text.toString()
             val reasoning = stream.reasoning.toString()
@@ -1198,7 +1226,10 @@ class StatefulAgentWorkflow @Inject constructor(
             if (currentContext.recoveryRunId != null && partial.isNotEmpty()) {
                 recoveryRepository.saveDraft(currentContext.recoveryRunId, requireNotNull(request.recoveryStep), partial, force = true)
             }
-            if (continueInterruptedStream(request, e, partial)) return
+            val continuing = continueInterruptedStream(request, e, partial)
+            FileLogger.w(TAG, "Model failure $diagnostic subagent=${currentContext.isSubagent} " +
+                "receivedContent=${request.contentObserved} continuation=${if (continuing) "reserved" else "stopped"}")
+            if (continuing) return
             if (currentContext.recoveryRunId == null && (partial.isNotEmpty() || reasoning.isNotBlank())) {
                 val partialEvent = AgentEvent.AssistantText(
                     partial,
@@ -1212,11 +1243,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 send(partialEvent)
                 lastPersistedAssistantId = partialEvent.messageId
             }
-            val errorText = if (generateSequence<Throwable>(e) { it.cause }.take(8).any {
-                    it is com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
-                }) e.toUserMessage(appContext) else "LLM 调用失败: ${e.message}"
-            actionQueue.addLast(AgentAction.LlmError(errorText))
-            request.callError = e.message ?: e.javaClass.simpleName
+            actionQueue.addLast(AgentAction.LlmError(e.modelFailureMessage(appContext)))
         }
 
         private suspend fun recordLlmFinally(request: LlmRequest) {
@@ -1731,7 +1758,7 @@ class StatefulAgentWorkflow @Inject constructor(
                         withContext(NonCancellable) { recoveryRepository.recordRejection(runId, toolCall.id, plan = true) }
                     }
                 }
-                prepareToolResult(result, toolCall, context)
+                prepareToolResult(result, toolCall, context, nativeSend = tool is SendFileTool && name == "sendFile")
             }
         } catch (e: CancellationException) {
             throw e
@@ -1744,17 +1771,28 @@ class StatefulAgentWorkflow @Inject constructor(
         }
     }
 
-    private suspend fun prepareToolResult(result: ToolResult, call: ToolCall, context: AgentContext): ToolRunResult {
-        val fileAttachments = if (call.name == "sendFile" || call.name == "generateImage") extractAttachments(result) else emptyList()
+    private suspend fun prepareToolResult(
+        result: ToolResult, call: ToolCall, context: AgentContext, nativeSend: Boolean = false
+    ): ToolRunResult {
+        val fileAttachments = if (call.name == "sendFile" || call.name == "generateImage") extractAttachments(result).distinct() else emptyList()
         val images = if (result is ToolResult.Success) result.images else emptyList()
         val previewAttachments = if (fileAttachments.isEmpty() && images.isNotEmpty()) runCatching {
             ToolPreviewImageCache(java.io.File(appContext.cacheDir.canonicalFile, ToolPreviewImageCache.DIRECTORY))
                 .store(context.sessionId, call.id, call.name, images)
         }.getOrDefault(emptyList()) else emptyList()
-        val transformed = pluginHooks.afterTool(context, call, result)
-        val transport = if (call.name == "sendFile" || call.name == "generateImage") stripAttachments(transformed) else transformed
-        val processed = toolOutputStore.process(call.name, call.id, transport)
-        return ToolRunResult(processed.toTransportString(), processed is ToolResult.Error, (fileAttachments + previewAttachments).distinct(), images)
+        // 本地 copyToLocal 可能就是原件，不能等可挂起的后置处理结束才取发送内容。
+        val batch = if (nativeSend && fileAttachments.any(ToolHtmlPreviewCache::eligible)) {
+            ToolHtmlPreviewCache.stage(appContext.cacheDir, context.sessionId, "tool_${call.id}", fileAttachments)
+        } else null
+        return batch.use {
+            val transformed = pluginHooks.afterTool(context, call, result)
+            val transport = if (call.name == "sendFile" || call.name == "generateImage") stripAttachments(transformed) else transformed
+            val processed = toolOutputStore.process(call.name, call.id, transport)
+            val text = processed.toTransportString()
+            val cards = if (batch != null && processed is ToolResult.Success) batch.publish()
+                else (fileAttachments + previewAttachments).distinct()
+            ToolRunResult(text, processed is ToolResult.Error, cards, images)
+        }
     }
 
     /**
