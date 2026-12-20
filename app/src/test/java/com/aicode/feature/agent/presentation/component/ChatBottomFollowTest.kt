@@ -1,6 +1,8 @@
 package com.aicode.feature.agent.presentation.component
 
 import android.app.Application
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -32,12 +34,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.AgentNotificationTimelineEntry
@@ -149,6 +156,173 @@ class ChatBottomFollowTest {
             assertTrue("Visible row tops: $rowTops", rowTops.zipWithNext().all { (a, b) -> a - b in 0..3 })
             assertEquals(mountCount, mounts)
             assertEquals(disposalCount, disposals)
+        }
+    }
+
+    @Test
+    fun shrinkingThenRestoringTheTailCannotResumeFollowingAfterReadingHistory() {
+        val gesture = ChatScrollGesture()
+        lateinit var connection: NestedScrollConnection
+        var following by mutableStateOf(true)
+        var tailPx by mutableIntStateOf(120)
+        withList(effect = { state ->
+            connection = rememberChatScrollConnection(state, gesture, { following = it }) {}
+            LaunchedEffect(state) {
+                snapshotFlow { if (following && !gesture.scrolling.value) state.layoutInfo else null }.collect {
+                    if (it != null && following) state.followChatBottom()
+                }
+            }
+        }, rows = {
+            items(24, key = { it }) { PixelRow(40) }
+            item(key = CHAT_ACTIVE_TAIL_KEY) { PixelRow(tailPx) }
+        }) {
+            assertAtBottom(CHAT_ACTIVE_TAIL_KEY)
+            gesture.pointerDown.value = true
+            scrollChat(connection, -100f)
+            gesture.pointerDown.value = false
+            settle()
+            kotlinx.coroutines.delay(160)
+            settle()
+            assertFalse(following)
+            assertEquals(100, overflow)
+            val anchor = position
+
+            tailPx = 20
+            settle()
+            assertAtBottom(CHAT_ACTIVE_TAIL_KEY)
+            assertEquals(anchor, position)
+            tailPx = 450
+            settle()
+            assertEquals("Passive layout change pulled history to the bottom", anchor, position)
+            assertFalse(following)
+
+            gesture.pointerDown.value = true
+            scrollChat(connection, 500f)
+            gesture.pointerDown.value = false
+            settle()
+            kotlinx.coroutines.delay(160)
+            settle()
+            assertTrue(following)
+            tailPx += 36
+            settle()
+            assertAtBottom(CHAT_ACTIVE_TAIL_KEY)
+        }
+    }
+
+    @Test
+    fun onlyScrollingToTheEndCanResumeFollowingDuringGestureSettlement() {
+        val gesture = ChatScrollGesture()
+        lateinit var connection: NestedScrollConnection
+        var following = true
+        var tailPx by mutableIntStateOf(120)
+        withList(effect = { state ->
+            connection = rememberChatScrollConnection(state, gesture, { following = it }) {}
+        }, rows = {
+            items(24, key = { it }) { PixelRow(40) }
+            item(key = CHAT_ACTIVE_TAIL_KEY) { PixelRow(tailPx) }
+        }) {
+            follow()
+            scrollChat(connection, -100f)
+            scrollChat(connection, 40f)
+            settle()
+            assertEquals(60, overflow)
+            assertFalse(following)
+            tailPx -= 60
+            settle()
+            assertAtBottom(CHAT_ACTIVE_TAIL_KEY)
+            kotlinx.coroutines.delay(160)
+            settle()
+            assertFalse(gesture.scrolling.value)
+            assertFalse(following)
+
+            val inner = Offset(0f, -32f)
+            for (gap in 0..2) {
+                tailPx = 60 + gap
+                settle()
+                assertEquals(gap, overflow)
+                connection.onPreScroll(inner, NestedScrollSource.UserInput)
+                connection.onPostScroll(inner, Offset.Zero, NestedScrollSource.UserInput)
+                assertFalse("Inner scroll resumed the chat at gap=$gap", following)
+            }
+            scrollChat(connection, 1f)
+            assertEquals(1, overflow)
+            assertTrue(following)
+            scrollChat(connection, -1f)
+            assertFalse(following)
+            tailPx = 120
+            settle()
+            scrollChat(connection, 20f)
+            connection.onPreFling(Velocity(0f, -600f))
+            scrollChat(connection, 40f, NestedScrollSource.SideEffect)
+            settle()
+            assertAtBottom(CHAT_ACTIVE_TAIL_KEY)
+            assertTrue(gesture.scrolling.value)
+            tailPx += 32
+            settle()
+            connection.onPostFling(Velocity(0f, -600f), Velocity.Zero)
+            settle()
+            kotlinx.coroutines.delay(160)
+            settle()
+            assertFalse(gesture.scrolling.value)
+            assertTrue(following)
+        }
+    }
+
+    @Test
+    fun pullingOnAnUnderfilledChatDoesNotLoseOrRestoreFollowing() {
+        val gesture = ChatScrollGesture()
+        lateinit var connection: NestedScrollConnection
+        var following = true
+        withList(effect = { state ->
+            connection = rememberChatScrollConnection(state, gesture, { following = it }) {}
+        }, rows = { item { PixelRow(32) } }) {
+            assertFalse(state.canScrollForward || state.canScrollBackward)
+            for (initial in listOf(true, false)) {
+                following = initial
+                scrollChat(connection, -32f)
+                settle()
+                kotlinx.coroutines.delay(160)
+                settle()
+                assertEquals(initial, following)
+            }
+        }
+    }
+
+    @Test
+    fun draggingTheChatAwayAndBackThroughTouchEventsResumesOnlyAtTheEnd() {
+        val gesture = ChatScrollGesture()
+        var following = true
+        withList(content = { state ->
+            val connection = rememberChatScrollConnection(state, gesture, { following = it }) {}
+            LazyColumn(Modifier.fillMaxSize().nestedScroll(connection), state = state) {
+                items(24, key = { it }) { PixelRow(40) }
+            }
+        }) {
+            follow()
+            assertAtBottom(23)
+            var time = SystemClock.uptimeMillis()
+            suspend fun drag(from: Float, to: Float) {
+                val down = time
+                fun touch(action: Int, y: Float) {
+                    val event = MotionEvent.obtain(down, time, action, 120f, y, 0)
+                    try { view.getChildAt(0).dispatchTouchEvent(event) } finally { event.recycle() }
+                    time += 80L
+                    settle()
+                }
+                touch(MotionEvent.ACTION_DOWN, from)
+                touch(MotionEvent.ACTION_MOVE, (from + to) / 2)
+                touch(MotionEvent.ACTION_MOVE, to)
+                touch(MotionEvent.ACTION_UP, to)
+                kotlinx.coroutines.delay(160)
+                settle()
+                assertFalse(gesture.scrolling.value)
+            }
+            drag(60f, 160f)
+            assertTrue(state.canScrollForward)
+            assertFalse(following)
+            drag(200f, 20f)
+            assertAtBottom(23)
+            assertTrue(following)
         }
     }
 
@@ -669,6 +843,7 @@ class ChatBottomFollowTest {
 
     private class ListUi(
         val state: LazyListState,
+        val view: ComposeView,
         private val backgroundScope: CoroutineScope,
         private val runCurrentAction: () -> Unit,
         private val settleAction: () -> Unit,
@@ -683,9 +858,22 @@ class ChatBottomFollowTest {
         val last get() = info.visibleItemsInfo.single { it.index == info.totalItemsCount - 1 }
         val overflow get() = last.offset + last.size - (info.viewportEndOffset - info.afterContentPadding)
 
-        fun assertAtBottom(key: String) {
+        fun assertAtBottom(key: Any) {
             assertEquals(key, last.key)
             assertTrue("Last item bottom is off by ${overflow}px", overflow in -2..2)
+        }
+
+        suspend fun scrollChat(
+            connection: NestedScrollConnection,
+            dy: Float,
+            source: NestedScrollSource = NestedScrollSource.UserInput,
+        ) {
+            val delta = Offset(0f, -dy)
+            state.scroll(MutatePriority.UserInput) {
+                val available = delta - connection.onPreScroll(delta, source)
+                val consumed = Offset(0f, -scrollBy(-available.y))
+                connection.onPostScroll(consumed, available - consumed, source)
+            }
         }
 
         suspend fun follow() {
@@ -726,7 +914,7 @@ class ChatBottomFollowTest {
         val widthPx = 320
         val heightPx = 240
         var frame = 0L
-        val ui = ListUi(state, backgroundScope, { runCurrent() }, {
+        val ui = ListUi(state, view, backgroundScope, { runCurrent() }, {
             repeat(3) {
                 Snapshot.sendApplyNotifications()
                 runCurrent()

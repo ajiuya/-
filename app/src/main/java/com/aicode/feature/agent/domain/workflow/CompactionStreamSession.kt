@@ -124,7 +124,9 @@ internal class CompactionStreamSession(
         var retryableFailures = previousFailure?.retryable ?: 0
         var truncationFailures = previousFailure?.truncated ?: 0
         if (retryableFailures >= policy.attemptsPerBlock || truncationFailures >= policy.truncationAttemptsPerBlock) {
-            throw CompactionStreamException(requireNotNull(previousFailure).code)
+            val previous = requireNotNull(previousFailure)
+            val detail = if (previous.contentBlocked) CompactionFailureDetail.ContentBlocked else null
+            throw CompactionStreamException(previous.code, detail = detail)
         }
         var index = retryableFailures + truncationFailures
         while (true) {
@@ -264,7 +266,7 @@ internal class CompactionStreamSession(
                         (truncationFailures >= 2 && input.toLong() in 1L..outputTokens * 2L))
                 } else retryableFailures++
                 work?.failure = CompactionCheckpoints.Failure(blockIndex, materialBudget(), retryableFailures,
-                    truncationFailures, failure.code, saturated)
+                    truncationFailures, failure.code, saturated, contentBlocked = failure.detail == CompactionFailureDetail.ContentBlocked)
                 onCheckpoint()
             } finally {
                 val record = CompactionStreamAttempt(response, outputTokens,
@@ -295,8 +297,7 @@ internal class CompactionStreamSession(
             currentCoroutineContext().ensureActive()
             if (elapsedMs >= policy.totalTimeoutMs) throw CompactionStreamException("compaction_total_timeout")
             onRetry(error)
-            work?.failure = CompactionCheckpoints.Failure(blockIndex, materialBudget(), retryableFailures,
-                truncationFailures, error.code)
+            work?.failure = work?.failure?.copy(materialBudget = materialBudget())
             onCheckpoint()
             index++
         }

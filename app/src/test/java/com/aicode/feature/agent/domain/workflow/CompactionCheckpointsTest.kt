@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
+import com.aicode.feature.agent.domain.provider.EnrichedHttpException
 import com.aicode.feature.agent.domain.provider.StreamApiException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -147,7 +148,9 @@ class CompactionCheckpointsTest {
         assertEquals(setOf("fingerprint", "touchedAt", "attempts", "secondary", "independentFrom"), fields(CompactionCheckpoints.Work::class.java))
         assertEquals(setOf("blocks", "failure"), fields(CompactionCheckpoints.Track::class.java))
         assertEquals(setOf("request", "materialBudget", "summary"), fields(CompactionCheckpoints.Block::class.java))
-        assertEquals(setOf("index", "materialBudget", "retryable", "truncated", "code", "saturated"), fields(CompactionCheckpoints.Failure::class.java))
+        assertEquals(setOf("index", "materialBudget", "retryable", "truncated", "code", "saturated", "contentBlocked"),
+            fields(CompactionCheckpoints.Failure::class.java))
+        assertEquals(Boolean::class.javaPrimitiveType, CompactionCheckpoints.Failure::class.java.getDeclaredField("contentBlocked").type)
         assertEquals(64, hash("history that must not be retained").length)
         assertNotEquals(CompactionFingerprint().add("ab").add("c").finish(), CompactionFingerprint().add("a").add("bc").finish())
         assertEquals(hash("same"), hash("same"))
@@ -286,6 +289,24 @@ class CompactionCheckpointsTest {
         failure("compaction_attempt_limit") { exhausted.call(request = "33", records = records, stream = { error("Call 33 must not start") }) }
         assertEquals(32, records.size)
         assertEquals(32, work.attempts)
+    }
+
+    @Test fun blockedContentKeepsSafeReasonWhenExhaustedBlockResumes() = runTest {
+        val work = CompactionCheckpoints(now = { testScheduler.currentTime }).open("s", "f")
+        val records = mutableListOf<CompactionStreamAttempt>()
+        val body = """{"error":{"message":"sensitive_words_detected (request id: PRIVATE_ID)","code":"sensitive_words_detected"}}"""
+        repeat(2) {
+            val failure = runCatching {
+                session(work).call(records = records) { flow {
+                    throw EnrichedHttpException("HTTP 500: sensitive_words_detected (request id: PRIVATE_ID)", 500, body, IOException())
+                } }
+            }.exceptionOrNull() as CompactionStreamException
+            assertEquals("compaction_http_500", failure.code)
+            assertEquals(CompactionFailureDetail.ContentBlocked, failure.detail)
+            assertEquals(2, records.size)
+            assertEquals(2, work.attempts)
+            assertFalse("$failure ${work.failure} $records".contains("PRIVATE_ID"))
+        }
     }
 
     @Test fun exhaustedBlockRetryBudgetIsNotResetAcrossResume() = runTest {

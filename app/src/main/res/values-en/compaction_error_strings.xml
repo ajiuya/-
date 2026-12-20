@@ -9,6 +9,7 @@
     <string name="compaction_error_unsupported_effort">The compression model does not support the reasoning effort “%1$s”. The original history was retained. Choose another level and retry.</string>
     <string name="compaction_error_unsupported_current_effort">The compression model does not support the current reasoning effort. The original history was retained. Choose another level and retry.</string>
     <string name="compaction_error_supported_efforts">%1$s Supported levels: %2$s.</string>
+    <string name="compaction_error_content_blocked">The provider\'s safety policy blocked the content submitted for compression.</string>
     <string name="compaction_error_context_limit">The request exceeds the context limit of the compression model. The original history was retained. Choose a model with a larger context window.</string>
     <string name="compaction_error_model_not_found">The compression model was not found. The original history was retained. Check the model name and provider settings.</string>
     <string name="compaction_error_quota">The compression service has insufficient quota. The original history was retained. Check your quota and billing with the provider.</string>

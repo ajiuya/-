@@ -287,15 +287,18 @@ class SubAgentCompactLayoutTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun executionToolsKeep32DpRows8DpSpacingPagingAndRealRunningOutput() {
+    fun executionToolsKeep32DpRows4DpSpacingPagingAndRealRunningOutput() {
         val tools = (1..6).map { number ->
-            AgentUIMessage(id = "tool$number", role = MessageRole.TOOL, content = "Actual output $number",
+            AgentUIMessage(id = "tool$number", role = MessageRole.TOOL, content = "Actual output $number", timestamp = 0L,
                 toolName = "task", toolArgs = "{\"action\":\"read\",\"id\":\"nested$number\"}",
                 toolActionTitle = "Read nested task $number", toolDurationMs = 200L)
         }
+        val messages = tools.toMutableList().apply {
+            add(1, AgentUIMessage(id = "instruction", role = MessageRole.USER, content = "", timestamp = 0L))
+        }
         val host = SubAgentCardHost(
             summaries = mapOf("coder" to SubAgentInteractionSummary("coder", agentName = "Coder")),
-            execution = { flowOf(SubAgentExecutionPage(messages = tools, loaded = true,
+            execution = { flowOf(SubAgentExecutionPage(messages = messages, loaded = true,
                 runningTools = listOf(RunningToolOutput("tool6", "Real running output", "task", tools.last().toolArgs!!)))) },
         )
         render(content = {
@@ -306,17 +309,22 @@ class SubAgentCompactLayoutTest {
             val rows = (3..6).map { clickNode("Read nested task $it") }
             rows.forEach { assertEquals(32f, it.boundsInRoot.height, 0.01f) }
             rows.zipWithNext().forEach { (first, second) ->
-                assertEquals(8f, second.boundsInRoot.top - first.boundsInRoot.bottom, 0.01f)
+                assertEquals(4f, second.boundsInRoot.top - first.boundsInRoot.bottom, 0.01f)
             }
             assertFalse(hasText("Read nested task 1"))
             clickText("Read nested task 6")
             awaitUi { hasText("Real running output") }
+            val details = textNode(activity.getString(R.string.subagent_interaction_tool_instruction))
+            assertEquals(8f, details.boundsInRoot.top - clickNode("Read nested task 6").boundsInRoot.bottom, 0.01f)
             assertTrue(hasText(tools.last().toolArgs!!))
             assertFalse(hasText("Actual output 6"))
             clickText("Read nested task 6")
             clickDescription(activity.getString(R.string.subagent_interaction_older_page))
             awaitUi { hasText("Read nested task 1") && !hasText("Read nested task 6") }
             assertTrue(hasText("Read nested task 2"))
+            val instruction = textNode(activity.getString(R.string.subagent_interaction_source_instruction))
+            assertEquals(8f, instruction.boundsInRoot.top - clickNode("Read nested task 1").boundsInRoot.bottom, 0.01f)
+            assertEquals(8f, clickNode("Read nested task 2").boundsInRoot.top - instruction.boundsInRoot.bottom, 0.01f)
             clickDescription(activity.getString(R.string.subagent_interaction_newer_page))
             awaitUi { hasText("Read nested task 6") }
         }

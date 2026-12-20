@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.container.chroot
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.system.Os
+import android.system.OsConstants
 import com.aicode.feature.agent.domain.container.runtime.ChrootInspection
 import com.aicode.feature.agent.domain.container.runtime.ChrootVitals
 import kotlinx.coroutines.flow.map
@@ -1044,7 +1046,27 @@ internal class ChrootRuntimeFacade internal constructor(
                 readOnlyPaths = binding.request.sources.mounts.filter { it.readOnly }.map { it.target },
                 closeOwner = ::closeWorker)
         },
-        mapPath = { path -> mapPath(capture, path) }
+        mapPath = { path -> mapPath(capture, path) },
+        checkPreviewMounts = {
+            val sources = (capture.binding as? Binding)?.request?.sources ?: throw IOException("CHROOT capture is invalid")
+            // A live bind mount still sees the old directory if the source path is replaced.
+            try {
+                sources.checkPhoneDirectories()
+                for (mount in sources.mounts) {
+                    if (ChrootHostMountPolicy.isHostTarget(mount.target)) continue
+                    val stat = Os.lstat(mount.source)
+                    val expectedType = if (mount.kind == ChrootMountKind.DIRECTORY) OsConstants.S_ISDIR(stat.st_mode)
+                        else OsConstants.S_ISREG(stat.st_mode)
+                    if (!expectedType || stat.st_dev != mount.identity.device || stat.st_ino != mount.identity.inode) {
+                        throw CancellationException("CHROOT preview mount changed")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw IOException("CHROOT preview mount unavailable")
+            }
+        }
     )
 
     private fun freeze(

@@ -75,9 +75,13 @@ internal class PreviewSource internal constructor(
         }
     }
 
-    fun checkCurrent() {
+    private fun checkOpen() {
         if (closed.get()) throw CancellationException("Preview session closed")
         sessionJob.ensureActive()
+    }
+
+    fun checkCurrent() {
+        checkOpen()
         try {
             environmentCheck()
             execution?.checkCurrent()
@@ -88,6 +92,7 @@ internal class PreviewSource internal constructor(
                 }
                 if (cachedHtml != null && it.length() != cachedHtml.size) throw IOException("Cached HTML size changed")
             }
+            checkOpen()
         } catch (failure: CancellationException) {
             close()
             throw failure
@@ -160,8 +165,8 @@ internal class PreviewSource internal constructor(
                 operationResources += resource
             }
         }
-        val operationRoot = rootRead?.forOperation(operationJob)
         try {
+            val operationRoot = rootRead?.forOperation(operationJob)
             copyMutex.withLock {
                 val authorized = resolve(path).substringBefore('#')
                 currentCoroutineContext().ensureActive()
@@ -176,16 +181,18 @@ internal class PreviewSource internal constructor(
                 val expected = requireNotNull(operationRoot).size(authorized)
                 val remaining = PreviewLimits.FILE_BYTES - copiedBytes
                 if (expected < 0 || expected > remaining) throw IOException("Preview session cache limit exceeded")
+                checkCurrent()
                 val directory = synchronized(resourcesLock) {
-                    checkCurrent()
+                    checkOpen()
                     sessionDirectory ?: run {
                         if (cacheRoot.canonicalFile != cacheRoot || !cacheRoot.isDirectory) throw IOException("Preview cache unavailable")
                         Files.createTempDirectory(cacheRoot.toPath(), "filepreview_").toFile().also { sessionDirectory = it }
                     }
                 }
                 if (directory.usableSpace < expected + COPY_BUFFER_BYTES) throw IOException("Insufficient preview cache space")
+                checkCurrent()
                 val file = synchronized(resourcesLock) {
-                    checkCurrent()
+                    checkOpen()
                     File.createTempFile("entry_", ".copy", directory).also { ownedFiles += it }
                 }
                 var succeeded = false
@@ -214,7 +221,7 @@ internal class PreviewSource internal constructor(
                             checkCurrent()
                             currentCoroutineContext().ensureActive()
                             synchronized(resourcesLock) {
-                                checkCurrent()
+                                checkOpen()
                                 operationJob.ensureActive()
                                 callerContext.ensureActive()
                                 copiedBytes += count
@@ -268,12 +275,13 @@ internal class PreviewSource internal constructor(
 
     private fun track(resource: AutoCloseable) {
         synchronized(resourcesLock) {
-            if (closed.get()) {
-                runCatching { resource.close() }
-                throw CancellationException("Preview session closed")
+            if (!closed.get()) {
+                resources += resource
+                return
             }
-            resources += resource
         }
+        runCatching { resource.close() }
+        throw CancellationException("Preview session closed")
     }
 
     override fun close() {
@@ -292,6 +300,7 @@ internal class PreviewSource internal constructor(
             sessionDirectory = null
         }
         CoroutineScope(Dispatchers.IO).launch {
+            rootRead?.closePreviewDirectory()
             sessionJob.cancel()
             closing.forEach { runCatching { it.close() } }
             deleting.forEach { it.delete() }

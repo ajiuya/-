@@ -9,11 +9,13 @@ import com.aicode.feature.workspace.domain.WorkspaceRootRead
 import com.aicode.feature.workspace.domain.UiFileExecutionSource
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -31,7 +33,8 @@ internal class PreviewSourceFactory @Inject constructor(
     private var uiSource: UiFileExecutionSource? = null
 
     @Synchronized
-    private fun sourceFor(path: String, scopeJob: Job): UiFileExecutionSource {
+    private fun sourceFor(path: String, scopeJob: Job, opening: Job): UiFileExecutionSource {
+        opening.ensureActive()
         val selection = workspace.selection.value
         val workspacePath = workspace.currentPath()
         val key = listOf(selection.id, workspacePath, path, scopeJob)
@@ -62,8 +65,8 @@ internal class PreviewSourceFactory @Inject constructor(
             onCancelling = true, invokeImmediately = true,
         ) { cause ->
             if (cause is CancellationException) {
-                sessionJob.cancel()
-                opened?.close()
+                // Cancelling a file worker can wait for its verified cleanup on the cancelling thread.
+                opened?.close() ?: CoroutineScope(Dispatchers.IO).launch { sessionJob.cancel() }
             }
         }
         try {
@@ -87,7 +90,7 @@ internal class PreviewSourceFactory @Inject constructor(
                     PreviewSource(paths, size, sessionJob, null, null, snapshot, cacheRoot, request.cachedHtml) {}
                 } else {
                     val paths = PreviewPaths.entry(request.path)
-                    val ui = sourceFor(paths.entry, scopeJob)
+                    val ui = sourceFor(paths.entry, scopeJob, requireNotNull(currentCoroutineContext()[Job]))
                     val execution = executionFactory.freezeForPaths(listOf(paths.entry), runtimeOwner = ui.runtimeOwner,
                         checkSource = ui::checkCurrent)
                     fun checkWorkspace() {
