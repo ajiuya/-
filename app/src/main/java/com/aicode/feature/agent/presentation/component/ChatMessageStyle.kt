@@ -80,6 +80,8 @@ internal object ChatStyle {
 
     /** 工具行最小高度：保证指腹可点，布局紧凑不松散。 */
     val toolRowMinHeight = 32.dp
+    val toolCapsuleWidth = 196.dp
+    val toolChevronSize = 18.dp
 
     /** 代码卡头部高度。 */
     val codeHeaderHeight = 36.dp

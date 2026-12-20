@@ -53,6 +53,8 @@ import com.aicode.feature.filepreview.domain.readPreviewText
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 private sealed interface DocumentContent {
@@ -100,8 +102,10 @@ internal fun PreviewDocument(
                     else -> DocumentContent.Information
                 }.also { source.checkCurrent() }
             }
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { DocumentContent.Failed }
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            DocumentContent.Failed
+        } catch (_: Exception) { DocumentContent.Failed }
     }
     when (val document = content) {
         DocumentContent.Loading -> PreviewLoading(modifier)

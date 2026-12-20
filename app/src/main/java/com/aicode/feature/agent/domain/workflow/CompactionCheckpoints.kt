@@ -10,7 +10,7 @@ internal class CompactionCheckpoints(
 ) {
     data class Block(val request: String, val materialBudget: Int, val summary: String)
     data class Failure(val index: Int, val materialBudget: Int, val retryable: Int, val truncated: Int, val code: String,
-                       val saturated: Boolean = false)
+                       val saturated: Boolean = false, val contentBlocked: Boolean = false)
 
     open class Track {
         private val blocks = mutableListOf<Block>()

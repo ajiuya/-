@@ -39,7 +39,7 @@ internal class WorkspaceRootRead @Inject constructor(
                 val guest = execution.fileAccess as? ChrootFileAccess
                 if (guest != null) {
                     RootRead(rootPath, execution, ownerContext, pathMapper, remoteAccess, null, null,
-                        guestRoot = guest.captureReadRoot(rootPath))
+                        guestRoot = guest.captureReadRoot(rootPath, requireNotNull(ownerContext[Job])))
                 } else {
                     if (execution.localRuntimeCapture != null) throw IOException("Captured chroot file backend required")
                     val root = pathMapper.resolveFile(rootPath).canonicalFile
@@ -91,6 +91,10 @@ internal class RootRead internal constructor(
                 throw failure
             }
         }
+
+    fun closePreviewDirectory() {
+        if (ownerContext[Job] === captureOwner) guestRoot?.closeMetadata()
+    }
 
     fun checkCurrent() = inContext {
         if (localRoot != null) checkLocalRoot()

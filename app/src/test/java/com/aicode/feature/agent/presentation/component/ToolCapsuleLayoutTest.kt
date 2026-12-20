@@ -6,6 +6,7 @@ import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -21,9 +22,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -64,7 +68,7 @@ class ToolCapsuleLayoutTest {
             var width = Float.NaN
             measure(width = 320) {
                 CapsuleEntrance(progress) {
-                    Box(Modifier.size(220.dp, 32.dp).onGloballyPositioned { coordinates ->
+                    Box(Modifier.size(ChatStyle.toolCapsuleWidth, 32.dp).onGloballyPositioned { coordinates ->
                         val start = coordinates.localToRoot(Offset.Zero)
                         val end = coordinates.localToRoot(Offset(coordinates.size.width.toFloat(), 0f))
                         left = start.x
@@ -73,43 +77,90 @@ class ToolCapsuleLayoutTest {
                 }
             }
             assertEquals("Horizontal position at progress=$progress", 0f, left, 0.01f)
-            assertEquals("Horizontal scale at progress=$progress", 220f, width, 0.01f)
+            assertEquals("Horizontal scale at progress=$progress", 196f, width, 0.01f)
         }
     }
 
     @Test
-    fun timerDigitChangesKeepTitleAndDurationBoundsStableOnNarrowScreens() {
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun differentTitlesAndAnEmptyChevronKeepFourColumnsAligned() {
+        val titles = listOf("检查项目结构", "读取配置文件", "调整图标间距", "读取文件")
+        val texts = measure(width = 304, inspect = { nodes ->
+            val icons = nodes.filter { it.config.contains(SemanticsProperties.ContentDescription) }.map { it.boundsInRoot }
+            val status = icons.filter { it.width == 16f }
+            val arrows = icons.filter { it.width == 18f }
+            assertEquals(4, status.size)
+            assertEquals(3, arrows.size)
+            status.forEach { assertEquals(24f, it.center.x, 0.01f) }
+            arrows.forEach { assertEquals(171f, it.center.x, 0.01f) }
+        }) {
+            Column {
+                ToolMessageBody(message("one").copy(toolName = "todo", toolActionTitle = titles[0]), durationMs = 50)
+                ToolMessageBody(message("two").copy(toolName = "Bash", toolActionTitle = titles[1]), durationMs = 600)
+                ToolMessageBody(message("three").copy(toolActionTitle = titles[2]), durationMs = 3_599_000)
+                ToolCapsuleRow(message("four"), running = false, title = titles[3], durationText = "—",
+                    interaction = Modifier, modifier = Modifier.padding(horizontal = 4.dp)) {}
+            }
+        }
+        val (labels, timers) = texts.partition { it.layout.layoutInput.text.text in titles }
+        assertEquals(4, labels.size)
+        assertEquals(4, timers.size)
+        labels.forEach {
+            assertEquals(36f, it.bounds.left, 0.01f)
+            assertEquals(TextAlign.Start, it.layout.layoutInput.style.textAlign)
+            assertEquals(labels.first().bounds.right, it.bounds.right, 0.01f)
+            assertFalse("Title must fit the 196dp capsule: ${describeTexts(texts)}", it.layout.didOverflowWidth)
+            assertFalse("Title must not be ellipsized: ${describeTexts(texts)}", it.layout.isLineEllipsized(0))
+        }
+        assertEquals(listOf("0.1s", "0.6s", "59:59", "—"), timers.map { it.layout.layoutInput.text.text })
+        timers.forEach {
+            assertEquals(158f, it.bounds.right, 0.01f)
+            assertFalse(it.layout.isLineEllipsized(0))
+            assertEquals(TextAlign.End, it.layout.layoutInput.style.textAlign)
+            assertEquals(labels.first().bounds.right + 4f, it.bounds.left, 0.01f)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun timerDigitChangesKeepTitleAndDurationStartStableOnNarrowScreens() {
         val actionTitle = "检查工具胶囊标题与计时读数的布局，确保长标题在窄屏中显示稳定"
         for (fontScale in listOf(1f, 1.5f)) {
             var titleBounds: Rect? = null
             var durationBounds: Rect? = null
-            for (duration in listOf(100L, 9_900L, 10_000L, 59_900L, 60_000L, 3_600_000L, 359_999_000L)) {
+            for (duration in listOf(100L, 9_900L, 10_000L, 59_900L, 60_000L, 3_599_000L, 3_600_000L, 359_999_000L)) {
                 val texts = measure(width = 320, fontScale = fontScale) {
                     ToolMessageBody(message().copy(toolActionTitle = actionTitle), durationMs = duration)
                 }
                 val title = texts.single { it.layout.layoutInput.text.text == actionTitle }
                 val timer = texts.single { it.layout.layoutInput.text.text == formatToolDuration(duration) }
                 assertTrue("Title must retain visible space: ${describeTexts(texts)}", title.bounds.width > 0f)
-                assertTrue("Title and timer must keep their gap: ${describeTexts(texts)}", title.bounds.right + 8f <= timer.bounds.left + 0.01f)
+                assertTrue("Title and timer must keep their gap: ${describeTexts(texts)}", title.bounds.right + 4f <= timer.bounds.left + 0.01f)
                 assertFalse("Timer must fit: ${describeTexts(texts)}", timer.layout.isLineEllipsized(0))
                 assertTrue("Timer stays in the capsule", timer.bounds.right <= 320f)
                 titleBounds?.let { assertEquals("Title must not move when the duration grows", it, title.bounds) }
-                durationBounds?.let { assertEquals("Timer slot must not grow with its digits", it, timer.bounds) }
+                durationBounds?.let {
+                    assertEquals("Timer starts in the same place", it.left, timer.bounds.left, 0.01f)
+                    if (duration < 3_600_000L) assertEquals("Seconds and minutes use the same slot", it, timer.bounds)
+                    else assertTrue("Hours expand to the right", timer.bounds.right > it.right)
+                }
                 titleBounds = title.bounds
-                durationBounds = timer.bounds
+                if (durationBounds == null) durationBounds = timer.bounds
             }
         }
     }
 
     @Test
     @Config(qualifiers = "en-rUS")
-    fun englishPendingAndElapsedTimeKeepTheSameSlots() {
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun englishPendingAndElapsedTimeKeepTheSameTitleWidth() {
         assertStatusTransition("Pending")
     }
 
     @Test
     @Config(qualifiers = "zh-rCN")
-    fun chinesePendingAndElapsedTimeKeepTheSameSlots() {
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun chinesePendingAndElapsedTimeKeepTheSameTitleWidth() {
         assertStatusTransition("等待执行")
     }
 
@@ -118,25 +169,76 @@ class ToolCapsuleLayoutTest {
             var titleBounds: Rect? = null
             var statusBounds: Rect? = null
             val states = listOf(
-                Triple("", null, waitingLabel),
                 Triple("", 9_900L, "9.9s"),
                 Triple(null, 10_000L, "10.0s"),
-                Triple(null, null, "—")
+                Triple(null, null, "—"),
+                Triple("", null, waitingLabel)
             )
             for ((liveOutput, duration, label) in states) {
                 val texts = measure(width = 320, fontScale = fontScale) {
-                    ToolMessageBody(message(), liveOutput = liveOutput, durationMs = duration)
+                    ToolMessageBody(message().copy(toolActionTitle = "查看系统版本"), liveOutput = liveOutput, durationMs = duration)
                 }
-                val title = texts.single { it.layout.layoutInput.text.text == "Inspect file" }
+                val title = texts.single { it.layout.layoutInput.text.text == "查看系统版本" }
+                assertFalse("All six characters should fit: ${describeTexts(texts)}", title.layout.isLineEllipsized(0))
                 val status = texts.single { it.layout.layoutInput.text.text == label }
                 assertFalse("Status must remain fully visible: ${describeTexts(texts)}", status.layout.isLineEllipsized(0))
-                assertTrue("Title must stay separate from status", title.bounds.right + 8f <= status.bounds.left + 0.01f)
+                assertTrue("Title must stay separate from status", title.bounds.right + 4f <= status.bounds.left + 0.01f)
                 titleBounds?.let { assertEquals("Waiting and timing share the same title slot", it, title.bounds) }
-                statusBounds?.let { assertEquals("Waiting and timing share the same status slot", it, status.bounds) }
+                statusBounds?.let {
+                    assertEquals(it.left, status.bounds.left, 0.01f)
+                    if (label == waitingLabel) assertTrue("Waiting gets more room", status.bounds.right > it.right)
+                    else assertEquals("Seconds and unknown time share a slot", it, status.bounds)
+                }
                 titleBounds = title.bounds
                 statusBounds = status.bounds
             }
         }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "zh-rCN")
+    fun missingTitleUsesSixCharactersWhileExistingNamesArePreserved() {
+        val texts = measure(width = 304) {
+            Column {
+                ToolMessageBody(message("one").copy(toolName = "Bash", toolActionTitle = null), durationMs = 1)
+                ToolMessageBody(message("two").copy(toolActionTitle = "核对签名"), durationMs = 20)
+                ToolMessageBody(message("three").copy(toolActionTitle = "核对文件签名信息"), durationMs = 30)
+            }
+        }
+        val titles = texts.filter { it.layout.layoutInput.text.text != "0.1s" }
+        assertEquals(listOf("执行终端命令", "核对签名", "核对文件签名信息"), titles.map { it.layout.layoutInput.text.text })
+        assertFalse(titles.first().layout.isLineEllipsized(0))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun fractionalDensityKeepsSixCharacterTitleAtLargerFontScale() {
+        val title = "核对运行资源"
+        val texts = measure(width = 600, density = 1.875f, fontScale = 1.3f) {
+            ToolMessageBody(message().copy(toolActionTitle = title), durationMs = 100)
+        }
+        val label = texts.single { it.layout.layoutInput.text.text == title }
+        val timer = texts.single { it.layout.layoutInput.text.text == "0.1s" }
+        val em = with(label.layout.layoutInput.density) { label.layout.layoutInput.style.fontSize.toPx() }
+        assertTrue(describeTexts(texts), label.bounds.width >= 6 * em)
+        assertFalse(describeTexts(texts), label.layout.isLineEllipsized(0))
+        assertEquals(label.bounds.right + 8f, timer.bounds.left, 0.01f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun narrowParentPreservesLongTimerAndTheGap() {
+        val title = "核对运行资源"
+        val texts = measure(width = 184) {
+            ToolMessageBody(message().copy(toolActionTitle = title), durationMs = 359_999_000L)
+        }
+        val label = texts.single { it.layout.layoutInput.text.text == title }
+        val timer = texts.single { it.layout.layoutInput.text.text == "99:59:59" }
+        assertTrue(label.bounds.width > 0f)
+        assertEquals(label.bounds.right + 4f, timer.bounds.left, 0.01f)
+        assertFalse(timer.layout.isLineEllipsized(0))
+        assertEquals(184f - 8f - 38f, timer.bounds.right, 0.01f)
     }
 
     @Test
@@ -183,7 +285,7 @@ class ToolCapsuleLayoutTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun adjacentToolItemsKeepAn8DpFooterAnd40DpItemHeight() {
+    fun onlyConsecutiveToolsUseThe4DpGap() {
         lateinit var standaloneBody: Rect
         lateinit var first: Rect
         lateinit var second: Rect
@@ -193,7 +295,7 @@ class ToolCapsuleLayoutTest {
                     ToolMessageBody(message("standalone"), expandedOverride = false, durationMs = 100)
                 }
                 Box(Modifier.onGloballyPositioned { first = it.boundsInRoot() }) {
-                    AgentMessageItem(message("first"), toolExpandedOverride = false, toolDurationMs = 100)
+                    AgentMessageItem(message("first"), nextIsTool = true, toolExpandedOverride = false, toolDurationMs = 100)
                 }
                 Box(Modifier.onGloballyPositioned { second = it.boundsInRoot() }) {
                     AgentMessageItem(message("second"), toolExpandedOverride = false, toolDurationMs = 100)
@@ -202,11 +304,11 @@ class ToolCapsuleLayoutTest {
         }
 
         assertEquals("body=$standaloneBody; ${describeTexts(texts)}", 32f, standaloneBody.height, 0.01f)
-        assertEquals(40f, first.height, 0.01f)
+        assertEquals(36f, first.height, 0.01f)
         assertEquals(40f, second.height, 0.01f)
-        assertEquals(8f, first.height - standaloneBody.height, 0.01f)
+        assertEquals(4f, first.height - standaloneBody.height, 0.01f)
         assertEquals(8f, second.height - standaloneBody.height, 0.01f)
-        assertEquals(8f, second.top - (first.top + standaloneBody.height), 0.01f)
+        assertEquals(4f, second.top - (first.top + standaloneBody.height), 0.01f)
     }
 
     @Test
@@ -318,6 +420,8 @@ class ToolCapsuleLayoutTest {
     private fun measure(
         fontScale: Float = 1f,
         width: Int = 1_000,
+        density: Float = 1f,
+        inspect: (List<SemanticsNode>) -> Unit = {},
         content: @Composable () -> Unit
     ): List<MeasuredText> {
         val choreographerPaused = ShadowChoreographer.isPaused()
@@ -328,7 +432,7 @@ class ToolCapsuleLayoutTest {
         try {
             view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             view.setContent {
-                CompositionLocalProvider(LocalDensity provides Density(density = 1f, fontScale = fontScale)) {
+                CompositionLocalProvider(LocalDensity provides Density(density = density, fontScale = fontScale)) {
                     AIEditorTheme(darkTheme = false, content = content)
                 }
             }
@@ -344,7 +448,9 @@ class ToolCapsuleLayoutTest {
             }
             val root = view.getChildAt(0) as ViewRootForTest
             root.measureAndLayoutForTest()
-            return root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false).mapNotNull { node ->
+            val nodes = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false)
+            inspect(nodes)
+            return nodes.mapNotNull { node ->
                 val getLayout = node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action
                     ?: return@mapNotNull null
                 val layouts = mutableListOf<TextLayoutResult>()

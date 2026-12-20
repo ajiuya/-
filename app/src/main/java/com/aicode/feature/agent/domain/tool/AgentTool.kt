@@ -159,7 +159,7 @@ abstract class AgentTool {
         val properties = LinkedHashMap<String, Any>()
         properties[TOOL_TITLE_PARAM] = mapOf(
             "type" to "string",
-            "description" to "简短描述这一次调用的具体动作，用于向用户展示，不超过48个字符。先写此字段，再写真实参数；不要写工具名、原始命令或敏感信息。"
+            "description" to "本次操作的简短展示标题。中文标题固定为 6 个汉字，两字动作加四字对象，不含空格、标点。先写此字段再写真实参数。"
         )
         @Suppress("UNCHECKED_CAST")
         (schema["properties"] as? Map<String, Any>)?.let { properties.putAll(it) }

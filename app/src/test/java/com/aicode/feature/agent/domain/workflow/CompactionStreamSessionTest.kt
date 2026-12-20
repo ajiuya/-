@@ -358,6 +358,27 @@ class CompactionStreamSessionTest {
         assertFalse(exposed.contains("does not support"))
     }
 
+    @Test fun contentBlockUsesExactProviderCodeAndKeepsHttpRetryPolicy() {
+        fun classify(raw: String, status: Int = 500, message: String = "HTTP $status: PRIVATE_MESSAGE") =
+            CompactionStreamErrors.classify(IllegalStateException(EnrichedHttpException(message, status, raw, IOException())))
+
+        val blocked = classify("""{"error":{"message":"PRIVATE_MESSAGE","type":"new_api_error","code":"sensitive_words_detected"}}""")
+        assertEquals(CompactionFailureDetail.ContentBlocked, blocked.detail)
+        assertEquals("compaction_http_500", blocked.code)
+        assertTrue(blocked.retryable)
+        assertEquals(blocked.code, blocked.message)
+        assertNull(blocked.cause)
+        val forbidden = classify("""{"code":"sensitive_words_detected"}""", 403)
+        assertEquals(CompactionFailureDetail.ContentBlocked, forbidden.detail)
+        assertFalse(forbidden.retryable)
+        assertEquals(CompactionFailureDetail.ContentBlocked, classify("", message =
+            "HTTP 500: sensitive_words_detected (request id: PRIVATE_ID)").detail)
+        assertNull(classify("""{"error":{"code":"not_sensitive_words_detected","message":"see sensitive_words_detected"}}""").detail)
+        assertNull(classify("""{"error":{"code":"server_error"},"input":"sensitive_words_detected"}""").detail)
+        assertNull(classify("invalid JSON sensitive_words_detected").detail)
+        assertNull(classify("""{"error":{"code":"model_not_found"}}""").detail)
+    }
+
     @Test fun onlyRecognizedProviderFailuresCanSupplySafeDetails() {
         val raw = """{"error":{"message":"reasoning_effort \"PRIVATE_VALUE\" is not supported"},"key":"PRIVATE_BODY"}"""
         val classified = CompactionStreamErrors.classify(EnrichedHttpException("HTTP 400", 400, raw, IOException()))
@@ -374,6 +395,7 @@ class CompactionStreamSessionTest {
             ReasoningEffort.MINIMAL, listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH)
         ), stream.detail)
         for ((code, expected) in listOf(
+            "sensitive_words_detected" to CompactionFailureDetail.ContentBlocked,
             "context_length_exceeded" to CompactionFailureDetail.ContextLimit,
             "model_not_found" to CompactionFailureDetail.ModelNotFound,
             "insufficient_quota" to CompactionFailureDetail.QuotaExceeded

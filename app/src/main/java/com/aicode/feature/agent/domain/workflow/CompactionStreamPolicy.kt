@@ -10,6 +10,7 @@ import com.aicode.feature.agent.domain.provider.EnrichedHttpException
 import com.aicode.feature.agent.domain.provider.ReasoningLearning
 import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
 import com.aicode.feature.agent.domain.provider.StreamApiException
+import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -48,6 +49,8 @@ internal class CompactionStreamException(
 ) : Exception(code)
 
 internal object CompactionStreamErrors {
+    private const val SENSITIVE_WORDS_DETECTED = "sensitive_words_detected"
+
     fun classify(error: Throwable): CompactionStreamException {
         if (error is CompactionStreamException) return error
         if (error is CancellationException) return CompactionStreamException("compaction_cancelled")
@@ -64,7 +67,9 @@ internal object CompactionStreamErrors {
         }
         if (http != null) {
             val source = chain.filterIsInstance<EnrichedHttpException>().firstOrNull { it.statusCode == http }
-            val detail = when (http) {
+            val detail = if (source?.isContentBlocked() == true) {
+                CompactionFailureDetail.ContentBlocked
+            } else when (http) {
                 400, 402, 404, 413, 422, 429 -> safeDetail(source?.message) ?: safeDetail(source?.upstreamErrorBody)
                 else -> null
             }
@@ -86,6 +91,16 @@ internal object CompactionStreamErrors {
         return CompactionStreamException("compaction_failed")
     }
 
+    private fun EnrichedHttpException.isContentBlocked(): Boolean {
+        val reason = message?.take(4096)?.removePrefix("HTTP $statusCode: ")?.substringBefore(" (request id:")
+        if (reason.equals(SENSITIVE_WORDS_DETECTED, ignoreCase = true)) return true
+        val raw = upstreamErrorBody?.takeIf { it.length <= 4096 } ?: return false
+        val root = runCatching { JsonParser.parseString(raw).asJsonObject }.getOrNull() ?: return false
+        val error = root.get("error")?.takeIf { it.isJsonObject }?.asJsonObject ?: root
+        val code = error.get("code")?.takeIf { it.isJsonPrimitive } ?: error.get("message")
+        return code?.takeIf { it.isJsonPrimitive }?.asString.equals(SENSITIVE_WORDS_DETECTED, ignoreCase = true)
+    }
+
     private val effortParameter = Regex("""\breasoning[ ._]effort\b""")
     private val effortValue = Regex(
         """\b(?:reasoning[ ._]effort|level|unsupported value)\b['"`]?\s*[:=]?\s*['"`]?([a-z]+)(?=['"`\s;,.]|$)"""
@@ -93,6 +108,7 @@ internal object CompactionStreamErrors {
 
     private fun safeDetail(raw: String?): CompactionFailureDetail? {
         val text = raw?.take(4096)?.replace("\\\"", "\"")?.lowercase() ?: return null
+        if (text == SENSITIVE_WORDS_DETECTED) return CompactionFailureDetail.ContentBlocked
         val supported = ReasoningLearning.parseSupportedLevels(text).orEmpty()
         val rejected = effortValue.findAll(text)
             .mapNotNull { ReasoningEffort.fromApiValue(it.groupValues[1]) }.firstOrNull()

@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +70,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.aicode.core.theme.Brand
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
@@ -90,6 +93,7 @@ import compose.icons.feathericons.Image
 import compose.icons.feathericons.Search
 import compose.icons.feathericons.Terminal
 import compose.icons.feathericons.Tool
+import kotlin.math.ceil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -129,6 +133,79 @@ private val ToolSectionMaxHeight = 240.dp
 
 /** 工具窗口底部渐隐遮罩高度（仅当内容还可继续下滚时显示）。 */
 private val ToolSectionFadeHeight = 24.dp
+
+@Composable
+internal fun ToolCapsuleRow(
+    message: AgentUIMessage,
+    running: Boolean,
+    title: String,
+    durationText: String,
+    interaction: Modifier,
+    modifier: Modifier = Modifier,
+    chevron: @Composable () -> Unit,
+) {
+    val titleStyle = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp)
+    val durationStyle = MaterialTheme.typography.labelSmall.copy(
+        fontFeatureSettings = "tnum",
+        fontSize = 12.sp,
+        letterSpacing = 0.sp,
+    )
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    fun timerWidth(text: String) = with(density) {
+        textMeasurer.measure(text, style = durationStyle, maxLines = 1).size.width.toDp()
+    }
+    // 分秒共用一格；等待文案或小时计时超出时只向右扩展，不挤占六字标题。
+    val shortWidth = maxOf(timerWidth("59.9s"), timerWidth("59:59"))
+    val durationWidth = maxOf(shortWidth, timerWidth(durationText))
+    val compactWidth = with(density) {
+        // 与 Row 中每个图标、间距独立取整的方式一致，避免非整数密度下第六个字被省略。
+        val fixedPx = Spacing.lg.roundToPx() * 2 + ChatStyle.rowIconSize.roundToPx() +
+            ChatStyle.toolChevronSize.roundToPx() + Spacing.xs.roundToPx() * 3
+        val titlePx = ceil(titleStyle.fontSize.toPx() * 6).toInt()
+        maxOf(ChatStyle.toolCapsuleWidth, (fixedPx + titlePx).toDp() + shortWidth)
+    }
+
+    Row(
+        modifier = modifier.widthIn(max = compactWidth + (durationWidth - shortWidth))
+            .fillMaxWidth()
+            // 保留详情区缩进，只将胶囊外框对齐到消息正文起点。
+            .offset(x = -Spacing.xs)
+            .heightIn(min = ChatStyle.toolRowMinHeight)
+            .clip(RoundedCornerShape(Radius.pill))
+            .background(chatMutedSurfaceColor())
+            .border(ChatStyle.hairline, MaterialTheme.semanticColors.subtleBorder, RoundedCornerShape(Radius.pill))
+            .then(interaction)
+            .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ToolStatusIcon(running = running, isError = message.isError, toolName = message.toolName)
+        Spacer(Modifier.width(Spacing.xs))
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            color = MaterialTheme.colorScheme.onSurface,
+            style = titleStyle,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Start,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.width(Spacing.xs))
+        Text(
+            text = durationText,
+            modifier = Modifier.width(durationWidth),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = durationStyle,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.width(Spacing.xs))
+        // 详情可用性异步确定，箭头显隐时保留计时列的位置。
+        Box(Modifier.size(ChatStyle.toolChevronSize), contentAlignment = Alignment.Center) { chevron() }
+    }
+}
 
 /** 展开态由宿主持有，避免列表回收或切页后丢失手动查看的详情。 */
 @OptIn(ExperimentalFoundationApi::class)
@@ -180,67 +257,27 @@ internal fun ToolMessageBody(
     val expandable = running || metadata == null || hasArguments == null ||
         metadata?.hasResult == true || hasArguments == true || metadata?.subAgent != null
     val effectiveExpanded = expandedOverride == true
-    val durationStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-    val waitingLabel = stringResource(R.string.chat_tool_waiting_execution)
-    val textMeasurer = rememberTextMeasurer()
-    val durationWidth = with(LocalDensity.current) {
-        maxOf(
-            textMeasurer.measure("99:59:59", style = durationStyle, maxLines = 1).size.width,
-            textMeasurer.measure(waitingLabel, style = durationStyle, maxLines = 1).size.width
-        ).toDp()
-    }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.xs)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = ChatStyle.toolRowMinHeight)
-                .clip(RoundedCornerShape(Radius.pill))
-                .background(chatMutedSurfaceColor())
-                .border(ChatStyle.hairline, MaterialTheme.semanticColors.subtleBorder, RoundedCornerShape(Radius.pill))
-                .then(
-                    if (expandable) Modifier.combinedClickable(
-                        onClick = {
-                            onExpandedChange?.invoke(!effectiveExpanded)
-                            onToggle?.invoke()
-                        },
-                        onLongClick = onOpenPreview
-                    ) else Modifier
-                )
-                .padding(horizontal = Spacing.md, vertical = Spacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+        ToolCapsuleRow(
+            message = message,
+            running = running,
+            title = actionTitle,
+            durationText = durationMs?.let(::formatToolDuration)
+                ?: stringResource(if (running) R.string.chat_tool_waiting_execution else R.string.chat_tool_group_duration_unknown),
+            interaction = if (expandable) Modifier.combinedClickable(
+                onClick = {
+                    onExpandedChange?.invoke(!effectiveExpanded)
+                    onToggle?.invoke()
+                },
+                onLongClick = onOpenPreview
+            ) else Modifier
         ) {
-            ToolStatusIcon(running = running, isError = message.isError, toolName = message.toolName)
-            Spacer(Modifier.width(Spacing.sm))
-            Text(
-                text = actionTitle,
-                modifier = Modifier.weight(1f, fill = false),
-                color = MaterialTheme.colorScheme.onSurface,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.width(Spacing.sm))
-            Text(
-                text = durationMs?.let(::formatToolDuration)
-                    ?: if (running) waitingLabel
-                    else stringResource(R.string.chat_tool_group_duration_unknown),
-                modifier = Modifier.width(durationWidth),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = durationStyle,
-                textAlign = TextAlign.End,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
             if (expandable) {
-                Spacer(Modifier.width(Spacing.xs))
                 ExpandableChevronIcon(
                     expanded = effectiveExpanded,
                     contentDescription = if (effectiveExpanded) stringResource(R.string.common_collapse_action) else stringResource(R.string.common_expand),
-                    tint = Brand.IconGray,
-                    size = 18.dp
+                    tint = Brand.IconGray
                 )
             }
         }
@@ -530,10 +567,8 @@ internal fun toolExecutionState(running: Boolean, isError: Boolean): ToolExecuti
 }
 
 internal fun formatToolDuration(millis: Long): String {
-    val elapsed = millis.coerceAtLeast(0L)
-    if (elapsed < 100) return "<0.1s"
-    if (elapsed >= 60_000) return formatTaskDuration(elapsed)
-    val tenths = elapsed / 100
+    if (millis >= 60_000) return formatTaskDuration(millis)
+    val tenths = (millis / 100).coerceAtLeast(1L)
     return "${tenths / 10}.${tenths % 10}s"
 }
 

@@ -618,12 +618,32 @@ class CompactionViewModelTest {
     }
 
     @Test
+    fun contentBlockedCardsUsePolicyReasonForAutomaticAndManualCompression() = runTest(dispatcher, timeout = 15.seconds) {
+        val failure = AgentEvent.CompactionFailed("compaction_http_500", ATTEMPT, CompactionFailureDetail.ContentBlocked)
+        val automatic = startAutomatic(PARENT)
+        automatic.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
+        automatic.send(failure)
+        cancel(automatic.owner)
+
+        val manual = startManual(PARENT)
+        manual.send(AgentEvent.CompactionStarted(18_000, ATTEMPT))
+        manual.send(failure)
+        finish(manual, changed = false)
+
+        val reason = context.getString(R.string.compaction_error_content_blocked)
+        val card = safeFailure().copy(content = context.getString(R.string.compaction_error_http, "500", reason))
+        assertEquals(listOf(card, card), persisted)
+        assertHidden(PARENT)
+    }
+
+    @Test
     fun httpCardsRequireExactErrorCodesAndFallbackToLocalizedReasons() = runTest(dispatcher, timeout = 15.seconds) {
         for ((code, expected) in listOf(
             "compaction_http_400" to R.string.compaction_error_bad_request,
             "compaction_http_401" to R.string.compaction_error_authentication,
             "compaction_http_403" to R.string.compaction_error_forbidden,
             "compaction_http_429" to R.string.compaction_error_rate_limit,
+            "compaction_http_500" to R.string.compaction_error_service,
             "compaction_http_503" to R.string.compaction_error_service,
             "compaction_http_400: $FAKE_SECRET" to R.string.compaction_error_incomplete,
             "compaction_http_4000" to R.string.compaction_error_incomplete

@@ -1331,11 +1331,11 @@
     <string name="chat_tool_action_edit_file_named">修改文件：%1$s</string>
     <string name="chat_tool_action_write_file">写入文件内容</string>
     <string name="chat_tool_action_write_file_named">写入文件：%1$s</string>
-    <string name="chat_tool_action_send_file">发送文件</string>
+    <string name="chat_tool_action_send_file">发送文件附件</string>
     <string name="chat_tool_action_send_file_named">发送文件：%1$s</string>
-    <string name="chat_tool_action_view_image">查看图片</string>
+    <string name="chat_tool_action_view_image">查看图片内容</string>
     <string name="chat_tool_action_view_image_named">查看图片：%1$s</string>
-    <string name="chat_tool_action_generate_image">生成图片</string>
+    <string name="chat_tool_action_generate_image">生成图片素材</string>
     <string name="chat_tool_action_list_workspace">列出工作区内容</string>
     <string name="chat_tool_action_list_directory">列出目录内容</string>
     <string name="chat_tool_action_list_directory_named">列出目录：%1$s</string>
@@ -1345,7 +1345,7 @@
     <string name="chat_tool_action_search_web_named">搜索网络资料：%1$s</string>
     <string name="chat_tool_action_fetch_page">获取网页内容</string>
     <string name="chat_tool_action_fetch_page_named">获取网页内容：%1$s</string>
-    <string name="chat_tool_action_execute_command">执行命令</string>
+    <string name="chat_tool_action_execute_command">执行终端命令</string>
     <string name="chat_tool_action_execute_command_named">执行命令：%1$s</string>
     <string name="chat_tool_action_system_info">检查系统基本信息</string>
     <string name="chat_tool_action_git_status">检查版本控制状态</string>
@@ -1370,7 +1370,7 @@
     <string name="chat_tool_action_stop_subagent">停止子代理任务</string>
     <string name="chat_tool_action_delete_subagent">删除子代理会话</string>
     <string name="chat_tool_action_list_subagents">列出子代理任务</string>
-    <string name="chat_tool_action_manage_subagent">管理子代理任务</string>
+    <string name="chat_tool_action_manage_subagent">管理代理任务</string>
     <string name="chat_tool_action_update_todo">整理任务清单</string>
     <string name="chat_tool_action_read_memory">读取记忆</string>
     <string name="chat_tool_action_read_memory_named">读取记忆：%1$s</string>
@@ -1381,7 +1381,7 @@
     <string name="chat_tool_action_delete_memory">删除记忆</string>
     <string name="chat_tool_action_delete_memory_named">删除记忆：%1$s</string>
     <string name="chat_tool_action_list_memories">列出已有记忆</string>
-    <string name="chat_tool_action_manage_memory">管理记忆</string>
+    <string name="chat_tool_action_manage_memory">管理记忆条目</string>
     <string name="chat_tool_action_open_page">打开网页</string>
     <string name="chat_tool_action_open_page_named">打开网页：%1$s</string>
     <string name="chat_tool_action_new_browser_tab">新建浏览器标签页</string>
@@ -1404,7 +1404,7 @@
     <string name="chat_tool_action_browser_back">返回上一网页</string>
     <string name="chat_tool_action_browser_forward">前往下一网页</string>
     <string name="chat_tool_action_reload_page">刷新网页</string>
-    <string name="chat_tool_action_operate_browser">操作浏览器</string>
+    <string name="chat_tool_action_operate_browser">操作网页界面</string>
     <string name="chat_tool_action_ask_user">询问用户选择</string>
     <string name="chat_tool_action_ask_user_named">询问用户：%1$s</string>
     <string name="chat_tool_action_submit_plan">提交计划审批</string>

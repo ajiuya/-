@@ -40,12 +40,15 @@ class ToolGroupSummaryTest {
     }
 
     @Test
-    fun smallDurationsAreNotDisplayedAsZero() {
-        assertEquals("<0.1s", formatToolDuration(0))
-        assertEquals("<0.1s", formatToolDuration(99))
+    fun smallDurationsDisplayOneTenthWithoutComparisonSigns() {
+        assertEquals("0.1s", formatToolDuration(0))
+        assertEquals("0.1s", formatToolDuration(1))
+        assertEquals("0.1s", formatToolDuration(99))
         assertEquals("0.1s", formatToolDuration(100))
         assertEquals("2.1s", formatToolDuration(2_199))
+        assertEquals("59.9s", formatToolDuration(59_999))
         assertEquals("1:00", formatToolDuration(60_000))
+        assertEquals("1:00:00", formatToolDuration(3_600_000))
     }
 
     @Test

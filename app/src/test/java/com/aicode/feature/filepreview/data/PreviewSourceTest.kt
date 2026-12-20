@@ -13,6 +13,10 @@ import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContextFactory
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.WorkspaceRootRead
+import com.aicode.feature.workspace.domain.chroot.ChrootFileAccess
+import com.aicode.feature.workspace.domain.chroot.ChrootFileSession
+import com.aicode.feature.workspace.domain.chroot.ChrootFileStat
+import com.aicode.feature.workspace.domain.chroot.ChrootFileWorkerClient
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -26,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -143,6 +148,123 @@ class PreviewSourceTest {
             assertThrows(CancellationException::class.java) { source.checkCurrent() }
             assertFalse(source.valid.value)
         } finally { source.close() }
+    }
+
+    private inner class GuestPreview(val bytes: ByteArray, checkMounts: () -> Unit = {}) {
+        val starts = AtomicInteger()
+        val closes = AtomicInteger()
+        val rootInode = AtomicInteger(2)
+        val client = mockk<ChrootFileWorkerClient>()
+        val path = "/root/workspace/site/picture.png"
+        val request = PreviewRequest("site/picture.png")
+
+        init {
+            every { client.resolve(any(), true) } answers { firstArg() }
+            every { client.stat("/root/workspace/site", true) } answers {
+                ChrootFileStat(1, 0x41ff, 0, 7, 1, rootInode.get().toLong())
+            }
+            every { client.stat(path, true) } returns ChrootFileStat(2, 0x81a4, bytes.size.toLong(), 7, 1, 3)
+            every { client.openRead(path) } answers { bytes.inputStream() }
+            every { client.close() } returns Unit
+            val access = ChrootFileAccess({ "guest" }, {
+                starts.incrementAndGet()
+                ChrootFileSession("guest", client, cache, {}, emptyList(), closeOwner = { closes.incrementAndGet() })
+            }, mapPath = { it }, checkPreviewMounts = checkMounts)
+            val guest = WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "guest", access, null, null) {}
+            coEvery { executionFactory.freezeForPaths(any(), any(), any(), any()) } returns guest
+        }
+    }
+
+    @Test
+    fun guestPictureCopyAndIdleMonitoringUseOneDirectoryWorkerAndOneContentWorker() = runBlocking<Unit> {
+        val guest = GuestPreview(ByteArray(243_702) { it.toByte() })
+        val source = factory.open(guest.request)
+        try {
+            source.checkCurrent()
+            val copy = source.localFile()
+            source.checkCurrent()
+            assertArrayEquals(guest.bytes, copy.readBytes())
+            assertEquals(2, guest.starts.get())
+            assertEquals(1, guest.closes.get())
+            guest.rootInode.incrementAndGet()
+            withTimeout(5_000) { source.valid.first { !it } }
+            awaitCleanup { guest.closes.get() == 2 && !copy.exists() }
+            assertEquals(2, guest.starts.get())
+            verify(exactly = 1) { guest.client.openRead(guest.path) }
+            verify(exactly = 0) { mapper.resolveFile(any(), any()) }
+        } finally { source.close() }
+    }
+
+    @Test
+    fun replacedMountInvalidatesAnIdlePreviewEvenWhenTheGuestStillSeesTheOldDirectory() = runBlocking<Unit> {
+        val inode = AtomicInteger(7)
+        val guest = GuestPreview(byteArrayOf(1)) {
+            if (inode.get() != 7) throw CancellationException("Mount changed")
+        }
+        factory.open(guest.request).use { source ->
+            inode.incrementAndGet()
+            withTimeout(5_000) { source.valid.first { !it } }
+            assertThrows(CancellationException::class.java) { source.openRead() }
+            awaitCleanup { guest.closes.get() == 1 }
+            assertEquals(1, guest.starts.get())
+        }
+    }
+
+    @Test
+    fun cancelledOpenCannotReplaceTheNewerPreviewAfterCacheLookupReturns() = runBlocking<Unit> {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        every { context.cacheDir } answers {
+            if (calls.incrementAndGet() == 1) {
+                entered.countDown()
+                assertTrue(release.await(5, TimeUnit.SECONDS))
+            }
+            cache
+        }
+        val old = async(kotlinx.coroutines.Dispatchers.IO) { factory.open(PreviewRequest("site/index.html")) }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            old.cancel()
+            factory.open(PreviewRequest("site/style.css")).use { current ->
+                release.countDown()
+                old.join()
+                current.checkCurrent()
+                assertTrue(current.valid.value)
+                coVerify(exactly = 1) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+            }
+        } finally {
+            release.countDown()
+            old.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun rejectedGuestEntryClosesItsDirectoryWithoutStartingAStream() = runBlocking<Unit> {
+        val guest = GuestPreview(byteArrayOf(1))
+        every { guest.client.stat(guest.path, true) } returns ChrootFileStat(2, 0x81a4, PreviewLimits.FILE_BYTES + 1, 7, 1, 3)
+        assertTrue(runCatching { factory.open(guest.request) }.exceptionOrNull() is IOException)
+        awaitCleanup { guest.closes.get() == 1 }
+        assertEquals(1, guest.starts.get())
+        verify(exactly = 0) { guest.client.openRead(any()) }
+    }
+
+    @Test
+    fun closedGuestPreviewDoesNotReuseItsDirectoryForTheSamePath() = runBlocking<Unit> {
+        val guest = GuestPreview(byteArrayOf(1))
+        val first = factory.open(guest.request)
+        first.close()
+        first.close()
+        awaitCleanup { guest.closes.get() == 1 }
+        guest.rootInode.incrementAndGet()
+        factory.open(guest.request).use { source ->
+            assertEquals(2, guest.starts.get())
+            currentWorkspace.set("different")
+            assertThrows(CancellationException::class.java) { source.checkCurrent() }
+            assertFalse(source.valid.value)
+        }
+        awaitCleanup { guest.closes.get() == 2 }
+        assertEquals(2, guest.starts.get())
     }
 
     @Test
@@ -605,6 +727,7 @@ class PreviewSourceTest {
     }
 
     private fun copyRoot(input: () -> InputStream): RootRead = mockk<RootRead>().also { rootRead ->
+        every { rootRead.closePreviewDirectory() } returns Unit
         every { rootRead.checkCurrent() } returns Unit
         every { rootRead.forOperation(any()) } returns rootRead
         every { rootRead.localFile(any()) } returns null

@@ -40,8 +40,10 @@ class WorkspaceChrootRootReadTest {
         var afterOpen: () -> Unit = {}
         var afterRead: () -> Unit = {}
         val streamCloses = AtomicInteger()
+        val workerOpens = AtomicInteger()
         val workerCloses = AtomicInteger()
         val access = ChrootFileAccess({ "guest" }, {
+            workerOpens.incrementAndGet()
             ChrootFileSession("guest", client, temporary.root, {
                 if (!sourceCurrent) throw CancellationException("Source changed")
             }, emptyList(), closeOwner = {})
@@ -81,6 +83,50 @@ class WorkspaceChrootRootReadTest {
             verify(exactly = 0) { remote.openRootRead(any(), any(), any()) }
             assertTrue(temporary.root.listFiles().isNullOrEmpty())
         } finally { fixture.finish() }
+    }
+
+    @Test fun metadataChecksShareOneWorkerUntilTheCaptureOwnerIsCancelled() {
+        val fixture = Fixture()
+        val operation = Job()
+        try {
+            val read = fixture.capture()
+            read.checkCurrent()
+            assertEquals(3L, read.size(path))
+            val scoped = read.forOperation(operation)
+            fixture.stats[path] = regular(4)
+            scoped.checkCurrent()
+            assertEquals(4L, scoped.size(path))
+            operation.cancel()
+            read.checkCurrent()
+            assertEquals(1, fixture.workerOpens.get())
+            assertEquals(0, fixture.workerCloses.get())
+        } finally { operation.cancel(); fixture.finish() }
+        verify(exactly = 1, timeout = 5_000) { fixture.client.close() }
+    }
+
+    @Test fun cancellingOneOperationLeavesTheDirectoryAndSiblingStreamUsable() {
+        val fixture = Fixture()
+        val first = Job()
+        val second = Job()
+        try {
+            val read = fixture.capture()
+            val sibling = read.forOperation(second)
+            read.forOperation(first).openRead(path, 3).use { cancelled ->
+                sibling.openRead(path, 3).use { remaining ->
+                    assertEquals(3, fixture.workerOpens.get())
+                    assertEquals(0, fixture.workerCloses.get())
+                    first.cancel()
+                    assertEquals(1, fixture.streamCloses.get())
+                    assertTrue(runCatching { cancelled.read() }.isFailure)
+                    assertEquals(3L, sibling.size(path))
+                    assertArrayEquals(fixture.bytes, remaining.readBytes())
+                }
+            }
+            read.checkCurrent()
+            assertEquals(3, fixture.workerOpens.get())
+            assertEquals(2, fixture.streamCloses.get())
+        } finally { first.cancel(); second.cancel(); fixture.finish() }
+        verify(exactly = 3, timeout = 5_000) { fixture.client.close() }
     }
 
     @Test fun declaredOversizeAndNonRegularTargetsFailBeforeOpening() {

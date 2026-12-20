@@ -1,5 +1,6 @@
 package com.aicode.feature.workspace.domain.chroot
 
+import com.aicode.core.util.FileLogger
 import com.aicode.core.util.boundedLines
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.FileEntry
@@ -30,7 +31,8 @@ import kotlin.io.NoSuchFileException
 class ChrootFileAccess internal constructor(
     private val captureIdentity: () -> String,
     private val sessionFactory: () -> ChrootFileSession,
-    private val mapPath: (String) -> String
+    private val mapPath: (String) -> String,
+    private val checkPreviewMounts: () -> Unit = {},
 ) : FileAccessProvider {
     internal constructor(
         captureIdentity: () -> String,
@@ -235,15 +237,30 @@ class ChrootFileAccess internal constructor(
         }
     }
 
-    internal fun captureReadRoot(path: String): BoundedReadRoot {
+    internal fun captureReadRoot(path: String, previewOwner: Job? = null): BoundedReadRoot {
         val guest = guestPath(path)
         val identity = cacheIdentity()
-        return capture(identity).use { operation ->
+        fun readRoot(operation: Operation): BoundedReadRoot {
             val resolved = resolvedIdentity(operation, guest, true)
             if (resolved == "/") throw IOException("Bounded directory read root required")
             val stat = operation.request(guest) { it.stat(guest, true) }
             if (stat.kind != DIRECTORY) throw IOException("Readable directory root required")
-            BoundedReadRoot(guest, resolved, stat, identity).also { it.checkRoot(operation) }
+            return BoundedReadRoot(guest, resolved, stat, identity, operation.takeIf { previewOwner != null })
+                .also { it.checkRoot(operation) }
+        }
+        if (previewOwner == null) return capture(identity).use(::readRoot)
+        if (WorkspaceExecutionContext.blockingContext()[Job] !== previewOwner) {
+            throw CancellationException("Preview read owner changed")
+        }
+        val operation = capture(identity)
+        try {
+            val root = readRoot(operation)
+            previewOwner.invokeOnCompletion { root.closeMetadata() }
+            operation.checkCurrent()
+            return root
+        } catch (failure: Throwable) {
+            runCatching { operation.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
         }
     }
 
@@ -252,7 +269,26 @@ class ChrootFileAccess internal constructor(
         private val resolved: String,
         private val stat: ChrootFileStat,
         private val identity: String,
+        private val metadata: Operation?,
     ) {
+        fun closeMetadata() {
+            val operation = metadata ?: return
+            runCatching { operation.close() }.onFailure {
+                FileLogger.w("ChrootFileAccess", "Preview directory worker cleanup not verified")
+            }
+        }
+
+        // Only metadata lives with the preview. Each stream needs its own independently cancellable worker.
+        private fun <T> withMetadata(block: (Operation) -> T): T {
+            if (metadata == null) return capture(identity).use(block)
+            if (WorkspaceExecutionContext.current() !== metadata.execution) {
+                throw CancellationException("Preview read source changed")
+            }
+            metadata.checkCurrent()
+            checkPreviewMounts()
+            return block(metadata)
+        }
+
         internal fun checkRoot(operation: Operation) {
             operation.checkCurrent()
             val current = operation.request(path) { it.stat(path, true) }
@@ -274,7 +310,7 @@ class ChrootFileAccess internal constructor(
             return target to metadata
         }
 
-        fun checkCurrent() = capture(identity).use { checkRoot(it) }
+        fun checkCurrent() = withMetadata(::checkRoot)
 
         fun checkPath(path: String) {
             val guest = guestPath(path)
@@ -291,11 +327,12 @@ class ChrootFileAccess internal constructor(
 
         fun size(path: String): Long {
             val guest = guestPath(path)
-            return capture(identity).use { operation -> target(operation, guest).second.size }
+            return withMetadata { operation -> target(operation, guest).second.size }
         }
 
         fun openRead(path: String, maxBytes: Long): InputStream {
             require(maxBytes in 0..MAX_STREAM_BYTES)
+            metadata?.checkCurrent()
             val guest = guestPath(path)
             val operation = capture(identity)
             var input: InputStream? = null

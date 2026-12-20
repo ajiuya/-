@@ -812,6 +812,7 @@ class AgentRunManager internal constructor(
                 R.string.compaction_error_supported_efforts, reason, detail.supported.joinToString { it.apiValue }
             )
         }
+        CompactionFailureDetail.ContentBlocked -> context.getString(R.string.compaction_error_content_blocked)
         CompactionFailureDetail.ContextLimit -> context.getString(R.string.compaction_error_context_limit)
         CompactionFailureDetail.ModelNotFound -> context.getString(R.string.compaction_error_model_not_found)
         CompactionFailureDetail.QuotaExceeded -> context.getString(R.string.compaction_error_quota)

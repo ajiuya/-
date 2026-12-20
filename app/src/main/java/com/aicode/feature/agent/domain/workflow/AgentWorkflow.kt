@@ -13,6 +13,7 @@ sealed interface CompactionFailureDetail {
         val supported: List<ReasoningEffort>
     ) : CompactionFailureDetail
 
+    data object ContentBlocked : CompactionFailureDetail
     data object ContextLimit : CompactionFailureDetail
     data object ModelNotFound : CompactionFailureDetail
     data object QuotaExceeded : CompactionFailureDetail

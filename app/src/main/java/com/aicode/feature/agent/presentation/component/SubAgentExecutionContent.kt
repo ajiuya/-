@@ -1,17 +1,16 @@
 package com.aicode.feature.agent.presentation.component
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
@@ -28,16 +27,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aicode.R
-import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.presentation.AgentUIMessage
@@ -128,13 +124,21 @@ private fun SubAgentExecutionRecords(subSessionId: String, page: SubAgentExecuti
     }
     SubAgentRecordNavigation(window,
         onOlder = { fromLatest = window.pageFromLatest + 1 }, onNewer = { fromLatest = window.pageFromLatest - 1 })
+    if (window.records.isEmpty()) return
     CompositionLocalProvider(LocalInlineHtmlSession provides subSessionId) {
-        window.records.forEach { record -> key(record.message.id) { SubAgentExecutionRecordContent(subSessionId, record) } }
+        Column {
+            window.records.forEachIndexed { index, record ->
+                key(record.message.id) {
+                    val nextRole = window.records.getOrNull(index + 1)?.message?.role
+                    SubAgentExecutionRecordContent(subSessionId, record, nextRole)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgentExecutionRecord) {
+private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgentExecutionRecord, nextRole: MessageRole?) {
     val message = record.message
     val onInteraction = LocalSubAgentCardHost.current?.onContentInteraction ?: {}
     var toolExpanded by rememberSaveable(subSessionId, message.id) { mutableStateOf(false) }
@@ -159,36 +163,35 @@ private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgen
     }
     if (message.attachments.isNotEmpty() &&
         (message.role != MessageRole.TOOL || record.running != null || !canRenderSubAgentToolBody(message))) {
+        Spacer(Modifier.height(Spacing.sm))
         val opener = LocalAttachmentOpener.current
         MessageAttachmentList(message.attachments, inlineMessageId = message.inlineHtmlMessageId(record.running != null),
             onClick = { opener.open(it) })
+    }
+    if (nextRole != null) {
+        val adjacentCapsules = message.role == MessageRole.TOOL && nextRole == MessageRole.TOOL &&
+            !toolExpanded && message.attachments.isEmpty()
+        Spacer(Modifier.height(if (adjacentCapsules) Spacing.xs else Spacing.sm))
     }
 }
 
 @Composable
 private fun SubAgentRawExecutionTool(record: SubAgentExecutionRecord, expanded: Boolean, toggle: () -> Unit) {
     val message = record.message
-    val tool = message.toolActionTitle?.takeIf { it.isNotBlank() } ?: message.toolName?.takeIf { it.isNotBlank() }
-        ?: stringResource(R.string.subagent_interaction_unknown_tool)
+    val tool = message.toolActionTitle?.takeIf { it.isNotBlank() }
+        ?: stringResource(toolActionPlaceholderRes(message.toolName))
     val toggleLabel = stringResource(if (expanded) R.string.subagent_interaction_collapse else R.string.subagent_interaction_expand)
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().heightIn(min = ChatStyle.toolRowMinHeight)
-                .clip(RoundedCornerShape(Radius.pill)).background(chatMutedSurfaceColor())
-                .border(ChatStyle.hairline, MaterialTheme.semanticColors.subtleBorder, RoundedCornerShape(Radius.pill))
-                .clickable(role = Role.Button, onClickLabel = toggleLabel, onClick = toggle)
-                .semantics { stateDescription = toggleLabel }
-                .padding(horizontal = Spacing.md, vertical = Spacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Spacing.sm, Alignment.CenterHorizontally),
+        ToolCapsuleRow(
+            message = message,
+            running = record.running != null,
+            title = tool,
+            durationText = message.toolDurationMs?.let(::formatToolDuration)
+                ?: stringResource(R.string.chat_tool_group_duration_unknown),
+            interaction = Modifier.clickable(role = Role.Button, onClickLabel = toggleLabel, onClick = toggle)
+                .semantics { stateDescription = toggleLabel },
+            modifier = Modifier.padding(horizontal = Spacing.xs),
         ) {
-            ToolStatusIcon(running = record.running != null, isError = message.isError, toolName = message.toolName)
-            Text(tool, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f, fill = false),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(message.toolDurationMs?.let(::formatToolDuration)
-                ?: stringResource(R.string.chat_tool_group_duration_unknown), style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             Icon(if (expanded) FeatherIcons.ChevronDown else FeatherIcons.ChevronRight,
                 null, modifier = Modifier.size(Spacing.lg), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
