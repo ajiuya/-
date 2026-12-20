@@ -129,8 +129,8 @@ private fun SubAgentExecutionRecords(subSessionId: String, page: SubAgentExecuti
         Column {
             window.records.forEachIndexed { index, record ->
                 key(record.message.id) {
-                    val nextRole = window.records.getOrNull(index + 1)?.message?.role
-                    SubAgentExecutionRecordContent(subSessionId, record, nextRole)
+                    if (index > 0) Spacer(Modifier.height(Spacing.sm))
+                    SubAgentExecutionRecordContent(subSessionId, record)
                 }
             }
         }
@@ -138,7 +138,7 @@ private fun SubAgentExecutionRecords(subSessionId: String, page: SubAgentExecuti
 }
 
 @Composable
-private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgentExecutionRecord, nextRole: MessageRole?) {
+private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgentExecutionRecord) {
     val message = record.message
     val onInteraction = LocalSubAgentCardHost.current?.onContentInteraction ?: {}
     var toolExpanded by rememberSaveable(subSessionId, message.id) { mutableStateOf(false) }
@@ -167,11 +167,6 @@ private fun SubAgentExecutionRecordContent(subSessionId: String, record: SubAgen
         val opener = LocalAttachmentOpener.current
         MessageAttachmentList(message.attachments, inlineMessageId = message.inlineHtmlMessageId(record.running != null),
             onClick = { opener.open(it) })
-    }
-    if (nextRole != null) {
-        val adjacentCapsules = message.role == MessageRole.TOOL && nextRole == MessageRole.TOOL &&
-            !toolExpanded && message.attachments.isEmpty()
-        Spacer(Modifier.height(if (adjacentCapsules) Spacing.xs else Spacing.sm))
     }
 }
 

@@ -38,7 +38,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
@@ -1969,7 +1969,7 @@ fun AIChatPanel(
     }
 
     @Composable
-    fun RenderChatItem(sourceItem: ChatRenderItem, nextIsTool: Boolean) {
+    fun RenderChatItem(sourceItem: ChatRenderItem) {
         val content = playbackContent[sourceItem.message.id]
         val item = if (content == null) sourceItem else {
             val rendered by remember(sourceItem, content) {
@@ -2076,7 +2076,6 @@ fun AIChatPanel(
                     contentSlice = item.slice,
                     isChunkHeader = item.isChunkHeader,
                     isChunkFooter = item.isChunkFooter,
-                    nextIsTool = nextIsTool,
                     reasoningVisible = item.reasoningVisible && playback == null,
                     reasoningScrollState = if (item.isChunkHeader && item.reasoningVisible && message.reasoning.orEmpty().hasVisibleContent()) {
                         playbackByMessageId[message.id]?.reasoningScrollState
@@ -2108,11 +2107,10 @@ fun AIChatPanel(
     }
 
     @Composable
-    fun RenderProjectedChatItem(item: ChatRenderItem, next: ChatRenderItem?) {
-        val nextIsTool = next?.contentType == MessageRole.TOOL.name
+    fun RenderProjectedChatItem(item: ChatRenderItem) {
         val animation = capsuleEntranceAnimations[item.key]
         if (animation == null || item.contentType !in setOf(MessageRole.TOOL.name, SUB_AGENT_GROUP_CONTENT_TYPE)) {
-            RenderChatItem(item, nextIsTool)
+            RenderChatItem(item)
         } else {
             LaunchedEffect(currentSessionId, item.key, animation, capsuleEntranceEnabled) {
                 if (capsuleEntranceEnabled) {
@@ -2122,7 +2120,7 @@ fun AIChatPanel(
                 }
                 capsuleEntranceAnimations.remove(item.key)
             }
-            CapsuleEntrance(animation.value) { RenderChatItem(item, nextIsTool) }
+            CapsuleEntrance(animation.value) { RenderChatItem(item) }
         }
     }
 
@@ -2306,8 +2304,8 @@ fun AIChatPanel(
                             bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
                         )
                     ) {
-                        itemsIndexed(subAgentProjection.bodyItems, key = { _, item -> item.key }, contentType = { _, item -> item.contentType }) { index, item ->
-                            RenderProjectedChatItem(item, subAgentProjection.bodyItems.getOrNull(index + 1))
+                        items(subAgentProjection.bodyItems, key = { it.key }, contentType = { it.contentType }) { item ->
+                            RenderProjectedChatItem(item)
                         }
                         // 忙碌状态指示器：在没有正文/思考流式输出、未在压缩、未被权限弹窗或询问挂起时展示。
                         // 工具正在执行或模型正在准备工具时，文案会由 thinkingLabel 动态呈现为对应场景（如「正在读取文件」）；
@@ -2404,8 +2402,8 @@ fun AIChatPanel(
                                 }
                             }
                         }
-                        itemsIndexed(subAgentProjection.footerItems, key = { _, item -> item.key }, contentType = { _, item -> item.contentType }) { index, item ->
-                            RenderProjectedChatItem(item, subAgentProjection.footerItems.getOrNull(index + 1))
+                        items(subAgentProjection.footerItems, key = { it.key }, contentType = { it.contentType }) { item ->
+                            RenderProjectedChatItem(item)
                         }
                     }
                 }

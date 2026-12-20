@@ -287,7 +287,7 @@ class SubAgentCompactLayoutTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun executionToolsKeep32DpRows4DpSpacingPagingAndRealRunningOutput() {
+    fun executionToolsKeep32DpRows8DpSpacingPagingAndRealRunningOutput() {
         val tools = (1..6).map { number ->
             AgentUIMessage(id = "tool$number", role = MessageRole.TOOL, content = "Actual output $number", timestamp = 0L,
                 toolName = "task", toolArgs = "{\"action\":\"read\",\"id\":\"nested$number\"}",
@@ -309,7 +309,7 @@ class SubAgentCompactLayoutTest {
             val rows = (3..6).map { clickNode("Read nested task $it") }
             rows.forEach { assertEquals(32f, it.boundsInRoot.height, 0.01f) }
             rows.zipWithNext().forEach { (first, second) ->
-                assertEquals(4f, second.boundsInRoot.top - first.boundsInRoot.bottom, 0.01f)
+                assertEquals(8f, second.boundsInRoot.top - first.boundsInRoot.bottom, 0.01f)
             }
             assertFalse(hasText("Read nested task 1"))
             clickText("Read nested task 6")

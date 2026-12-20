@@ -53,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aicode.core.theme.Brand
+import com.aicode.core.theme.ChatBubblePalette
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
@@ -166,15 +168,19 @@ internal fun ToolCapsuleRow(
         maxOf(ChatStyle.toolCapsuleWidth, (fixedPx + titlePx).toDp() + shortWidth)
     }
 
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val surface = if (dark) ChatBubblePalette.NightToolCapsuleSurface else ChatBubblePalette.ToolCapsuleSurface
+    val border = if (dark) ChatBubblePalette.NightToolCapsuleBorder else ChatBubblePalette.ToolCapsuleBorder
+    val shape = RoundedCornerShape(Radius.pill)
     Row(
         modifier = modifier.widthIn(max = compactWidth + (durationWidth - shortWidth))
             .fillMaxWidth()
             // 保留详情区缩进，只将胶囊外框对齐到消息正文起点。
             .offset(x = -Spacing.xs)
             .heightIn(min = ChatStyle.toolRowMinHeight)
-            .clip(RoundedCornerShape(Radius.pill))
-            .background(chatMutedSurfaceColor())
-            .border(ChatStyle.hairline, MaterialTheme.semanticColors.subtleBorder, RoundedCornerShape(Radius.pill))
+            .clip(shape)
+            .background(surface)
+            .border(ChatStyle.hairline, border, shape)
             .then(interaction)
             .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
         verticalAlignment = Alignment.CenterVertically
