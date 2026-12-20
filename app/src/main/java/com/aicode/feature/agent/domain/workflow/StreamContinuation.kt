@@ -37,21 +37,21 @@ internal val NetworkStatus.Snapshot.readyToContinue: Boolean get() = isOnline &&
 
 internal suspend fun waitForContinuation(
     attempt: Int, preferences: Flow<StreamRecoverySettings>, network: StateFlow<NetworkStatus.Snapshot>,
-    onWaiting: suspend (Int) -> Unit
+    subagent: Boolean = false, onWaiting: suspend (Int) -> Unit
 ): StreamRecoverySettings? {
     val settings = preferences.first()
-    if (!settings.enabled || attempt !in 1..settings.limit) return null
+    if (!settings.enabledFor(subagent) || attempt !in 1..settings.limit) return null
     if (network.value.readyToContinue) delay(1_000L shl (attempt - 1))
     if (!network.value.readyToContinue) {
         if (!settings.waitForNetwork) return null
         if (settings.showStatus) onWaiting(settings.limit)
         val ready = withTimeoutOrNull(60_000L) {
             combine(network, preferences) { state, current -> state.readyToContinue to current }
-                .first { (online, current) -> online || !current.enabled || !current.waitForNetwork || attempt > current.limit }
+                .first { (online, current) -> online || !current.enabledFor(subagent) || !current.waitForNetwork || attempt > current.limit }
         } ?: return null
         if (!ready.first || !ready.second.waitForNetwork) return null
     }
-    return preferences.first().takeIf { it.enabled && attempt <= it.limit && network.value.readyToContinue }
+    return preferences.first().takeIf { it.enabledFor(subagent) && attempt <= it.limit && network.value.readyToContinue }
 }
 
 internal fun continuationInput(attempt: Int) = AgentMessage.UserMessage(

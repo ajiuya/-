@@ -420,10 +420,14 @@ class RecoveryRepository private constructor(
 
     suspend fun reserveStreamContinuation(
         runId: String, step: RecoveryStep, inputId: String, text: String,
-        resultIds: Set<String>, limit: Int, outputTokens: Int
+        resultIds: Set<String>, limit: Int, outputTokens: Int, child: ChildStreamBinding? = null
     ): RecoveryStep? = recoveryDao.reserveStreamContinuation(
-        runId, ownerFence, step, inputId, text, resultIds, limit, outputTokens, System.currentTimeMillis()
+        runId, ownerFence, step, inputId, text, resultIds, limit, outputTokens, System.currentTimeMillis(), child
     )
+
+    suspend fun isChildStreamCurrent(
+        runId: String, child: ChildStreamBinding, resultIds: Set<String> = emptySet()
+    ): Boolean = recoveryDao.isChildStreamCurrent(runId, ownerFence, child, resultIds)
 
     suspend fun incrementContinuationBudget(runId: String, outputTokens: Int, chars: Int): Boolean =
         recoveryDao.incrementRecoveryBudget(runId, ownerFence, outputTokens, chars, System.currentTimeMillis())

@@ -5,12 +5,15 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.MessageRole
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,6 +67,30 @@ class ToolActionTitlePersistenceTest {
         assertEquals(saved.toolStartedAtMs, ui.toolStartedAtMs)
         assertEquals(saved.toolDurationMs, ui.toolDurationMs)
         assertNull(ui.turnDurationMs)
+    }
+
+    @Test
+    fun previewMetadataNeverPushesOriginalCardsPastTheAttachmentBudget() = runTest {
+        val note = AgentAttachment("note.txt", "~/note.txt", "/cache/note", "text/plain", 4, false)
+        val html = AgentAttachment("网页", "~/page.html", "/cache/page", "text/plain", 42, false, "a".repeat(64))
+        val limit = MessagePersistenceUseCase.MAX_ATTACHMENTS_BYTES
+        val padding = limit - Json.encodeToString(listOf(note, html)).toByteArray().size
+        val fullName = html.fileName + "页".repeat(padding / 3) + "a".repeat(padding % 3)
+        for (extra in listOf("", "字")) {
+            val page = html.copy(fileName = fullName + extra)
+            val files = listOf(note, page)
+            persistence.persist("session", MessageRole.TOOL, "sent", id = "tool_send", toolCallId = "send",
+                toolName = "sendFile", attachments = files)
+            val row = rows.getValue("tool_send")
+            val size = requireNotNull(row.attachmentsJson).toByteArray().size
+            if (extra.isEmpty()) {
+                assertEquals(limit, size)
+                assertEquals(files, row.toUIMessage().attachments)
+            } else {
+                assertTrue(size < limit)
+                assertEquals(listOf(note, page.copy(inlineHtmlId = null)), row.toUIMessage().attachments)
+            }
+        }
     }
 
     @Test

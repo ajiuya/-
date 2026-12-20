@@ -101,6 +101,7 @@ data class AgentContext(
     val recoveryRunId: String? = null,
     val requireFreshFileRead: Boolean = false,
     val allowStreamRecovery: Boolean = false,
+    val childStreamBinding: com.aicode.feature.agent.domain.recovery.ChildStreamBinding? = null,
     /** 默认通用子代理也属于子会话，不能因没有命名定义而收到父代理的角色目录。 */
     val isSubagent: Boolean = false,
     val turn: com.aicode.feature.agent.domain.workflow.WorkflowTurnContext? = null,

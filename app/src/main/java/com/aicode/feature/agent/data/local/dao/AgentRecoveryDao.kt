@@ -17,6 +17,7 @@ import com.aicode.feature.agent.data.local.entity.RecoveryToolEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
 import com.aicode.feature.agent.domain.model.ModelInputSnapshot
 import com.aicode.feature.agent.domain.workflow.AgentWorkflowRegistry
+import com.aicode.feature.agent.domain.recovery.ChildStreamBinding
 import com.aicode.feature.agent.domain.recovery.PendingRecoveryTarget
 import com.aicode.feature.agent.domain.recovery.RecoveryOrigin
 import com.aicode.feature.agent.domain.recovery.RecoveryRequestPayload
@@ -491,36 +492,70 @@ interface AgentRecoveryDao {
     """)
     suspend fun isMainChat(sessionId: String, builtinWorkflow: String): Boolean
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM subagent_interactions s
+          JOIN chat_sessions c ON c.id = s.subSessionId AND c.executionGeneration = s.generation
+          JOIN chat_sessions p ON p.id = s.parentSessionId AND p.id = c.parentId AND p.executionGeneration = s.parentGeneration
+          WHERE s.id = :startId AND s.kind = 'STARTED' AND s.origin = 'SYSTEM' AND s.runId = :runId
+            AND s.instructionId IS :instructionId AND c.id = :childId AND p.parentId IS NULL
+            AND p.autoDispatchBlockedReason IS NULL AND c.workspacePath = :path AND p.workspacePath = :path
+            AND c.backendInstanceId = p.backendInstanceId AND c.workspaceId = p.workspaceId
+            AND c.backendInstanceId != '' AND c.workspaceId != ''
+            AND (c.goalStatus IS NULL OR c.goalStatus != 'ACTIVE') AND (p.goalStatus IS NULL OR p.goalStatus != 'ACTIVE')
+            AND (c.workflowId IS NULL OR c.workflowId = :builtin) AND (p.workflowId IS NULL OR p.workflowId = :builtin)
+            AND (:eventId IS NULL OR EXISTS(SELECT 1 FROM subagent_interactions a
+              WHERE a.id = :eventId AND a.parentSessionId = p.id AND a.subSessionId = c.id
+                AND a.generation = s.generation AND a.parentGeneration = s.parentGeneration
+                AND a.content = :body AND a.timestamp <= s.timestamp
+                AND ((:instructionId IS NULL AND a.kind = 'SPAWNED' AND a.origin = 'PARENT') OR
+                     (:instructionId IS NOT NULL AND a.kind = 'MESSAGE_FROM_PARENT' AND a.origin = 'USER'))))
+            AND NOT EXISTS(SELECT 1 FROM subagent_interactions x
+              WHERE x.parentSessionId = p.id AND x.subSessionId = c.id AND x.id != s.id
+                AND ((x.runId = :runId AND x.kind IN ('STARTED', 'COMPLETED', 'STOPPED', 'FAILED', 'INTERRUPTED')) OR
+                     (x.kind = 'DELETED' AND x.generation = s.generation AND x.parentGeneration = s.parentGeneration) OR
+                     (x.instructionId = :instructionId AND x.kind = 'INSTRUCTION_CANCELLED'))))
+    """)
+    suspend fun hasChildStreamStart(
+        runId: String, childId: String, startId: String, instructionId: String?, eventId: String?,
+        path: String, body: String, builtin: String
+    ): Boolean
+
+    @Transaction
+    suspend fun isChildStreamCurrent(
+        runId: String, ownerFence: String, child: ChildStreamBinding, resultIds: Set<String>
+    ): Boolean {
+        val run = ownedRunning(runId, ownerFence) ?: return false
+        val request = requestRow(run.requestId) ?: return false
+        val payload = runCatching { recoverySnapshotJson.decodeFromString<RecoveryRequestPayload>(request.payloadJson) }
+            .getOrNull() ?: return false
+        val input = messageRow(request.inputMessageId) ?: return false
+        return run.resumeSnapshotJson == null && verifiedChildStream(run, child, payload, input) &&
+            verifiedStreamTools(run, resultIds)
+    }
+
     @Transaction
     suspend fun reserveStreamContinuation(
         runId: String, ownerFence: String, marker: RecoveryStep, inputId: String, text: String,
-        resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long
+        resultIds: Set<String>, limit: Int, outputTokens: Int, now: Long, child: ChildStreamBinding? = null
     ): RecoveryStep? {
         val run = ownedRunning(runId, ownerFence) ?: return null
         if (!run.matches(marker) || run.step != run.committedStep + 1 || run.resumeSnapshotJson != null) return null
         val request = requestRow(run.requestId) ?: return null
-        if (inputId != request.inputMessageId || limit !in 1..3 || request.continuationCount >= limit ||
-            !isMainChat(run.sessionId, AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID)) return null
+        if (inputId != request.inputMessageId || limit !in 1..3 || request.continuationCount >= limit) return null
         val payload = runCatching { recoverySnapshotJson.decodeFromString<RecoveryRequestPayload>(request.payloadJson) }
             .getOrNull() ?: return null
-        if (payload.origin != RecoveryOrigin.USER || payload.isAutoTrigger || !payload.persistUserMessage ||
-            payload.notificationSeqs.isNotEmpty() || payload.subAgentInstructionId != null) return null
         val input = messageRow(inputId) ?: return null
-        if (input.sessionId != run.sessionId || input.role != "USER" || input.isContextExcluded) return null
-        val encoded = input.modelInputSnapshotJson ?: return null
-        val snapshot = runCatching { recoverySnapshotJson.decodeFromString<ModelInputSnapshot>(encoded) }.getOrNull()
-        if (snapshot?.version != 1) return null
+        if (child != null) {
+            if (!verifiedChildStream(run, child, payload, input)) return null
+        } else {
+            if (!isMainChat(run.sessionId, AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID) ||
+                payload.origin != RecoveryOrigin.USER || payload.isAutoTrigger || !payload.persistUserMessage ||
+                payload.notificationSeqs.isNotEmpty() || payload.subAgentInstructionId != null ||
+                input.streamSnapshot(run.sessionId) == null) return null
+        }
         val draft = run.currentDraft(draftRow(runId))
         if (draft?.text.orEmpty() != text) return null
-        val tools = toolsForRequest(request.id)
-        if (tools.size != resultIds.size || text.isBlank() && tools.isEmpty()) return null
-        for (tool in tools) {
-            if (tool.runId != runId || tool.status != "FINISHED" || tool.step > run.committedStep ||
-                tool.assistantMessageId == null || tool.toolCallId !in resultIds) return null
-            val result = messageRow(tool.resultMessageId ?: return null) ?: return null
-            if (result.sessionId != run.sessionId || result.role != "TOOL" || result.toolCallId != tool.toolCallId ||
-                result.toolName != tool.toolName || result.isError || result.isContextExcluded) return null
-        }
+        if (text.isBlank() && resultIds.isEmpty() || !verifiedStreamTools(run, resultIds)) return null
         if (!incrementRecoveryBudget(runId, ownerFence, outputTokens, text.length, now)) return null
         // 预留后旧流的迟到回调必须失效，但在片段落库之前仍要保留可手动续接的草稿。
         val reserved = marker.copy(revision = marker.revision + 1)
@@ -920,6 +955,51 @@ interface AgentRecoveryDao {
             deleteDraftRow(run.id)
         }
     }
+}
+
+private fun AgentMessageEntity.streamSnapshot(session: String): ModelInputSnapshot? {
+    if (sessionId != session || role != "USER" || isContextExcluded) return null
+    val encoded = modelInputSnapshotJson ?: return null
+    return runCatching { recoverySnapshotJson.decodeFromString<ModelInputSnapshot>(encoded) }
+        .getOrNull()?.takeIf { it.version == 1 }
+}
+
+private suspend fun AgentRecoveryDao.verifiedStreamTools(run: RecoveryRunEntity, resultIds: Set<String>): Boolean {
+    val tools = toolsForRequest(run.requestId)
+    if (tools.size != resultIds.size) return false
+    val checkedAssistants = hashSetOf<String>()
+    for (tool in tools) {
+        if (tool.runId != run.id || tool.status != "FINISHED" || tool.step > run.committedStep ||
+            tool.toolCallId !in resultIds) return false
+        val assistantId = tool.assistantMessageId ?: return false
+        if (checkedAssistants.add(assistantId)) {
+            val assistant = messageRow(assistantId) ?: return false
+            if (assistant.sessionId != run.sessionId || assistant.role != "ASSISTANT" ||
+                assistant.isError || assistant.isContextExcluded) return false
+        }
+        val result = messageRow(tool.resultMessageId ?: return false) ?: return false
+        if (result.sessionId != run.sessionId || result.role != "TOOL" || result.toolCallId != tool.toolCallId ||
+            result.toolName != tool.toolName || result.isError || result.isContextExcluded) return false
+    }
+    return true
+}
+
+private suspend fun AgentRecoveryDao.verifiedChildStream(
+    run: RecoveryRunEntity, child: ChildStreamBinding, payload: RecoveryRequestPayload, input: AgentMessageEntity
+): Boolean {
+    if (child.startId.isBlank() || payload.isAutoTrigger || !payload.persistUserMessage ||
+        payload.notificationSeqs.isNotEmpty() || input.content != payload.request ||
+        input.streamSnapshot(run.sessionId)?.content != payload.modelRequest) return false
+    val instructionId = payload.subAgentInstructionId
+    val allowed = when (payload.origin) {
+        RecoveryOrigin.USER -> child.spawnId == null && instructionId == null
+        RecoveryOrigin.CARD -> child.spawnId == null && !instructionId.isNullOrBlank()
+        // 只有本轮亲自登记的派发有事件凭证，不能对一般通知放行。
+        RecoveryOrigin.NOTIFICATION -> !child.spawnId.isNullOrBlank() && instructionId == null
+        else -> false
+    }
+    return allowed && hasChildStreamStart(run.id, run.sessionId, child.startId, instructionId,
+        child.spawnId ?: instructionId, payload.projectRoot, payload.request, AgentWorkflowRegistry.BUILTIN_WORKFLOW_ID)
 }
 
 internal suspend fun AgentRecoveryDao.stopChildRequest(request: RecoveryRequestEntity, now: Long) {

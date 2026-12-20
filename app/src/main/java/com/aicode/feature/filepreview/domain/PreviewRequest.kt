@@ -9,7 +9,14 @@ data class PreviewRequest(
     val mimeType: String = "",
     val cachedPath: String = "",
     val recordedLocalPath: String = "",
+    val cachedHtml: CachedHtml? = null,
 )
+
+@Immutable
+class CachedHtml internal constructor(private val bytes: ByteArray) {
+    internal val size: Long get() = bytes.size.toLong()
+    internal fun openRead() = bytes.inputStream()
+}
 
 internal object PreviewLimits {
     const val TEXT_BYTES = 2 * 1024 * 1024

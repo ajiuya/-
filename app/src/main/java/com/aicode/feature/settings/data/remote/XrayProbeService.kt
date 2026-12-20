@@ -20,7 +20,6 @@ import com.aicode.feature.settings.domain.model.XrayNode
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ProtocolException
-import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -46,6 +45,12 @@ private const val TEST_NODES = 0
 private const val VERIFY_BACKUP = 1
 private const val NODE_IDS = "nodes"
 private const val DELAYS = "delays"
+private const val PROGRESS = -2
+
+internal sealed interface XrayProbeUpdate {
+    data class Progress(val index: Int, val delayMs: Int) : XrayProbeUpdate
+    class Batch(val offset: Int, val delays: IntArray) : XrayProbeUpdate
+}
 
 // libXray 的 pingBatch 和 runXray 共享进程级状态，不能在代理所在进程探测。
 internal class XrayProbeService : Service() {
@@ -83,7 +88,13 @@ internal class XrayProbeService : Service() {
                 check(saved.nodes.map { it.id } == ids)
                 saved.nodes
             }
-            XrayCore().pingGroups(nodes.map { it.parsed }, target) { index, delays ->
+            XrayCore().pingGroups(nodes.map { it.parsed }, target, onProgress = { position, ms ->
+                receiver.send(Message.obtain().apply {
+                    what = PROGRESS
+                    arg1 = position
+                    data.putIntArray(DELAYS, intArrayOf(ms))
+                })
+            }) { index, delays ->
                 receiver.send(Message.obtain().apply {
                     what = index
                     data.putIntArray(DELAYS, delays)
@@ -121,36 +132,58 @@ internal class XrayProbeService : Service() {
 
 // 解绑不能中断已进入的同步 JNI。新服务实例应在可取消的协程锁上等待，而不是在原生锁上排队。
 private val probeLock = Mutex()
+private var pendingStop: XrayCore? = null
 
 internal suspend fun XrayCore.pingGroups(
     nodes: List<XrayNode>,
     target: XrayProbe,
     probe: suspend (LoopbackProxy) -> Long = ::probeLatency,
+    onProgress: (Int, Int) -> Unit = { _, _ -> },
     deliver: (Int, IntArray) -> Unit
 ) {
-    for ((index, group) in nodes.chunked(XrayCore.BATCH_SIZE).withIndex()) {
+    for ((index, group) in nodes.chunked(target.batchSize).withIndex()) {
         val delays = probeLock.withLock {
             currentCoroutineContext().ensureActive()
-            val proxies = if (target == XrayProbe.LATENCY) LoopbackProxy.allocateProbes(group.size) else null
-            try {
-                if (proxies == null) {
+            pendingStop?.let { previous ->
+                if (previous.running()) previous.stop()
+                pendingStop = null
+                currentCoroutineContext().ensureActive()
+            }
+            if (target == XrayProbe.ROUTE) {
+                return@withLock try {
                     pingBatch(group)
-                } else {
-                    // 原生 pingBatch 不返回响应码，无法排除跳转和登录页。
-                    startProbes(group, proxies)
-                    coroutineScope {
-                        proxies.map { proxy ->
-                            async(Dispatchers.IO) { probeResult(proxy, probe) }
-                        }.awaitAll().toIntArray()
-                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    IntArray(group.size) { XrayCore.FAILED }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                IntArray(group.size) { XrayCore.FAILED }
+            }
+            val proxies = LoopbackProxy.allocateProbes(group.size)
+            try {
+                // 原生 pingBatch 不返回响应码，无法排除跳转和登录页。
+                try {
+                    startProbes(group, proxies)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@withLock IntArray(group.size) { XrayCore.START_FAILED }
+                }
+                currentCoroutineContext().ensureActive()
+                coroutineScope {
+                    proxies.mapIndexed { position, proxy ->
+                        async(Dispatchers.IO) {
+                            val result = probeResult(proxy, probe)
+                            currentCoroutineContext().ensureActive()
+                            onProgress(index * target.batchSize + position, result)
+                            result
+                        }
+                    }.awaitAll().toIntArray()
+                }
             } finally {
-                // 释放并确认已停之后才能交付结果或启动下一批。
-                if (proxies != null) stop()
+                // 服务可以重建，原生内核仍属于进程。停核未确认时连备用验证也不能复用它。
+                pendingStop = this@pingGroups
+                stop()
+                pendingStop = null
             }
         }
         currentCoroutineContext().ensureActive()
@@ -158,32 +191,44 @@ internal suspend fun XrayCore.pingGroups(
     }
 }
 
+private class ListenerFailure : IOException()
+
 private suspend fun probeResult(proxy: LoopbackProxy, probe: suspend (LoopbackProxy) -> Long): Int = try {
     val latency = probe(proxy)
     if (latency > XrayCore.BATCH_TIMEOUT_SECONDS * 1000L) XrayCore.TIMED_OUT else latency.toInt()
 } catch (e: CancellationException) {
     throw e
+} catch (_: ListenerFailure) {
+    XrayCore.LISTENER_FAILED
 } catch (_: InterruptedIOException) {
     XrayCore.TIMED_OUT
 } catch (_: ProtocolException) {
     XrayCore.BAD_RESPONSE
+} catch (e: IOException) {
+    if (e.isTransientProbeFailure()) XrayCore.INTERRUPTED else XrayCore.FAILED
 } catch (_: Exception) {
     XrayCore.FAILED
 }
 
 private suspend fun probeLatency(proxy: LoopbackProxy): Long {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(XrayCore.BATCH_TIMEOUT_SECONDS.toLong())
-    proxy.awaitReady(deadline)
-    val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-    if (remaining <= 0) throw SocketTimeoutException()
-    return measureXrayLatency(proxy, remaining, XrayProbe.LATENCY)
+    try {
+        proxy.awaitReady(deadline)
+    } catch (_: IOException) {
+        throw ListenerFailure()
+    }
+    return probeManualLatency(proxy, deadline, maxRetries = 1) { route, remaining, target ->
+        measureXrayLatency(route, remaining, target)
+    }
 }
 
 internal fun probeXrayNodes(
     context: Context, ids: List<String>, target: XrayProbe = XrayProbe.LATENCY
-): Flow<IntArray> = flow {
+): Flow<XrayProbeUpdate> = flow {
+    require(ids.size in 1..XrayNodeStore.MAX_NODES)
     val connected = CompletableDeferred<Messenger>()
-    val replies = Channel<IntArray>(Channel.BUFFERED)
+    val groups = (ids.size + target.batchSize - 1) / target.batchSize
+    val replies = Channel<XrayProbeUpdate>(ids.size + groups)
     val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             connected.complete(Messenger(service))
@@ -197,16 +242,17 @@ internal fun probeXrayNodes(
         override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
         override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
     }
-    var expected = 0
     var bound = false
     val receiver = Messenger(Handler(Looper.getMainLooper()) { reply ->
-        val result = reply.data.getIntArray(DELAYS)
-        if (reply.sendingUid != Process.myUid() || reply.what != expected || result == null) {
-            replies.close(IOException())
-        } else {
-            replies.trySend(result)
-            expected++
+        val result = if (reply.sendingUid == Process.myUid()) reply.data.getIntArray(DELAYS) else null
+        val update = when {
+            result == null -> null
+            reply.what == PROGRESS && target == XrayProbe.LATENCY && result.size == 1 ->
+                XrayProbeUpdate.Progress(reply.arg1, result.single())
+            reply.what in 0 until groups -> XrayProbeUpdate.Batch(reply.what * target.batchSize, result)
+            else -> null
         }
+        if (update == null || replies.trySend(update).isFailure) replies.close(IOException())
         true
     })
     try {
@@ -220,12 +266,32 @@ internal fun probeXrayNodes(
             replyTo = receiver
             data.putStringArrayList(NODE_IDS, ArrayList(ids))
         })
-        for (offset in ids.indices step XrayCore.BATCH_SIZE) {
-            val delays = withTimeoutOrNull((XrayCore.BATCH_TIMEOUT_SECONDS + 5) * 1000L) {
-                replies.receive()
+        for (offset in ids.indices step target.batchSize) {
+            val size = minOf(target.batchSize, ids.size - offset)
+            val pending = mutableMapOf<Int, Int>()
+            // 进度不续期；即使已收到所有单项也必须等待停核确认。
+            val batch = withTimeoutOrNull((XrayCore.BATCH_TIMEOUT_SECONDS + 5) * 1000L) {
+                var complete: XrayProbeUpdate.Batch? = null
+                while (complete == null) {
+                    when (val item = replies.receive()) {
+                        is XrayProbeUpdate.Progress -> {
+                            check(item.index in offset until offset + size && item.index !in pending)
+                            check(item.delayMs in XrayCore.LISTENER_FAILED..XrayCore.BATCH_TIMEOUT_SECONDS * 1000)
+                            pending[item.index] = item.delayMs
+                            emit(item)
+                        }
+                        is XrayProbeUpdate.Batch -> {
+                            check(item.offset == offset && item.delays.size == size)
+                            val min = if (target == XrayProbe.LATENCY) XrayCore.START_FAILED else XrayCore.TIMED_OUT
+                            check(item.delays.all { it in min..XrayCore.BATCH_TIMEOUT_SECONDS * 1000 })
+                            check(pending.all { (index, ms) -> item.delays[index - offset] == ms })
+                            complete = item
+                        }
+                    }
+                }
+                complete
             } ?: throw IOException()
-            check(delays.size == minOf(XrayCore.BATCH_SIZE, ids.size - offset))
-            emit(delays)
+            emit(batch)
         }
     } finally {
         replies.cancel()

@@ -2,9 +2,20 @@ package com.aicode.feature.settings.data.remote
 
 import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
+import com.aicode.core.net.isConnectionReset
 import com.aicode.feature.settings.domain.model.XrayNode
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
 import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.cert.CertificateException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -23,9 +34,9 @@ import libXray.LibXray
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-internal enum class XrayProbe(val url: String) {
-    LATENCY("http://connectivitycheck.gstatic.com/generate_204"),
-    ROUTE(AppProxy.PROBE_URL)
+internal enum class XrayProbe(val url: String, val batchSize: Int) {
+    LATENCY("http://connectivitycheck.gstatic.com/generate_204", 8),
+    ROUTE(AppProxy.PROBE_URL, 5)
 }
 
 internal class XrayCore(private val invoke: (String) -> String = { LibXray.invoke(it) }) {
@@ -86,7 +97,7 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
     }
 
     fun pingBatch(nodes: List<XrayNode>): IntArray {
-        require(nodes.size in 1..BATCH_SIZE)
+        require(nodes.size in 1..XrayProbe.ROUTE.batchSize)
         val payload = buildJsonObject {
             put("url", XrayProbe.ROUTE.url)
             put("timeout", BATCH_TIMEOUT_SECONDS)
@@ -132,11 +143,50 @@ internal class XrayCore(private val invoke: (String) -> String = { LibXray.invok
     }
 
     companion object {
-        const val BATCH_SIZE = 5
         const val BATCH_TIMEOUT_SECONDS = 5
         const val FAILED = -1
         const val TIMED_OUT = -2
         const val BAD_RESPONSE = -3
+        const val INTERRUPTED = -4
+        const val LISTENER_FAILED = -5
+        const val START_FAILED = -6
+    }
+}
+
+internal fun IOException.isTransientProbeFailure(): Boolean {
+    val causes = generateSequence<Throwable>(this) { it.cause }.take(6)
+    if (causes.any {
+            it is InterruptedIOException || it is ProtocolException || it is CertificateException || it is SSLException ||
+                it is SocketException && it.message.orEmpty().contains("auth", ignoreCase = true)
+        }) return false
+    return causes.any {
+        it is ConnectException || it is IOException && it.isConnectionReset() ||
+            it is SocketException && it.message.equals("SOCKS: Connection refused", ignoreCase = true)
+    }
+}
+
+internal suspend fun probeManualLatency(
+    proxy: LoopbackProxy,
+    deadline: Long,
+    maxRetries: Int,
+    measure: suspend (LoopbackProxy, Long, XrayProbe) -> Long
+): Long {
+    var retries = 0
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+        if (remaining <= 0) throw SocketTimeoutException()
+        try {
+            val latency = measure(proxy, remaining, XrayProbe.LATENCY)
+            currentCoroutineContext().ensureActive()
+            if (deadline - System.nanoTime() <= 0) throw SocketTimeoutException()
+            return latency
+        } catch (e: IOException) {
+            if (retries >= maxRetries || !e.isTransientProbeFailure()) throw e
+            val pause = 200L shl retries++
+            if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(pause)) throw e
+            delay(pause)
+        }
     }
 }
 

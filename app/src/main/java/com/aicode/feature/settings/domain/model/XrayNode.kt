@@ -279,10 +279,11 @@ internal class XrayNode private constructor(
                 "tcp" -> {
                     if (vmessHttp) {
                         put("tcpSettings", tcpHttpSettings(host, path))
-                    } else if (host.isNotEmpty() || (path.isNotEmpty() && path != "/")) {
-                        throw UnsupportedTransport()
+                        host.substringBefore(',').trim().takeIf(::isDnsName) ?: address
+                    } else {
+                        if (host.isNotEmpty() || (path.isNotEmpty() && path != "/")) throw UnsupportedTransport()
+                        address
                     }
-                    address
                 }
                 "grpc" -> {
                     val service = fields["serviceName"].orEmpty().ifEmpty { path }
@@ -319,9 +320,10 @@ internal class XrayNode private constructor(
             }
             require(serverHost == address || isDnsName(serverHost) || isIpv4(serverHost))
             put("security", security)
+            val defaultSni = serverHost.takeIf(::isDnsName) ?: address
             when (security) {
-                "tls" -> put("tlsSettings", tlsSettings(fields, address, serverHost))
-                "reality" -> put("realitySettings", realitySettings(fields, address))
+                "tls" -> put("tlsSettings", tlsSettings(fields, address, defaultSni))
+                "reality" -> put("realitySettings", realitySettings(fields, address, defaultSni))
             }
         }
 
@@ -362,10 +364,10 @@ internal class XrayNode private constructor(
             }
         }
 
-        private fun realitySettings(fields: Map<String, String>, address: String) = buildJsonObject {
+        private fun realitySettings(fields: Map<String, String>, address: String, defaultSni: String) = buildJsonObject {
             val fp = fields["fp"].orEmpty().lowercase().ifEmpty { "chrome" }
             if (fp !in fingerprints || !fields["alpn"].isNullOrEmpty()) throw UnsupportedSecurity()
-            val sni = fields["sni"]?.also { require(isDnsName(it)) } ?: address
+            val sni = fields["sni"]?.also { require(isDnsName(it)) } ?: defaultSni
             val password = requireNotNull(fields["pbk"])
             require(password.length == 43 && Base64.getUrlDecoder().decode(password).size == 32)
             require(!address.contains(password, ignoreCase = true))

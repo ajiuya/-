@@ -83,7 +83,8 @@ internal class PreviewSourceFactory @Inject constructor(
                     val paths = PreviewPaths.entry(request.path.ifBlank { snapshot.name })
                     val size = snapshot.length()
                     if (size > PreviewLimits.FILE_BYTES) throw IOException("File exceeds preview limit")
-                    PreviewSource(paths, size, sessionJob, null, null, snapshot, cacheRoot) {}
+                    if (request.cachedHtml != null && request.cachedHtml.size != size) throw IOException("Cached HTML size changed")
+                    PreviewSource(paths, size, sessionJob, null, null, snapshot, cacheRoot, request.cachedHtml) {}
                 } else {
                     val paths = PreviewPaths.entry(request.path)
                     val ui = sourceFor(paths.entry, scopeJob)
@@ -105,7 +106,7 @@ internal class PreviewSourceFactory @Inject constructor(
                     val size = root.size(paths.entry)
                     if (size < 0 || size > PreviewLimits.FILE_BYTES) throw IOException("File exceeds preview limit")
                     checkWorkspace()
-                    PreviewSource(paths, size, sessionJob, execution, root, null, cacheRoot, ::checkWorkspace)
+                    PreviewSource(paths, size, sessionJob, execution, root, null, cacheRoot, environmentCheck = ::checkWorkspace)
                 }.also { source ->
                     opened = source
                     currentCoroutineContext().ensureActive()

@@ -252,11 +252,6 @@ private suspend fun awaitRetryDelay(waitMillis: Long, error: Throwable, recovery
 }
 
 private fun logFailure(error: Throwable, attempt: Int, maxRetries: Int, receivedContent: Boolean? = null) {
-    val timeoutMillis = when (error) {
-        is FirstContentTimeoutException -> error.timeoutMs
-        is StreamIdleTimeoutException -> error.timeoutMs
-        else -> null
-    }
     val phase = when (error) {
         is FirstContentTimeoutException -> "first_content"
         is StreamIdleTimeoutException -> "stream_data"
@@ -268,8 +263,8 @@ private fun logFailure(error: Throwable, attempt: Int, maxRetries: Int, received
     }
     FileLogger.w(
         TAG,
-        "Request failure phase=$phase attempt=$attempt/$maxRetries kind=${error.toRetryErrorInfo().kind} " +
-            "exception=${error.javaClass.simpleName} receivedContent=$receivedContent timeoutMs=$timeoutMillis " +
+        "Request failure phase=$phase attempt=$attempt/$maxRetries ${error.modelFailureDiagnostic()} " +
+            "receivedContent=$receivedContent " +
             NetworkStatus.states.value.diagnosticSummary()
     )
 }

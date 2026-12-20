@@ -1,6 +1,7 @@
 package com.aicode.feature.filepreview.data
 
 import android.content.Context
+import com.aicode.feature.filepreview.domain.CachedHtml
 import com.aicode.feature.filepreview.domain.PreviewLimits
 import com.aicode.feature.filepreview.domain.PreviewRequest
 import com.aicode.feature.settings.data.repository.ExecutionMode
@@ -211,6 +212,48 @@ class PreviewSourceTest {
     fun reportedEntrySizeOverTheFileLimitIsRejected() = runBlocking {
         RandomAccessFile(File(root, "site/large.bin"), "rw").use { it.setLength(PreviewLimits.FILE_BYTES + 1) }
         assertTrue(runCatching { factory.open(PreviewRequest("site/large.bin")) }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun fullscreenReadsTheVerifiedHtmlEvenIfTheBackingFileWasReplaced() = runBlocking {
+        val file = File(cache, "sent.copy").apply { writeText("<b>new</b>") }
+        val request = PreviewRequest("site/index.html", cachedPath = file.path, cachedHtml = CachedHtml("<b>old</b>".toByteArray()))
+        factory.open(request).use { source ->
+            assertFalse(source.relatedFilesAvailable)
+            assertEquals("<b>old</b>", source.openRead().bufferedReader().use { it.readText() })
+            assertThrows(IOException::class.java) { source.resolve("style.css") }
+        }
+        assertTrue(file.delete())
+        assertTrue(runCatching { factory.open(request) }.exceptionOrNull() is IOException)
+        coVerify(exactly = 0) { executionFactory.freezeForPaths(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun verifiedHtmlKeepsTheRawEntryNameSeparateFromItsResolvedPathAndTitle() = runBlocking {
+        val file = File(cache, "sent.copy").apply { writeText("<b/>") }
+        val request = PreviewRequest("site/report%20v2.HTML", title = "alias.apk", cachedPath = file.path,
+            cachedHtml = CachedHtml("<b/>".toByteArray()))
+        factory.open(request).use { source ->
+            assertEquals("~/workspace/site/report v2.HTML", source.entryPath)
+            assertEquals("report%20v2.HTML", source.cachedHtmlName)
+        }
+    }
+
+    @Test
+    fun changingVerifiedHtmlLengthInvalidatesTheOpenSnapshot() {
+        val html = CachedHtml("<b>sent</b>".toByteArray())
+        val file = File(cache, "sent.copy").canonicalFile
+        for (replacement in listOf("<b/>", "<b>longer</b>")) {
+            file.writeText("<b>sent</b>")
+            val paths = PreviewPaths.entry("site/index.html")
+            PreviewSource(paths, html.size, Job(), null, null, file, cache.canonicalFile, html) {}.use { source ->
+                source.checkCurrent()
+                file.writeText(replacement)
+                assertThrows(IOException::class.java) { source.checkCurrent() }
+                assertFalse(source.valid.value)
+                assertThrows(CancellationException::class.java) { source.openRead() }
+            }
+        }
     }
 
     @Test

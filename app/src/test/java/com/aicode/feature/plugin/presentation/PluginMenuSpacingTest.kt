@@ -110,6 +110,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
@@ -330,6 +331,12 @@ class PluginMenuSpacingTest {
         assertTrue(hasText(label(R.string.proxy_xray_error_switch_restored)))
         assertEquals(listOf("West"), tag("proxy-menu-back").texts())
         assertEquals(true, tag("proxy-menu-node-a").config[SemanticsProperties.Selected])
+        fixture.state = base.copy(error = XrayError.BATCH_INCOMPLETE)
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_batch_incomplete)))
+        fixture.state = base.copy(error = XrayError.NETWORK_CHANGED)
+        settle()
+        assertTrue(hasText(label(R.string.proxy_xray_test_network_changed)))
         fixture.state = base.copy(error = XrayError.START)
         settle()
         assertSame(popup, popupViews().single())
@@ -418,9 +425,17 @@ class PluginMenuSpacingTest {
         assertEquals(listOf(label(R.string.proxy_menu_failed)), tag("proxy-menu-latency-c").texts())
         assertEquals(listOf("East"), tag("proxy-menu-node-b").texts())
         tryDisabledClick("proxy-menu-test-all")
+        fixture.state = testing.copy(latencies = partial, pendingLatencies = mapOf("b" to XrayLatency.Interrupted))
+        settle()
+        assertEquals(listOf(label(R.string.proxy_menu_test_progress, 3, 3)), tag("proxy-menu-test-all", merged = true).texts())
+        assertEquals(listOf(label(R.string.proxy_menu_interrupted)), tag("proxy-menu-latency-b").texts())
+        assertEquals(listOf(label(R.string.proxy_menu_latency, 73L)), tag("proxy-menu-latency-a").texts())
+        assertEquals(listOf(label(R.string.proxy_menu_failed)), tag("proxy-menu-latency-c").texts())
+        tryDisabledClick("proxy-menu-test-all")
         fixture.state = base.copy(latencies = partial + ("b" to XrayLatency.Timeout))
         settle()
         assertFalse(hasText(label(R.string.proxy_menu_test_progress, 2, 3)))
+        assertFalse(hasText(label(R.string.proxy_menu_test_progress, 3, 3)))
         assertEquals(listOf(label(R.string.proxy_menu_timeout)), tag("proxy-menu-latency-b").texts())
         fixture.state = base.copy(latencies = partial + ("b" to XrayLatency.BadResponse))
         settle()
@@ -513,6 +528,7 @@ class PluginMenuSpacingTest {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 XrayProxyCard(
                     state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onDeleteNodes = { error("Expected single deletion") },
                     onSelect = { actions += "select:$it" }, onStart = {}, onStop = { actions += "stop" }, onTestLatency = {}
                 )
             }
@@ -550,6 +566,7 @@ class PluginMenuSpacingTest {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 XrayProxyCard(
                     state = state, onAdd = {}, onReplace = { _, _ -> }, onDelete = { actions += "delete:$it" },
+                    onDeleteNodes = { error("Expected single deletion") },
                     onSelect = { actions += "select:$it" }, onStart = { actions += "start" }, onStop = {}, onTestLatency = {}
                 )
             }
@@ -567,13 +584,125 @@ class PluginMenuSpacingTest {
     }
 
     @Test(timeout = 30_000)
+    fun xrayBatchDeleteExcludesRunningNodeAndConfirmsTheCheckedIdsOnce(): Unit = render {
+        val state = XrayState(
+            nodes = listOf(XrayNodeOption("a", "West", "1 · West"), XrayNodeOption("b", "East", "2 · East"),
+                XrayNodeOption("c", "East", "3 · East")),
+            selectedId = "a", running = true, routeChecks = true, backupId = "b"
+        )
+        val batches = mutableListOf<Set<String>>()
+        openNodeManager({ state }) { batches += it }
+        clickText(label(R.string.common_select_mode))
+        assertTrue(hasText(label(R.string.proxy_xray_selection_hint)))
+        assertTrue(hasText(label(R.string.xray_health_backup_title)))
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton })
+        assertFalse(nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "xray-delete-b" })
+        tryDisabledClick("xray-check-a")
+        tryDisabledClick("xray-delete-selected")
+        assertTrue(hasText(label(R.string.common_selected_count, 0)))
+        assertEquals(Role.Checkbox, clickable(text("2 · East")).config[SemanticsProperties.Role])
+        clickText("2 · East")
+        assertTrue(hasText(label(R.string.common_selected_count, 1)))
+        clickText(label(R.string.common_select_all))
+        assertEquals(ToggleableState.Off, tag("xray-check-a").config[SemanticsProperties.ToggleableState])
+        assertEquals(ToggleableState.On, tag("xray-check-b").config[SemanticsProperties.ToggleableState])
+        assertEquals(ToggleableState.On, tag("xray-check-c").config[SemanticsProperties.ToggleableState])
+        assertTrue(hasText(label(R.string.common_selected_count, 2)))
+        clickText(label(R.string.common_deselect_all))
+        assertTrue(hasText(label(R.string.common_selected_count, 0)))
+        tryDisabledClick("xray-delete-selected")
+        clickText(label(R.string.common_select_all))
+        clickText(label(R.string.common_batch_delete))
+        assertTrue(hasText(label(R.string.proxy_xray_batch_delete_title, 2)))
+        assertFalse(hasText("1 · West"))
+        assertTrue(hasText("2 · East"))
+        assertTrue(hasText("3 · East"))
+        clickText(label(R.string.common_cancel))
+        assertTrue(batches.isEmpty())
+        assertTrue(hasText(label(R.string.common_selected_count, 2)))
+        click(tag("xray-delete-selected"))
+        val confirm = clickable(text(label(R.string.common_delete)))
+        repeat(2) { requireNotNull(confirm.config[SemanticsActions.OnClick].action).invoke() }
+        settle()
+        assertEquals(listOf(setOf("b", "c")), batches)
+        assertTrue(hasText(label(R.string.proxy_xray_manage, 3)))
+    }
+
+    @Test(timeout = 30_000)
+    fun xrayBatchExitAndStateChangesDiscardSelectionAndPendingConfirmation(): Unit = render {
+        var state by mutableStateOf(XrayState(
+            nodes = listOf(XrayNodeOption("a", "West"), XrayNodeOption("b", "East")), selectedId = "a"
+        ))
+        openNodeManager({ state }) { error("Stale batch") }
+        clickText(label(R.string.common_select_mode))
+        assertFalse(hasText(label(R.string.proxy_xray_replace)))
+        clickText("West")
+        assertEquals(ToggleableState.On, tag("xray-check-a").config[SemanticsProperties.ToggleableState])
+        clickText(label(R.string.proxy_xray_exit_selection))
+        assertTrue(hasText(label(R.string.proxy_xray_replace)))
+        assertTrue(clickable(text("West")).config[SemanticsProperties.Selected])
+        clickText(label(R.string.common_select_mode))
+        assertTrue(hasText(label(R.string.common_selected_count, 0)))
+        clickText(label(R.string.common_select_all))
+        click(tag("xray-delete-selected"))
+        assertTrue(hasText(label(R.string.proxy_xray_batch_delete_title, 2)))
+        state = state.copy(running = true)
+        settle()
+        assertFalse(hasText(label(R.string.proxy_xray_batch_delete_title, 2)))
+        click(tag("xray-manage"))
+        clickText(label(R.string.common_select_mode))
+        assertTrue(hasText(label(R.string.common_selected_count, 0)))
+        tryDisabledClick("xray-check-a")
+        clickText("East")
+        click(tag("xray-delete-selected"))
+        assertTrue(hasText(label(R.string.proxy_xray_batch_delete_title, 1)))
+        state = state.copy(nodes = state.nodes.take(1))
+        settle()
+        assertFalse(hasText(label(R.string.proxy_xray_batch_delete_title, 1)))
+        click(tag("xray-manage"))
+        assertTrue(clickable(text(label(R.string.common_select_mode))).config.contains(SemanticsProperties.Disabled))
+    }
+
+    @Test(timeout = 30_000)
+    @Config(qualifiers = "en-rUS-w320dp-h640dp")
+    fun xrayBatchCanReviewAndDeleteAllStoppedNodesOnNarrowScreen(): Unit = render(
+        width = 320, height = 640, fontScale = 1.5f
+    ) {
+        val options = List(64) { XrayNodeOption("id-$it", "Station $it") }
+        val batches = mutableListOf<Set<String>>()
+        openNodeManager({ XrayState(nodes = options, selectedId = "id-0") }) { batches += it }
+        clickText(label(R.string.common_select_mode))
+        clickText(label(R.string.common_select_all))
+        assertTrue(hasText(label(R.string.common_selected_count, 64)))
+        assertEquals(1.5f, tag("xray-delete-selected").layoutInfo.density.fontScale, 0f)
+        for (resource in listOf(R.string.common_deselect_all, R.string.common_batch_delete, R.string.proxy_xray_exit_selection)) {
+            val action = clickable(text(label(resource))).bounds()
+            assertTrue(action.width > 0 && action.left >= 0 && action.right <= 320f)
+        }
+        click(tag("xray-delete-selected"))
+        assertTrue(hasText(label(R.string.proxy_xray_batch_delete_title, 64)))
+        assertTrue(hasText("Station 0"))
+        assertTrue(hasText("Station 63"))
+        val scroll = nodes().single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+        val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+        assertTrue(range.maxValue() > 0f)
+        assertTrue(requireNotNull(scroll.config[SemanticsActions.ScrollBy].action).invoke(0f, range.maxValue()))
+        settle()
+        assertTrue(range.value() > 0f)
+        assertTrue(batches.isEmpty())
+        clickText(label(R.string.common_delete))
+        assertEquals(listOf(options.map { it.id }.toSet()), batches)
+    }
+
+    @Test(timeout = 30_000)
     fun unreadableXrayStoreRequiresAnExplicitClearAndNeverShowsNodeActions(): Unit = render {
         val deleted = mutableListOf<String?>()
         screen = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 XrayProxyCard(
                     state = XrayState(unreadable = true, error = XrayError.STORAGE),
-                    onAdd = {}, onReplace = { _, _ -> }, onDelete = { deleted.add(it) }, onSelect = {},
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = { deleted.add(it) },
+                    onDeleteNodes = { error("Expected damaged store cleanup") }, onSelect = {},
                     onStart = {}, onStop = {}, onTestLatency = {}
                 )
             }
@@ -581,6 +710,7 @@ class PluginMenuSpacingTest {
         settle()
         assertFalse(hasText(label(R.string.proxy_xray_add)))
         assertFalse(hasText(label(R.string.proxy_xray_replace)))
+        assertFalse(hasText(label(R.string.common_select_mode)))
         clickText(label(R.string.common_delete))
         assertTrue(hasText(label(R.string.proxy_xray_delete_damaged_message)))
         clickText(label(R.string.common_cancel))
@@ -602,7 +732,7 @@ class PluginMenuSpacingTest {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 XrayProxyCard(
                     state = state,
-                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onSelect = {},
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onDeleteNodes = {}, onSelect = {},
                     onStart = {}, onStop = {}, onTestLatency = {},
                     onSetEnhancedKeepalive = { state = state.copy(enhancedKeepalive = it) },
                     onSetRouteChecks = { state = state.copy(routeChecks = it) },
@@ -631,6 +761,7 @@ class PluginMenuSpacingTest {
         settle()
         assertFalse(hasText("West"))
         assertTrue(hasText("East"))
+        assertFalse(hasText(label(R.string.common_select_mode)))
         state = state.copy(health = XrayHealth.DEGRADED)
         settle()
         assertTrue(clickable(text(label(R.string.xray_health_backup_none))).config[SemanticsProperties.Selected])
@@ -658,7 +789,7 @@ class PluginMenuSpacingTest {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 XrayProxyCard(
                     state = state,
-                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onSelect = {},
+                    onAdd = {}, onReplace = { _, _ -> }, onDelete = {}, onDeleteNodes = {}, onSelect = {},
                     onStart = { actions += "start" }, onStop = { actions += "stop" },
                     onTestLatency = { actions += "test" }, onRetry = { actions += "retry" }
                 )
@@ -972,6 +1103,21 @@ class PluginMenuSpacingTest {
         }
     }
 
+    private fun Ui.openNodeManager(state: () -> XrayState, onDeleteNodes: (Set<String>) -> Unit) {
+        screen = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                XrayProxyCard(
+                    state = state(), onAdd = {}, onReplace = { _, _ -> },
+                    onDelete = { error("Expected batch deletion") }, onDeleteNodes = onDeleteNodes,
+                    onSelect = { error("Checking a row must not switch nodes") },
+                    onStart = {}, onStop = {}, onTestLatency = {}
+                )
+            }
+        }
+        settle()
+        click(tag("xray-manage"))
+    }
+
     private fun Ui.openHeader(fixture: ProxyFixture): View {
         screen = { fixture.Header() }
         settle()
@@ -1107,7 +1253,14 @@ class PluginMenuSpacingTest {
         }
     }
 
-    private fun render(inspect: Ui.() -> Unit): Unit = runTest(timeout = 20.seconds) {
+    private fun render(
+        width: Int = 400,
+        height: Int = 900,
+        fontScale: Float = 1f,
+        inspect: Ui.() -> Unit
+    ): Unit = runTest(timeout = 20.seconds) {
+        val previousFontScale = RuntimeEnvironment.getFontScale()
+        if (fontScale != previousFontScale) RuntimeEnvironment.setFontScale(fontScale)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
         val activity = controller.get()
         val view = ComposeView(activity)
@@ -1119,7 +1272,7 @@ class PluginMenuSpacingTest {
         var frame = 0L
         fun layout(window: View, exact: Boolean) {
             val mode = if (exact) View.MeasureSpec.EXACTLY else View.MeasureSpec.AT_MOST
-            window.measure(View.MeasureSpec.makeMeasureSpec(400, mode), View.MeasureSpec.makeMeasureSpec(900, mode))
+            window.measure(View.MeasureSpec.makeMeasureSpec(width, mode), View.MeasureSpec.makeMeasureSpec(height, mode))
             window.layout(0, 0, window.measuredWidth, window.measuredHeight)
             findRoot(window)?.measureAndLayoutForTest()
         }
@@ -1137,7 +1290,7 @@ class PluginMenuSpacingTest {
         try {
             view.setParentCompositionContext(recomposer)
             view.setContent {
-                CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                     AIEditorTheme { ui.screen() }
                 }
             }
@@ -1150,6 +1303,7 @@ class PluginMenuSpacingTest {
             runner.cancel()
             runCurrent()
             controller.pause().stop().destroy()
+            if (fontScale != previousFontScale) RuntimeEnvironment.setFontScale(previousFontScale)
             isDebugInspectorInfoEnabled = previousInspector
         }
     }

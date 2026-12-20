@@ -49,6 +49,17 @@ class GeneralSettingsSftpLimitTest {
     }
 
     @Test
+    fun existingMainOptInDoesNotAuthorizeChildrenAndBothCanBeChangedIndependently() = runBlocking {
+        store.edit { it[androidx.datastore.preferences.core.booleanPreferencesKey("stream_recovery")] = true }
+        val repository = GeneralSettingsRepository(context)
+        assertEquals(StreamRecoverySettings(enabled = true), repository.streamRecoveryFlow.first())
+        repository.updateStreamRecovery { it.copy(subagentsEnabled = true, limit = 2) }
+        repository.updateStreamRecovery { it.copy(enabled = false) }
+        assertEquals(StreamRecoverySettings(subagentsEnabled = true, limit = 2),
+            GeneralSettingsRepository(context).streamRecoveryFlow.first())
+    }
+
+    @Test
     fun defaultAndValidLimitsSurviveRepositoryRecreation() = runBlocking {
         assertEquals(3, GeneralSettingsRepository(context).sftpChannelLimitFlow.first())
         val repository = GeneralSettingsRepository(context)

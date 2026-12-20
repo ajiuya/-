@@ -65,6 +65,8 @@ import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.MoreVertical
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -181,8 +183,9 @@ internal fun FilePreviewHost(
                             action { current ->
                                 val file = withContext(Dispatchers.IO) { sharedFile(context.cacheDir, current, path, title) }
                                 withContext(Dispatchers.IO) { current.checkCurrent() }
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                                startExternalIntent(context, externalShareIntent(context, uri, mime, title))
+                                val (uri, displayName) = externalPreviewFile(context, current, file)
+                                val label = if (kind == PreviewKind.HTML) displayName else title
+                                startExternalIntent(context, externalShareIntent(context, uri, mime, label))
                             }
                         })
                         DropdownMenuItem(text = { Text(stringResource(R.string.file_preview_save_as)) }, enabled = source != null, onClick = {
@@ -198,7 +201,7 @@ internal fun FilePreviewHost(
                             action { current ->
                                 val file = withContext(Dispatchers.IO) { sharedFile(context.cacheDir, current, path, title) }
                                 withContext(Dispatchers.IO) { current.checkCurrent() }
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                val uri = externalPreviewFile(context, current, file).uri
                                 startExternalIntent(context, externalViewIntent(uri, mime))
                             }
                         })
@@ -256,10 +259,10 @@ internal fun FilePreviewHost(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        if (reload) AlertDialog(onDismissRequest = { reload = false }, title = { Text(stringResource(R.string.file_preview_reload_title)) },
-            text = { Text(stringResource(R.string.file_preview_reload_message, request.path)) },
-            confirmButton = { TextButton(onClick = { reload = false; state.open(request.copy(cachedPath = "", recordedLocalPath = "")) }) { Text(stringResource(R.string.file_preview_reload)) } },
-            dismissButton = { TextButton(onClick = { reload = false }) { Text(stringResource(R.string.common_cancel)) } })
+        if (reload) PreviewReloadConfirmation(request.path, onDismiss = { reload = false }) {
+            reload = false
+            state.open(request.copy(cachedPath = "", recordedLocalPath = "", cachedHtml = null))
+        }
         externalLink?.let { url ->
             AlertDialog(onDismissRequest = { externalLink = null }, title = { Text(stringResource(R.string.file_preview_open_web_title)) },
                 text = { Text(stringResource(R.string.file_preview_open_web_message, url)) },
@@ -274,23 +277,61 @@ internal fun FilePreviewHost(
     }
 }
 
+@Composable
+internal fun PreviewReloadConfirmation(path: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.file_preview_reload_title)) },
+        text = { Text(stringResource(R.string.file_preview_reload_message, path)) },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.file_preview_reload)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } })
+}
+
+internal data class ExternalPreviewFile(val uri: Uri, val displayName: String)
+
+internal fun externalPreviewFile(context: Context, source: PreviewSource, file: File): ExternalPreviewFile {
+    val authority = "${context.packageName}.fileprovider"
+    val displayName = source.cachedHtmlName?.let { htmlFileName(it, lowercaseSuffix = false) } ?: file.name
+    val uri = if (displayName == file.name) {
+        FileProvider.getUriForFile(context, authority, file)
+    } else {
+        FileProvider.getUriForFile(context, authority, file, displayName)
+    }
+    return ExternalPreviewFile(uri, displayName)
+}
+
+private fun htmlFileName(path: String, lowercaseSuffix: Boolean): String? {
+    if (PreviewTypes.kind(path) != PreviewKind.HTML) return null
+    val original = path.substringAfterLast('/').filterNot { it.isISOControl() }
+    val extension = "." + original.substringAfterLast('.')
+    val suffix = if (lowercaseSuffix) extension.lowercase() else extension
+    val stem = original.substringBeforeLast('.').take(160 - suffix.length)
+    // 单个文件名最多 255 字节；编码器只消费完整字符，保留后缀和 UTF-16 代理对边界。
+    val input = CharBuffer.wrap(stem)
+    Charsets.UTF_8.newEncoder().encode(input, ByteBuffer.allocate(255 - suffix.toByteArray().size), true)
+    return stem.substring(0, input.position()) + suffix
+}
+
 internal suspend fun sharedFile(cache: File, source: PreviewSource, path: String, displayName: String): File {
     val sourceFile = source.localFile(path)
     source.checkCurrent()
-    if (source.resolve(path).substringBefore('#') == source.entryPath && sourceFile.length() != source.size) {
+    val resolved = source.resolve(path).substringBefore('#')
+    if (resolved == source.entryPath && sourceFile.length() != source.size) {
         throw IOException("Preview file changed while preparing external access")
     }
-    if (!source.ownsCopy(sourceFile)) return sourceFile
+    // FileProvider 按真实文件后缀报告类型，不能只给 Intent 设置网页 MIME。
+    val htmlName = htmlFileName(resolved, lowercaseSuffix = true)
+    val exportHtml = htmlName != null && source.cachedPath != null &&
+        (source.cachedHtml != null || sourceFile.name != htmlName)
+    if (!exportHtml && !source.ownsCopy(sourceFile)) return sourceFile
 
     val root = File(cache, "shared_previews").apply { mkdirs() }
     root.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 24L * 60 * 60 * 1000 }?.forEach { it.deleteRecursively() }
-    val name = displayName.substringAfterLast('/').substringAfterLast('\\').filterNot { it.isISOControl() }
+    val name = htmlName ?: displayName.substringAfterLast('/').substringAfterLast('\\').filterNot { it.isISOControl() }
         .take(160).takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
     val folder = File(root, UUID.randomUUID().toString()).apply { mkdirs() }
     val partial = File(folder, ".${UUID.randomUUID()}.partial")
     val target = File(folder, name)
     try {
-        sourceFile.inputStream().use { input ->
+        (source.cachedHtml?.openRead() ?: sourceFile.inputStream()).use { input ->
             partial.outputStream().use { output ->
                 val buffer = ByteArray(32 * 1024)
                 var copied = 0L

@@ -7,10 +7,11 @@ import com.aicode.core.net.NetworkStatus
 import com.aicode.core.net.ModelTraffic
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
-import com.aicode.core.net.isConnectionReset
 import com.aicode.feature.settings.data.remote.XrayCore
 import com.aicode.feature.settings.data.remote.XrayProbe
+import com.aicode.feature.settings.data.remote.XrayProbeUpdate
 import com.aicode.feature.settings.data.remote.measureXrayLatency
+import com.aicode.feature.settings.data.remote.probeManualLatency
 import com.aicode.feature.settings.data.remote.probeXrayNodes
 import com.aicode.feature.settings.data.repository.StoredXrayNode
 import com.aicode.feature.settings.data.repository.XrayNodeStore
@@ -21,16 +22,12 @@ import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.ConnectException
 import java.net.ProtocolException
-import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.security.cert.CertificateException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
-import javax.net.ssl.SSLPeerUnverifiedException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -41,7 +38,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,14 +55,28 @@ internal enum class XrayHealth { NORMAL, OFFLINE, CHECKING, DEGRADED, RECOVERING
 internal enum class XrayError {
     INVALID_LINK, UNSUPPORTED_PROTOCOL, UNSUPPORTED_TRANSPORT, UNSUPPORTED_SECURITY, UNSUPPORTED,
     LIMIT, DUPLICATE, STORAGE, CORE, START, STOP, SWITCH_RESTORED,
-    SWITCH_FAILED, LISTENER, TIMEOUT, TLS, RESPONSE, PROBE
+    SWITCH_FAILED, LISTENER, TIMEOUT, TLS, RESPONSE, PROBE, BATCH_INCOMPLETE, NETWORK_CHANGED, OFFLINE
 }
 
 internal sealed interface XrayLatency {
     data class Measured(val ms: Long) : XrayLatency
     data object Timeout : XrayLatency
     data object BadResponse : XrayLatency
+    data object Interrupted : XrayLatency
+    data object ListenerError : XrayLatency
+    data object CoreError : XrayLatency
+    data object Unavailable : XrayLatency
     data object Failed : XrayLatency
+}
+
+private fun latencyResult(ms: Int): XrayLatency = when (ms) {
+    XrayCore.TIMED_OUT -> XrayLatency.Timeout
+    XrayCore.BAD_RESPONSE -> XrayLatency.BadResponse
+    XrayCore.INTERRUPTED -> XrayLatency.Interrupted
+    XrayCore.LISTENER_FAILED -> XrayLatency.ListenerError
+    XrayCore.START_FAILED -> XrayLatency.CoreError
+    in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000 -> XrayLatency.Measured(ms.toLong())
+    else -> XrayLatency.Failed
 }
 
 internal data class XrayNodeOption(val id: String, val name: String, val label: String = name)
@@ -80,6 +90,7 @@ internal data class XrayState(
     val testing: Boolean = false,
     val testingAll: Boolean = false,
     val latencies: Map<String, XrayLatency> = emptyMap(),
+    val pendingLatencies: Map<String, XrayLatency> = emptyMap(),
     val switching: Boolean = false,
     val httpPort: Int? = null,
     val socksPort: Int? = null,
@@ -105,7 +116,7 @@ internal class XrayProxyManager(
     private val scope: CoroutineScope,
     private val publish: (LoopbackProxy?) -> Unit,
     private val measure: suspend (LoopbackProxy, Long, XrayProbe) -> Long,
-    private val measureAll: (List<String>) -> Flow<IntArray>,
+    private val measureAll: (List<String>) -> Flow<XrayProbeUpdate>,
     private val network: StateFlow<NetworkStatus.Snapshot>? = null,
     private val protect: (Boolean?) -> Unit = {},
     private val probeBackup: suspend (String) -> Boolean = { false },
@@ -133,7 +144,8 @@ internal class XrayProxyManager(
             else TaskKeepaliveController.acquire(context, OWNER, cpu = enhanced, network = true)
         },
         probeBackup = { id ->
-            probeXrayNodes(context, listOf(id), XrayProbe.ROUTE).single().single() in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000
+            val result = probeXrayNodes(context, listOf(id), XrayProbe.ROUTE).single()
+            result is XrayProbeUpdate.Batch && result.delays.single() in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000
         },
         settings = XrayRuntimeSettings(context),
         traffic = AppProxy.modelTraffic,
@@ -148,11 +160,34 @@ internal class XrayProxyManager(
         }
     }
 
+    private enum class CheckResult { NOT_CHECKED, DISABLED, OK, FAILED, BAD_RESPONSE, STALE, CANCELLED }
+    private enum class SwitchResult { NOT_ATTEMPTED, DEFERRED_ACTIVE, SWITCHED, FAILED, STALE, CANCELLED }
+
+    private class Inspection(
+        val link: XrayHealthMonitor.Link,
+        val trigger: XrayHealthMonitor.Trigger,
+        val proxy: LoopbackProxy?,
+        val routeChecks: Boolean
+    ) {
+        val modelFailure = trigger == XrayHealthMonitor.Trigger.MODEL_FAILURE
+        var local = CheckResult.NOT_CHECKED
+        var route = if (routeChecks) CheckResult.NOT_CHECKED else CheckResult.DISABLED
+        var backup = CheckResult.NOT_CHECKED
+        var change = SwitchResult.NOT_ATTEMPTED
+        @Volatile var probe: Job? = null
+        @Volatile var cancelled = false
+            private set
+
+        fun cancel() {
+            cancelled = true
+            probe?.cancel()
+        }
+    }
+
     private val mutex = Mutex()
     private val userAction = Mutex()
-    @Volatile private var healthProbe: Job? = null
+    @Volatile private var inspection: Inspection? = null
     @Volatile private var checkModelFailures = failureSettings == null
-    @Volatile private var modelInspection = false
     private val stopRequested = AtomicBoolean()
     private val disableChecksRequested = AtomicBoolean()
     private val stopping get() = suspended || stopRequested.get()
@@ -167,7 +202,7 @@ internal class XrayProxyManager(
     private val monitor = network?.let { XrayHealthMonitor(it) }
     @Volatile private var suspended = false
     @Volatile private var batchJob: Job? = null
-    private var active: LoopbackProxy? = null
+    @Volatile private var active: LoopbackProxy? = null
     private var cleanupPending = false
     private val status = MutableStateFlow(XrayState())
     val state = status.asStateFlow()
@@ -190,7 +225,10 @@ internal class XrayProxyManager(
         if (failureSettings != null) scope.launch {
             failureSettings.collect {
                 checkModelFailures = it.checkProxy
-                if (!it.checkProxy && modelInspection) healthProbe?.cancel()
+                if (!it.checkProxy) {
+                    monitor?.discardModelFailure()
+                    inspection?.takeIf { current -> current.modelFailure }?.cancel()
+                }
             }
         }
         monitor?.start(scope, mutex, ::inspectHealth)
@@ -240,6 +278,7 @@ internal class XrayProxyManager(
 
     fun setRouteChecks(enabled: Boolean) = submit(priority = if (enabled) null else disableChecksRequested) {
         settings?.setChecks(enabled)
+        if (enabled != status.value.routeChecks) monitor?.discardModelFailure()
         status.value = status.value.copy(routeChecks = enabled)
         routeFailures = 0
         routeTicks = 0
@@ -330,29 +369,45 @@ internal class XrayProxyManager(
         showNodes(next, replacedId = id)
     }
 
-    fun delete(id: String?) = submit(keepLatency = true) {
-        val snapshot = status.value
-        if (id == null) {
-            if (!snapshot.unreadable || active != null) return@submit
-        } else {
-            if (snapshot.unreadable || snapshot.nodes.none { it.id == id }) return@submit
-            if (id == snapshot.selectedId && (active != null || snapshot.running)) return@submit
-            val current = store.read()
-            if (current.selectedId != snapshot.selectedId || current.nodes.none { it.id == id }) return@submit
-            val remaining = current.nodes.filterNot { it.id == id }
-            if (remaining.isNotEmpty()) {
-                val selected = if (current.selectedId == id) remaining.first().id else current.selectedId
-                val next = current.copy(
-                    nodes = remaining,
-                    selectedId = selected,
-                    backupId = current.backupId?.takeUnless { it == id || it == selected }
-                )
-                store.save(next)
-                if (next.backupId != current.backupId) routeFailures = 0
-                return@submit showNodes(next)
-            }
+    fun delete(id: String?) {
+        if (id != null) return deleteNodes(setOf(id))
+        submit(keepLatency = true) {
+            if (status.value.unreadable && active == null && !status.value.running) clearNodes()
         }
+    }
+
+    fun deleteNodes(ids: Set<String>) {
+        val targets = ids.toSet()
+        val snapshot = status.value
+        val originalIds = snapshot.nodes.map { it.id }
+        if (targets.isEmpty() || snapshot.unreadable || !originalIds.containsAll(targets)) return
+        if (snapshot.running && snapshot.selectedId in targets) return
+        submit(keepLatency = true) {
+            if (cleanupPending) return@submit fail(XrayError.STOP)
+            val currentState = status.value
+            if (currentState.unreadable || currentState.nodes != snapshot.nodes ||
+                currentState.selectedId != snapshot.selectedId || currentState.backupId != snapshot.backupId ||
+                currentState.running != snapshot.running) return@submit
+            if ((active != null || currentState.running) && currentState.selectedId in targets) return@submit
+            val current = store.read()
+            if (current.selectedId != snapshot.selectedId || current.backupId != snapshot.backupId ||
+                current.nodes.map { it.id } != originalIds) return@submit
+            val remaining = current.nodes.filterNot { it.id in targets }
+            if (remaining.isEmpty()) return@submit clearNodes()
+            val selected = if (current.selectedId in targets) remaining.first().id else current.selectedId
+            val next = current.copy(
+                nodes = remaining, selectedId = selected,
+                backupId = current.backupId?.takeUnless { it in targets || it == selected }
+            )
+            store.save(next)
+            if (next.backupId != current.backupId) routeFailures = 0
+            showNodes(next)
+        }
+    }
+
+    private fun clearNodes() {
         store.delete()
+        routeFailures = 0
         status.value = XrayState(
             busy = true, enhancedKeepalive = status.value.enhancedKeepalive,
             routeChecks = status.value.routeChecks, restoreOnOpen = status.value.restoreOnOpen
@@ -387,7 +442,7 @@ internal class XrayProxyManager(
         suspended = value
         if (!value) return
         batchJob?.cancel()
-        healthProbe?.cancel()
+        inspection?.cancel()
         mutex.withLock {
             if (active != null) stopLocked() else if (cleanupPending) closeCore()
         }
@@ -398,63 +453,104 @@ internal class XrayProxyManager(
         if (status.value.unreadable) return@submit fail(XrayError.STORAGE)
         if (ids.isEmpty()) return@submit
         if (cleanupPending) return@submit fail(XrayError.STOP)
+        val link = monitor?.current
+        if (link?.online == false) {
+            status.value = status.value.copy(error = XrayError.OFFLINE)
+            return@submit
+        }
+        val start = System.nanoTime()
         batchJob = currentCoroutineContext()[Job]
         try {
             // 暂停可能发生在 submit 拿锁后、IO 协程开始前；登记任务后再检查，避免漏掉取消。
             if (suspended) return@submit
             currentCoroutineContext().ensureActive()
-            measureAll(ids).collect { delays ->
+            measureAll(ids).collect { update ->
                 currentCoroutineContext().ensureActive()
-                val results = status.value.latencies.toMutableMap()
-                val offset = results.size
-                delays.forEachIndexed { index, ms ->
-                    results[ids[offset + index]] = when (ms) {
-                        XrayCore.TIMED_OUT -> XrayLatency.Timeout
-                        XrayCore.BAD_RESPONSE -> XrayLatency.BadResponse
-                        in 0..XrayCore.BATCH_TIMEOUT_SECONDS * 1000 -> XrayLatency.Measured(ms.toLong())
-                        else -> XrayLatency.Failed
+                if (monitor?.current != link) throw IOException()
+                val state = status.value
+                when (update) {
+                    is XrayProbeUpdate.Progress -> {
+                        val id = ids[update.index]
+                        val preview = state.pendingLatencies + (id to latencyResult(update.delayMs))
+                        status.value = state.copy(pendingLatencies = preview)
+                    }
+                    is XrayProbeUpdate.Batch -> {
+                        val results = state.latencies.toMutableMap()
+                        update.delays.forEachIndexed { index, ms ->
+                            val position = update.offset + index
+                            val latency = latencyResult(ms)
+                            results[ids[position]] = latency
+                            if (latency !is XrayLatency.Measured) {
+                                FileLogger.i("XrayProbe", "node=${position + 1} result=$latency")
+                            }
+                        }
+                        status.value = state.copy(latencies = results, pendingLatencies = emptyMap())
                     }
                 }
-                status.value = status.value.copy(latencies = results)
             }
+            check(status.value.latencies.size == ids.size)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-            val results = status.value.latencies
-            status.value = status.value.copy(latencies = ids.associateWith { results[it] ?: XrayLatency.Failed })
+            if (monitor?.current == link) {
+                val results = status.value.latencies
+                status.value = status.value.copy(
+                    latencies = ids.associateWith { results[it] ?: XrayLatency.Unavailable },
+                    pendingLatencies = emptyMap(), error = XrayError.BATCH_INCOMPLETE
+                )
+            }
         } finally {
             batchJob = null
+            if (monitor?.current != link) {
+                status.value = status.value.copy(latencies = emptyMap(), pendingLatencies = emptyMap(),
+                    error = XrayError.NETWORK_CHANGED)
+            } else if (status.value.pendingLatencies.isNotEmpty()) {
+                status.value = status.value.copy(pendingLatencies = emptyMap())
+            }
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            val confirmed = status.value.latencies.values.count { it != XrayLatency.Unavailable }
+            FileLogger.i("XrayProbe", "completed=$confirmed total=${ids.size} error=${status.value.error} elapsedMs=$elapsed")
         }
     }
 
     fun testLatency() = submit(testing = true) {
         if (!status.value.saved) return@submit
         if (status.value.unreadable) return@submit fail(XrayError.STORAGE)
+        val link = monitor?.current
+        if (link?.online == false) return@submit fail(XrayError.OFFLINE)
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         val running = active
         if (running === LoopbackProxy.unavailable) return@submit fail(XrayError.START)
         val proxy = running ?: startCore(store.read().selected.parsed, deadline) ?: return@submit
-        val link = monitor?.current
-        try {
-            val latency = probe(proxy, deadline)
-            if (stopping || monitor?.current != link) return@submit
-            status.value = status.value.copy(latencyMs = latency)
+        var error: XrayError? = null
+        val latency = try {
+            probeManualLatency(proxy, deadline, maxRetries = 2) { route, remaining, target ->
+                if (stopping || monitor?.current != link) throw IOException()
+                measure(route, remaining, target)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            if (stopping || monitor?.current != link) return@submit
-            fail(when (e) {
+            error = when (e) {
                 is InterruptedIOException -> XrayError.TIMEOUT
                 is SSLException -> XrayError.TLS
                 is ProtocolException -> XrayError.RESPONSE
                 else -> XrayError.PROBE
-            })
+            }
+            null
         } finally {
             // 单次测速不发布路由，也不能停掉本来就在工作的实例。
             if (running == null) closeCore()
         }
+        currentCoroutineContext().ensureActive()
+        if (stopping || cleanupPending) return@submit
+        val current = monitor?.current
+        if (current != link) {
+            if (running == null || current?.online == true) fail(XrayError.NETWORK_CHANGED)
+            return@submit
+        }
+        status.value = status.value.copy(latencyMs = latency, error = error)
         // 明文测速不能清除 HTTPS 线路故障，也不能推迟下一次自动检测。
         if (running != null && !status.value.routeChecks && status.value.health != XrayHealth.OFFLINE) {
             if (status.value.error == null) {
@@ -465,60 +561,27 @@ internal class XrayProxyManager(
         }
     }
 
-    private suspend fun probe(proxy: LoopbackProxy, deadline: Long): Long {
-        var retries = 0
-        while (true) {
-            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-            if (remaining <= 0) throw SocketTimeoutException()
-            try {
-                currentCoroutineContext().ensureActive()
-                val latency = measure(proxy, remaining, XrayProbe.LATENCY)
-                currentCoroutineContext().ensureActive()
-                if (deadline - System.nanoTime() <= 0) throw SocketTimeoutException()
-                return latency
-            } catch (e: IOException) {
-                if (retries == 2 || !e.isTransientProbeFailure()) throw e
-                val pause = 200L shl retries++
-                if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(pause)) throw e
-                delay(pause)
-            }
-        }
-    }
-
-    private fun IOException.isTransientProbeFailure(): Boolean {
-        val causes = generateSequence<Throwable>(this) { it.cause }.take(6)
-        val permanent = causes.any {
-            it is InterruptedIOException || it is ProtocolException ||
-                it is CertificateException || it is SSLPeerUnverifiedException
-        }
-        return !permanent && causes.any {
-            it is ConnectException || it is IOException && it.isConnectionReset() ||
-                it is SocketException && it.message.equals("SOCKS: Connection refused", ignoreCase = true)
-        }
-    }
-
     private suspend fun inspectHealth(link: XrayHealthMonitor.Link, trigger: XrayHealthMonitor.Trigger): Long? {
         val start = System.nanoTime()
-        modelInspection = trigger == XrayHealthMonitor.Trigger.MODEL_FAILURE
+        val round = Inspection(link, trigger, active, status.value.routeChecks)
+        inspection = round
         return try {
-            if (modelInspection && (!checkModelFailures || active === LoopbackProxy.unavailable)) {
-                return XrayHealthMonitor.LOCAL_INTERVAL
-            }
-            checkHealth(link, trigger)
+            round.checkHealth()
         } finally {
-            modelInspection = false
+            inspection = null
             val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-            FileLogger.i("XrayHealth", "trigger=$trigger health=${status.value.health} localFailures=$localFailures " +
+            FileLogger.i("XrayHealth", "trigger=$trigger health=${status.value.health} local=${round.local} " +
+                "route=${round.route} backup=${round.backup} switch=${round.change} localFailures=$localFailures " +
                 "routeFailures=$routeFailures restarts=$recoveryAttempts elapsedMs=$elapsed")
         }
     }
 
-    private suspend fun checkHealth(link: XrayHealthMonitor.Link, trigger: XrayHealthMonitor.Trigger): Long? {
-        val proxy = active ?: return null
+    private suspend fun Inspection.checkHealth(): Long? {
+        if (proxy == null || stopping) return null
         val interval = XrayHealthMonitor.LOCAL_INTERVAL
-        if (stopping) return null
+        if (modelFailure && (!checkModelFailures || proxy === LoopbackProxy.unavailable)) return interval
         val retry = trigger == XrayHealthMonitor.Trigger.RETRY
-        if (actionPending && !retry) return interval
+        if ((actionPending && !retry) || monitor?.current != link) return interval
         if (status.value.health == XrayHealth.FAILED && !retry) return null
         if (retry && proxy === LoopbackProxy.unavailable) {
             recoveryAttempts = 0
@@ -537,11 +600,13 @@ internal class XrayProxyManager(
             proxy.awaitReady(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800))
             true
         } catch (e: CancellationException) {
+            local = CheckResult.CANCELLED
             throw e
         } catch (_: Exception) {
             false
         }
-        if (outdated(link)) return interval
+        invalidResult()?.let { local = it; return interval }
+        local = if (localReady) CheckResult.OK else CheckResult.FAILED
         if (!localReady) {
             stableChecks = 0
             if (++localFailures < 2) {
@@ -552,6 +617,11 @@ internal class XrayProxyManager(
                 status.value = status.value.copy(health = XrayHealth.CHECKING)
                 return 5_000L
             }
+            invalidResult()?.let {
+                traffic.endChange(proxy)
+                local = it
+                return interval
+            }
             blockRoute()
             traffic.watch(null)
             active = LoopbackProxy.unavailable
@@ -560,7 +630,7 @@ internal class XrayProxyManager(
         localFailures = 0
         // 刚发布就反复退出的内核同样受重启预算约束。
         if (trigger == XrayHealthMonitor.Trigger.TICK && stableChecks < 4 && ++stableChecks == 4) recoveryAttempts = 0
-        val checkRoute = status.value.routeChecks && (modelInspection || retry || trigger == XrayHealthMonitor.Trigger.NETWORK ||
+        val checkRoute = routeChecks && (modelFailure || retry || trigger == XrayHealthMonitor.Trigger.NETWORK ||
             routeFailures in 1..2 || ++routeTicks >= 4)
         if (!checkRoute) {
             if (status.value.health in listOf(XrayHealth.CHECKING, XrayHealth.OFFLINE)) {
@@ -568,64 +638,98 @@ internal class XrayProxyManager(
             }
             return interval
         }
-        routeTicks = 0
         val previousHealth = status.value.health
         status.value = status.value.copy(health = XrayHealth.CHECKING)
         try {
-            val reached = runProbe { measure(proxy, 6_000L, XrayProbe.ROUTE) >= 0 } ?: return interval
-            if (outdated(link)) return interval
-            if (reached) {
+            route = runProbe { measure(proxy, 6_000L, XrayProbe.ROUTE) >= 0 }
+            if (route == CheckResult.STALE || route == CheckResult.CANCELLED) return interval
+            routeTicks = 0
+            if (route == CheckResult.OK) {
                 routeFailures = 0
                 status.value = status.value.copy(health = XrayHealth.NORMAL)
                 return interval
             }
             status.value = status.value.copy(health = XrayHealth.DEGRADED)
-            if (++routeFailures < 3) return 15_000L
-            val backup = status.value.backupId ?: return interval
-            val backupReady = runProbe { probeBackup(backup) } ?: return interval
-            FileLogger.i("XrayHealth", "backupReady=$backupReady")
-            if (!backupReady || outdated(link)) return interval
-            val saved = try { store.read() } catch (_: Exception) {
-                fail(XrayError.STORAGE)
+            // 检测站点返回非 204（包括网关错误）不能证明线路中断。
+            if (route == CheckResult.BAD_RESPONSE) {
+                routeFailures = 0
                 return interval
             }
-            if (saved.backupId != backup || saved.selectedId != status.value.selectedId || outdated(link)) return interval
+            if (++routeFailures < 3) return 15_000L
+            val backupId = status.value.backupId ?: return interval
+            backup = runProbe { probeBackup(backupId) }
+            if (backup != CheckResult.OK) return interval
+            val saved = try { store.read() } catch (_: Exception) {
+                if (canSwitch()) fail(XrayError.STORAGE)
+                return interval
+            }
+            if (saved.backupId != backupId || saved.selectedId != status.value.selectedId) {
+                change = SwitchResult.STALE
+                return interval
+            }
+            if (!canSwitch()) return interval
             if (!traffic.reserveChange(proxy)) {
-                FileLogger.i("XrayHealth", "switch=deferred reason=active")
+                change = SwitchResult.DEFERRED_ACTIVE
                 routeFailures = 2
                 return 15_000L
             }
             try {
-                if (outdated(link)) return interval
-                switchLocked(saved, saved.copy(selectedId = backup, backupId = null), verifiedOn = link)
-                FileLogger.i("XrayHealth", "switched=${status.value.selectedId == backup} health=${status.value.health}")
+                if (!canSwitch()) return interval
+                change = SwitchResult.FAILED
+                switchLocked(saved, saved.copy(selectedId = backupId, backupId = null), verifiedOn = this)
+                if (status.value.selectedId == backupId) change = SwitchResult.SWITCHED
+                else if (stopping) change = SwitchResult.CANCELLED
             } finally {
                 traffic.endChange(proxy)
             }
             return interval
+        } catch (e: CancellationException) {
+            when {
+                route == CheckResult.NOT_CHECKED -> route = CheckResult.CANCELLED
+                backup == CheckResult.NOT_CHECKED -> backup = CheckResult.CANCELLED
+                else -> change = SwitchResult.CANCELLED
+            }
+            throw e
         } finally {
             if (status.value.health == XrayHealth.CHECKING) status.value = status.value.copy(health = previousHealth)
         }
     }
 
-    private fun outdated(link: XrayHealthMonitor.Link) =
-        actionPending || monitor?.current != link || modelInspection && !checkModelFailures
+    private fun Inspection.invalidResult(expected: LoopbackProxy? = proxy): CheckResult? = when {
+        cancelled || actionPending || modelFailure && !checkModelFailures || routeChecks != status.value.routeChecks ->
+            CheckResult.CANCELLED
+        active !== expected || monitor?.current != link -> CheckResult.STALE
+        else -> null
+    }
+
+    private fun Inspection.canSwitch(expected: LoopbackProxy? = proxy): Boolean {
+        val invalid = invalidResult(expected) ?: return true
+        change = if (invalid == CheckResult.STALE) SwitchResult.STALE else SwitchResult.CANCELLED
+        return false
+    }
 
     // 只允许取消外部检测。内核启停与持久化在同一把锁下串行收尾。
-    private suspend fun runProbe(check: suspend () -> Boolean): Boolean? = supervisorScope {
-        val request = async(start = CoroutineStart.LAZY) { check() }
-        healthProbe = request
-        try {
-            if (actionPending || modelInspection && !checkModelFailures) request.cancel()
-            request.await()
-        } catch (e: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            null
-        } catch (_: Exception) {
-            false
-        } finally {
-            healthProbe = null
+    private suspend fun Inspection.runProbe(check: suspend () -> Boolean): CheckResult {
+        val result = supervisorScope {
+            val request = async(start = CoroutineStart.LAZY) {
+                invalidResult() ?: if (check()) CheckResult.OK else CheckResult.FAILED
+            }
+            probe = request
+            try {
+                if (cancelled) request.cancel()
+                request.await()
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                CheckResult.CANCELLED
+            } catch (_: ProtocolException) {
+                CheckResult.BAD_RESPONSE
+            } catch (_: Exception) {
+                CheckResult.FAILED
+            } finally {
+                probe = null
+            }
         }
+        return invalidResult() ?: result
     }
 
     private suspend fun recoverLocked(): Long? {
@@ -664,13 +768,13 @@ internal class XrayProxyManager(
 
     private fun activate(
         proxy: LoopbackProxy, nodes: XrayNodes, persist: Boolean = false, repairing: Boolean = false,
-        verifiedOn: XrayHealthMonitor.Link? = null
+        verifiedOn: Inspection? = null
     ): Boolean {
         try {
             // 先同步临时密文，发布成功才原子替换。两者都成功后再更新界面。
             val publishRoute = {
-                check(!stopping && (verifiedOn == null || !outdated(verifiedOn)))
-                traffic.watch(proxy) { if (checkModelFailures) monitor?.modelFailure() }
+                check(!stopping && (verifiedOn == null || verifiedOn.canSwitch(expected = null)))
+                traffic.watch(proxy) { if (checkModelFailures && active === proxy) monitor?.modelFailure() }
                 publish(proxy)
             }
             if (persist) store.save(nodes, publishRoute) else publishRoute()
@@ -699,7 +803,7 @@ internal class XrayProxyManager(
         return true
     }
 
-    private suspend fun switchLocked(previous: XrayNodes, next: XrayNodes, verifiedOn: XrayHealthMonitor.Link? = null) {
+    private suspend fun switchLocked(previous: XrayNodes, next: XrayNodes, verifiedOn: Inspection? = null) {
         val automatic = verifiedOn != null
         val old = checkNotNull(active)
         val guarded = automatic || old === LoopbackProxy.unavailable
@@ -730,18 +834,25 @@ internal class XrayProxyManager(
                 }
             }
             if (stopping) return
-            val candidate = startCore(next.selected.parsed)
-            if (candidate != null) {
-                if (!stopping && (verifiedOn == null || !outdated(verifiedOn)) &&
-                    activate(candidate, next, persist = true, verifiedOn = verifiedOn)) return
-                if (!closeCore()) return
-            } else if (cleanupPending || status.value.error == XrayError.CORE) {
-                return
+            if (verifiedOn == null || verifiedOn.canSwitch(expected = null)) {
+                val candidate = startCore(next.selected.parsed)
+                if (candidate != null) {
+                    if (!stopping && (verifiedOn == null || verifiedOn.canSwitch(expected = null)) &&
+                        activate(candidate, next, persist = true, verifiedOn = verifiedOn)) return
+                    if (!closeCore()) return
+                } else if (cleanupPending || status.value.error == XrayError.CORE) {
+                    return
+                }
             }
             currentCoroutineContext().ensureActive()
             if (stopping) return
             val restored = startCore(previous.selected.parsed) ?: return
-            if (!stopping && activate(restored, previous)) fail(XrayError.SWITCH_RESTORED) else closeCore()
+            if (!stopping && activate(restored, previous)) {
+                if (verifiedOn == null || verifiedOn.canSwitch(restored)) {
+                    fail(XrayError.SWITCH_RESTORED)
+                    if (automatic) status.value = status.value.copy(health = XrayHealth.DEGRADED)
+                }
+            } else closeCore()
         } finally {
             if (active == null) {
                 if (stopping) {
@@ -755,8 +866,6 @@ internal class XrayProxyManager(
                     clearRoute()
                     fail(XrayError.SWITCH_FAILED)
                 }
-            } else if (automatic && status.value.selectedId == previous.selectedId) {
-                status.value = status.value.copy(health = XrayHealth.DEGRADED)
             }
         }
     }
@@ -844,7 +953,7 @@ internal class XrayProxyManager(
         if (priority != null && (status.value.busy || !priority.compareAndSet(false, true))) return
         var admitted = userAction.tryLock()
         if (!admitted && priority == null) return
-        healthProbe?.cancel()
+        inspection?.cancel()
         var acquired = admitted && mutex.tryLock()
         fun markBusy() {
             status.value = status.value.copy(
@@ -869,7 +978,7 @@ internal class XrayProxyManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                fail(XrayError.STORAGE)
+                status.value = status.value.copy(error = XrayError.STORAGE, errorLine = null)
             }
         }.invokeOnCompletion {
             if (acquired) {

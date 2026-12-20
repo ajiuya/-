@@ -213,7 +213,12 @@ class WorkflowToolTimingTest {
         agentNotificationCenter = notifications,
         eventInjector = injector,
         fileAccess = mockk(),
-        appContext = mockk { every { getString(any()) } returns "Deferred until plan approval" },
+        appContext = mockk {
+            every { getString(any()) } returns "Deferred until plan approval"
+            every { getString(com.aicode.R.string.agent_llm_call_failed, any<String>()) } answers {
+                "LLM call failed: ${secondArg<Array<*>>().single()}"
+            }
+        },
         rootCommandManager = rootManager,
         shizukuManager = shizukuManager,
         recoveryRepository = recovery,
@@ -242,6 +247,7 @@ class WorkflowToolTimingTest {
         every { SystemClock.elapsedRealtime() } answers { elapsed.get() }
         mockkObject(FileLogger)
         every { FileLogger.memoryCheckpoint(any(), any(), any(), any()) } returns Unit
+        every { FileLogger.w(any(), any(), any()) } returns Unit
         mockkConstructor(OpenAIAdapter::class)
         every { prompts.build(any()) } returns "system"
         every { rootManager.accessState } returns rootState

@@ -331,10 +331,11 @@ class TaskTool @Inject constructor(
                         subSessionId = subSessionId,
                         parentSessionId = parentSessionId,
                         type = SubAgentEventType.SPAWNED,
-                        detail = spec.prompt
-                    )
+                        detail = spec.prompt,
+                        spawnChannelGeneration = context.projectMemoryCapture?.channelGeneration
+                    ),
+                    onSpawnSlotConsumed = { pendingReserve-- }
                 )
-                pendingReserve--
                 FileLogger.i(TAG, "子代理已创建: session=$subSessionId parent=$parentSessionId agent=${definition?.name ?: "-"}")
 
                 val warnings = buildList {

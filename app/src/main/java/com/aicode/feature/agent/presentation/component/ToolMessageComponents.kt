@@ -358,11 +358,11 @@ internal fun ToolMessageBody(
                 SubAgentDispatchCard(dispatch = dispatch)
             }
         }
-        // 文件列表：工具结束后常显在消息底部，一行一个文件，点击用系统 app 打开。
         if (!running && message.attachments.isNotEmpty()) {
             val opener = LocalAttachmentOpener.current
             MessageAttachmentList(
                 attachments = message.attachments,
+                inlineMessageId = message.inlineHtmlMessageId(),
                 onClick = { opener.open(it) }
             )
         }

@@ -4,6 +4,7 @@ import com.aicode.feature.agent.data.local.entity.SubAgentInteractionEntity
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,7 +68,8 @@ data class SubAgentEvent(
     val generation: Long? = null,
     val parentGeneration: Long? = null,
     val runId: String? = null,
-    val stopTarget: SubAgentStopTarget? = null
+    val stopTarget: SubAgentStopTarget? = null,
+    val spawnChannelGeneration: String? = null
 ) {
     internal val stoppedByParent: Boolean get() = type == SubAgentEventType.STOPPED && origin == "PARENT"
 }
@@ -78,6 +80,7 @@ class SubAgentStopTarget internal constructor(
     @Volatile internal var runId: String? = null,
     internal val spawnId: String? = null
 ) {
+    internal val spawnRegistration = spawnId?.let { CompletableDeferred<Boolean>() }
     @Volatile internal var stopped = false
 }
 
@@ -105,16 +108,40 @@ class SubAgentEventBus private constructor(
     private class Binding(val target: SubAgentStopTarget, val reserved: Boolean = false)
     private val targets = ConcurrentHashMap<String, Binding>()
 
-    internal fun bindRequest(id: String, job: Job, target: SubAgentStopTarget) {
+    internal fun bindRequest(id: String, job: Job, target: SubAgentStopTarget): Boolean {
         val binding = Binding(target)
-        targets[id] = binding
-        job.invokeOnCompletion { targets.remove(id, binding) }
+        val bound = targets.compute(id) { _, current ->
+            val reserved = current?.takeIf { it.reserved }?.target
+            if (target.stopped || reserved !== target.takeIf { it.spawnId != null }) current else binding
+        }
+        if (bound !== binding) return false
+        job.invokeOnCompletion {
+            if (target.spawnId == null) targets.remove(id, binding)
+            else {
+                synchronized(slotLock) {
+                    if (targets.remove(id, binding)) _activeSubSessionIds.update { it - id }
+                }
+                target.spawnRegistration?.complete(false)
+            }
+        }
+        return true
     }
 
     internal fun stopTarget(id: String): SubAgentStopTarget = targets[id]?.target ?: SubAgentStopTarget(null)
 
+    internal fun pendingSpawn(id: String): SubAgentStopTarget? = targets[id]?.takeIf { it.reserved }?.target
+
     internal fun spawnTarget(event: SubAgentEvent): SubAgentStopTarget? =
-        targets[event.subSessionId]?.takeIf { it.reserved }?.target?.takeIf { it.spawnId == event.eventId && !it.stopped }
+        pendingSpawn(event.subSessionId)?.takeIf { it.spawnId == event.eventId && !it.stopped }
+
+    internal fun releaseSpawn(event: SubAgentEvent) = synchronized(slotLock) {
+        val id = event.subSessionId
+        val binding = targets[id] ?: return@synchronized
+        if (binding.reserved && binding.target.spawnId == event.eventId && targets.remove(id, binding)) {
+            _activeSubSessionIds.update { it - id }
+            binding.target.spawnRegistration?.complete(false)
+        }
+    }
 
     internal fun ownsStop(event: SubAgentEvent): Boolean {
         val target = event.stopTarget ?: return false
@@ -166,7 +193,9 @@ class SubAgentEventBus private constructor(
      * 避免向父代理重复投递通知。
      */
     fun release(subSessionId: String): Boolean = synchronized(slotLock) {
-        targets[subSessionId]?.takeIf { it.reserved }?.let { targets.remove(subSessionId, it) }
+        targets[subSessionId]?.takeIf { it.reserved }?.let {
+            if (targets.remove(subSessionId, it)) it.target.spawnRegistration?.complete(false)
+        }
         var wasActive = false
         _activeSubSessionIds.update { current ->
             wasActive = subSessionId in current
@@ -192,7 +221,11 @@ class SubAgentEventBus private constructor(
         finish: (suspend () -> Boolean)? = null
     ): SubAgentInteractionEntity? = persist(event, finish)
 
-    suspend fun emit(event: SubAgentEvent, finish: (suspend () -> Boolean)? = null) {
+    suspend fun emit(
+        event: SubAgentEvent,
+        onSpawnSlotConsumed: (() -> Unit)? = null,
+        finish: (suspend () -> Boolean)? = null
+    ) {
         val target = if (event.stoppedByParent) event.stopTarget ?: stopTarget(event.subSessionId) else null
         val event = if (target != null) event.copy(stopTarget = target, runId = event.runId ?: target.runId) else event
         if (target != null) {
@@ -205,10 +238,14 @@ class SubAgentEventBus private constructor(
         val entry = if (target != null && journal != null) journal.recordParentStopOnce(event) ?: return
             else persist(event, finish)
         if (target != null && ownsStop(event)) {
-            if (entry?.kind != SubAgentEventType.COMPLETED.name) target.stopped = true
+            if (entry?.kind != SubAgentEventType.COMPLETED.name) {
+                target.stopped = true
+                target.spawnRegistration?.complete(false)
+            }
         } else if (entry != null && journal?.isCurrent(entry) == false) {
-            if (event.type == SubAgentEventType.SPAWNED) synchronized(slotLock) {
-                reservedSlots = (reservedSlots - 1).coerceAtLeast(0)
+            if (event.type == SubAgentEventType.SPAWNED) {
+                releaseSlots(1)
+                onSpawnSlotConsumed?.invoke()
             }
             return
         }
@@ -217,18 +254,20 @@ class SubAgentEventBus private constructor(
             // 同步维护活跃集合；SPAWNED 同时把一个预留名额转为正式活跃
             when (event.type) {
                 SubAgentEventType.SPAWNED -> {
-                    if (event.subSessionId !in _activeSubSessionIds.value) {
-                        targets.putIfAbsent(event.subSessionId, Binding(
-                            SubAgentStopTarget(UUID.randomUUID().toString(), spawnId = event.eventId), reserved = true))
-                        _activeSubSessionIds.update { it + event.subSessionId }
-                        reservedSlots = (reservedSlots - 1).coerceAtLeast(0)
-                    }
+                    if (event.subSessionId in _activeSubSessionIds.value) return
+                    val binding = Binding(SubAgentStopTarget(UUID.randomUUID().toString(), spawnId = event.eventId), reserved = true)
+                    if (targets.putIfAbsent(event.subSessionId, binding) != null) return
+                    _activeSubSessionIds.update { it + event.subSessionId }
+                    reservedSlots = (reservedSlots - 1).coerceAtLeast(0)
                 }
                 SubAgentEventType.COMPLETED, SubAgentEventType.FAILED,
                 SubAgentEventType.STOPPED, SubAgentEventType.DELETED, SubAgentEventType.INTERRUPTED -> {
                     if (target != null && !ownsStop(event) && (target.requestId != null || targets.containsKey(event.subSessionId))) return
-                    if (event.type == SubAgentEventType.DELETED) targets.remove(event.subSessionId)
-                    _activeSubSessionIds.update { it - event.subSessionId }
+                    if (target == null) release(event.subSessionId)
+                    else _activeSubSessionIds.update { it - event.subSessionId }
+                    if (event.type == SubAgentEventType.DELETED) {
+                        targets.remove(event.subSessionId)?.target?.spawnRegistration?.complete(false)
+                    }
                 }
                 SubAgentEventType.MESSAGE_FROM_PARENT, SubAgentEventType.MESSAGE_FROM_SUB,
                 SubAgentEventType.STARTED, SubAgentEventType.INSTRUCTION_CANCELLED -> Unit
@@ -237,9 +276,16 @@ class SubAgentEventBus private constructor(
         val settled = if (entry?.kind == SubAgentEventType.COMPLETED.name && event.type != SubAgentEventType.COMPLETED) {
             event.copy(type = SubAgentEventType.COMPLETED, detail = "", origin = entry.origin, sourceMessageId = entry.sourceMessageId)
         } else event
-        _events.emit(if (entry == null) settled else settled.copy(
-            generation = entry.generation, parentGeneration = entry.parentGeneration, runId = entry.runId
-        ))
+        try {
+            // 缓冲区已满时 emit 可以挂起；此时名额已转交，创建方不能再归还同一个名额。
+            if (event.type == SubAgentEventType.SPAWNED) onSpawnSlotConsumed?.invoke()
+            _events.emit(if (entry == null) settled else settled.copy(
+                generation = entry.generation, parentGeneration = entry.parentGeneration, runId = entry.runId
+            ))
+        } catch (failure: Throwable) {
+            if (event.type == SubAgentEventType.SPAWNED) releaseSpawn(event)
+            throw failure
+        }
     }
 
     private suspend fun persist(

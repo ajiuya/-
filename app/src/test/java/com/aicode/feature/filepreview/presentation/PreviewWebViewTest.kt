@@ -3,6 +3,7 @@ package com.aicode.feature.filepreview.presentation
 import android.app.Application
 import android.net.Uri
 import android.os.Looper
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
@@ -10,6 +11,8 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
@@ -36,7 +39,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowWebView
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -62,13 +69,13 @@ class PreviewWebViewTest {
         every { WebViewCompat.addDocumentStartJavaScript(any(), any(), any()) } returns networkGuard
     }
 
-    private fun session(): PreviewWebSession {
+    private fun session(inline: Boolean = false): PreviewWebSession {
         every { source.entryPath } returns "/root/workspace/site/index.html"
         every { source.valid } returns valid
         every { source.resolve(any(), any()) } answers { "/root/workspace/site/${Uri.decode(firstArg<String>())}" }
         return PreviewWebSession(context, source, source.entryPath, false, false,
             onLocalLink = localLinks::add, onExternalLink = externalLinks::add, onError = { errors++ },
-            ioDispatcher = ioDispatcher,
+            ioDispatcher = ioDispatcher, inline = inline,
         ).also { sessions += it }
     }
 
@@ -158,6 +165,67 @@ class PreviewWebViewTest {
         assertFalse(failed.webView.settings.javaScriptEnabled)
         assertNull(shadowOf(failed.webView).lastLoadedUrl)
         assertEquals(2, errors)
+    }
+
+    @Test fun inlinePageKeepsItsOwnViewportAndFailsClosedWithoutDocumentStartSupport() {
+        val page = session(inline = true)
+        page.start()
+        val view = page.webView
+        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, view.layoutParams.height)
+        assertFalse(view.settings.useWideViewPort)
+        assertFalse(view.settings.allowFileAccess)
+        assertFalse(view.settings.allowContentAccess)
+        assertNull(shadowOf(view).getJavascriptInterface("Android"))
+        assertEquals(page.assets.entryUrl, shadowOf(view).lastLoadedUrl)
+        page.close()
+        assertTrue(shadowOf(view).wasDestroyCalled())
+        every { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) } returns false
+        val unsupported = session(inline = true)
+        unsupported.start()
+        assertNull(shadowOf(unsupported.webView).lastLoadedUrl)
+        assertFalse(unsupported.webView.settings.javaScriptEnabled)
+        assertTrue(shadowOf(unsupported.webView).wasDestroyCalled())
+        assertEquals(1, errors)
+    }
+
+    @Implements(WebView::class)
+    class ScrollablePage : ShadowWebView() {
+        var offset = 0
+        @Implementation fun computeVerticalScrollOffset() = offset
+        @Implementation fun computeVerticalScrollRange() = 500
+        @Implementation fun computeVerticalScrollExtent() = 200
+    }
+
+    @Test
+    @Config(shadows = [ScrollablePage::class])
+    fun inlinePageHandsVerticalGesturesBackToChatAtBothEdges() {
+        val parent = object : FrameLayout(context) {
+            var retained: Boolean? = null
+            override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
+                retained = disallowIntercept
+            }
+        }
+        val view = session(inline = true).webView
+        parent.addView(view)
+        view.setOnTouchListener { _, _ -> true }
+        val page = Shadow.extract<ScrollablePage>(view)
+        fun touch(action: Int, y: Float, retained: Boolean) {
+            parent.retained = null
+            val event = MotionEvent.obtain(0, 10, action, 15f, y, 0)
+            try {
+                assertTrue(view.dispatchTouchEvent(event))
+                assertEquals(retained, parent.retained)
+            } finally {
+                event.recycle()
+            }
+        }
+        touch(MotionEvent.ACTION_DOWN, 100f, true)
+        touch(MotionEvent.ACTION_MOVE, 120f, false)
+        touch(MotionEvent.ACTION_MOVE, 100f, true)
+        page.offset = 300
+        touch(MotionEvent.ACTION_MOVE, 80f, false)
+        touch(MotionEvent.ACTION_MOVE, 100f, true)
+        touch(MotionEvent.ACTION_UP, 100f, false)
     }
 
     @Test fun startingMoreThanOnceDoesNotReloadOrResetTheCurrentPage() {

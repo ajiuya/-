@@ -51,6 +51,7 @@ class WorkflowWebSocketCompactionReplayTest {
         every { SystemClock.elapsedRealtime() } returns 1_000L
         mockkObject(FileLogger)
         every { FileLogger.memoryCheckpoint(any(), any(), any(), any()) } returns Unit
+        every { FileLogger.w(any(), any(), any()) } returns Unit
         mockkConstructor(OpenAIAdapter::class)
     }
 
@@ -204,6 +205,9 @@ class WorkflowWebSocketCompactionReplayTest {
             messagePersistenceUseCase = mockk(), checkpointManager = mockk(), llmCallRecordDao = mockk(relaxed = true),
             agentNotificationCenter = mockk(), eventInjector = mockk(), fileAccess = mockk(),
             appContext = mockk {
+                every { getString(R.string.agent_llm_call_failed, any<String>()) } answers {
+                    "LLM call failed: ${secondArg<Array<*>>().single()}"
+                }
                 every { getString(any()) } answers {
                     if (firstArg<Int>() == R.string.provider_response_websocket_outcome_unknown) {
                         "Unconfirmed result; automatic replay stopped"

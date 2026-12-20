@@ -176,7 +176,7 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
                 ) {
                     items(state.nodes, key = { it.id }) { node ->
                         val isSelected = node.id == state.selectedId
-                        val latency = state.latencies[node.id]
+                        val latency = state.pendingLatencies[node.id] ?: state.latencies[node.id]
                         DropdownMenuItem(
                             text = { Text(node.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             leadingIcon = { if (isSelected) Icon(FeatherIcons.Check, contentDescription = null) },
@@ -197,7 +197,8 @@ internal fun ProxyMenu(model: ProxyMenuModel, onBack: () -> Unit, onDismiss: () 
         SettingsRow(
             icon = Icons.Outlined.Speed,
             title = if (state.testingAll) {
-                stringResource(R.string.proxy_menu_test_progress, state.latencies.size, state.nodes.size)
+                stringResource(R.string.proxy_menu_test_progress,
+                    state.latencies.size + state.pendingLatencies.size, state.nodes.size)
             } else stringResource(R.string.proxy_menu_test_all),
             enabled = canTestAll,
             modifier = Modifier.testTag("proxy-menu-test-all").heightIn(min = rowHeight)
@@ -230,6 +231,10 @@ private fun ProxyLatencyBadge(latency: XrayLatency, modifier: Modifier = Modifie
         is XrayLatency.Measured -> stringResource(R.string.proxy_menu_latency, latency.ms)
         XrayLatency.Timeout -> stringResource(R.string.proxy_menu_timeout)
         XrayLatency.BadResponse -> stringResource(R.string.proxy_menu_bad_response)
+        XrayLatency.Interrupted -> stringResource(R.string.proxy_menu_interrupted)
+        XrayLatency.Unavailable -> stringResource(R.string.proxy_menu_unavailable)
+        XrayLatency.ListenerError -> stringResource(R.string.proxy_menu_listener)
+        XrayLatency.CoreError -> stringResource(R.string.proxy_menu_core_error)
         XrayLatency.Failed -> stringResource(R.string.proxy_menu_failed)
     }
     val colors = MaterialTheme.semanticColors

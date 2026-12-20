@@ -1,12 +1,19 @@
 package com.aicode.feature.settings.domain
 
 import androidx.lifecycle.ViewModelStore
+import com.aicode.core.net.AppProxy
 import com.aicode.core.net.LoopbackProxy
-import com.aicode.core.net.NetworkStatus
+import com.aicode.core.net.ModelHttpRequest
 import com.aicode.core.net.ModelTraffic
+import com.aicode.core.net.NetworkStatus
+import com.aicode.core.net.RouteEventListener
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.settings.data.remote.XrayCore
 import com.aicode.feature.settings.data.remote.XrayProbe
+import com.aicode.feature.settings.data.remote.XrayProbeUpdate
+import com.aicode.feature.settings.data.remote.XrayProbeUpdate.Batch
+import com.aicode.feature.settings.data.remote.XrayProbeUpdate.Progress
 import com.aicode.feature.settings.data.repository.ProxyConfig
 import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.data.repository.XrayNodeStore
@@ -22,6 +29,9 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.BindException
 import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.ProtocolException
+import java.net.Proxy
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import javax.net.ssl.SSLHandshakeException
@@ -33,6 +43,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,10 +55,15 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -77,17 +93,19 @@ class XrayProxyManagerTest {
         }, decrypt = { it.reversedArray() })
     }
 
-    private val proxy = mockk<LoopbackProxy> {
+    private fun fixtureProxy() = mockk<LoopbackProxy> {
         every { httpPort } returns 18080
         every { socksPort } returns 11080
         every { username } returns "fixture"
         every { password } returns "fixture-local-only"
         coEvery { awaitReady(any()) } returns Unit
     }
+    private var proxy = fixtureProxy()
     private val legacyId = UUID(0, 0).toString()
     private val saved = XrayState(nodes = listOf(XrayNodeOption(legacyId, "Alpha")), selectedId = legacyId)
     private val active = saved.copy(running = true, httpPort = proxy.httpPort, socksPort = proxy.socksPort)
     private val events = mutableListOf<String>()
+    private val healthLogs = mutableListOf<String>()
     private val startedAddresses = mutableListOf<String>()
     private val betaLink = link.replace("node.example.test", "beta.example.test") + "#Beta"
     private val startCalls = listOf("runXray", "getXrayState")
@@ -96,7 +114,7 @@ class XrayProxyManagerTest {
     private var reply: (String) -> String? = { null }
     private val probeTargets = mutableListOf<XrayProbe>()
     private var probe: suspend () -> Long = { 27L }
-    private var batch: (List<String>) -> Flow<IntArray> = { throw AssertionError("Unexpected batch probe") }
+    private var batch: (List<String>) -> Flow<XrayProbeUpdate> = { throw AssertionError("Unexpected batch probe") }
 
     @Before
     fun stubPorts() {
@@ -104,9 +122,14 @@ class XrayProxyManagerTest {
         every { LoopbackProxy.allocate() } returns proxy
     }
 
+    private fun captureHealthLogs() {
+        mockkObject(FileLogger)
+        every { FileLogger.i("XrayHealth", capture(healthLogs)) } returns Unit
+    }
+
     @After
     fun restorePorts() {
-        unmockkObject(LoopbackProxy.Companion)
+        unmockkObject(LoopbackProxy.Companion, FileLogger)
     }
 
     private fun invokeCore(request: String): String {
@@ -166,6 +189,7 @@ class XrayProxyManagerTest {
 
     @Test
     fun modelFailuresCoalesceAndOnlyProbeWhenBothChecksEnabled() = runTest {
+        captureHealthLogs()
         val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
         val preferences = MutableStateFlow(StreamRecoverySettings())
         val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, checks = preferences)
@@ -175,12 +199,15 @@ class XrayProxyManagerTest {
         repeat(5) { traffic.report(proxy, null) }
         testScheduler.runCurrent()
         assertEquals(listOf("getXrayState"), events)
+        assertTrue(healthLogs.single().contains("trigger=MODEL_FAILURE health=NORMAL local=OK route=DISABLED"))
         manager.setRouteChecks(true)
         testScheduler.runCurrent()
         testScheduler.advanceTimeBy(10_000)
         repeat(4) { traffic.report(proxy, null) }
         testScheduler.runCurrent()
         assertEquals(listOf(XrayProbe.ROUTE), probeTargets)
+        assertEquals(2, healthLogs.size)
+        assertTrue(healthLogs.last().contains("trigger=MODEL_FAILURE health=NORMAL local=OK route=OK"))
         preferences.value = preferences.value.copy(checkProxy = false)
         testScheduler.advanceTimeBy(10_000)
         traffic.report(proxy, null)
@@ -194,10 +221,321 @@ class XrayProxyManagerTest {
         testScheduler.runCurrent()
         assertFalse(manager.state.value.running)
         assertEquals(1, probeTargets.size)
+        assertEquals(2, healthLogs.size)
+    }
+
+    @Test
+    fun resetAfterModelGatewayErrorDoesNotStartLocalOrRouteChecks() = runTest {
+        val previous = AppProxy.embedded
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic) {
+            AppProxy.embedded = it
+        }
+        val socks = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(LoopbackProxy.HOST, proxy.socksPort))
+        every { proxy.socks } returns socks
+        val request = Request.Builder().url(XrayProbe.ROUTE.url).tag(ModelHttpRequest::class.java, ModelHttpRequest).build()
+        val address = InetSocketAddress.createUnresolved(request.url.host, request.url.port)
+        val client = OkHttpClient()
+        fun resetAfterHeaders(code: Int) {
+            val call = client.newCall(request)
+            val listener = RouteEventListener(traffic)
+            listener.callStart(call)
+            listener.connectStart(call, address, socks)
+            listener.responseHeadersEnd(call, Response.Builder().request(request).protocol(Protocol.HTTP_2)
+                .code(code).message(detail).build())
+            listener.callFailed(call, SocketException("connection reset"))
+            testScheduler.runCurrent()
+        }
+        try {
+            startWithBackup(manager)
+            events.clear()
+            resetAfterHeaders(502)
+            resetAfterHeaders(503)
+            assertTrue(events.isEmpty())
+            resetAfterHeaders(200)
+            assertEquals(listOf("getXrayState", "measure"), events)
+            assertEquals(listOf(XrayProbe.ROUTE), probeTargets)
+            assertEquals(legacyId, manager.state.value.selectedId)
+        } finally {
+            AppProxy.embedded = previous
+        }
+    }
+
+    @Test
+    fun modelFailureQueuedBehindBatchIsDiscardedOnNetworkChange() = runTest {
+        captureHealthLogs()
+        val network = MutableStateFlow(NetworkStatus.Snapshot())
+        val traffic = ModelTraffic()
+        val manager = manager(network = network, traffic = traffic)
+        manager.start()
+        assertSettled(manager, active)
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        val batchDone = CompletableDeferred<Unit>()
+        batch = { flow { batchDone.await(); emit(Batch(0, intArrayOf(32))) } }
+        manager.testAll()
+        testScheduler.runCurrent()
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        network.value = network.value.copy(networkGeneration = 1L)
+        testScheduler.runCurrent()
+        batchDone.complete(Unit)
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.isEmpty())
+        assertTrue(probeTargets.isEmpty())
+        testScheduler.advanceTimeBy(1_200L)
+        testScheduler.runCurrent()
+        assertEquals(listOf(XrayProbe.ROUTE), probeTargets)
+        assertTrue(healthLogs.single().contains("trigger=NETWORK health=NORMAL local=OK route=OK"))
+    }
+
+    @Test
+    fun disablingModelChecksInvalidatesPendingLocalAndExternalResultsButKeepsPeriodicChecks() = runTest {
+        captureHealthLogs()
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val preferences = MutableStateFlow(StreamRecoverySettings())
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, checks = preferences)
+        manager.start()
+        assertSettled(manager, active)
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        val localDone = CompletableDeferred<Unit>()
+        coEvery { proxy.awaitReady(any()) } coAnswers { localDone.await() }
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        preferences.value = preferences.value.copy(checkProxy = false)
+        testScheduler.runCurrent()
+        preferences.value = preferences.value.copy(checkProxy = true)
+        testScheduler.runCurrent()
+        localDone.complete(Unit)
+        assertSettled(manager, active.copy(routeChecks = true))
+        assertTrue(probeTargets.isEmpty())
+        assertTrue(healthLogs.single().contains("local=CANCELLED route=NOT_CHECKED"))
+
+        val externalDone = CompletableDeferred<Long>()
+        probe = { withContext(NonCancellable) { externalDone.await() } }
+        testScheduler.advanceTimeBy(10_000L)
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(XrayHealth.CHECKING, manager.state.value.health)
+        preferences.value = preferences.value.copy(checkProxy = false)
+        testScheduler.runCurrent()
+        externalDone.completeExceptionally(IOException(detail))
+        assertSettled(manager, active.copy(routeChecks = true))
+        assertTrue(healthLogs.last().contains("local=OK route=CANCELLED"))
+        assertTrue(healthLogs.last().contains("routeFailures=0"))
+        probe = { 23L }
+        testScheduler.advanceTimeBy(30_000L)
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("trigger=TICK health=NORMAL local=OK route=NOT_CHECKED"))
+        testScheduler.advanceTimeBy(90_000L)
+        testScheduler.runCurrent()
+        assertEquals(listOf(XrayProbe.ROUTE, XrayProbe.ROUTE), probeTargets)
+        assertTrue(healthLogs.last().contains("trigger=TICK health=NORMAL local=OK route=OK"))
+    }
+
+    @Test
+    fun lateRouteFailureAndSuccessCannotChangeHealthOnANewNetwork() = runTest {
+        captureHealthLogs()
+        val network = MutableStateFlow(NetworkStatus.Snapshot())
+        val traffic = ModelTraffic()
+        val manager = manager(network = network, traffic = traffic)
+        manager.start()
+        assertSettled(manager, active)
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        val lateFailure = CompletableDeferred<Long>()
+        probe = { lateFailure.await() }
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(XrayHealth.CHECKING, manager.state.value.health)
+        network.value = network.value.copy(networkGeneration = 1L)
+        lateFailure.completeExceptionally(IOException(detail))
+        assertSettled(manager, active.copy(routeChecks = true))
+        assertTrue(healthLogs.single().contains("local=OK route=STALE"))
+        assertTrue(healthLogs.single().contains("routeFailures=0"))
+
+        probe = { throw IOException(detail) }
+        testScheduler.advanceTimeBy(1_200L)
+        assertSettled(manager, active.copy(routeChecks = true, health = XrayHealth.DEGRADED))
+        assertTrue(healthLogs.last().contains("routeFailures=1"))
+        val lateSuccess = CompletableDeferred<Long>()
+        probe = { lateSuccess.await() }
+        manager.retry()
+        testScheduler.runCurrent()
+        assertEquals(XrayHealth.CHECKING, manager.state.value.health)
+        network.value = network.value.copy(recoveryVersion = 1L)
+        lateSuccess.complete(15L)
+        assertSettled(manager, active.copy(routeChecks = true, health = XrayHealth.DEGRADED))
+        assertTrue(healthLogs.last().contains("local=OK route=STALE"))
+        probe = { 24L }
+        testScheduler.advanceTimeBy(1_200L)
+        assertSettled(manager, active.copy(routeChecks = true))
+        assertTrue(healthLogs.last().contains("trigger=NETWORK health=NORMAL local=OK route=OK"))
+        assertEquals(List(4) { XrayProbe.ROUTE }, probeTargets)
+    }
+
+    private fun TestScope.startWithBackup(manager: XrayProxyManager): String {
+        manager.add(betaLink)
+        testScheduler.runCurrent()
+        val backup = manager.state.value.nodes.last().id
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        manager.setBackup(backup)
+        testScheduler.runCurrent()
+        manager.start()
+        testScheduler.runCurrent()
+        assertEquals(backup, manager.state.value.backupId)
+        return backup
+    }
+
+    @Test
+    fun disablingRouteChecksRejectsLateThirdFailureAndResetsTheStreak() = runTest {
+        captureHealthLogs()
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, probeBackup = {
+            throw AssertionError("Unexpected backup probe")
+        })
+        startWithBackup(manager)
+        val late = CompletableDeferred<Long>()
+        probe = {
+            if (probeTargets.size == 3) withContext(NonCancellable) { late.await() }
+            else throw IOException(detail)
+        }
+        traffic.report(proxy, null)
+        testScheduler.advanceTimeBy(30_000L)
+        testScheduler.runCurrent()
+        assertEquals(XrayHealth.CHECKING, manager.state.value.health)
+        manager.setRouteChecks(false)
+        late.completeExceptionally(IOException(detail))
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("local=OK route=CANCELLED backup=NOT_CHECKED"))
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(3, probeTargets.size)
+        assertTrue(healthLogs.last().contains("trigger=MODEL_FAILURE health=NORMAL local=OK route=DISABLED"))
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        manager.retry()
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("routeFailures=1"))
+        assertEquals(legacyId, manager.state.value.selectedId)
+        assertTrue("stopXray" !in events)
+    }
+
+    @Test
+    fun lateVerifiedBackupIsDiscardedOnNetworkChangeAndDisablingRouteChecks() = runTest {
+        captureHealthLogs()
+        val network = MutableStateFlow(NetworkStatus.Snapshot())
+        var verified = CompletableDeferred<Boolean>()
+        var checks = 0
+        val manager = manager(network = network, probeBackup = {
+            checks++
+            withContext(NonCancellable) { verified.await() }
+        })
+        val backup = startWithBackup(manager)
+        probe = { throw IOException(detail) }
+        manager.retry()
+        testScheduler.advanceTimeBy(30_000L)
+        testScheduler.runCurrent()
+        assertEquals(1, checks)
+        assertEquals(3, probeTargets.size)
+        network.value = network.value.copy(networkGeneration = 1L)
+        verified.complete(true)
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("local=OK route=FAILED backup=STALE switch=NOT_ATTEMPTED"))
+        assertEquals(legacyId, manager.state.value.selectedId)
+        verified = CompletableDeferred()
+        testScheduler.advanceTimeBy(31_200L)
+        testScheduler.runCurrent()
+        assertEquals(2, checks)
+        assertEquals(6, probeTargets.size)
+        manager.setRouteChecks(false)
+        testScheduler.runCurrent()
+        verified.complete(true)
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("local=OK route=FAILED backup=CANCELLED switch=NOT_ATTEMPTED"))
+        assertFalse(manager.state.value.routeChecks)
+        assertEquals(XrayHealth.NORMAL, manager.state.value.health)
+        testScheduler.advanceTimeBy(180_000L)
+        assertEquals(6, probeTargets.size)
+        assertEquals(2, checks)
+        assertEquals(legacyId, store.read().selectedId)
+        assertEquals(backup, store.read().backupId)
+        assertTrue("stopXray" !in events)
+    }
+
+    @Test
+    fun manualSelectionSupersedesPendingFaultAndLatePrimaryFailure() = runTest {
+        captureHealthLogs()
+        val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic)
+        val backup = startWithBackup(manager)
+        val returned = CompletableDeferred<Long>()
+        probe = { withContext(NonCancellable) { returned.await() } }
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(XrayHealth.CHECKING, manager.state.value.health)
+        testScheduler.advanceTimeBy(10_000L)
+        repeat(3) { traffic.report(proxy, null) }
+        manager.select(backup)
+        testScheduler.runCurrent()
+        val old = proxy
+        proxy = fixtureProxy()
+        every { LoopbackProxy.allocate() } returns proxy
+        returned.completeExceptionally(IOException(detail))
+        testScheduler.runCurrent()
+        traffic.report(old, null)
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.single().contains("local=OK route=CANCELLED"))
+        assertEquals(listOf(XrayProbe.ROUTE), probeTargets)
+        assertEquals(backup, manager.state.value.selectedId)
+        assertEquals(XrayHealth.NORMAL, manager.state.value.health)
+        assertEquals(1, events.count { it == "stopXray" })
+        probe = { 29L }
+        traffic.report(proxy, null)
+        testScheduler.runCurrent()
+        assertEquals(2, probeTargets.size)
+        assertTrue(healthLogs.last().contains("trigger=MODEL_FAILURE health=NORMAL local=OK route=OK"))
+    }
+
+    @Test
+    fun invalidProbeResponsesBreakFailureStreakAndHealthLogsContainOnlySafeFields() = runTest {
+        captureHealthLogs()
+        val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), probeBackup = {
+            throw AssertionError("Unexpected backup probe")
+        })
+        val backup = startWithBackup(manager)
+        val outage = IOException(detail)
+        val response = ProtocolException("$detail $link")
+        val failures = listOf(outage, outage, response, response, response, outage, outage)
+        for (error in failures) {
+            probe = { throw error }
+            manager.retry()
+            testScheduler.runCurrent()
+            assertEquals(XrayHealth.DEGRADED, manager.state.value.health)
+            if (error is ProtocolException) {
+                assertTrue(healthLogs.last().contains("local=OK route=BAD_RESPONSE"))
+                assertTrue(healthLogs.last().contains("routeFailures=0"))
+            }
+        }
+        running = false
+        manager.retry()
+        testScheduler.runCurrent()
+        assertTrue(healthLogs.last().contains("health=CHECKING local=FAILED route=NOT_CHECKED"))
+        assertEquals(failures.size, probeTargets.size)
+        assertEquals(legacyId, store.read().selectedId)
+        assertEquals(backup, store.read().backupId)
+        assertTrue("stopXray" !in events)
+        val fields = Regex("trigger=[A-Z_]+ health=[A-Z_]+ local=[A-Z_]+ route=[A-Z_]+ backup=[A-Z_]+ " +
+            "switch=[A-Z_]+ localFailures=[0-9]+ routeFailures=[0-9]+ restarts=[0-9]+ elapsedMs=[0-9]+")
+        assertEquals(failures.size + 1, healthLogs.size)
+        assertTrue(healthLogs.all { fields.matches(it) })
     }
 
     @Test
     fun independentChecksRequireIdleRouteAndVerifiedBackupBeforeSwitching() = runTest {
+        captureHealthLogs()
         val traffic = ModelTraffic { testScheduler.currentTime * 1_000_000 }
         val manager = manager(network = MutableStateFlow(NetworkStatus.Snapshot()), traffic = traffic, probeBackup = { true })
         manager.start()
@@ -221,10 +559,12 @@ class XrayProxyManagerTest {
         testScheduler.advanceTimeBy(31_000)
         assertEquals(legacyId, manager.state.value.selectedId)
         assertEquals(0, events.count { it == "stopXray" })
+        assertTrue(healthLogs.last().contains("local=OK route=FAILED backup=OK switch=DEFERRED_ACTIVE"))
         traffic.leave(token)
         testScheduler.advanceTimeBy(15_000)
         assertEquals(beta, manager.state.value.selectedId)
         assertEquals(1, events.count { it == "stopXray" })
+        assertTrue(healthLogs.last().contains("health=NORMAL local=OK route=FAILED backup=OK switch=SWITCHED"))
     }
 
     private fun TestScope.advanceUntil(timeoutMillis: Long, condition: () -> Boolean) {
@@ -253,7 +593,7 @@ class XrayProxyManagerTest {
         val beta = manager.state.value.nodes.last().id
         manager.start()
         testScheduler.runCurrent()
-        batch = { flowOf(intArrayOf(27, 31)) }
+        batch = { flowOf(Batch(0, intArrayOf(27, 31))) }
         manager.testAll()
         testScheduler.runCurrent()
         manager.testLatency()
@@ -268,6 +608,42 @@ class XrayProxyManagerTest {
         assertEquals(legacyId, store.read().selectedId)
         assertTrue(manager.state.value.running)
         assertEquals(before, events)
+    }
+
+    @Test
+    fun batchDeleteProtectsTheLiveNodeAndOnlyPrunesCommittedMeasurements() = runTest {
+        val manager = runningPair()
+        manager.add(betaLink.replace("beta.example", "gamma.example"))
+        testScheduler.runCurrent()
+        val (a, b, c) = manager.state.value.nodes
+        manager.setRouteChecks(true)
+        testScheduler.runCurrent()
+        manager.setBackup(b.id)
+        testScheduler.runCurrent()
+        batch = { flowOf(Batch(0, intArrayOf(27, 32, 36))) }
+        manager.testAll()
+        testScheduler.runCurrent()
+        manager.testLatency()
+        testScheduler.runCurrent()
+        val before = manager.state.value
+        val disk = file.readBytes()
+        val calls = events.toList()
+        manager.deleteNodes(setOf(b.id, a.id))
+        assertSettled(manager, before)
+        assertTrue(disk.contentEquals(file.readBytes()))
+        rejectWrite = true
+        manager.deleteNodes(setOf(b.id, c.id))
+        assertSettled(manager, before.copy(error = XrayError.STORAGE))
+        assertTrue(disk.contentEquals(file.readBytes()))
+        rejectWrite = false
+        val targets = mutableSetOf(b.id, c.id)
+        manager.deleteNodes(targets)
+        targets.clear()
+        assertSettled(manager, before.copy(nodes = listOf(a.copy(label = a.name)), backupId = null,
+            latencies = mapOf(a.id to XrayLatency.Measured(27))))
+        assertEquals(listOf(a.id), store.read().nodes.map { it.id })
+        assertEquals(calls, events)
+        assertTrue(running)
     }
 
     @Test
@@ -579,6 +955,33 @@ class XrayProxyManagerTest {
     }
 
     @Test
+    fun failedStopBlocksDeletingTheOriginalNodeEvenAfterSelectionChanges() = runTest {
+        val manager = runningPair()
+        val nodes = manager.state.value.nodes
+        reply = { nativeError }
+        manager.stop()
+        testScheduler.runCurrent()
+        assertTrue(running)
+        assertFalse(manager.state.value.running)
+        manager.select(nodes.last().id)
+        testScheduler.runCurrent()
+        assertEquals(nodes.last().id, manager.state.value.selectedId)
+        val disk = file.readBytes()
+        manager.deleteNodes(nodes.map { it.id }.toSet())
+        testScheduler.runCurrent()
+        assertEquals(XrayError.STOP, manager.state.value.error)
+        assertEquals(nodes, manager.state.value.nodes)
+        assertTrue(disk.contentEquals(file.readBytes()))
+        reply = { null }
+        manager.stop()
+        testScheduler.runCurrent()
+        assertFalse(running)
+        manager.deleteNodes(nodes.map { it.id }.toSet())
+        assertSettled(manager, XrayState())
+        assertFalse(store.exists())
+    }
+
+    @Test
     fun portFailureNeverRunsOrPublishes() = runTest {
         every { LoopbackProxy.allocate() } throws BindException(detail)
         val manager = manager()
@@ -646,7 +1049,7 @@ class XrayProxyManagerTest {
             assertEquals(ids, requested)
             runs++
             flow {
-                emit(intArrayOf(0, 186, XrayCore.TIMED_OUT, XrayCore.FAILED, XrayCore.BAD_RESPONSE))
+                emit(Batch(0, intArrayOf(0, 186, XrayCore.TIMED_OUT, XrayCore.FAILED, XrayCore.BAD_RESPONSE)))
                 next.await()
                 throw IOException(detail)
             }
@@ -661,16 +1064,18 @@ class XrayProxyManagerTest {
         )
         assertSettled(manager, before.copy(busy = true, testing = true, testingAll = true, latencies = partial))
         manager.select(ids[1])
+        manager.deleteNodes(ids.drop(1).toSet())
         manager.testLatency()
         manager.stop()
         manager.testAll()
         next.complete(Unit)
-        assertSettled(manager, before.copy(latencies = partial + (ids[5] to XrayLatency.Failed)))
+        assertSettled(manager, before.copy(latencies = partial + (ids[5] to XrayLatency.Unavailable),
+            error = XrayError.BATCH_INCOMPLETE))
         assertEquals(1, runs)
         assertTrue(running)
         assertTrue(events.isEmpty())
         assertTrue(disk.contentEquals(file.readBytes()))
-        batch = { flowOf(intArrayOf(12, 23, 34, 45, 56), intArrayOf(67)) }
+        batch = { flowOf(Batch(0, intArrayOf(12, 23, 34, 45, 56)), Batch(5, intArrayOf(67))) }
         manager.testAll()
         assertTrue(manager.state.value.latencies.isEmpty())
         testScheduler.runCurrent()
@@ -678,6 +1083,117 @@ class XrayProxyManagerTest {
             ids.map { manager.state.value.latencies[it] })
         assertTrue(events.isEmpty())
         assertEquals(legacyId, store.read().selectedId)
+    }
+
+    @Test
+    fun outOfOrderProgressIsProvisionalUntilTheCoreConfirmsShutdown() = runTest {
+        val manager = runningPair()
+        val before = manager.state.value.copy(imported = null)
+        val (a, b) = before.nodes
+        for (confirmed in listOf(false, true)) {
+            val ready = CompletableDeferred<Unit>()
+            batch = { flow {
+                emit(Progress(1, 42))
+                ready.await()
+                if (!confirmed) throw IOException(detail)
+                emit(Batch(0, intArrayOf(XrayCore.INTERRUPTED, 42)))
+            } }
+            manager.testAll()
+            assertSettled(manager, before.copy(busy = true, testing = true, testingAll = true,
+                pendingLatencies = mapOf(b.id to XrayLatency.Measured(42))))
+            ready.complete(Unit)
+            if (confirmed) {
+                assertSettled(manager, before.copy(latencies = mapOf(a.id to XrayLatency.Interrupted,
+                    b.id to XrayLatency.Measured(42))))
+            } else {
+                assertSettled(manager, before.copy(error = XrayError.BATCH_INCOMPLETE,
+                    latencies = mapOf(a.id to XrayLatency.Unavailable, b.id to XrayLatency.Unavailable)))
+            }
+        }
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun offlineOrBlockedNetworkDoesNotTestOrBlameAnyNode() = runTest {
+        val network = MutableStateFlow(NetworkStatus.Snapshot(isOnline = false))
+        val manager = manager(network = network)
+        for (snapshot in listOf(network.value, NetworkStatus.Snapshot(blocked = true))) {
+            network.value = snapshot
+            manager.testAll()
+            assertSettled(manager, saved.copy(error = XrayError.OFFLINE))
+            manager.testLatency()
+            assertSettled(manager, saved.copy(error = XrayError.OFFLINE))
+        }
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun temporaryProbeChecksTheOriginalNetworkBeforeMeasuringAndAfterCleanup() = runTest {
+        val network = MutableStateFlow(NetworkStatus.Snapshot())
+        val manager = manager(network = network)
+        coEvery { proxy.awaitReady(any()) } coAnswers { network.value = network.value.copy(isOnline = false) }
+        manager.testLatency()
+        assertSettled(manager, saved.copy(error = XrayError.NETWORK_CHANGED))
+        assertEquals(startCalls + stopCalls, events)
+
+        coEvery { proxy.awaitReady(any()) } returns Unit
+        network.value = NetworkStatus.Snapshot(networkGeneration = 1)
+        events.clear()
+        probe = { network.value = network.value.copy(networkGeneration = 2); throw ConnectException() }
+        manager.testLatency()
+        testScheduler.advanceTimeBy(500)
+        assertSettled(manager, saved.copy(error = XrayError.NETWORK_CHANGED))
+        assertEquals(startCalls + "measure" + stopCalls, events)
+
+        events.clear()
+        probe = { 27L }
+        reply = { method ->
+            if (method == "stopXray") network.value = network.value.copy(networkGeneration = 3)
+            null
+        }
+        manager.testLatency()
+        assertSettled(manager, saved.copy(error = XrayError.NETWORK_CHANGED))
+        assertEquals(startCalls + "measure" + stopCalls, events)
+        assertFalse(running)
+    }
+
+    @Test
+    fun changedNetworkDiscardsAllProgressAndIgnoresLateBatch() = runTest {
+        val network = MutableStateFlow(NetworkStatus.Snapshot())
+        val manager = manager(network = network)
+        val complete = CompletableDeferred<Unit>()
+        batch = { flow {
+            emit(Progress(0, 21))
+            complete.await()
+            emit(Batch(0, intArrayOf(21)))
+        } }
+        manager.testAll()
+        testScheduler.runCurrent()
+        assertEquals(mapOf(legacyId to XrayLatency.Measured(21)), manager.state.value.pendingLatencies)
+        network.value = network.value.copy(networkGeneration = 1L)
+        complete.complete(Unit)
+        assertSettled(manager, saved.copy(error = XrayError.NETWORK_CHANGED))
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun batchDiagnosticsOnlyContainOrdinalAndResultWithoutRawNodeOrException() = runTest {
+        val logs = mutableListOf<String>()
+        mockkObject(FileLogger)
+        every { FileLogger.i("XrayProbe", capture(logs)) } returns Unit
+        val manager = runningPair()
+        batch = { flowOf(Batch(0, intArrayOf(XrayCore.START_FAILED, XrayCore.LISTENER_FAILED))) }
+        manager.testAll()
+        testScheduler.runCurrent()
+        assertEquals(listOf(XrayLatency.CoreError, XrayLatency.ListenerError), manager.state.value.latencies.values.toList())
+        assertEquals("node=1 result=CoreError", logs[0])
+        assertEquals("node=2 result=ListenerError", logs[1])
+        assertTrue(logs[2].matches(Regex("completed=2 total=2 error=null elapsedMs=[0-9]+")))
+        batch = { flow { throw IOException(detail) } }
+        manager.testAll()
+        testScheduler.runCurrent()
+        assertEquals(4, logs.size)
+        assertTrue(logs.last().matches(Regex("completed=0 total=2 error=BATCH_INCOMPLETE elapsedMs=[0-9]+")))
     }
 
     @Test
@@ -690,7 +1206,7 @@ class XrayProxyManagerTest {
         testScheduler.runCurrent()
         val before = manager.state.value
         val disk = file.readBytes()
-        batch = { flowOf(intArrayOf(48, 36)) }
+        batch = { flowOf(Batch(0, intArrayOf(48, 36))) }
         manager.testAll()
         val measured = mapOf(legacyId to XrayLatency.Measured(48), beta to XrayLatency.Measured(36))
         assertSettled(manager, before.copy(latencies = measured))
@@ -749,6 +1265,7 @@ class XrayProxyManagerTest {
         batch = {
             flow {
                 try {
+                    emit(Progress(0, 9))
                     awaitCancellation()
                 } finally {
                     released = true
@@ -760,7 +1277,7 @@ class XrayProxyManagerTest {
         coroutineContext[Job]!!.children.single().cancel()
         assertSettled(manager, saved)
         assertTrue(released)
-        batch = { flowOf(intArrayOf(49)) }
+        batch = { flowOf(Batch(0, intArrayOf(49))) }
         manager.testAll()
         assertSettled(manager, saved.copy(latencies = mapOf(legacyId to XrayLatency.Measured(49))))
         assertTrue(events.isEmpty())
@@ -1104,7 +1621,7 @@ class XrayProxyManagerTest {
         reply = { null }
         events.clear()
         val completeBatch = CompletableDeferred<Unit>()
-        batch = { flow { completeBatch.await(); emit(intArrayOf(23)) } }
+        batch = { flow { completeBatch.await(); emit(Batch(0, intArrayOf(23))) } }
         manager.testAll()
         testScheduler.runCurrent()
         assertTrue(manager.state.value.testingAll)
@@ -1305,17 +1822,10 @@ class XrayProxyManagerTest {
 
     @Test
     fun networkChangeDuringBackupSaveKeepsOriginalCiphertextAndReopensPrimaryOnly() = runTest {
+        captureHealthLogs()
         val network = MutableStateFlow(NetworkStatus.Snapshot())
         val manager = manager(network = network, probeBackup = { true })
-        manager.add(betaLink)
-        testScheduler.runCurrent()
-        val beta = manager.state.value.nodes.last().id
-        manager.setRouteChecks(true)
-        testScheduler.runCurrent()
-        manager.setBackup(beta)
-        testScheduler.runCurrent()
-        manager.start()
-        testScheduler.runCurrent()
+        val beta = startWithBackup(manager)
         val original = file.readBytes()
         events.clear()
         duringWrite = { network.value = network.value.copy(networkGeneration = 2L) }
@@ -1329,6 +1839,9 @@ class XrayProxyManagerTest {
         assertTrue(original.contentEquals(file.readBytes()))
         assertEquals(legacyId, manager.state.value.selectedId)
         assertEquals(beta, manager.state.value.backupId)
+        assertEquals(XrayHealth.NORMAL, manager.state.value.health)
+        assertEquals(null, manager.state.value.error)
+        assertTrue(healthLogs.last().contains("route=FAILED backup=OK switch=STALE"))
     }
 
     @Test

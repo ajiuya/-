@@ -237,7 +237,8 @@ data class AgentAttachment(
     val localPath: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val isImage: Boolean
+    val isImage: Boolean,
+    val inlineHtmlId: String? = null,
 )
 
 enum class MessageRole {

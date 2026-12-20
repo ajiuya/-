@@ -90,6 +90,7 @@ internal fun ProxySection(
                 onAdd = xrayViewModel::add,
                 onReplace = xrayViewModel::replace,
                 onDelete = xrayViewModel::delete,
+                onDeleteNodes = xrayViewModel::deleteNodes,
                 onSelect = xrayViewModel::select,
                 onStart = xrayViewModel::start,
                 onStop = xrayViewModel::stop,

@@ -14,6 +14,7 @@ import com.aicode.feature.agent.domain.provider.AIResponse
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.provider.OpenAIAdapter
 import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
+import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -23,7 +24,9 @@ import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.ToolStreamEvent
+import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.tool.toTransportString
+import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.CompactionModelSettingsRepository
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
@@ -49,12 +52,16 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -78,6 +85,7 @@ class ToolPreviewWorkflowTest {
     private val defaultSettings = mockk<DefaultModelSettingsRepository>()
     private val files = mockk<FileAccessProvider>()
     private val app = mockk<Context>()
+    private val hooks = mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true)
     private val requests = mutableListOf<List<AgentMessage>>()
     private lateinit var workflow: StatefulAgentWorkflow
 
@@ -104,7 +112,6 @@ class ToolPreviewWorkflowTest {
         }
         coEvery { policy.evaluate(any(), any(), any(), any()) } returns ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.ALLOW)
         every { outputStore.process(any(), any(), any()) } answers { thirdArg<ToolResult>() }
-        val hooks = mockk<com.aicode.feature.plugin.runtime.PluginHookDispatcher>(relaxed = true)
         coEvery { hooks.beforeTool(any(), any(), any()) } answers { com.aicode.feature.plugin.runtime.PluginBeforeTool(thirdArg()) }
         coEvery { hooks.afterTool(any(), any(), any()) } answers { thirdArg() }
         workflow = StatefulAgentWorkflow(
@@ -158,9 +165,12 @@ class ToolPreviewWorkflowTest {
         }
     }
 
-    private suspend fun execute(vararg tools: ImageTool): List<AgentEvent.ToolCallFinished> {
+    private suspend fun execute(
+        vararg tools: AgentTool,
+        args: Map<String, JsonElement> = emptyMap()
+    ): List<AgentEvent.ToolCallFinished> {
         tools.forEach { tool -> every { registry.getTool(tool.name) } returns tool }
-        val calls = tools.mapIndexed { index, tool -> ToolCall("call-$index", tool.name, emptyMap()) }
+        val calls = tools.mapIndexed { index, tool -> ToolCall("call-$index", tool.name, args) }
         val responses = ArrayDeque(listOf(AIResponse("", calls), AIResponse("done")))
         every { anyConstructed<OpenAIAdapter>().completeStream(any(), any(), any(), any()) } answers {
             requests += secondArg<List<AgentMessage>>().toList()
@@ -176,6 +186,146 @@ class ToolPreviewWorkflowTest {
             }
         }
         return events
+    }
+
+    private val html = "<p>private-preview-body</p>"
+
+    private val htmlCard by lazy {
+        val original = temporary.newFile("source.copy").apply { writeText(html) }
+        AgentAttachment("page.html", "~/workspace/site/page.html", original.absolutePath, "text/plain", original.length(), false)
+    }
+    private val htmlCache get() = File(app.cacheDir, ToolHtmlPreviewCache.DIRECTORY)
+    private val htmlCacheFiles get() = if (htmlCache.exists()) requireNotNull(htmlCache.listFiles()) else emptyArray<File>()
+
+    private suspend fun executeHtml(native: Boolean = true, name: String? = null): AgentEvent.ToolCallFinished {
+        val path = htmlCard.containerPath
+        every { FileLogger.i(any(), any()) } returns Unit
+        every { files.exists(path) } returns true
+        every { files.isFile(path) } returns true
+        every { files.fileSize(path) } returns htmlCard.sizeBytes
+        every { files.toDisplayPath(path) } returns path
+        every { files.copyToLocal(path) } returns File(htmlCard.localPath)
+        val sendFile = SendFileTool(files, mockk {
+            every { sendFileMaxSizeMbFlow } returns flowOf(1)
+            coEvery { sendFileMaxSizeMb() } returns 1
+        })
+        val args = buildMap {
+            put("paths", JsonArray(listOf(JsonPrimitive(path))))
+            if (name != null) put("names", JsonArray(listOf(JsonPrimitive(name))))
+        }
+        val tool = if (native) sendFile else ImageTool(sendFile.name, sendFile.execute(args))
+        return execute(tool, args = args).single()
+    }
+
+    private suspend fun sendHtml(native: Boolean = true, localHtml: String = html): AgentEvent.ToolCallFinished {
+        val event = executeHtml(native)
+        assertFalse(event.result, event.isError)
+        val card = event.attachments.single()
+        assertEquals(htmlCard, card.copy(inlineHtmlId = null))
+        assertEquals(localHtml, File(card.localPath).readText())
+
+        val message = requests.last().filterIsInstance<AgentMessage.ToolResultMessage>().single()
+        assertEquals(event.id, message.id)
+        assertEquals(event.result, message.result)
+        assertTrue(message.images.isEmpty())
+        for (text in listOfNotNull(message.result, message.modelResult)) {
+            assertTrue(text.contains(htmlCard.containerPath))
+            assertFalse(text.contains("local_path"))
+            assertFalse(text.contains(temporary.root.absolutePath))
+            assertFalse(text.contains("private-preview-body"))
+            assertFalse(text.contains(ToolHtmlPreviewCache.DIRECTORY))
+            card.inlineHtmlId?.let { assertFalse(text.contains(it)) }
+        }
+        return event
+    }
+
+    private fun assertOpensSentHtml(event: AgentEvent.ToolCallFinished) {
+        val card = event.attachments.single()
+        requireNotNull(ToolHtmlPreviewCache.open(app.cacheDir, "parent", "tool_${event.id}", 0, card)).use { source ->
+            assertArrayEquals(html.toByteArray(), source.openRead().use { it.readBytes() })
+        }
+    }
+
+    @Test
+    fun nativeSendFileKeepsOriginalCardAndOpensSentHtmlAfterOriginalChanges() = runBlocking {
+        withTimeout(10_000) {
+            val event = sendHtml()
+            val original = File(event.attachments.single().localPath)
+            original.writeText("changed original")
+            assertOpensSentHtml(event)
+            assertEquals("changed original", original.readText())
+        }
+    }
+
+    @Test
+    fun nativeSendFileOpensSentHtmlWhenAfterToolReplacesItWithSameLengthContent() = runBlocking {
+        withTimeout(10_000) {
+            val replacement = "<p>changed-preview-body</p>"
+            assertEquals(htmlCard.sizeBytes, replacement.toByteArray().size.toLong())
+            coEvery { hooks.afterTool(any(), any(), any()) } answers {
+                assertTrue(htmlCacheFiles.none { it.extension == "copy" })
+                File(htmlCard.localPath).writeText(replacement)
+                thirdArg()
+            }
+            assertOpensSentHtml(sendHtml(localHtml = replacement))
+        }
+    }
+
+    @Test
+    fun nativeSendFileDiscardsHtmlWhenAfterToolThrows() = runBlocking {
+        withTimeout(10_000) {
+            coEvery { hooks.afterTool(any(), any(), any()) } throws IllegalStateException("afterTool failed")
+            val event = executeHtml()
+            assertTrue(event.isError)
+            assertTrue(event.result.contains("afterTool failed"))
+            assertTrue(event.attachments.isEmpty())
+            assertTrue(htmlCacheFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun nativeSendFileDiscardsHtmlWhenAfterToolReturnsError() = runBlocking {
+        withTimeout(10_000) {
+            val failure = ToolResult.Error("afterTool failed", "AFTER_TOOL_FAILED")
+            coEvery { hooks.afterTool(any(), any(), any()) } returns failure
+            val event = executeHtml()
+            assertTrue(event.isError)
+            assertEquals(failure.toTransportString(), event.result)
+            assertEquals(listOf(htmlCard), event.attachments)
+            assertTrue(htmlCacheFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun nativeSendFileKeepsCardWithoutCopyWhenHtmlIdWouldExceedAttachmentBudget() = runBlocking {
+        withTimeout(10_000) {
+            val limit = MessagePersistenceUseCase.MAX_ATTACHMENTS_BYTES
+            val padding = limit - Json.encodeToString(listOf(htmlCard)).toByteArray().size
+            val name = "页".repeat(padding / 3) + "a".repeat(padding % 3) + htmlCard.fileName
+            val expected = listOf(htmlCard.copy(fileName = name))
+            assertEquals(limit, Json.encodeToString(expected).toByteArray().size)
+            val event = executeHtml(name = name)
+            assertFalse(event.result, event.isError)
+            assertEquals(expected, event.attachments)
+            assertTrue(htmlCacheFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun sameNamedToolWithIdenticalSendFileResultKeepsCardWithoutHtmlSnapshot() = runBlocking {
+        withTimeout(10_000) {
+            val card = sendHtml(native = false).attachments.single()
+            assertNull(card.inlineHtmlId)
+            assertFalse(htmlCache.exists())
+        }
+    }
+
+    @Test
+    fun nativeSendFileKeepsOriginalCardWhenHtmlCacheIsUnavailable() = runBlocking {
+        withTimeout(10_000) {
+            every { app.cacheDir } returns temporary.newFile("blocked-cache")
+            assertNull(sendHtml().attachments.single().inlineHtmlId)
+        }
     }
 
     @Test

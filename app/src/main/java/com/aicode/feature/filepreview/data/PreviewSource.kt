@@ -1,5 +1,6 @@
 package com.aicode.feature.filepreview.data
 
+import com.aicode.feature.filepreview.domain.CachedHtml
 import com.aicode.feature.filepreview.domain.PreviewLimits
 import com.aicode.feature.workspace.domain.RootRead
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
@@ -38,11 +39,14 @@ internal class PreviewSource internal constructor(
     private val rootRead: RootRead?,
     private val snapshot: File?,
     private val cacheRoot: File,
+    val cachedHtml: CachedHtml? = null,
     private val environmentCheck: () -> Unit,
 ) : AutoCloseable {
     val entryPath: String = paths.entry
     val displayPath: String = entryPath
     val relatedFilesAvailable: Boolean = snapshot == null
+    val cachedPath: String? get() = snapshot?.absolutePath
+    val cachedHtmlName: String? = cachedHtml?.let { paths.originalName }
     private val _valid = MutableStateFlow(true)
     val valid: StateFlow<Boolean> = _valid.asStateFlow()
     private val closed = AtomicBoolean()
@@ -82,6 +86,7 @@ internal class PreviewSource internal constructor(
                 if (it.canonicalFile != it || !Files.isRegularFile(it.toPath()) || !it.toPath().startsWith(cacheRoot.toPath())) {
                     throw IOException("Cached preview is no longer available")
                 }
+                if (cachedHtml != null && it.length() != cachedHtml.size) throw IOException("Cached HTML size changed")
             }
         } catch (failure: CancellationException) {
             close()
@@ -109,7 +114,7 @@ internal class PreviewSource internal constructor(
             checkCurrent()
             val input = if (snapshot != null) {
                 if (snapshot.length() > PreviewLimits.FILE_BYTES) throw IOException("File exceeds preview limit")
-                snapshot.inputStream()
+                cachedHtml?.openRead() ?: snapshot.inputStream()
             } else {
                 requireNotNull(reader).openRead(authorized, PreviewLimits.FILE_BYTES)
             }
@@ -336,7 +341,7 @@ internal class PreviewSource internal constructor(
     }
 }
 
-internal class PreviewPaths private constructor(val entry: String, val root: String) {
+internal class PreviewPaths private constructor(val entry: String, val root: String, val originalName: String) {
     fun resolve(relative: String, basePath: String): String {
         val base = basePath.substringBefore('#')
         if (!within(base) || decode(base) != base || base.split('/').any { it == "." || it == ".." }) {
@@ -375,7 +380,8 @@ internal class PreviewPaths private constructor(val entry: String, val root: Str
         private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 
         fun entry(path: String): PreviewPaths {
-            val decoded = decode(path.trim())
+            val original = path.trim()
+            val decoded = decode(original)
             if (decoded.isBlank() || decoded.contains('#') || decoded.startsWith("//") || SCHEME.containsMatchIn(decoded)) {
                 throw IOException("Invalid preview entry path")
             }
@@ -395,7 +401,7 @@ internal class PreviewPaths private constructor(val entry: String, val root: Str
             }
             if (parts.isEmpty()) throw IOException("Regular file path required")
             val entry = "$prefix/${parts.joinToString("/")}"
-            return PreviewPaths(entry, entry.substringBeforeLast('/').ifEmpty { "/" })
+            return PreviewPaths(entry, entry.substringBeforeLast('/').ifEmpty { "/" }, original.substringAfterLast('/'))
         }
 
         private fun decode(path: String): String {

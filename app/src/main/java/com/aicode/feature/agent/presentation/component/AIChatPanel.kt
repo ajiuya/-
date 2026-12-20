@@ -75,6 +75,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -96,8 +97,11 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aicode.core.util.throttleLatest
 import com.aicode.R
+import com.aicode.feature.filepreview.domain.PreviewKind
 import com.aicode.feature.filepreview.domain.PreviewRequest
+import com.aicode.feature.filepreview.domain.PreviewTypes
 import com.aicode.feature.filepreview.presentation.FilePreviewHost
+import com.aicode.feature.filepreview.presentation.PreviewReloadConfirmation
 import com.aicode.feature.filepreview.presentation.PreviewUriHandler
 import com.aicode.feature.filepreview.presentation.rememberFilePreviewState
 import com.aicode.feature.filepreview.presentation.attachmentUsesPlayer
@@ -1923,6 +1927,9 @@ fun AIChatPanel(
     }
     val imageViewerState = rememberImageViewerState()
     val filePreviewState = rememberFilePreviewState(currentSessionId)
+    val inlineHtmlHost = remember(filePreviewState, markdownImageTransformer) {
+        InlineHtmlHost { filePreviewState.open(it) }
+    }
     val interactionOwner = remember { Any() }
     val reportInteraction by rememberUpdatedState(onInteractionInProgressChanged)
     LaunchedEffect(interactionOwner, visible, imageViewerState, filePreviewState) {
@@ -1948,13 +1955,17 @@ fun AIChatPanel(
         chatImageLoader(viewModel.fileAccess, viewerDecodeSpec.maxEdge, viewerDecodeSpec.maxPixels, viewModel::captureUserFile)
     }
 
-    val attachmentOpener = remember(viewModel.fileAccess, context, filePreviewState) {
+    var htmlReloadRequest by remember(inlineHtmlHost) { mutableStateOf<PreviewRequest?>(null) }
+    val attachmentOpener = remember(viewModel.fileAccess, context, inlineHtmlHost) {
         AttachmentOpener { attachment ->
             val mediaPath = attachment.containerPath.ifBlank { attachment.localPath }.ifBlank { attachment.fileName }
             if (attachment.containerPath.isNotBlank() && attachmentUsesPlayer(mediaPath, attachment.mimeType)) {
                 PlayerActivity.open(context, PlayerMediaTypes.request(attachment.containerPath, attachment.fileName, attachment.mimeType))
             } else {
-                filePreviewState.open(attachmentPreviewRequest(attachment, context.cacheDir))
+                val request = attachmentPreviewRequest(attachment, context.cacheDir)
+                if (request.cachedPath.isBlank() && PreviewTypes.kind(request.path, request.mimeType) == PreviewKind.HTML) {
+                    htmlReloadRequest = request
+                } else filePreviewState.open(request)
             }
         }
     }
@@ -2003,6 +2014,7 @@ fun AIChatPanel(
                 val opener = LocalAttachmentOpener.current
                 MessageAttachmentList(
                     attachments = item.message.attachments,
+                    inlineMessageId = item.message.inlineHtmlMessageId(item.message.id in runningToolIds),
                     onClick = { opener.open(it) }
                 )
             }
@@ -2122,6 +2134,11 @@ fun AIChatPanel(
         LocalMarkdownImageTransformer provides markdownImageTransformer,
         LocalImageViewer provides imageViewerState,
         LocalAttachmentOpener provides attachmentOpener,
+        LocalInlineHtmlHost provides inlineHtmlHost,
+        LocalInlineHtmlSession provides currentSessionId,
+        LocalInlineHtmlActive provides (visible && uiWorkActive && imageViewerState.request == null &&
+            filePreviewState.request == null && htmlReloadRequest == null && !fullScreenInputVisible && !toolPreviewState.detailOpen),
+        LocalInlineHtmlBottomInset provides inputBarReservePx,
         LocalRepresentedSubAgentIds provides subAgentProjection.representedChildIds,
         LocalSubAgentCardHost provides SubAgentCardHost(
             states = subAgentCards,
@@ -2259,6 +2276,7 @@ fun AIChatPanel(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .onGloballyPositioned { inlineHtmlHost.viewport = it.boundsInWindow() }
                             .nestedScroll(userScrollConnection)
                             .pointerInput(listState) {
                                 awaitEachGesture {
@@ -2774,6 +2792,12 @@ fun AIChatPanel(
         // Dialog 是独立 window、不占父布局尺寸，挂在 Scaffold 之后即可覆盖整屏 ——
         // 平板双栏下不会只盖住聊天列，也不会被 MainActivity 画在最上层的全局背景水印压住。
         ImageViewerHost(state = imageViewerState, load = chatImageLoad)
+        htmlReloadRequest?.let { request ->
+            PreviewReloadConfirmation(request.path, onDismiss = { htmlReloadRequest = null }) {
+                htmlReloadRequest = null
+                filePreviewState.open(request)
+            }
+        }
         FilePreviewHost(state = filePreviewState, onEdit = { path -> defaultUriHandler.openUri("$path:1") })
     }
     }
