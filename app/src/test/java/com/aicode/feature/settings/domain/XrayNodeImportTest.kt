@@ -9,6 +9,8 @@ import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,6 +92,31 @@ class XrayNodeImportTest {
     private fun assertSameNodes(expected: XrayState, actual: XrayState) {
         assertEquals(expected.nodes, actual.nodes)
         assertEquals(expected.selectedId, actual.selectedId)
+    }
+
+    @Test
+    fun vmessWebSocketExportsReloadAndDeduplicateByPath() = runTest {
+        fun link(path: String, name: String, extended: Boolean = true): String {
+            val json = buildJsonObject {
+                put("v", "2"); put("ps", name); put("add", "192.0.2.8"); put("port", "8080")
+                put("id", uuid); put("aid", "0"); put("scy", "auto"); put("tls", "")
+                put("net", "ws"); put("type", "none"); put("host", "ws.example.test"); put("path", path)
+                if (extended) {
+                    put("insecure", "0"); put("pcs", ""); put("vcn", "")
+                }
+            }
+            return "vmess://" + Base64.getEncoder().encodeToString(json.toString().encodeToByteArray())
+        }
+        val first = link("/one", "线路一")
+        val second = link("/two", "线路二")
+        val manager = openManager()
+        manager.add("$first\n\n$second")
+        val added = settled(manager, imported = 2)
+        assertEquals(listOf("线路一", "线路二"), added.nodes.map { it.name })
+        val restored = openManager()
+        assertSameNodes(added, settled(restored))
+        restored.add(link("/one", "Alias", extended = false))
+        assertSameNodes(added, settled(restored, imported = 0, skipped = 1))
     }
 
     @Test

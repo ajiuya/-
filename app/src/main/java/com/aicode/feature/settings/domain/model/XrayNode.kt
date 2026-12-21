@@ -27,12 +27,16 @@ internal class XrayNode private constructor(
     companion object {
         const val MAX_LINK_CHARS = 8192
         private const val FLOW = "xtls-rprx-vision"
-        private val streamOptions = setOf(
-            "type", "host", "path", "sni", "fp", "alpn", "allowInsecure", "serviceName", "authority", "mode"
+        private val insecureFlags = setOf("insecure", "allowInsecure")
+        private val streamOptions = insecureFlags + setOf(
+            "type", "host", "path", "sni", "fp", "alpn", "serviceName", "authority", "mode"
         )
-        private val uriOptions = streamOptions + setOf("security", "headerType", "encryption", "insecure")
+        private val uriOptions = streamOptions + setOf("security", "headerType", "encryption")
         private val vlessOptions = uriOptions + setOf("flow", "pbk", "sid", "spx")
-        private val vmessOptions = streamOptions + setOf("v", "ps", "add", "port", "id", "aid", "scy", "net", "tls")
+        private val vmessEmptyOptions = setOf("pcs", "vcn")
+        private val vmessOptions = streamOptions + vmessEmptyOptions + setOf(
+            "v", "ps", "add", "port", "id", "aid", "scy", "net", "tls"
+        )
         private val queryAliases = mapOf(
             "network" to "type", "servername" to "sni", "peer" to "sni", "fingerprint" to "fp",
             "publickey" to "pbk", "shortid" to "sid", "spiderx" to "spx",
@@ -201,15 +205,16 @@ internal class XrayNode private constructor(
                     val value = when (reader.peek()) {
                         JsonToken.STRING -> reader.nextString()
                         JsonToken.NUMBER -> {
-                            require(key == "port" || key == "aid" || key == "v" || key == "allowInsecure")
+                            require(key == "port" || key == "aid" || key == "v" || key in insecureFlags)
                             reader.nextString()
                         }
                         JsonToken.BOOLEAN -> {
-                            require(key == "allowInsecure")
+                            require(key in insecureFlags)
                             reader.nextBoolean().toString()
                         }
                         else -> throw IllegalArgumentException()
                     }
+                    if (key in vmessEmptyOptions && value.isNotEmpty()) throw UnsupportedOperationException()
                     require(key == "ps" || !invisible.containsMatchIn(value))
                     require(fields.put(key, value) == null)
                 }
@@ -256,7 +261,7 @@ internal class XrayNode private constructor(
                 else -> throw UnsupportedTransport()
             }
             // 有些导出器同时写入两个证书选项，必须分别校验，不能让后一个覆盖前一个。
-            for (key in listOf("insecure", "allowInsecure")) {
+            for (key in insecureFlags) {
                 if (fields[key].orEmpty().lowercase() !in setOf("", "0", "false")) throw UnsupportedSecurity()
             }
             if (!fields["flow"].isNullOrEmpty() && network != "tcp") throw UnsupportedOperationException()
