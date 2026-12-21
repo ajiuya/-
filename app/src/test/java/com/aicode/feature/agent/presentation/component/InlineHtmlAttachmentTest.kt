@@ -3,6 +3,7 @@ package com.aicode.feature.agent.presentation.component
 import android.app.Application
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
@@ -178,7 +179,15 @@ class InlineHtmlAttachmentTest {
             await { nodes().none { it.hasText(source) } }
             session.value = "chat"
             host.viewport = viewport
-            await { pages.size == 1 }
+            await { pages.size == 1 && pages.single().isLaidOut }
+            val page = pages.single()
+            assertEquals(MATCH_PARENT, page.layoutParams.height)
+            assertEquals(403, page.measuredHeight)
+            assertEquals(403, (page.parent as View).height)
+            host.viewport = viewport.copy(bottom = 400f)
+            await { page.measuredHeight == 260 }
+            host.viewport = viewport
+            await { page.measuredHeight == 403 }
             checkCard()
             clickAndAwaitOpen(node("note.txt"))
             assertEquals(files[1], opened.single())

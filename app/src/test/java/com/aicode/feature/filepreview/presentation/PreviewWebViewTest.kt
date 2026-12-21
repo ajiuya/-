@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
@@ -15,6 +17,13 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.core.app.ApplicationProvider
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
@@ -37,14 +46,17 @@ import org.junit.Before
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowWebView
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -90,6 +102,13 @@ class PreviewWebViewTest {
             override fun getMethod(): String = method
             override fun getRequestHeaders(): MutableMap<String, String> = mutableMapOf()
         }
+
+    private fun previewLogs(vararg sensitive: String) = ShadowLog.getLogsForTag("HtmlPreview").map { item ->
+        val message = requireNotNull(item.msg)
+        assertNull(item.throwable)
+        sensitive.forEach { assertFalse(it in message) }
+        message.split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
+    }
 
     @After fun cleanup() {
         sessions.forEach { it.close() }
@@ -152,6 +171,84 @@ class PreviewWebViewTest {
         assertTrue(PreviewWebSession.NETWORK_GUARD.contains("writable: false, configurable: false"))
     }
 
+    @Test fun mainDocumentLogsDistinguishInlineAndFullscreenSessionsWithoutExposingPaths() {
+        every { source.openRead(any()) } answers { "<p>ok</p>".byteInputStream() }
+        val ids = listOf("inline", "fullscreen").map { mode ->
+            val page = session(inline = mode == "inline")
+            val view = page.webView
+            val client = shadowOf(view).webViewClient
+            val url = page.assets.entryUrl
+            page.start()
+            client.onPageStarted(view, url, null)
+            assertEquals(200, client.shouldInterceptRequest(view, request(url))!!.statusCode)
+            val contentHeight = view.contentHeight
+            client.onPageCommitVisible(view, url)
+            client.onPageFinished(view, url)
+            page.close()
+
+            val logs = previewLogs(page.assets.origin, source.entryPath, "index.html").filter { it["mode"] == mode }
+            val stages = logs.map { it["stage"] }
+            assertTrue(stages.containsAll(listOf("start", "pageStarted", "commitVisible", "finished", "closed")))
+            assertEquals("200", logs.single { it["stage"] == "response" }["status"])
+            val visible = logs.single { it["stage"] == "commitVisible" }
+            assertEquals("true", visible["entry"])
+            assertEquals(MATCH_PARENT.toString(), visible["layoutHeight"])
+            assertEquals(contentHeight.toString(), visible["contentHeight"])
+            assertEquals("true", logs.single { it["stage"] == "finished" }["entry"])
+            assertTrue(logs.all { it.getValue("elapsedMs").toLong() >= 0 })
+            logs.map { it.getValue("id").toLong() }.distinct().single()
+        }
+        assertTrue(ids[1] > ids[0])
+    }
+
+    @Test fun documentReadFailureKeepsStatusWithoutExceptionText() {
+        every { source.openRead(any()) } throws java.io.IOException("private-file-detail")
+        val page = session()
+        page.start()
+        val view = page.webView
+        val response = shadowOf(view).webViewClient.shouldInterceptRequest(view, request(page.assets.entryUrl))
+        assertEquals(404, response!!.statusCode)
+        val failure = previewLogs("private-file-detail", "index.html").single { it["stage"] == "failed" }
+        assertEquals("assets", failure["reason"])
+        assertEquals("404", failure["code"])
+        assertEquals(1, errors)
+    }
+
+    @Test fun consoleErrorsAreCountedOnceWithoutPageTextOrLocation() {
+        val page = session()
+        page.start()
+        val chrome = requireNotNull(shadowOf(page.webView).webChromeClient)
+        repeat(3) {
+            chrome.onConsoleMessage(ConsoleMessage("private-message", page.assets.entryUrl, 7, ConsoleMessage.MessageLevel.ERROR))
+        }
+        val logs = previewLogs("private-message", page.assets.origin, "index.html")
+        assertEquals(1, logs.count { it["stage"] == "consoleError" })
+        assertEquals(0, errors)
+    }
+
+    @Test fun onlyMainFrameHttpFailureIsLoggedOnceAndLateCompletionIsIgnored() {
+        val page = session()
+        val view = page.webView
+        val client = shadowOf(view).webViewClient
+        val url = page.assets.entryUrl + "?q=private-query"
+        page.start()
+        val subresource = request(url, mainFrame = false)
+        val denied = requireNotNull(client.shouldInterceptRequest(view, subresource))
+        assertEquals(403, denied.statusCode)
+        client.onReceivedHttpError(view, subresource, denied)
+        assertTrue(previewLogs().none { it["stage"] == "response" || it["stage"] == "failed" })
+
+        repeat(2) { client.onReceivedHttpError(view, request(url), denied) }
+        val logs = previewLogs(page.assets.origin, "private-query")
+        val failure = logs.single { it["stage"] == "failed" }
+        assertEquals("http", failure["reason"])
+        assertEquals("403", failure["code"])
+        assertTrue(logs.any { it["stage"] == "closed" })
+        assertEquals(1, errors)
+        client.onPageFinished(view, page.assets.entryUrl)
+        assertTrue(previewLogs().none { it["stage"] == "finished" })
+    }
+
     @Test fun unsupportedOrFailedDocumentStartGuardNeverEnablesJavascriptOrLoadsHtml() {
         every { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) } returns false
         val unsupported = session()
@@ -160,6 +257,7 @@ class PreviewWebViewTest {
         assertNull(shadowOf(unsupported.webView).lastLoadedUrl)
         assertTrue(shadowOf(unsupported.webView).wasDestroyCalled())
         assertEquals(1, errors)
+        assertEquals("guardUnsupported", previewLogs().single { it["stage"] == "failed" }["reason"])
         every { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) } returns true
         every { WebViewCompat.addDocumentStartJavaScript(any(), any(), any()) } throws IllegalStateException("Unavailable")
         val failed = session()
@@ -167,13 +265,42 @@ class PreviewWebViewTest {
         assertFalse(failed.webView.settings.javaScriptEnabled)
         assertNull(shadowOf(failed.webView).lastLoadedUrl)
         assertEquals(2, errors)
+        val failures = previewLogs("Unavailable").filter { it["stage"] == "failed" }
+        assertEquals(2, failures.size)
+        assertEquals(setOf("guardUnsupported", "guardRegistration"), failures.map { it["reason"] }.toSet())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @OptIn(InternalComposeUiApi::class)
+    fun fullscreenPageKeepsViewportHeightAfterComposeMountsIt() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val host = ComposeView(controller.get())
+        val view = session().webView
+        try {
+            host.setContent { AndroidView(factory = { view }, modifier = Modifier.fillMaxSize()) }
+            controller.get().setContentView(host)
+            mainDispatcher.scheduler.runCurrent()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
+            host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(620, View.MeasureSpec.EXACTLY))
+            host.layout(0, 0, 360, 620)
+            (host.getChildAt(0) as ViewRootForTest).measureAndLayoutForTest()
+            assertTrue(view.isAttachedToWindow)
+            assertEquals(MATCH_PARENT, view.layoutParams.height)
+            assertEquals(620, view.measuredHeight)
+            assertEquals(620, (view.parent as View).height)
+        } finally {
+            host.disposeComposition()
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test fun inlinePageKeepsItsOwnViewportAndFailsClosedWithoutDocumentStartSupport() {
         val page = session(inline = true)
         page.start()
         val view = page.webView
-        assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, view.layoutParams.height)
+        assertEquals(MATCH_PARENT, view.layoutParams.height)
         assertFalse(view.settings.useWideViewPort)
         assertFalse(view.settings.allowFileAccess)
         assertFalse(view.settings.allowContentAccess)
@@ -417,12 +544,16 @@ class PreviewWebViewTest {
         val session = session()
         val view = session.webView
         val client = shadowOf(view).webViewClient
-        assertTrue(client.onRenderProcessGone(view, mockk<RenderProcessGoneDetail>()))
+        val detail = mockk<RenderProcessGoneDetail> { every { didCrash() } returns true }
+        assertTrue(client.onRenderProcessGone(view, detail))
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(1, errors)
         assertTrue(shadowOf(view).wasDestroyCalled())
         session.fail()
         assertEquals(1, errors)
+        val failure = previewLogs().single { it["stage"] == "failed" }
+        assertEquals("rendererGone", failure["reason"])
+        assertEquals("true", failure["crashed"])
         assertEquals(410, session.assets.intercept(session.assets.entryUrl, mainFrame = true).statusCode)
         verify(exactly = 0) { source.close() }
     }

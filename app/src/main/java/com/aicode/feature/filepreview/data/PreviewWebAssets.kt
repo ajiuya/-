@@ -31,7 +31,7 @@ internal class PreviewWebAssets(
     private val assets: AssetManager,
     private val dark: Boolean,
     private val entryMime: String = "",
-    private val onError: () -> Unit,
+    private val onError: (Int) -> Unit,
 ) : AutoCloseable {
     private val token = UUID.randomUUID().toString()
     private val host = "preview-$token.invalid"
@@ -111,7 +111,7 @@ internal class PreviewWebAssets(
             val fragment = URI(url).rawFragment
             if (fragment == null) resolved else "$resolved#${Uri.decode(fragment)}"
         } catch (_: Exception) {
-            if (!source.valid.value) reportError()
+            if (!source.valid.value) reportError(410)
             null
         }
     }
@@ -129,7 +129,7 @@ internal class PreviewWebAssets(
                     source.checkCurrent()
                     response(assetMime(route.name), bytes, checkSource = false)
                 } catch (_: Exception) {
-                    reportError()
+                    reportError(404)
                     failure(404)
                 }
             }
@@ -170,10 +170,10 @@ internal class PreviewWebAssets(
                 response(mime, bytes)
             }
         } catch (_: PreviewResourceTooLarge) {
-            if (mainFrame) reportError()
+            if (mainFrame) reportError(413)
             failure(413)
         } catch (_: Exception) {
-            if (mainFrame || !source.valid.value) reportError()
+            if (mainFrame || !source.valid.value) reportError(404)
             failure(404)
         }
     }
@@ -246,12 +246,12 @@ internal class PreviewWebAssets(
     private fun isAvailable(): Boolean = !closed.get() && source.valid.value
 
     private fun failDocument(status: Int): WebResourceResponse {
-        reportError()
+        reportError(status)
         return failure(status)
     }
 
-    private fun reportError() {
-        if (!closed.get() && errorReported.compareAndSet(false, true)) onError()
+    private fun reportError(status: Int) {
+        if (!closed.get() && errorReported.compareAndSet(false, true)) onError(status)
     }
 
     override fun close() {
