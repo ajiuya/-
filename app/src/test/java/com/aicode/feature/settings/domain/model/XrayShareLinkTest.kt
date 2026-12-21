@@ -42,6 +42,34 @@ class XrayShareLinkTest {
     }
 
     @Test
+    fun vmessDisabledCertificateFlagsAndEmptyExtensionsPreserveOutbound() {
+        val expected = XrayNode.parse(vmessLink { put("tls", "tls") }).outbound()
+        for (flag in listOf(JsonPrimitive("0"), JsonPrimitive("false"), JsonPrimitive(0), JsonPrimitive(false))) {
+            val link = vmessLink {
+                put("tls", "tls"); put("insecure", flag); put("allowInsecure", false)
+                put("pcs", ""); put("vcn", "")
+            }
+            assertEquals(expected, XrayNode.parse(link).outbound())
+        }
+    }
+
+    @Test
+    fun vmessRejectsUnsafeFlagsAndUnsupportedExtensions() {
+        for (link in listOf(
+            vmessLink { put("insecure", "1"); put("allowInsecure", 0) },
+            vmessLink { put("tls", "tls"); put("allowInsecure", false); put("insecure", true) },
+            vmessLink { put("tls", "tls"); put("allowInsecure", true); put("insecure", false) },
+            vmessLink { put("insecure", "unknown") }
+        )) assertRejected(link, XrayNode.UnsupportedSecurity::class.java)
+        for (key in listOf("pcs", "vcn")) {
+            assertRejected(vmessLink { put(key, "value") }, UnsupportedOperationException::class.java)
+            assertRejected(vmessLink { put(key, " ") }, UnsupportedOperationException::class.java)
+            assertRejected(vmessLink { put(key, false) })
+        }
+        assertRejected(vmessLink { put("unknown", "") }, UnsupportedOperationException::class.java)
+    }
+
+    @Test
     fun vmessTcpHttpPreservesIpv6EndpointAndRequestHeader() {
         val outbound = XrayNode.parse(vmessLink {
             put("add", "[2001:db8::8]"); put("port", "80"); put("fp", "chrome")
@@ -377,6 +405,10 @@ class XrayShareLinkTest {
         val payload = String(Base64.getDecoder().decode(vmessLink().substringAfter("://")), Charsets.UTF_8)
         for (json in listOf(payload.dropLast(1) + ",\"port\":443}", payload + "{}", payload.replace("\"8080\"", "[8080]"))) {
             assertRejected("vmess://" + Base64.getEncoder().encodeToString(json.toByteArray()))
+        }
+        for (key in listOf("insecure", "pcs", "vcn")) {
+            val duplicate = payload.dropLast(1) + ""","$key":"","$key":""}"""
+            assertRejected("vmess://" + Base64.getEncoder().encodeToString(duplicate.toByteArray()))
         }
         for (raw in listOf(
             vmessLink { put("aid", 1) },
