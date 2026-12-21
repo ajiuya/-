@@ -71,6 +71,7 @@ class InlineHtmlAttachmentTest {
         val fullscreen = mutableListOf<PreviewRequest>()
         val pages = mutableListOf<WebView>()
         val active = mutableStateOf(true)
+        val session = mutableStateOf("chat")
         val host = InlineHtmlHost { fullscreen.add(it) }
         val viewport = Rect(0f, 0f, 360f, 620f)
         val preview = activity.getString(R.string.chat_html_preview)
@@ -81,6 +82,9 @@ class InlineHtmlAttachmentTest {
             ?.getAllSemanticsNodes(mergingEnabled = true).orEmpty()
         fun SemanticsNode.hasText(text: String) = config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text }
         fun node(text: String) = nodes().single { it.hasText(text) }
+        fun fullscreenButton() = nodes().single {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(maximize) == true
+        }
         fun click(target: SemanticsNode) = assertTrue(requireNotNull(target.config[SemanticsActions.OnClick].action).invoke())
         fun await(condition: () -> Boolean) {
             repeat(180) {
@@ -91,6 +95,7 @@ class InlineHtmlAttachmentTest {
                 view.layout(0, 0, 360, 620)
                 (view.getChildAt(0) as? ViewRootForTest)?.measureAndLayoutForTest()
                 if (condition()) return
+                Thread.sleep(1)
             }
             fail("UI did not settle: ${pages.size} pages, ${nodes().map { it.config }}")
         }
@@ -107,6 +112,7 @@ class InlineHtmlAttachmentTest {
             assertEquals("text/plain", request.mimeType)
             assertEquals("", request.recordedLocalPath)
             assertEquals(snapshot.path, request.cachedPath)
+            assertTrue(request.literalPath)
             val html = requireNotNull(request.cachedHtml)
             assertEquals("<b>sent</b>", html.openRead().bufferedReader().use { it.readText() })
             fullscreen.clear()
@@ -134,7 +140,7 @@ class InlineHtmlAttachmentTest {
             view.setContent {
                 CompositionLocalProvider(
                     LocalDensity provides Density(1f), LocalInlineHtmlHost provides host,
-                    LocalInlineHtmlSession provides "chat", LocalInlineHtmlActive provides active.value,
+                    LocalInlineHtmlSession provides session.value, LocalInlineHtmlActive provides active.value,
                     LocalAttachmentOpener provides AttachmentOpener { opened.add(it) },
                 ) {
                     AIEditorTheme(darkTheme = false) {
@@ -145,9 +151,32 @@ class InlineHtmlAttachmentTest {
             }
             activity.setContentView(view)
             await { nodes().any { it.hasText("Page") } }
+            assertNull(fullscreenButton().config.getOrNull(SemanticsProperties.Disabled))
+            click(fullscreenButton())
+            active.value = false
+            await { fullscreenButton().config.getOrNull(SemanticsProperties.Disabled) != null }
+            host.viewport = viewport.copy(bottom = fullscreenButton().boundsInWindow.bottom)
+            active.value = true
+            await { fullscreenButton().config.getOrNull(SemanticsProperties.Disabled) == null }
+            assertTrue(fullscreen.isEmpty() && opened.isEmpty() && pages.isEmpty())
+            val button = fullscreenButton()
+            click(button)
+            click(button)
+            await { fullscreen.isNotEmpty() || opened.isNotEmpty() }
+            assertFullscreen()
+            assertTrue(pages.isEmpty())
+            await { fullscreenButton().config.getOrNull(SemanticsProperties.Disabled) == null }
             clickAndAwaitOpen(node("Page"))
             assertFullscreen()
             assertTrue(pages.isEmpty())
+            session.value = "fork"
+            await { fullscreenButton().config.getOrNull(SemanticsProperties.Disabled) == null }
+            clickAndAwaitOpen(fullscreenButton())
+            assertEquals(files.first(), opened.single())
+            assertTrue(fullscreen.isEmpty() && pages.isEmpty())
+            opened.clear()
+            await { nodes().none { it.hasText(source) } }
+            session.value = "chat"
             host.viewport = viewport
             await { pages.size == 1 }
             checkCard()
@@ -162,9 +191,7 @@ class InlineHtmlAttachmentTest {
             checkCard()
             click(node(preview))
             await { pages.size == 2 }
-            clickAndAwaitOpen(nodes().single {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(maximize) == true
-            })
+            clickAndAwaitOpen(fullscreenButton())
             active.value = false
             await { shadowOf(pages[1]).wasDestroyCalled() }
             assertFullscreen()
@@ -173,6 +200,7 @@ class InlineHtmlAttachmentTest {
             checkCard()
             controller.pause()
             await { shadowOf(pages[2]).wasDestroyCalled() }
+            assertNotNull(fullscreenButton().config.getOrNull(SemanticsProperties.Disabled))
             checkCard(paused = true)
             controller.resume()
             await { pages.size == 4 }

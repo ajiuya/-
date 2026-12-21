@@ -151,6 +151,32 @@ class PreviewWebAssetsTest {
         assertEquals(403, web.intercept(base + "data.json", mainFrame = true).statusCode)
     }
 
+    @Test fun htmlSnapshotWithPercentInItsNameLoadsOnlyItsOwnEntryAndAnchors() {
+        val cache = context.cacheDir.canonicalFile
+        val snapshot = File.createTempFile("preview_", ".copy", cache).apply { writeText("<b>sent</b>") }
+        try {
+            for (name in listOf("完成100%.html", "report%20v2.HTML")) {
+                val paths = PreviewPaths.entry("~/workspace/$name", literal = true)
+                PreviewSource(paths, snapshot.length(), Job(), null, null, snapshot, cache) {}.use { actual ->
+                    PreviewWebAssets(actual, actual.entryPath, false, context.assets, false) { errors++ }.use { web ->
+                        assertEquals(name, Uri.parse(web.entryUrl).lastPathSegment)
+                        val response = web.intercept(web.entryUrl, mainFrame = true)
+                        assertEquals(200, response.statusCode)
+                        assertEquals("text/html", response.mimeType)
+                        assertEquals("<b>sent</b>", response.data.bufferedReader().use { it.readText() })
+                        assertTrue(web.isCurrentAnchor(web.entryUrl + "#part"))
+                        assertEquals(paths.entry + "#part", web.localLink(web.entryUrl + "#part"))
+                        val other = web.entryUrl.substringBeforeLast('/') + "/other%2520name.html"
+                        assertEquals(PreviewWebRoute.Denied, web.classify(other))
+                    }
+                }
+            }
+            assertEquals(0, errors)
+        } finally {
+            snapshot.delete()
+        }
+    }
+
     @Test fun xhtmlEntryKeepsItsRealDocumentMime() {
         val web = session(path = "/root/workspace/site/index.xhtml")
         every { source.openRead(any()) } answers {

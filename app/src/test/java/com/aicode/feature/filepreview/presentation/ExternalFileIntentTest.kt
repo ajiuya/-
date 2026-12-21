@@ -128,13 +128,13 @@ class ExternalFileIntentTest {
             val sent = "<p>sent</p>"
             val snapshot = File(cache, "sent.copy").apply { writeText("<p>edit</p>") }
             val resolver = application.contentResolver
-            for ((name, expected) in listOf(
-                "report%20v2.HTML" to "report%20v2.HTML",
-                "海".repeat(84) + ".XHTML" to "海".repeat(83) + ".XHTML",
-                "海".repeat(83) + "\uD842\uDFB7.HTML" to "海".repeat(83) + ".HTML",
-                "a".repeat(154) + "\uD842\uDFB7.HTML" to "a".repeat(154) + ".HTML",
+            for ((paths, expected) in listOf(
+                PreviewPaths.entry("~/workspace/report%20v2.HTML") to "report%20v2.HTML",
+                PreviewPaths.entry("~/workspace/完成100%.html", literal = true) to "完成100%.html",
+                PreviewPaths.entry("~/workspace/" + "海".repeat(84) + ".XHTML") to "海".repeat(83) + ".XHTML",
+                PreviewPaths.entry("~/workspace/" + "海".repeat(83) + "\uD842\uDFB7.HTML") to "海".repeat(83) + ".HTML",
+                PreviewPaths.entry("~/workspace/" + "a".repeat(154) + "\uD842\uDFB7.HTML") to "a".repeat(154) + ".HTML",
             )) {
-                val paths = PreviewPaths.entry("~/workspace/$name")
                 val html = CachedHtml(sent.toByteArray())
                 val source = PreviewSource(paths, snapshot.length(), Job(), null, null, snapshot, cache, html) {}
                 val (uri, displayName) = source.use {

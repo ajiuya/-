@@ -42,14 +42,14 @@ internal class PreviewWebAssets(
     private val errorReported = AtomicBoolean(false)
     private val streams = ConcurrentHashMap.newKeySet<InputStream>()
     private val documentPath = path.substringBefore('#')
-    val entryUrl: String = run {
+    private val entryUrlPath = run {
         val root = source.entryPath.substringBeforeLast('/', "") + "/"
         require(documentPath.startsWith(root))
         val relative = documentPath.removePrefix(root)
         require(relative.isNotEmpty())
-        val url = "$origin${prefix}files/${Uri.encode(relative, "/")}"
-        if ('#' in path) "$url#${Uri.encode(path.substringAfter('#'))}" else url
+        "${prefix}files/${Uri.encode(relative, "/")}"
     }
+    val entryUrl = "$origin$entryUrlPath" + if ('#' in path) "#${Uri.encode(path.substringAfter('#'))}" else ""
 
     internal fun classify(url: String): PreviewWebRoute {
         val uri = try {
@@ -80,9 +80,14 @@ internal class PreviewWebAssets(
         val relative = suffix.removePrefix("files/")
         val decoded = Uri.decode(relative)
         if (decoded.isEmpty() || decoded.startsWith('/') ||
-            decoded.any { it <= '\u001f' || it == '\u007f' || it in "\\%:?#" } ||
+            decoded.any { it <= '\u001f' || it == '\u007f' || it in "\\:?#" } ||
             decoded.split('/').any { it.isEmpty() || it == "." || it == ".." }
         ) return PreviewWebRoute.Denied
+        if ('%' in decoded) {
+            // 只有本次生成的入口 URL 能包含字面百分号；空相对路径指向已校验的入口自身。
+            if (documentPath != source.entryPath || rawPath != entryUrlPath) return PreviewWebRoute.Denied
+            return PreviewWebRoute.Local("")
+        }
         return PreviewWebRoute.Local(relative)
     }
 
@@ -90,8 +95,7 @@ internal class PreviewWebAssets(
         if (classify(url) !is PreviewWebRoute.Local) return false
         return try {
             val target = URI(url)
-            val entry = URI(entryUrl)
-            target.rawFragment != null && target.rawPath == entry.rawPath && target.rawQuery == entry.rawQuery
+            target.rawFragment != null && target.rawPath == entryUrlPath && target.rawQuery == null
         } catch (_: Exception) {
             false
         }

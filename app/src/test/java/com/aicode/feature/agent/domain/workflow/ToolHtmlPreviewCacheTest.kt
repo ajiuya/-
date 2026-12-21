@@ -47,6 +47,19 @@ class ToolHtmlPreviewCacheTest {
         assertFalse(ToolHtmlPreviewCache.eligible(item.copy(sizeBytes = PreviewLimits.TEXT_BYTES + 1L)))
     }
 
+    @Test fun percentInAnAttachmentPathIsPartOfTheSentName() = runBlocking {
+        original.writeText(html)
+        for (name in listOf("完成100%.html", "report%20v2.html")) {
+            val path = "~/workspace/site/$name"
+            val file = publish(listOf(item.copy(containerPath = path))).single()
+            requireNotNull(open(file)).use { source ->
+                assertEquals(path, source.entryPath)
+                assertEquals(name, source.cachedHtmlName)
+                assertEquals(html, source.openRead().bufferedReader().use { it.readText() })
+            }
+        }
+    }
+
     @Test fun mixedAttachmentsPreserveOrderAndMetadataAndOpenOnlyTheirOwnSnapshot() = runBlocking {
         original.writeText(html)
         val items = listOf(item, item.copy(containerPath = "other.txt"), item.copy(containerPath = "last.XHTML"))

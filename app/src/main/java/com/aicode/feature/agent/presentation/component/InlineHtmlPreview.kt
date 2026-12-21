@@ -131,7 +131,7 @@ private fun InlineHtmlContent(
     val inset = LocalInlineHtmlBottomInset.current
     val inViewport by remember(inset) { derivedStateOf { host.visible(bounds, inset) } }
     val visible = active && inViewport
-    // 文件卡片可能先于下方网页进入视口；点击只需校验副本，不要启动屏外网页。
+    // 卡片和全屏按钮可能先于网页进入视口；点击只需校验副本，不要启动屏外网页。
     val load = !unavailable && (visible || openRequested)
     var source by remember(load) { mutableStateOf<PreviewSource?>(null) }
     if (load) LaunchedEffect(Unit) {
@@ -151,20 +151,20 @@ private fun InlineHtmlContent(
         }
     }
     val current = source
-    fun openFullscreen() {
-        when {
-            unavailable || current?.valid?.value == false -> openOriginal(attachment)
-            current != null -> host.fullscreen(PreviewRequest(
-                attachment.containerPath, attachment.fileName, attachment.mimeType,
-                cachedPath = requireNotNull(current.cachedPath), cachedHtml = current.cachedHtml,
-            ))
-            active -> openRequested = true
-        }
+    fun requestFullscreen() {
+        if (active) openRequested = true
     }
-    MessageAttachmentRow(attachment) { openFullscreen() }
+    MessageAttachmentRow(attachment) { requestFullscreen() }
     if (openRequested && (current != null || unavailable)) LaunchedEffect(Unit) {
         openRequested = false
-        openFullscreen()
+        if (current == null || !current.valid.value) {
+            openOriginal(attachment)
+        } else {
+            host.fullscreen(PreviewRequest(
+                attachment.containerPath, attachment.fileName, attachment.mimeType,
+                cachedPath = requireNotNull(current.cachedPath), cachedHtml = current.cachedHtml, literalPath = true,
+            ))
+        }
     }
     if (unavailable) return
     val density = LocalDensity.current
@@ -175,7 +175,7 @@ private fun InlineHtmlContent(
             HtmlTab(R.string.chat_html_preview, !showSource) { selectSource(false) }
             HtmlTab(R.string.chat_html_source, showSource) { selectSource(true) }
             Spacer(Modifier.weight(1f))
-            IconButton(enabled = current != null, onClick = ::openFullscreen) {
+            IconButton(enabled = active && !openRequested, onClick = ::requestFullscreen) {
                 Icon(FeatherIcons.Maximize, stringResource(R.string.chat_html_fullscreen, attachment.fileName),
                     modifier = Modifier.size(Spacing.lg))
             }

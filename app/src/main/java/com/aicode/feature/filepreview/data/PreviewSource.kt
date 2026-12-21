@@ -351,20 +351,28 @@ internal class PreviewSource internal constructor(
 }
 
 internal class PreviewPaths private constructor(val entry: String, val root: String, val originalName: String) {
+    private val prefix = root.trimEnd('/') + "/"
+
+    // 入口和目录前缀已是文件系统路径，只有链接提供的部分需要 URL 解码。
+    private fun decodeResource(path: String): String = when {
+        path == entry -> entry
+        path.startsWith(prefix) -> prefix + decode(path.removePrefix(prefix))
+        else -> decode(path)
+    }
+
     fun resolve(relative: String, basePath: String): String {
         val base = basePath.substringBefore('#')
-        if (!within(base) || decode(base) != base || base.split('/').any { it == "." || it == ".." }) {
+        if (!base.startsWith(prefix) || decodeResource(base) != base || base.split('/').any { it == "." || it == ".." }) {
             throw IOException("Base path outside preview root")
         }
         val fragment = relative.indexOf('#').takeIf { it >= 0 }?.let { relative.substring(it) }.orEmpty()
         val rawPath = relative.substringBefore('#')
         if (rawPath.isEmpty()) return base + fragment
-        val path = decode(rawPath)
+        val path = decodeResource(rawPath)
         if (path.startsWith("//") || path == "~" || path == "~/" || SCHEME.containsMatchIn(path)) {
             throw IOException("External preview resource is not allowed")
         }
         val absolute = path.startsWith('/') || path.startsWith("~/")
-        val prefix = root.trimEnd('/') + "/"
         val suffix = if (absolute) {
             if (!path.startsWith(prefix)) throw IOException("Resource outside preview root")
             path.removePrefix(prefix)
@@ -383,14 +391,12 @@ internal class PreviewPaths private constructor(val entry: String, val root: Str
         return prefix + parts.joinToString("/") + fragment
     }
 
-    private fun within(path: String): Boolean = path.startsWith(root.trimEnd('/') + "/")
-
     companion object {
         private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 
-        fun entry(path: String): PreviewPaths {
+        fun entry(path: String, literal: Boolean = false): PreviewPaths {
             val original = path.trim()
-            val decoded = decode(original)
+            val decoded = decode(original, literal = literal)
             if (decoded.isBlank() || decoded.contains('#') || decoded.startsWith("//") || SCHEME.containsMatchIn(decoded)) {
                 throw IOException("Invalid preview entry path")
             }
@@ -413,10 +419,11 @@ internal class PreviewPaths private constructor(val entry: String, val root: Str
             return PreviewPaths(entry, entry.substringBeforeLast('/').ifEmpty { "/" }, original.substringAfterLast('/'))
         }
 
-        private fun decode(path: String): String {
+        private fun decode(path: String, literal: Boolean = false): String {
             if (path.any { it == '\\' || it.code < 32 || it.code == 127 } || path.contains('?')) {
                 throw IOException("Invalid preview path")
             }
+            if (literal) return path
             val decoded = try {
                 URLDecoder.decode(path.replace("+", "%2B"), "UTF-8")
             } catch (failure: IllegalArgumentException) {

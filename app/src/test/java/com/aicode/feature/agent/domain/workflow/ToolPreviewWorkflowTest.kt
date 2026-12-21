@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.workflow
 
 import android.content.Context
 import android.os.SystemClock
+import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.model.AgentImage
@@ -57,6 +58,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -197,21 +201,34 @@ class ToolPreviewWorkflowTest {
     private val htmlCache get() = File(app.cacheDir, ToolHtmlPreviewCache.DIRECTORY)
     private val htmlCacheFiles get() = if (htmlCache.exists()) requireNotNull(htmlCache.listFiles()) else emptyArray<File>()
 
-    private suspend fun executeHtml(native: Boolean = true, name: String? = null): AgentEvent.ToolCallFinished {
-        val path = htmlCard.containerPath
+    private suspend fun executeHtml(native: Boolean = true, name: String? = null): AgentEvent.ToolCallFinished =
+        executeFiles(listOf(htmlCard), name?.let { listOf(it) }, native)
+
+    private fun htmlPages(directory: String = "~/workspace/site") = List(10) { index ->
+        val original = temporary.newFile("source-$index.copy").apply { writeText("<p>private-preview-body-$index</p>") }
+        val name = "page-$index.html"
+        AgentAttachment(name, "$directory/$name", original.absolutePath, "text/plain", original.length(), false)
+    }
+
+    private suspend fun executeFiles(
+        cards: List<AgentAttachment>, names: List<String>? = null, native: Boolean = true
+    ): AgentEvent.ToolCallFinished {
         every { FileLogger.i(any(), any()) } returns Unit
-        every { files.exists(path) } returns true
-        every { files.isFile(path) } returns true
-        every { files.fileSize(path) } returns htmlCard.sizeBytes
-        every { files.toDisplayPath(path) } returns path
-        every { files.copyToLocal(path) } returns File(htmlCard.localPath)
+        cards.distinctBy { it.containerPath }.forEach { card ->
+            val path = card.containerPath
+            every { files.exists(path) } returns true
+            every { files.isFile(path) } returns true
+            every { files.fileSize(path) } returns card.sizeBytes
+            every { files.toDisplayPath(path) } returns path
+            every { files.copyToLocal(path) } returns File(card.localPath)
+        }
         val sendFile = SendFileTool(files, mockk {
             every { sendFileMaxSizeMbFlow } returns flowOf(1)
             coEvery { sendFileMaxSizeMb() } returns 1
         })
         val args = buildMap {
-            put("paths", JsonArray(listOf(JsonPrimitive(path))))
-            if (name != null) put("names", JsonArray(listOf(JsonPrimitive(name))))
+            put("paths", JsonArray(cards.map { JsonPrimitive(it.containerPath) }))
+            if (names != null) put("names", JsonArray(names.map { JsonPrimitive(it) }))
         }
         val tool = if (native) sendFile else ImageTool(sendFile.name, sendFile.execute(args))
         return execute(tool, args = args).single()
@@ -308,6 +325,76 @@ class ToolPreviewWorkflowTest {
             assertFalse(event.result, event.isError)
             assertEquals(expected, event.attachments)
             assertTrue(htmlCacheFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun nativeSendFileFitsTenHtmlCardsByRestoringOnlyNecessaryFileNames() = runBlocking {
+        withTimeout(10_000) {
+            val originals = htmlPages()
+            val names = "甲乙丙丁戊己庚辛壬癸".map { it.toString().repeat(700) }
+            val requested = originals.mapIndexed { i, card -> card.copy(fileName = names[i]) }
+            assertNull(MessagePersistenceUseCase.encodeAttachmentsIfFits(requested))
+
+            val event = executeFiles(originals, names)
+            assertFalse(event.result, event.isError)
+            val cards = event.attachments
+            assertEquals(10, cards.size)
+            val encoded = requireNotNull(MessagePersistenceUseCase.encodeAttachmentsIfFits(cards))
+            assertTrue(encoded.toByteArray().size <= 20_000)
+            assertEquals(cards, Json.decodeFromString<List<AgentAttachment>>(encoded))
+            val plain = cards.map { it.copy(inlineHtmlId = null) }
+            assertTrue(plain.indices.any { plain[it] == originals[it] })
+            assertTrue(plain.indices.any { plain[it] == requested[it] })
+
+            val message = requests.last().filterIsInstance<AgentMessage.ToolResultMessage>().single()
+            assertEquals(event.result, message.result)
+            val data = Json.parseToJsonElement(message.result).jsonObject.getValue("data").jsonObject
+            val returned = data.getValue("files").jsonArray
+            assertEquals(JsonPrimitive(10), data["file_count"])
+            assertEquals(10, returned.size)
+            val content = data.getValue("content").jsonPrimitive.content
+            cards.forEachIndexed { i, card ->
+                assertTrue(plain[i] == originals[i] || plain[i] == requested[i])
+                assertEquals(JsonPrimitive(card.fileName), returned[i].jsonObject["name"])
+                assertEquals(JsonPrimitive(card.containerPath), returned[i].jsonObject["path"])
+                assertTrue(content.contains(card.fileName))
+                if (plain[i] == originals[i]) assertFalse(content.contains(names[i]))
+                card.inlineHtmlId?.let { assertFalse(message.result.contains(it)) }
+            }
+            assertFalse(message.result.contains("local_path"))
+            assertFalse(message.result.contains(temporary.root.absolutePath))
+            assertFalse(message.result.contains("private-preview-body"))
+            assertEquals(cards.mapNotNull { it.inlineHtmlId }.sorted(), htmlCacheFiles.map { it.nameWithoutExtension }.sorted())
+        }
+    }
+
+    @Test
+    fun nativeSendFileKeepsShortAliasAndDoesNotMergeCardsAfterNameFallback() = runBlocking {
+        withTimeout(10_000) {
+            every { app.cacheDir } returns temporary.newFile("blocked-cache")
+            val names = listOf("Quarterly report", htmlCard.fileName, "页".repeat(7_000))
+            val event = executeFiles(List(names.size) { htmlCard }, names)
+            assertFalse(event.result, event.isError)
+            assertEquals(listOf(htmlCard.copy(fileName = names.first()), htmlCard, htmlCard), event.attachments)
+        }
+    }
+
+    @Test
+    fun nativeSendFileRejectsWholeBatchWhenPathsAloneExceedAttachmentBudget() = runBlocking {
+        withTimeout(10_000) {
+            val hint = "Shorten the file paths or send the files in smaller batches."
+            every { app.getString(R.string.agent_send_file_metadata_too_large) } returns hint
+            val directory = "~/workspace" + ("/" + "长".repeat(75)).repeat(10)
+            val originals = htmlPages(directory)
+            assertNull(MessagePersistenceUseCase.encodeAttachmentsIfFits(originals))
+
+            val event = executeFiles(originals)
+            assertTrue(event.isError)
+            assertEquals(ToolResult.Error(hint, "SEND_FILE_METADATA_TOO_LARGE").toTransportString(), event.result)
+            assertTrue(event.attachments.isEmpty())
+            assertTrue(htmlCacheFiles.isEmpty())
+            assertEquals(event.result, requests.last().filterIsInstance<AgentMessage.ToolResultMessage>().single().result)
         }
     }
 

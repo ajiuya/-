@@ -419,6 +419,7 @@
     <string name="agent_input_budget_exceeded">Context exceeds the model input budget. Shorten the input or reduce tool definitions.</string>
     <string name="agent_output_budget_insufficient">The remaining output budget cannot fit the selected thinking budget and response. Shorten the context or choose another model or thinking level, then retry.</string>
     <string name="agent_response_storage_truncated">The response was too long to save in full. Review the saved text before deciding whether to continue.</string>
+    <string name="agent_send_file_metadata_too_large">The attachment details are too long. No files were sent. Shorten the file paths or send the files in smaller batches.</string>
     <string name="agent_llm_call_failed">LLM call failed: %1$s</string>
     <string name="agent_error_stream_eof">Unexpected end of stream (EOF)</string>
     <string name="agent_error_http2_cancel">HTTP/2 response stream reset (CANCEL)</string>

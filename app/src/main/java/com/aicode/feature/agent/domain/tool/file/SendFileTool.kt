@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.tool.ParameterType
 import com.aicode.feature.agent.domain.tool.ToolCapability
 import com.aicode.feature.agent.domain.tool.ToolParameter
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
 import kotlinx.coroutines.CoroutineScope
@@ -17,7 +18,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.URLConnection
 import javax.inject.Inject
@@ -116,39 +116,19 @@ class SendFileTool @Inject constructor(
                 val rawName = path.substringAfterLast('/').ifBlank { path }
                 // 显示名允许自定义；MIME 类型必须按原始文件名推断，自定义名缺后缀/加前缀都不影响类型识别。
                 val displayName = names.getOrNull(index)?.takeIf { it.isNotBlank() } ?: rawName
-                JsonObject(
-                    mapOf(
-                        "path" to JsonPrimitive(fileAccess.toDisplayPath(path)),
-                        "local_path" to JsonPrimitive(fileAccess.copyToLocal(path).absolutePath),
-                        "name" to JsonPrimitive(displayName),
-                        "mime_type" to JsonPrimitive(guessMimeType(rawName)),
-                        "size_bytes" to JsonPrimitive(fileAccess.fileSize(path)),
-                        "is_image" to JsonPrimitive(guessMimeType(rawName).startsWith("image/"))
-                    )
+                val mimeType = guessMimeType(rawName)
+                AgentAttachment(
+                    fileName = displayName,
+                    containerPath = fileAccess.toDisplayPath(path),
+                    localPath = fileAccess.copyToLocal(path).absolutePath,
+                    mimeType = mimeType,
+                    sizeBytes = fileAccess.fileSize(path),
+                    isImage = mimeType.startsWith("image/")
                 )
             }
 
-            FileLogger.i(TAG, "sendFile 成功: ${paths.size} 个文件 ${paths.joinToString(", ") { fileAccess.toDisplayPath(it) }}")
-            ToolResult.Success(
-                JsonObject(
-                    mapOf(
-                        "content" to JsonPrimitive(
-                            buildString {
-                                append("已发送 ${files.size} 个文件：")
-                                files.forEach { file ->
-                                    append('\n')
-                                    append("- ")
-                                    append(file["name"]?.jsonPrimitive?.contentOrNull)
-                                    append("：")
-                                    append(file["path"]?.jsonPrimitive?.contentOrNull)
-                                }
-                            }
-                        ),
-                        "files" to JsonArray(files),
-                        "file_count" to JsonPrimitive(files.size)
-                    )
-                )
-            )
+            FileLogger.i(TAG, "sendFile 文件校验通过: ${files.size} 个文件 ${files.joinToString(", ") { it.containerPath }}")
+            sendFileResult(files)
         } catch (e: Exception) {
             FileLogger.e(TAG, "sendFile 异常", e)
             ToolResult.Error(e.message ?: "发送文件失败", "SEND_FILE_ERROR")
@@ -177,4 +157,28 @@ class SendFileTool @Inject constructor(
         /** 设置未就绪前的回退值，与偏好设置里的默认值一致。 */
         const val DEFAULT_MAX_FILE_SIZE_MB = 100
     }
+}
+
+internal fun sendFileResult(files: List<AgentAttachment>): ToolResult.Success {
+    val content = buildString {
+        append("已发送 ${files.size} 个文件：")
+        files.forEach { append("\n- ${it.fileName}：${it.containerPath}") }
+    }
+    val metadata = files.map { file ->
+        JsonObject(
+            mapOf(
+                "path" to JsonPrimitive(file.containerPath),
+                "local_path" to JsonPrimitive(file.localPath),
+                "name" to JsonPrimitive(file.fileName),
+                "mime_type" to JsonPrimitive(file.mimeType),
+                "size_bytes" to JsonPrimitive(file.sizeBytes),
+                "is_image" to JsonPrimitive(file.isImage)
+            )
+        )
+    }
+    return ToolResult.Success(JsonObject(mapOf(
+        "content" to JsonPrimitive(content),
+        "files" to JsonArray(metadata),
+        "file_count" to JsonPrimitive(files.size)
+    )))
 }

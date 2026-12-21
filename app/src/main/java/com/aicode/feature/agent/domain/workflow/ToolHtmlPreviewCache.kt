@@ -104,7 +104,7 @@ internal object ToolHtmlPreviewCache {
             val snapshot = File(root, "$id.copy")
             val bytes = readExact(snapshot, attachment.sizeBytes)
             if (identity(sessionId, messageId, index, attachment, bytes) != id) return null
-            val paths = PreviewPaths.entry(attachment.containerPath)
+            val paths = PreviewPaths.entry(attachment.containerPath, literal = true)
             PreviewSource(paths, attachment.sizeBytes, Job(), null, null, snapshot, root, CachedHtml(bytes)) {}
         }
     }
