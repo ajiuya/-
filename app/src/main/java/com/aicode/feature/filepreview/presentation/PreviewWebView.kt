@@ -8,10 +8,12 @@ import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.ClientCertRequest
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
@@ -44,6 +46,7 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.aicode.R
+import com.aicode.core.util.FileLogger
 import com.aicode.feature.filepreview.data.PreviewSource
 import com.aicode.feature.filepreview.data.PreviewWebAssets
 import com.aicode.feature.filepreview.data.PreviewWebRoute
@@ -58,6 +61,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+private const val HTML_TAG = "HtmlPreview"
+private val previewIds = AtomicLong()
+
+internal class HtmlPreviewLog(inline: Boolean) {
+    private val prefix = "id=${previewIds.incrementAndGet()} mode=${if (inline) "inline" else "fullscreen"}"
+    private val startedAt = SystemClock.elapsedRealtime()
+    private val stages = mutableSetOf<String>()
+
+    // 主文档响应来自拦截线程，页面回调来自主线程；每个阶段只记首次，关闭后忽略迟到事件。
+    @Synchronized
+    fun record(stage: String, fields: String = "") {
+        if ("closed" in stages || ("failed" in stages && stage != "closed") || !stages.add(stage)) return
+        val message = "$prefix stage=$stage elapsedMs=${SystemClock.elapsedRealtime() - startedAt}$fields"
+        if (stage == "failed" || stage == "consoleError") FileLogger.w(HTML_TAG, message)
+        else FileLogger.i(HTML_TAG, message)
+    }
+}
 
 @Composable
 internal fun PreviewWebView(
@@ -77,6 +98,7 @@ internal fun PreviewWebView(
     val externalLink by rememberUpdatedState(onExternalLink)
     val error by rememberUpdatedState(onError)
     val session = remember(source, path, markdown, mimeType, inline) {
+        val log = if (markdown) null else HtmlPreviewLog(inline)
         try {
             PreviewWebSession(
                 context, source, path, markdown, dark,
@@ -85,8 +107,10 @@ internal fun PreviewWebView(
                 onError = { error() },
                 mimeType = mimeType,
                 inline = inline,
+                log = log,
             )
         } catch (_: RuntimeException) {
+            log?.record("failed", " reason=create")
             null
         }
     }
@@ -112,7 +136,6 @@ private class InlinePreviewWebView(context: Context) : WebView(context) {
     private var lastY = 0f
 
     init {
-        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         // LazyColumn 测量时移除持焦点的网页会触发系统重新寻焦，导致 Compose 同步重测。
         isFocusable = false
@@ -151,6 +174,7 @@ internal class PreviewWebSession(
     mimeType: String = "",
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     inline: Boolean = false,
+    private val log: HtmlPreviewLog? = if (markdown) null else HtmlPreviewLog(inline),
 ) : AutoCloseable {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val closed = AtomicBoolean(false)
@@ -159,9 +183,15 @@ internal class PreviewWebSession(
     private val navigationGeneration = AtomicLong()
     private var started = false
     private var networkGuard: ScriptHandler? = null
-    internal val assets = PreviewWebAssets(source, path, markdown, context.assets, dark, mimeType, ::fail)
+    internal val assets = PreviewWebAssets(source, path, markdown, context.assets, dark, mimeType) { status ->
+        fail("assets code=$status")
+    }
     private val themedContext = ContextThemeWrapper(context, if (dark) R.style.Theme_AICode_WebView_Dark else R.style.Theme_AICode_WebView)
     internal val webView = (if (inline) InlinePreviewWebView(themedContext) else WebView(themedContext)).apply {
+        if (!markdown) {
+            // Chromium 会把 WRAP_CONTENT 的网页布局高度设为零，即使 Compose 已量出全屏尺寸，100vh 也会塌缩。
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
         settings.apply {
             javaScriptEnabled = false
             javaScriptCanOpenWindowsAutomatically = false
@@ -190,6 +220,11 @@ internal class PreviewWebSession(
         setBackgroundColor(if (dark) 0xFF0D1117.toInt() else 0xFFFFFFFF.toInt())
         setDownloadListener { _, _, _, _, _ -> }
         webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                if (log == null) return super.onConsoleMessage(message)
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) log.record("consoleError")
+                return true
+            }
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean = false
             override fun onPermissionRequest(request: PermissionRequest) { request.deny() }
             override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
@@ -217,8 +252,12 @@ internal class PreviewWebSession(
             }
         }
         webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
-                assets.intercept(request.url.toString(), request.method, request.isForMainFrame)
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val mainFrame = request.isForMainFrame
+                val response = assets.intercept(request.url.toString(), request.method, mainFrame)
+                if (mainFrame) log?.record("response", " status=${response.statusCode}")
+                return response
+            }
 
             @Deprecated("Legacy WebView callback")
             override fun shouldInterceptRequest(view: WebView, url: String): WebResourceResponse = assets.intercept(url)
@@ -249,20 +288,32 @@ internal class PreviewWebSession(
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = closed.get() || !assets.isCurrentAnchor(url)
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (url == null || assets.classify(url) !is PreviewWebRoute.Local) fail()
+                if (url == null || assets.classify(url) !is PreviewWebRoute.Local) fail("unexpectedNavigation")
+                else log?.record("pageStarted")
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                if (!closed.get()) log?.record("commitVisible",
+                    " entry=${isEntry(url)} width=${view.width} height=${view.height} shown=${view.isShown}" +
+                        " layoutHeight=${view.layoutParams?.height} contentHeight=${view.contentHeight}")
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (!closed.get()) log?.record("finished",
+                    " entry=${isEntry(url)} width=${view.width} height=${view.height} contentHeight=${view.contentHeight}")
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) fail()
+                if (request.isForMainFrame) fail("web code=${error.errorCode}")
             }
 
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-                if (request.isForMainFrame) fail()
+                if (request.isForMainFrame) fail("http code=${errorResponse.statusCode}")
             }
 
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
-                fail()
+                fail("ssl code=${error.primaryError}")
             }
 
             override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String?, realm: String?) {
@@ -273,34 +324,40 @@ internal class PreviewWebSession(
 
             override fun onSafeBrowsingHit(view: WebView, request: WebResourceRequest, threatType: Int, callback: android.webkit.SafeBrowsingResponse) {
                 callback.backToSafety(false)
-                fail()
+                fail("safeBrowsing code=$threatType")
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                fail()
+                fail("rendererGone crashed=${detail.didCrash()}")
                 return true
             }
         }
     }
 
+    private fun isEntry(url: String?): Boolean = url?.substringBefore('#') == assets.entryUrl.substringBefore('#')
+
     internal fun start() {
         if (started || closed.get()) return
         started = true
+        log?.record("start", " cached=${source.cachedPath != null}")
         try {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                fail()
+                fail("guardUnsupported")
                 return
             }
             networkGuard = WebViewCompat.addDocumentStartJavaScript(webView, NETWORK_GUARD, setOf(assets.origin))
             webView.settings.javaScriptEnabled = true
             webView.loadUrl(assets.entryUrl)
         } catch (_: Exception) {
-            fail()
+            fail(if (networkGuard == null) "guardRegistration" else "load")
         }
     }
 
-    internal fun fail() {
+    internal fun fail() = fail("sourceInvalid")
+
+    private fun fail(reason: String) {
         if (closed.get() || !errorReported.compareAndSet(false, true)) return
+        log?.record("failed", " reason=$reason")
         assets.close()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             close()
@@ -317,6 +374,7 @@ internal class PreviewWebSession(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        log?.record("closed")
         navigationGeneration.incrementAndGet()
         navigationScope.cancel()
         assets.close()
