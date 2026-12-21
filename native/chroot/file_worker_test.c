@@ -74,7 +74,7 @@ static struct {
     char path[FW_PATH + 1];
     uint64_t id;
     long fs_type;
-    bool synthetic_metadata, override_flags;
+    bool synthetic_metadata, override_flags, preserve_metadata;
     unsigned long flags;
     int fs_error;
     size_t fs_queries;
@@ -387,15 +387,19 @@ static long test_syscall(long number, ...)
             } else { identity->stx_uid = 0; identity->stx_gid = 0; }
         }
         if (!result && config_mount_count) {
+            uid_t original_uid = identity->stx_uid, original_gid = identity->stx_gid;
             identity->stx_uid = identity->stx_gid = 10445;
-            for (size_t i = 0; i < config_mount_count; ++i)
-                if (identity->stx_mnt_id == config_mounts[i].id && config_mounts[i].synthetic_metadata) {
+            for (size_t i = 0; i < config_mount_count; ++i) if (identity->stx_mnt_id == config_mounts[i].id) {
+                if (config_mounts[i].preserve_metadata) {
+                    identity->stx_uid = original_uid; identity->stx_gid = original_gid;
+                } else if (config_mounts[i].synthetic_metadata) {
                     identity->stx_uid = identity->stx_gid = 1023;
                     if (S_ISDIR(identity->stx_mode)) {
                         identity->stx_mode = S_IFDIR | 02770;
                         identity->stx_nlink = shared_mock.directory_nlink;
                     } else if (S_ISREG(identity->stx_mode)) identity->stx_mode = S_IFREG | 0660;
                 }
+            }
         }
         if (!result && shared_mock.active && identity->stx_ino == (uint64_t)shared_mock.changed_ino &&
             makedev(identity->stx_dev_major, identity->stx_dev_minor) == shared_mock.changed_dev) {
@@ -544,9 +548,10 @@ static int test_text_paths(void)
     CHECK(fw_path_valid(path) == 0);
     path[used++] = 'x'; path[used] = 0;
     CHECK(fw_path_valid(path) == -1 && errno == ENAMETOOLONG);
-    static const char *const reserved[] = { "/proc", "/proc/self/fd/8", "/dev", "/dev/null", "/sys/x", "/tmp", "/tmp/x", "/run", "/run/ajiu-file-worker" };
+    static const char *const reserved[] = { "/proc", "/proc/self/fd/8", "/dev", "/dev/null", "/sys/x", "/run", "/run/ajiu-file-worker" };
     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); ++i) CHECK(fw_reserved(reserved[i]));
-    CHECK(!fw_reserved("/procure") && !fw_reserved("/root/tmp") && !fw_reserved("/runner"));
+    CHECK(!fw_reserved("/procure") && !fw_reserved("/root/tmp") && !fw_reserved("/tmp") &&
+        !fw_reserved("/tmp/preview.html") && !fw_reserved("/runner"));
     CHECK(fw_below("/root/workspace/x", "/root/workspace"));
     CHECK(fw_below("/root/workspace", "/root/workspace"));
     CHECK(!fw_below("/root/workspace-other", "/root/workspace"));
@@ -683,6 +688,11 @@ static int test_mount_parser_policy(void)
         info.flags == (ST_RDONLY | ST_NOSUID) && !strcmp(info.path, "/"));
     char escaped[] = "42 2 8:2 /some\\040source /root/workspace/a\\040b rw - ext4 /source rw";
     CHECK(fw_mount_line(escaped, &info) == 0 && !strcmp(info.path, "/root/workspace/a b"));
+    char tmpfs[] = "43 1 0:2 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw";
+    CHECK(fw_mount_line(tmpfs, &info) == 0);
+    CHECK(info.tmpfs && info.tmpfs_root && info.flags == (ST_NOSUID | ST_NODEV | ST_NOEXEC) && !strcmp(info.path, "/tmp"));
+    char disk_tmp[] = "44 1 0:3 / /tmp rw,nosuid,nodev,noexec - ext4 /dev/block/data rw";
+    CHECK(fw_mount_line(disk_tmp, &info) == 0 && !info.tmpfs);
     char slash[] = "42 2 8:2 / /root/workspace/a\\134b rw - ext4 /source rw";
     CHECK(fw_mount_line(slash, &info) == 0 && !strcmp(info.path, "/root/workspace/a\\b"));
     static const char *const invalid[] = { "", "1 2 3", "x 2 8:2 / / rw - ext4 / rw", "0 2 8:2 / / rw - ext4 / rw",
@@ -710,7 +720,7 @@ static int test_mount_parser_policy(void)
     }
     CHECK(fw_mount_class("/root/.aicode/credentials", &ro) == 0);
     CHECK(fw_mount_class("/root/.aicode/plugins/child", &ro) == 0);
-    CHECK(fw_mount_class("/tmp", &ro) == 0 && fw_mount_class("/data/user/0/com.moli", &ro) == 0);
+    CHECK(fw_mount_class("/tmp", &ro) == 1 && !ro && fw_mount_class("/data/user/0/com.moli", &ro) == 0);
     struct fw_context *ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
     CHECK(fw_add_boundary(ctx, 1, 99, "/") == 0 && fw_add_boundary(ctx, 2, 1, "/root") == 0);
     CHECK(fw_add_boundary(ctx, 3, 2, "/root/workspace") == 0);
@@ -985,10 +995,10 @@ static void test_foreign_preserved(int directory, const char *name)
     CHECK(read(fd, bytes, sizeof(bytes)) == 17 && !memcmp(bytes, "foreign-preserved", 17));
     CHECK(close(fd) == 0);
 }
-static void test_list_contents(struct fw_context *ctx, const char *const *names, size_t count)
+static void test_list_contents(struct fw_context *ctx, const char *path, const char *const *names, size_t count)
 {
     unsigned char request[16]; struct fw_output payload = { .bytes = request };
-    CHECK(fw_text(&payload, "/") == 0);
+    CHECK(fw_text(&payload, path) == 0);
     unsigned char *bytes = calloc(1, FW_FRAME); CHECK(bytes != NULL);
     struct fw_output response = { .bytes = bytes, .size = 4 };
     struct fw_input input = { .bytes = request, .size = payload.size };
@@ -1025,7 +1035,7 @@ static int test_list_handler(int temporary)
     CHECK(fw_add_boundary(ctx, unknown_mount, ctx->mounts[0].id, "/unapproved") == 0);
     test_reset_faults(); faults.open_name = "synthetic-special"; faults.special = true;
     faults.watch_name = "proc";
-    test_list_contents(ctx, allowed, sizeof(allowed) / sizeof(*allowed));
+    test_list_contents(ctx, "/", allowed, sizeof(allowed) / sizeof(*allowed));
     CHECK(faults.watched_opens == 0 && faults.watched_unlinks == 0);
     unsigned char request[16]; struct fw_output payload = { .bytes = request };
     CHECK(fw_text(&payload, "/") == 0);
@@ -1050,7 +1060,7 @@ static int test_list_handler(int temporary)
     CHECK(fw_list_request(ctx, &input, &response) == -1 && errno == EXDEV);
     ctx->mount_count = 1;
     test_reset_faults(); faults.open_name = "synthetic-special"; faults.special = true;
-    test_list_contents(ctx, allowed, sizeof(allowed) / sizeof(*allowed));
+    test_list_contents(ctx, "/", allowed, sizeof(allowed) / sizeof(*allowed));
     test_reset_faults(); free(bytes);
     CHECK(fw_cleanup(ctx) == 0 && !ctx->cleanup_failed); synthetic_root = -1; free(ctx);
     for (size_t i = 0; i < sizeof(allowed) / sizeof(*allowed); ++i) CHECK(unlinkat(directory, allowed[i], 0) == 0);
@@ -1171,18 +1181,25 @@ static void test_path_error(struct fw_context *ctx, uint16_t op, const char *pat
     unsigned char bytes[FW_PATH + 16]; memset(bytes, 0xa5, sizeof(bytes));
     CHECK(test_path_response(ctx, op, path, has_flag, flag, bytes) == 4 && fw_be32(bytes) == (uint32_t)error);
 }
+static void test_config_mount(struct fw_context *ctx, int fd, const char *target, bool writable, bool allowed);
+
 static int test_path_handlers(int temporary)
 {
     int directory = test_directory(temporary, "path-handler");
     int sub = test_directory(directory, "sub"), actual = test_directory(directory, "actual");
     int nested = test_directory(actual, "nested"), trailing = test_directory(directory, "trailingdir");
-    const char *const root_files[] = { "a", "file", "proc", "dev", "sys", "tmp", "run" };
+    int tmp = test_directory(directory, "tmp");
+    const char *const root_files[] = { "a", "file", "proc", "dev", "sys", "run" };
     for (size_t i = 0; i < sizeof(root_files) / sizeof(*root_files); ++i) test_file(directory, root_files[i]);
-    test_file(sub, "a"); test_file(actual, "file");
+    test_file(sub, "a"); test_file(actual, "file"); test_file(tmp, "preview.html");
     const char *const links[] = { "guestlink", "relative", "parentlink", "filelink", "proclink", "tmplink", "devlink", "loop" };
     const char *const destinations[] = { "/actual/nested", "actual/nested", "/../../actual/nested", "/a", "/proc", "/tmp", "/dev", "loop" };
     for (size_t i = 0; i < sizeof(links) / sizeof(*links); ++i) CHECK(symlinkat(destinations[i], directory, links[i]) == 0);
     struct fw_context *ctx = test_context(directory); test_reset_faults();
+    test_path_error(ctx, FW_STAT, "/tmp/preview.html", true, 1, EACCES);
+    test_config_mount(ctx, tmp, "/tmp", true, true);
+    test_path_stat(ctx, "/tmp/preview.html", true, tmp, "preview.html");
+    test_path_stat(ctx, "/tmplink/preview.html", true, tmp, "preview.html");
     test_path_stat(ctx, "/./a", true, directory, "a");
     test_path_stat(ctx, "//./a", true, directory, "a");
     test_path_stat(ctx, "/sub//a", true, sub, "a");
@@ -1224,8 +1241,8 @@ static int test_path_handlers(int temporary)
         if (strcmp(not_directories[i], "/filelink/"))
             test_path_error(ctx, FW_STAT, not_directories[i], true, 0, ENOTDIR);
     }
-    const char *const denied[] = { "/./proc", "//dev", "/sub/../sys", "/tmp/../file", "/sub/../run/../file",
-        "/proclink/self", "/proclink/../file", "/tmplink/../file", "/devlink/null", "/guestlink/../../proc", "/guestlink/../../tmp/../file" };
+    const char *const denied[] = { "/./proc", "//dev", "/sub/../sys", "/sub/../run/../file",
+        "/proclink/self", "/proclink/../file", "/devlink/null", "/guestlink/../../proc" };
     for (size_t i = 0; i < sizeof(denied) / sizeof(*denied); ++i) {
         test_reset_faults(); faults.watch_name = "proc";
         test_path_error(ctx, FW_STAT, denied[i], true, 1, EACCES);
@@ -1241,6 +1258,8 @@ static int test_path_handlers(int temporary)
     CHECK(fw_cleanup(ctx) == 0); synthetic_root = -1; free(ctx);
     for (size_t i = 0; i < sizeof(links) / sizeof(*links); ++i) CHECK(unlinkat(directory, links[i], 0) == 0);
     for (size_t i = 0; i < sizeof(root_files) / sizeof(*root_files); ++i) CHECK(unlinkat(directory, root_files[i], 0) == 0);
+    CHECK(unlinkat(tmp, "preview.html", 0) == 0 && close(tmp) == 0 && unlinkat(directory, "tmp", AT_REMOVEDIR) == 0);
+    config_mount_count = 0;
     CHECK(unlinkat(sub, "a", 0) == 0 && unlinkat(actual, "file", 0) == 0);
     CHECK(close(nested) == 0 && unlinkat(actual, "nested", AT_REMOVEDIR) == 0);
     CHECK(close(sub) == 0 && close(actual) == 0 && close(trailing) == 0);
@@ -1696,7 +1715,7 @@ static int test_private_home_config(int temporary)
 
 struct test_shared_fixture {
     struct fw_context *ctx;
-    int directory, home, workspace, output;
+    int directory, home, workspace, output, tmp;
 };
 
 static int test_shared_reload(struct fw_context *ctx)
@@ -1716,6 +1735,7 @@ static struct test_shared_fixture test_shared_fixture(int temporary, long fs_typ
     struct test_shared_fixture f;
     f.directory = test_directory(temporary, name);
     f.home = test_directory(f.directory, "root"); f.workspace = test_directory(f.home, "workspace");
+    f.tmp = test_directory(f.directory, "tmp");
     int config = test_directory(f.home, ".aicode");
     f.output = test_directory(config, "tool-output"); CHECK(close(config) == 0);
     f.ctx = test_context(f.directory); test_reset_faults();
@@ -1726,15 +1746,22 @@ static struct test_shared_fixture test_shared_fixture(int temporary, long fs_typ
     test_config_mount(f.ctx, f.home, "/root", true, true);
     test_config_mount(f.ctx, f.workspace, "/root/workspace", true, true);
     test_config_mount(f.ctx, f.output, "/root/.aicode/tool-output", true, true);
+    test_config_mount(f.ctx, f.tmp, "/tmp", true, true);
     for (size_t i = 0; i < config_mount_count; ++i) config_mounts[i].fs_type = fs_type;
     config_mounts[1].synthetic_metadata = true;
+    config_mounts[3].fs_type = TMPFS_MAGIC;
+    config_mounts[3].preserve_metadata = true;
+    config_mounts[3].override_flags = true;
+    config_mounts[3].flags = ST_NOSUID | ST_NODEV | ST_NOEXEC;
     char mountinfo[1024];
     int length = snprintf(mountinfo, sizeof(mountinfo),
         "%llu 1 0:1 / / rw - ext4 none rw\n%llu 1 0:1 / /root rw - fuse none rw\n"
         "%llu 1 0:1 / /root/workspace rw - ext4 none rw\n"
-        "%llu 1 0:1 / /root/.aicode/tool-output rw - fuse none rw\n",
+        "%llu 1 0:1 / /root/.aicode/tool-output rw - fuse none rw\n"
+        "%llu %llu 0:1 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n",
         (unsigned long long)f.ctx->mounts[0].id, (unsigned long long)config_mounts[0].id,
-        (unsigned long long)config_mounts[1].id, (unsigned long long)config_mounts[2].id);
+        (unsigned long long)config_mounts[1].id, (unsigned long long)config_mounts[2].id,
+        (unsigned long long)config_mounts[3].id, (unsigned long long)f.ctx->mounts[0].id);
     CHECK(length > 0 && (size_t)length < sizeof(mountinfo));
     int fd = openat(f.directory, "mountinfo", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     CHECK(fd >= 0 && write(fd, mountinfo, (size_t)length) == length && close(fd) == 0);
@@ -1752,7 +1779,8 @@ static void test_shared_finish(struct test_shared_fixture *f)
     CHECK(failed ? rc == -1 && errno == EUCLEAN : rc == 0);
     synthetic_root = -1; free(f->ctx); config_mount_count = 0;
     memset(&root_mock, 0, sizeof(root_mock)); memset(&shared_mock, 0, sizeof(shared_mock)); test_reset_faults();
-    CHECK(close(f->output) == 0 && close(f->workspace) == 0 && close(f->home) == 0 && close(f->directory) == 0);
+    CHECK(close(f->output) == 0 && close(f->workspace) == 0 && close(f->home) == 0 && close(f->tmp) == 0 &&
+        unlinkat(f->directory, "tmp", AT_REMOVEDIR) == 0 && close(f->directory) == 0);
 }
 
 static uint32_t test_shared_begin(struct fw_context *ctx, const char *path, bool overwrite)
@@ -1805,6 +1833,13 @@ static int test_external_upload_success(int temporary, bool directories)
                 (r.identity.st.stx_mode & 07777U) == 02770 && r.identity.st.stx_nlink == nlink);
             fw_resolved_close(&r);
         }
+        test_file(f.tmp, "preview.html");
+        const char *const tmp_names[] = { "preview.html" };
+        test_list_contents(f.ctx, "/tmp", tmp_names, 1);
+        test_shared_read(f.ctx, "/tmp/preview.html");
+        root_mock.active = false;
+        test_config_write(f.ctx, "/tmp/output.html", false); test_shared_read(f.ctx, "/tmp/output.html");
+        root_mock.active = true;
         test_config_write(f.ctx, path, false); test_shared_read(f.ctx, path);
         struct fw_resolved before, after;
         CHECK(fw_resolve(f.ctx, path, false, 0, &before) == 0);
@@ -1815,7 +1850,9 @@ static int test_external_upload_success(int temporary, bool directories)
             after.identity.st.stx_uid == 1023 && after.identity.st.stx_gid == 1023 && after.identity.st.stx_nlink == 1);
         fw_resolved_close(&before); fw_resolved_close(&after);
         CHECK(root_mock.chowns == 0 && root_mock.chmods == 0);
-        CHECK(config_mounts[0].fs_queries == 0 && config_mounts[1].fs_queries == 1 && config_mounts[2].fs_queries == 0);
+        CHECK(config_mounts[0].fs_queries == 0 && config_mounts[1].fs_queries == 1 && config_mounts[2].fs_queries == 0 &&
+            config_mounts[3].fs_queries == 1);
+        CHECK(unlinkat(f.tmp, "preview.html", 0) == 0 && unlinkat(f.tmp, "output.html", 0) == 0);
         test_shared_finish(&f);
     }
     return 0;
@@ -1984,16 +2021,20 @@ static int test_external_upload_scope(int temporary)
         CHECK(root_mock.chowns == 0 && root_mock.chmods == 0); test_shared_finish(&f);
     }
     struct test_shared_fixture f = test_shared_fixture(temporary, FUSE_SUPER_MAGIC, 2);
+    config_mounts[3].fs_type = EXT4_SUPER_MAGIC;
+    CHECK(test_shared_reload(f.ctx) == -1 && errno == EACCES);
+    test_shared_finish(&f);
+    f = test_shared_fixture(temporary, FUSE_SUPER_MAGIC, 2);
     config_mounts[2].synthetic_metadata = true;
     test_path_error(f.ctx, FW_MKDIRS, "/root/.aicode/tool-output/new", false, 0, ESTALE);
     test_path_error(f.ctx, FW_BEGIN_WRITE, "/root/.aicode/tool-output/new.bin", true, 0, ESTALE);
     int nested = test_directory(f.workspace, "other-mount");
     test_config_mount(f.ctx, nested, "/root/workspace/other-mount", true, true);
-    config_mounts[3].synthetic_metadata = true; config_mounts[3].fs_type = FUSE_SUPER_MAGIC;
+    config_mounts[4].synthetic_metadata = true; config_mounts[4].fs_type = FUSE_SUPER_MAGIC;
     test_path_error(f.ctx, FW_MKDIRS, "/root/workspace/other-mount/new", false, 0, ESTALE);
     test_path_error(f.ctx, FW_BEGIN_WRITE, "/root/workspace/other-mount/new.bin", true, 0, ESTALE);
     CHECK(close(nested) == 0 && config_mounts[0].fs_queries == 0 && config_mounts[1].fs_queries == 1 &&
-        config_mounts[2].fs_queries == 0 && config_mounts[3].fs_queries == 0);
+        config_mounts[2].fs_queries == 0 && config_mounts[3].fs_queries == 1 && config_mounts[4].fs_queries == 0);
     test_shared_finish(&f);
     for (unsigned int scenario = 0; scenario < 2; ++scenario) {
         f = test_shared_fixture(temporary, FUSE_SUPER_MAGIC, 2);

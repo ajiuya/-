@@ -11,8 +11,8 @@
   },
   {
     "name": "libajiu_file_worker.so",
-    "bytes": 768488,
-    "sha256": "52ff14df697e33aa1c041640691ebe63ade1b40f5984c5e44964755ad54f8233"
+    "bytes": 768464,
+    "sha256": "6be422e2337a537cd75cb68a19afaabf59306bd275b492cd017c5898f9a2d802"
   },
   {
     "name": "libajiu_chroot_broker.so",

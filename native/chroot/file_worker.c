@@ -65,7 +65,7 @@ struct fw_mount_info {
     uint64_t id, parent;
     unsigned long flags;
     const char *device;
-    bool tmpfs_root;
+    bool tmpfs_root, tmpfs;
     char path[FW_PATH + 1];
 };
 struct fw_mount {
@@ -154,7 +154,7 @@ static bool fw_below(const char *path, const char *root)
 
 static bool fw_reserved(const char *path)
 {
-    static const char *const roots[] = { "/proc", "/dev", "/sys", "/tmp", "/run" };
+    static const char *const roots[] = { "/proc", "/dev", "/sys", "/run" };
     for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i)
         if (fw_below(path, roots[i])) return true;
     return false;
@@ -398,7 +398,7 @@ static int fw_mount_class(const char *path, bool *must_ro)
 {
     *must_ro = false;
     if (!strcmp(path, "/")) return 1;
-    if (!strcmp(path, "/root") || !strcmp(path, "/root/workspace")) return 1;
+    if (!strcmp(path, "/root") || !strcmp(path, "/root/workspace") || !strcmp(path, "/tmp")) return 1;
     if (!strcmp(path, "/etc/resolv.conf")) { *must_ro = true; return 2; }
     static const char *const ro[] = { "skills", "agents", "docs", "bin", "lib", "prompts.custom" };
     static const char *const rw[] = { "memory", "scripts", "plugins", "tool-output" };
@@ -455,7 +455,8 @@ static int fw_mount_line(char *line, struct fw_mount_info *info)
     const char *separator = save ? (!strncmp(save, "- ", 2) ? save : strstr(save, " - ")) : NULL;
     if (!separator) return fw_fail(EPROTO);
     const char *type = separator + (*separator == '-' ? 2 : 3);
-    info->tmpfs_root = !strcmp(tokens[3], "/") && !strncmp(type, "tmpfs ", 6);
+    info->tmpfs = !strncmp(type, "tmpfs ", 6);
+    info->tmpfs_root = !strcmp(tokens[3], "/") && info->tmpfs;
     info->device = tokens[2];
     if (!fw_positive_decimal(tokens[0], &info->id) || !fw_positive_decimal(tokens[1], &info->parent) ||
         fw_unescape(tokens[4], info->path) < 0) return fw_fail(EPROTO);
@@ -513,6 +514,7 @@ static int fw_authorize(const struct fw_context *ctx, int fd, const struct fw_id
     }
     const struct fw_mount *m = fw_find_mount(ctx, id->st.stx_mnt_id);
     if (!m) return fw_fail(EXDEV);
+    if (fw_below(path, "/tmp") && strcmp(m->path, "/tmp")) return fw_fail(EACCES);
     if (strcmp(m->path, "/") && !fw_below(path, m->path)) return fw_fail(EXDEV);
     if (ctx->host_count && fw_below(path, FW_HOST_ROOT) &&
         (!m->host || (!strcmp(path, m->path) && !fw_same(id, &m->identity)))) return fw_fail(EXDEV);
@@ -628,7 +630,8 @@ static int fw_load_mounts(struct fw_context *ctx)
     close(fd);
     if (!error && (!used || bytes[used - 1] != '\n' || memchr(bytes, 0, used))) error = EPROTO;
     bytes[used] = 0;
-    bool have_root = false, have_home = false, have_workspace = false, have_host_dir = false;
+    bool have_root = false, have_home = false, have_workspace = false, have_host_dir = false, have_tmp = false;
+    uint64_t guest_root_id = 0, tmp_parent_id = 0;
     size_t matched_hosts = 0;
     char *save = NULL;
     for (char *line = error ? NULL : strtok_r(bytes, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
@@ -662,6 +665,18 @@ static int fw_load_mounts(struct fw_context *ctx)
             if (host) { error = EACCES; break; }
             continue;
         }
+        if (!strcmp(path, "/tmp")) {
+            struct statfs type;
+            const unsigned long required = ST_NOSUID | ST_NODEV | ST_NOEXEC;
+            if (!info.tmpfs || (info.flags & required) != required) {
+                error = EACCES; close(anchor); break;
+            }
+            if (fstatfs(anchor, &type) < 0) { error = errno; close(anchor); break; }
+            if (type.f_type != TMPFS_MAGIC || (fs.f_flag & required) != required || (fs.f_flag & ST_RDONLY)) {
+                error = EACCES; close(anchor); break;
+            }
+            tmp_parent_id = info.parent;
+        }
         if (host && (info.parent != ctx->host_dir_identity.st.stx_mnt_id || id == info.parent ||
             !fw_mount_device(&info, &identity) || host->ino != identity.st.stx_ino ||
             host->dev != (uint64_t)makedev(identity.st.stx_dev_major, identity.st.stx_dev_minor) ||
@@ -684,13 +699,14 @@ static int fw_load_mounts(struct fw_context *ctx)
         mount->shared_metadata = shared_metadata; mount->host = host != NULL;
         if (host) ++matched_hosts;
         memcpy(mount->path, path, strlen(path) + 1);
-        if (!strcmp(path, "/")) have_root = true;
+        if (!strcmp(path, "/")) { have_root = true; guest_root_id = id; }
         if (!strcmp(path, "/root")) have_home = true;
         if (!strcmp(path, "/root/workspace")) have_workspace = true;
+        if (!strcmp(path, "/tmp")) have_tmp = true;
     }
     free(bytes);
-    if (!error && (!have_root || !have_home || !have_workspace || matched_hosts != ctx->host_count ||
-        (ctx->host_count && !have_host_dir))) error = EACCES;
+    if (!error && (!have_root || !have_home || !have_workspace || !have_tmp || tmp_parent_id != guest_root_id ||
+        matched_hosts != ctx->host_count || (ctx->host_count && !have_host_dir))) error = EACCES;
     if (!error && have_host_dir) {
         int visible = fw_open(ctx->root, FW_HOST_ROOT, FW_DF, 0,
             RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);

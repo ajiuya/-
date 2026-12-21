@@ -198,9 +198,9 @@ class ChrootFileAccessTest {
     }
 
     @Test
-    fun reservedGuestTreesAndNulAreRejectedBeforeAcquiringAWorker() {
+    fun restrictedGuestTreesAndNulAreRejectedBeforeAcquiringAWorker() {
         val fixture = Fixture()
-        for (path in listOf("/proc/self/fd", "/dev/null", "/sys", "/tmp/a", "/run/a", "../../proc/a", "/root/../dev/a")) {
+        for (path in listOf("/proc/self/fd", "/dev/null", "/sys", "/run/a", "../../proc/a", "/root/../dev/a")) {
             val failure = assertThrows(ChrootFileOperationException::class.java) { fixture.access.exists(path) }
             assertEquals(13, failure.errno)
             assertEquals("validate-path", failure.operation)
@@ -210,6 +210,18 @@ class ChrootFileAccessTest {
         assertThrows(IOException::class.java) { fixture.access.openRead("a\u0000b") }
         assertEquals(0, fixture.captures)
         verify(exactly = 0) { fixture.client.stat(any(), any()) }
+    }
+
+    @Test
+    fun guestTmpFilesAreAccessibleThroughTheMountedTmpfs() {
+        val fixture = Fixture(writable = listOf("/root/workspace", "/tmp"))
+        fixture.stats["/tmp"] = directory()
+        fixture.file("/tmp/preview.html", "<svg/>".toByteArray())
+
+        assertTrue(fixture.access.exists("/tmp/preview.html"))
+        assertArrayEquals("<svg/>".toByteArray(), fixture.access.readBytes("/tmp/preview.html"))
+        fixture.access.writeFile("/tmp/output.html", "<html/>")
+        assertEquals("<html/>".toByteArray().toList(), fixture.contents["/tmp/output.html"]?.toList())
     }
 
     @Test
