@@ -804,7 +804,7 @@ class ChrootFileAccess internal constructor(
         const val MAX_STREAM_BYTES = 512L * 1024 * 1024
         const val MAX_TREE_ENTRIES = 10000
         const val MAX_COPY_DEPTH = 128
-        val FORBIDDEN_ROOTS = setOf("proc", "dev", "sys", "tmp", "run")
+        val FORBIDDEN_ROOTS = setOf("proc", "dev", "sys", "run")
 
         fun guestPath(path: String): String {
             if ('\u0000' in path) throw IOException("Invalid chroot guest path")

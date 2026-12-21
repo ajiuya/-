@@ -1409,6 +1409,34 @@ class WorkflowToolTimingTest {
     }
 
     @Test
+    fun toolErrorIsReturnedToModelAndDoesNotFailTheTurn() = runBlocking {
+        withTimeout(10_000) {
+            val error = ToolResult.Error("Path access denied", "READ_ERROR")
+            val tool = object : AgentTool() {
+                override val name = "read_file"
+                override val description = "read a file"
+                override val parameters = emptyMap<String, ToolParameter>()
+                override suspend fun execute(args: Map<String, JsonElement>): ToolResult = error
+            }
+            every { registry.getTool(tool.name) } returns tool
+            responses(AIResponse("", listOf(ToolCall("read-id", tool.name, emptyMap()))), AIResponse("continued"))
+
+            val events = mutableListOf<AgentEvent>()
+            collect(listOf(tool), events)
+
+            val finished = events.filterIsInstance<AgentEvent.ToolCallFinished>().single()
+            val returned = modelRequests.last().filterIsInstance<AgentMessage.ToolResultMessage>().single()
+            assertTrue(finished.isError)
+            assertEquals(error.toTransportString(), finished.result)
+            assertEquals("read-id", returned.id)
+            assertEquals(error.toTransportString(), returned.result)
+            assertEquals(2, modelRequests.size)
+            assertTrue(events.none { it is AgentEvent.Failed })
+            assertTrue(events.last() is AgentEvent.Completed)
+        }
+    }
+
+    @Test
     fun cancellationWhileRunningDoesNotPublishSuccessOrReuseTimingInNextTurn() = runBlocking {
         withTimeout(10_000) {
             val first = GatedTool("tool")
