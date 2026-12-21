@@ -10,6 +10,7 @@ data class PreviewRequest(
     val cachedPath: String = "",
     val recordedLocalPath: String = "",
     val cachedHtml: CachedHtml? = null,
+    val literalPath: Boolean = false,
 )
 
 @Immutable

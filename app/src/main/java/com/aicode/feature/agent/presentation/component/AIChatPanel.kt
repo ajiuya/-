@@ -366,13 +366,16 @@ private const val REASONING_CONTENT_TYPE = "reasoning"
 private const val TOOL_ATTACHMENTS_CONTENT_TYPE = "tool-attachments"
 internal const val CHAT_NOTIFICATION_CONTENT_TYPE = "chat-notification"
 
-internal fun attachmentPreviewRequest(attachment: AgentAttachment, cacheDir: File): PreviewRequest =
-    PreviewRequest(
-        path = attachment.containerPath.ifBlank { attachment.localPath },
+internal fun attachmentPreviewRequest(attachment: AgentAttachment, cacheDir: File): PreviewRequest {
+    val path = attachment.containerPath.ifBlank { attachment.localPath }
+    return PreviewRequest(
+        path = path,
         title = attachment.fileName,
         mimeType = attachment.mimeType,
         cachedPath = validCachedPreviewPath(attachment.localPath, cacheDir).orEmpty(),
+        literalPath = PreviewTypes.kind(path) == PreviewKind.HTML,
     )
+}
 
 internal fun validCachedPreviewPath(localPath: String, cacheDir: File): String? = runCatching {
     val candidate = File(localPath)

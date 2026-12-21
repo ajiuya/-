@@ -362,6 +362,38 @@ class PreviewSourceTest {
     }
 
     @Test
+    fun htmlAttachmentUsesItsLiteralPathForBothTheSnapshotAndWorkspaceReload() = runBlocking {
+        val folder = File(root, "site/100% ready").apply { mkdir() }
+        val snapshot = File(cache, "sent.copy").apply { writeText("sent") }
+        File(folder, "report v2.html").writeText("different file")
+        File(root, "site/report v2.html").writeText("linked")
+        factory.open(PreviewRequest("site/report%20v2.html")).use {
+            assertEquals("linked", it.openRead().bufferedReader().use { input -> input.readText() })
+        }
+        File(folder, "style 1.css").writeText("body {}")
+        for (name in listOf("完成100%.html", "report%20v2.html")) {
+            val original = File(folder, name).apply { writeText("current") }
+            val path = "~/workspace/site/100% ready/$name"
+            val request = PreviewRequest(path, cachedPath = snapshot.path, cachedHtml = CachedHtml("sent".toByteArray()),
+                literalPath = true)
+            factory.open(request).use { source ->
+                assertEquals(path, source.entryPath)
+                assertEquals(name, source.cachedHtmlName)
+                assertEquals("sent", source.openRead().bufferedReader().use { it.readText() })
+                assertThrows(IOException::class.java) { source.resolve("style%201.css") }
+            }
+            factory.open(request.copy(cachedPath = "", cachedHtml = null)).use { source ->
+                assertEquals(original.canonicalFile, source.localFile())
+                assertEquals("current", source.openRead().bufferedReader().use { it.readText() })
+                val style = source.resolve("style%201.css")
+                assertEquals("~/workspace/site/100% ready/style 1.css", style)
+                assertEquals("body {}", source.openRead(style).bufferedReader().use { it.readText() })
+                assertThrows(IOException::class.java) { source.resolve("style%25201.css") }
+            }
+        }
+    }
+
+    @Test
     fun changingVerifiedHtmlLengthInvalidatesTheOpenSnapshot() {
         val html = CachedHtml("<b>sent</b>".toByteArray())
         val file = File(cache, "sent.copy").canonicalFile

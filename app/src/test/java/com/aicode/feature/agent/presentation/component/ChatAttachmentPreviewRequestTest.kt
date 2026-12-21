@@ -31,6 +31,20 @@ class ChatAttachmentPreviewRequestTest {
     }
 
     @Test
+    fun htmlCardKeepsTheLiteralPathWithAndWithoutItsLocalCopy() {
+        val cache = temporary.newFolder("cache")
+        val file = File(cache, "page.copy").apply { writeText("<p/>") }
+        val path = "~/workspace/100%/report%20v2.html"
+        val card = attachment(file.absolutePath).copy(fileName = "Report", containerPath = path, mimeType = "text/plain")
+        val cached = attachmentPreviewRequest(card, cache)
+        assertEquals(path, cached.path)
+        assertTrue(cached.literalPath)
+        assertEquals(file.canonicalPath, cached.cachedPath)
+        assertTrue(file.delete())
+        assertEquals(cached.copy(cachedPath = ""), attachmentPreviewRequest(card, cache))
+    }
+
+    @Test
     fun missingCacheFileFallsBackToTheCurrentWorkspacePath() {
         val cache = temporary.newFolder("cache")
 

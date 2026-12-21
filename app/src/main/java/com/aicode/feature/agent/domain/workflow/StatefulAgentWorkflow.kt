@@ -49,6 +49,7 @@ import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.container.ExecuteCommandTool
 import com.aicode.feature.agent.domain.tool.file.SendFileTool
+import com.aicode.feature.agent.domain.tool.file.sendFileResult
 import com.aicode.feature.agent.domain.container.chroot.ChrootHostViewInvocation
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -1774,7 +1775,14 @@ class StatefulAgentWorkflow @Inject constructor(
     private suspend fun prepareToolResult(
         result: ToolResult, call: ToolCall, context: AgentContext, nativeSend: Boolean = false
     ): ToolRunResult {
-        val fileAttachments = if (call.name == "sendFile" || call.name == "generateImage") extractAttachments(result).distinct() else emptyList()
+        val files = if (call.name == "sendFile" || call.name == "generateImage") extractAttachments(result).distinct() else emptyList()
+        val fileAttachments = if (nativeSend && files.isNotEmpty() && MessagePersistenceUseCase.encodeAttachmentsIfFits(files) == null) {
+            fitSendFileNames(files) ?: return ToolRunResult(
+                ToolResult.Error(appContext.getString(R.string.agent_send_file_metadata_too_large), "SEND_FILE_METADATA_TOO_LARGE").toTransportString(),
+                isError = true,
+            )
+        } else files
+        val prepared = if (fileAttachments === files) result else sendFileResult(fileAttachments)
         val images = if (result is ToolResult.Success) result.images else emptyList()
         val previewAttachments = if (fileAttachments.isEmpty() && images.isNotEmpty()) runCatching {
             ToolPreviewImageCache(java.io.File(appContext.cacheDir.canonicalFile, ToolPreviewImageCache.DIRECTORY))
@@ -1785,12 +1793,12 @@ class StatefulAgentWorkflow @Inject constructor(
             ToolHtmlPreviewCache.stage(appContext.cacheDir, context.sessionId, "tool_${call.id}", fileAttachments)
         } else null
         return batch.use {
-            val transformed = pluginHooks.afterTool(context, call, result)
+            val transformed = pluginHooks.afterTool(context, call, prepared)
             val transport = if (call.name == "sendFile" || call.name == "generateImage") stripAttachments(transformed) else transformed
             val processed = toolOutputStore.process(call.name, call.id, transport)
             val text = processed.toTransportString()
             val cards = if (batch != null && processed is ToolResult.Success) batch.publish()
-                else (fileAttachments + previewAttachments).distinct()
+                else fileAttachments.ifEmpty { previewAttachments }
             ToolRunResult(text, processed is ToolResult.Error, cards, images)
         }
     }
@@ -2032,6 +2040,24 @@ class StatefulAgentWorkflow @Inject constructor(
             )
         }
         return if (attachments.size == files.size) attachments else emptyList()
+    }
+
+    private fun fitSendFileNames(files: List<AgentAttachment>): List<AgentAttachment>? {
+        // 比较实际 JSON 字节数，优先回收占用最多的别名，保留卡片顺序和完整路径。
+        fun encodedSize(name: String) = JsonPrimitive(name).toString().toByteArray().size
+        val savings = files.mapIndexedNotNull { index, file ->
+            val original = file.containerPath.substringAfterLast('/')
+            if (original.isBlank() || original == file.fileName) return@mapIndexedNotNull null
+            val saved = encodedSize(file.fileName) - encodedSize(original)
+            if (saved > 0) index to saved else null
+        }
+        val cards = files.toMutableList()
+        for ((index, _) in savings.sortedByDescending { it.second }) {
+            val card = cards[index]
+            cards[index] = card.copy(fileName = card.containerPath.substringAfterLast('/'))
+            if (MessagePersistenceUseCase.encodeAttachmentsIfFits(cards) != null) return cards
+        }
+        return null
     }
 
     /** 从回传给模型的 sendFile 结果中剥离宿主本地路径（模型只应看到容器路径）。 */
