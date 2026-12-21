@@ -114,6 +114,9 @@ private class InlinePreviewWebView(context: Context) : WebView(context) {
     init {
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        // LazyColumn 测量时移除持焦点的网页会触发系统重新寻焦，导致 Compose 同步重测。
+        isFocusable = false
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {

@@ -1,9 +1,11 @@
 package com.aicode.feature.filepreview.presentation
 
 import android.app.Application
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Looper
 import android.view.MotionEvent
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
@@ -186,6 +188,50 @@ class PreviewWebViewTest {
         assertFalse(unsupported.webView.settings.javaScriptEnabled)
         assertTrue(shadowOf(unsupported.webView).wasDestroyCalled())
         assertEquals(1, errors)
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    fun removingInlinePageInLayoutDoesNotRestartRootFocusSearch() {
+        val root = object : FrameLayout(context) {
+            var focusSearches = 0
+            override fun requestFocus(direction: Int, previouslyFocusedRect: Rect?): Boolean {
+                focusSearches++
+                return super.requestFocus(direction, previouslyFocusedRect)
+            }
+        }
+        val input = View(context).apply { isFocusableInTouchMode = true }
+        val holder = FrameLayout(context)
+        val page = session(inline = true).webView
+        val child = View(context).apply { isFocusableInTouchMode = true }
+        root.addView(input)
+        root.addView(holder)
+        holder.addView(page)
+        page.addView(child)
+        assertTrue(input.requestFocus())
+        val pageFocused = page.requestFocus()
+        val childFocused = child.requestFocus()
+        val beforeRemoval = root.focusSearches
+
+        root.removeViewInLayout(holder)
+
+        assertEquals(beforeRemoval, root.focusSearches)
+        assertFalse(pageFocused)
+        assertFalse(childFocused)
+        assertFalse(page.isFocusable)
+        assertFalse(page.isFocusableInTouchMode)
+        assertSame(input, root.findFocus())
+    }
+
+    @Test
+    @Config(sdk = [28, 35])
+    fun fullscreenPageStillAllowsNativeInputFocus() {
+        val page = session().webView
+        val child = View(context).apply { isFocusableInTouchMode = true }
+        page.addView(child)
+        assertTrue(child.requestFocus())
+        assertTrue(child.isFocused)
+        assertSame(child, page.focusedChild)
     }
 
     @Implements(WebView::class)
