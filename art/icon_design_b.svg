@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#173A55"/>
+      <stop offset="1" stop-color="#0A1927"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ADFFDE"/>
+      <stop offset="0.55" stop-color="#2AEFD4"/>
+      <stop offset="1" stop-color="#21C5FF"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFE9BD"/>
+      <stop offset="1" stop-color="#FFBB5E"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#2AEFD4" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#2AEFD4" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+  <circle cx="512" cy="512" r="430" fill="url(#glow)"/>
+  <path d="M356 388 L212 512 L356 636" fill="none" stroke="url(#cyan)" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M668 388 L812 512 L668 636" fill="none" stroke="url(#cyan)" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M592 366 L432 658" fill="none" stroke="url(#gold)" stroke-width="58" stroke-linecap="round"/>
+  <path d="M742 208 Q742 292 826 292 Q742 292 742 376 Q742 292 658 292 Q742 292 742 208 Z" fill="url(#gold)"/>
+  <path d="M252 692 Q252 728 288 728 Q252 728 252 764 Q252 728 216 728 Q252 728 252 692 Z" fill="#71E5D6"/>
+</svg>

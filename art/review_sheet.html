@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>阿九工作台 图标设计候选</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{width:980px;min-height:1697px;background:radial-gradient(1200px 800px at 50% -10%, #1f2a3a 0%, #12151c 55%, #0c0e13 100%);color:#e6eef7;font-family:'Noto Sans CJK SC','Source Han Sans SC',sans-serif;padding:42px 44px 40px;display:flex;flex-direction:column}
+  h1{font-size:26px;letter-spacing:.02em;margin:0 0 6px;font-weight:700}
+  .sub{color:#8da2b8;font-size:13px;margin:0 0 30px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+  .card{background:linear-gradient(180deg,#1a2130,#141922);border:1px solid #293345;border-radius:26px;padding:22px 22px 20px}
+  .tag{display:inline-block;font-size:11px;letter-spacing:.12em;color:#7fd9cc;background:#12303a;border:1px solid #1e4a55;border-radius:999px;padding:3px 10px;margin-bottom:12px}
+  .card h2{font-size:20px;margin:0 0 4px}
+  .card .desc{font-size:12px;color:#8da2b8;margin:0 0 14px;line-height:1.6;min-height:38px}
+  .hero{width:100%;aspect-ratio:1;display:block}
+  .sizes{display:flex;gap:18px;align-items:flex-end;margin-top:12px;padding-top:14px;border-top:1px solid #263040}
+  .size img{display:block}
+  .size span{font-size:10px;color:#7a8ca0;display:block;text-align:center;margin-top:5px}
+  .note{margin-top:26px;background:#12161e;border:1px solid #232c3b;border-radius:18px;padding:16px 20px;font-size:12px;color:#8da2b8;line-height:1.8}
+  .note b{color:#c8d6e5;font-weight:600}
+  .spacer{flex:1}
+</style>
+<h1>阿九工作台 · 图标设计候选</h1>
+<div class="sub">Ajiu Workbench — App Icon Concepts · 深藏青 #102536 底 + 青绿渐变 + 金芒</div>
+
+<div class="grid">
+  <div class="card">
+    <div class="tag">方案 甲</div>
+    <h2>终端星光</h2>
+    <p class="desc">圆角终端窗口里的 <code>&gt;_</code> 提示符，右上角一颗金色星芒。直白表达“AI 编程工作台”。</p>
+    <img class="hero" src="icon_design_a.svg" alt="方案甲 终端星光">
+    <div class="sizes">
+      <div class="size"><img src="icon_design_a.svg" width="88" height="88"><span>88</span></div>
+      <div class="size"><img src="icon_design_a.svg" width="60" height="60"><span>60</span></div>
+      <div class="size"><img src="icon_design_a.svg" width="40" height="40"><span>40</span></div>
+      <div class="size"><img src="icon_design_a.svg" width="28" height="28"><span>28</span></div>
+      <div class="size" style="margin-left:auto"><img src="icon_design_a.svg" width="72" height="72" style="clip-path:circle(46% at 50% 50%)"><span>圆形蒙版</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tag">方案 乙</div>
+    <h2>代码星芒</h2>
+    <p class="desc">加粗的 <code>&lt; / &gt;</code> 代码符号，中间一道金色斜杠化作星芒，小尺寸辨识度更高。</p>
+    <img class="hero" src="icon_design_b.svg" alt="方案乙 代码星芒">
+    <div class="sizes">
+      <div class="size"><img src="icon_design_b.svg" width="88" height="88"><span>88</span></div>
+      <div class="size"><img src="icon_design_b.svg" width="60" height="60"><span>60</span></div>
+      <div class="size"><img src="icon_design_b.svg" width="40" height="40"><span>40</span></div>
+      <div class="size"><img src="icon_design_b.svg" width="28" height="28"><span>28</span></div>
+      <div class="size" style="margin-left:auto"><img src="icon_design_b.svg" width="72" height="72" style="clip-path:circle(46% at 50% 50%)"><span>圆形蒙版</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="note">
+  <b>设计说明</b>　两案均为纯矢量（SVG），延续现有图标的品牌色：深藏青底 <b>#102536</b>、青绿渐变 <b>#ADFFDE → #2AEFD4 → #21C5FF</b>、暖金 <b>#FFE9BD → #FFBB5E</b>，并保留原设计的“星芒”元素。<br>
+  源文件：<b>art/icon_design_a.svg</b>（方案甲）、<b>art/icon_design_b.svg</b>（方案乙）。确认方案后可转成 Android 自适应图标的 VectorDrawable 前景/背景与单色主题图标，并生成各密度 mipmap。
+</div>
+<div class="spacer"></div>
