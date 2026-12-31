@@ -11,6 +11,7 @@ import com.aicode.feature.agent.domain.tool.ParameterType
 import com.aicode.feature.agent.domain.tool.ToolCapability
 import com.aicode.feature.agent.domain.tool.ToolParameter
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.apkanalysis.domain.ApkCacheFailure
 import com.aicode.feature.apkanalysis.domain.ApkDecodeFailed
 import com.aicode.feature.apkanalysis.domain.ApkEntryMissing
 import com.aicode.feature.apkanalysis.domain.ApkLimitExceeded
@@ -22,12 +23,15 @@ import com.aicode.feature.apkanalysis.domain.InvalidDexPosition
 import com.aicode.feature.apkanalysis.domain.MAX_APK_BYTES
 import com.aicode.feature.apkanalysis.domain.digestHex
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.FileReadTooLargeException
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.WorkspaceRootRead
+import com.aicode.feature.workspace.domain.chroot.ChrootFileTransportException
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -129,8 +133,8 @@ class ApkTools @Inject internal constructor(
                             request.basePath != null && root.size(request.basePath) > MAX_APK_BYTES) throw ApkLimitExceeded()
                         val data = request.inspect(
                             app.cacheDir,
-                            open = { root.openRead(request.path, MAX_APK_BYTES) },
-                            openBase = request.basePath?.let { path -> { root.openRead(path, MAX_APK_BYTES) } },
+                            open = { root.openRead(request.path, MAX_APK_BYTES, forSnapshot = true) },
+                            openBase = request.basePath?.let { path -> { root.openRead(path, MAX_APK_BYTES, forSnapshot = true) } },
                             checkpoint = {
                                 coroutineContext.ensureActive()
                                 if (ref != workspaces.currentWorkspaceRef()) throw CancellationException("Workspace changed")
@@ -155,6 +159,15 @@ class ApkTools @Inject internal constructor(
                 failure(R.string.tool_apk_decode_failed, "APK_DECODE_FAILED")
             } catch (_: InvalidApk) {
                 failure(R.string.tool_apk_invalid, "APK_INVALID")
+            } catch (_: FileReadTooLargeException) {
+                failure(R.string.tool_apk_limit, "APK_LIMIT")
+            } catch (_: ApkCacheFailure) {
+                failure(R.string.tool_apk_cache_failed, "APK_CACHE_FAILED")
+            } catch (_: SocketTimeoutException) {
+                failure(R.string.tool_apk_read_timeout, "APK_READ_TIMEOUT")
+            } catch (error: ChrootFileTransportException) {
+                if (error.timedOut) failure(R.string.tool_apk_read_timeout, "APK_READ_TIMEOUT")
+                else failure(R.string.tool_apk_channel_closed, "APK_CHANNEL_CLOSED")
             } catch (_: Exception) {
                 failure(R.string.tool_apk_read_failed, "APK_READ_FAILED")
             }

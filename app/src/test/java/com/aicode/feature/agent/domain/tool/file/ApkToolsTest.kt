@@ -9,6 +9,7 @@ import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
 import com.aicode.feature.workspace.domain.WorkspaceRootRead
+import com.aicode.feature.workspace.domain.chroot.ChrootFileTransportException
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.every
 import io.mockk.mockk
@@ -99,6 +100,28 @@ class ApkToolsTest {
             }
             assertEquals("APK_READ_FAILED", (result as ToolResult.Error).code)
         }
+        assertTrue(cache.listFiles()!!.isEmpty())
+        verify(exactly = 0) { app.packageManager }
+    }
+
+    @Test fun distinguishesChannelFailuresFromCacheFailuresWithoutExposingPaths() {
+        file.createNewFile()
+        val tool = tools.getValue("apkInfo")
+        for ((failure, code) in listOf(
+            ChrootFileTransportException(timedOut = true) to "APK_READ_TIMEOUT",
+            ChrootFileTransportException(timedOut = false) to "APK_CHANNEL_CLOSED",
+            java.net.SocketTimeoutException("private path") to "APK_READ_TIMEOUT",
+        )) {
+            every { paths.resolveFile(path) } throws failure
+            val result = runBlocking(execution) { tool.executeWithContext(args, agent) } as ToolResult.Error
+            assertEquals(code, result.code)
+            assertFalse(result.toString().contains("private path"))
+        }
+        every { paths.resolveFile(path) } returns file
+        every { app.cacheDir } returns file
+        val result = runBlocking(execution) { tool.executeWithContext(args, agent) } as ToolResult.Error
+        assertEquals("APK_CACHE_FAILED", result.code)
+        assertTrue(file.isFile)
         assertTrue(cache.listFiles()!!.isEmpty())
         verify(exactly = 0) { app.packageManager }
     }

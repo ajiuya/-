@@ -179,9 +179,9 @@ internal class RootRead internal constructor(
         }
     }
 
-    fun openRead(path: String, maxBytes: Long): InputStream = inContext {
+    fun openRead(path: String, maxBytes: Long, forSnapshot: Boolean = false): InputStream = inContext {
         val result = if (guestRoot != null) {
-            execution.protectRead(identityCheckedRead(guestRoot.openRead(path, maxBytes)) { inContext {} })
+            execution.protectRead(identityCheckedRead(guestRoot.openRead(path, maxBytes, forSnapshot)) { inContext {} })
         } else if (localRoot == null) {
             remoteAccess.openRootRead(path, requireNotNull(remoteRoot), maxBytes)
         } else {

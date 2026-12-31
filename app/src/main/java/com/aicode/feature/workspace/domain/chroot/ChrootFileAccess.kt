@@ -13,6 +13,7 @@ import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -353,8 +354,9 @@ class ChrootFileAccess internal constructor(
             return withMetadata { operation -> target(operation, guest).second.size }
         }
 
-        fun openRead(path: String, maxBytes: Long): InputStream {
+        fun openRead(path: String, maxBytes: Long, forSnapshot: Boolean = false): InputStream {
             require(maxBytes in 0..MAX_STREAM_BYTES)
+            require(!forSnapshot || toolRead)
             metadata?.checkCurrent()
             val guest = guestPath(path)
             val operation = if (sequentialScan) requireNotNull(metadata) else capture(identity)
@@ -376,21 +378,35 @@ class ChrootFileAccess internal constructor(
                     override fun read(b: ByteArray, off: Int, len: Int): Int {
                         if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
                         if (len == 0) return 0
-                        val remaining = maxBytes - count
-                        val requested = minOf(len.toLong(), IO_CHUNK.toLong(), remaining + 1).toInt()
-                        val length = opened.read(b, off, requested)
-                        if (length > remaining) throw FileReadTooLargeException(maxBytes)
-                        if (length == 0) throw IOException("Chroot file read made no progress")
-                        if (length > 0) count += length
-                        return length
+                        val limit = minOf(len, if (forSnapshot) SNAPSHOT_BATCH else IO_CHUNK)
+                        var used = 0
+                        do {
+                            val remaining = maxBytes - count
+                            val requested = minOf(limit - used, IO_CHUNK, (remaining + 1).toInt())
+                            val length = opened.read(b, off + used, requested)
+                            if (length > remaining) throw FileReadTooLargeException(maxBytes)
+                            if (length == 0) throw IOException("Chroot file read made no progress")
+                            if (length < 0) {
+                                if (forSnapshot && count != expected.second.size) throw IOException("Truncated chroot snapshot")
+                                return -1
+                            }
+                            count += length
+                            used += length
+                            if (forSnapshot && count > expected.second.size) throw IOException("Chroot snapshot grew")
+                        } while (forSnapshot && used < limit && count < expected.second.size)
+                        return used
                     }
                     override fun close() {
                         if (!closed.compareAndSet(false, true)) return
                         try { opened.close() } finally { if (!sequentialScan) operation.close() }
                     }
                 }
+                // Keep each snapshot batch private until both path checks pass. The handle and source are checked per chunk.
                 val checked = identityCheckedRead(bounded, ::checkTarget)
-                return operation.execution?.protectRead(checked) ?: checked
+                val stream = if (forSnapshot && expected.second.size > IO_CHUNK) {
+                    BufferedInputStream(checked, minOf(expected.second.size, SNAPSHOT_BATCH.toLong()).toInt())
+                } else checked
+                return operation.execution?.protectRead(stream) ?: stream
             } catch (failure: Throwable) {
                 runCatching { input?.close() }.exceptionOrNull()?.let(failure::addSuppressed)
                 if (!sequentialScan) runCatching { operation.close() }.exceptionOrNull()?.let(failure::addSuppressed)
@@ -823,6 +839,7 @@ class ChrootFileAccess internal constructor(
         const val REGULAR = 2
         const val SYMLINK = 3
         const val IO_CHUNK = 64 * 1024
+        const val SNAPSHOT_BATCH = 1024 * 1024
         const val MAX_READ_BYTES = 64L * 1024 * 1024
         const val MAX_STREAM_BYTES = 512L * 1024 * 1024
         const val MAX_TREE_ENTRIES = 10000

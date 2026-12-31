@@ -19,6 +19,9 @@
     <string name="tool_apk_changed">The APK changed. Start from the first page and use the new file fingerprint.</string>
     <string name="tool_apk_limit">The APK exceeds 256 MiB or the analysis or response limit was reached. Narrow the search or reduce the page size.</string>
     <string name="tool_apk_invalid">Unable to parse the APK. Check that the file is complete and includes AndroidManifest.xml.</string>
+    <string name="tool_apk_read_timeout">A file request timed out while reading the APK. Check the workspace connection and storage responsiveness.</string>
+    <string name="tool_apk_channel_closed">The CHROOT file channel closed while reading the APK. Check the container status.</string>
+    <string name="tool_apk_cache_failed">Cannot save or clean up the temporary APK copy. Check free space on the device and the app cache.</string>
     <string name="tool_apk_read_failed">Cannot read the APK. Check the file, workspace permissions and available cache space.</string>
     <string name="tool_browser_workspace_changed">The browser workspace changed or is unavailable. Start a new request in the current workspace.</string>
     <string name="chat_context_usage_calculating">Estimating context usage</string>

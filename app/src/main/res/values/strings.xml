@@ -19,6 +19,9 @@
     <string name="tool_apk_changed">APK 内容已变化，请从第一页重新查询并使用新的文件指纹。</string>
     <string name="tool_apk_limit">APK 超过 256 MiB，或解析量、结果大小超出限制。请缩小查询范围或减少每页条数。</string>
     <string name="tool_apk_invalid">无法解析 APK，请检查文件是否完整且包含 AndroidManifest.xml。</string>
+    <string name="tool_apk_read_timeout">读取 APK 时文件请求超时，请检查工作区连接和存储响应。</string>
+    <string name="tool_apk_channel_closed">读取 APK 时 CHROOT 文件通道中断，请检查容器运行状态。</string>
+    <string name="tool_apk_cache_failed">无法保存或清理 APK 临时副本，请检查手机可用存储空间和应用缓存。</string>
     <string name="tool_apk_read_failed">读取 APK 失败，请检查文件、工作区权限和可用缓存空间。</string>
     <string name="tool_browser_workspace_changed">浏览器工作区已切换或不可用，请在当前工作区重新发起请求。</string>
     <string name="chat_context_usage_calculating">正在估算上下文用量</string>

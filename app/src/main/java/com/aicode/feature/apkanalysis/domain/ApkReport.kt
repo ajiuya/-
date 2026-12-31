@@ -90,6 +90,14 @@ internal fun ByteArray.digestHex(): String = buildString(size * 2) {
     }
 }
 
+internal class ApkCacheFailure(cause: IOException) : IOException("APK snapshot cache unavailable", cause)
+
+private inline fun <T> cacheIo(block: () -> T): T = try {
+    block()
+} catch (failure: IOException) {
+    throw ApkCacheFailure(failure)
+}
+
 /** Both the package manager and ZIP reader must see exactly the bytes that were hashed. */
 internal inline fun <T> withApkSnapshot(
     cache: File,
@@ -98,11 +106,12 @@ internal inline fun <T> withApkSnapshot(
     maxBytes: Long = MAX_APK_BYTES,
     inspect: (File, String) -> T,
 ): T {
-    val temp = File.createTempFile("apk-analysis-", ".apk", cache)
-    Closeable { Files.deleteIfExists(temp.toPath()) }.use {
+    val temp = cacheIo { File.createTempFile("apk-analysis-", ".apk", cache) }
+    Closeable { cacheIo { Files.deleteIfExists(temp.toPath()) } }.use {
         val digest = MessageDigest.getInstance("SHA-256")
         open().use { source ->
-            temp.outputStream().use { out ->
+            val out = cacheIo { temp.outputStream() }
+            Closeable { cacheIo { out.close() } }.use {
                 val buffer = ByteArray(64 * 1024)
                 var size = 0L
                 while (true) {
@@ -112,7 +121,7 @@ internal inline fun <T> withApkSnapshot(
                     if (read <= 0) throw IOException("APK read made no progress")
                     size += read
                     if (size > maxBytes) throw ApkLimitExceeded()
-                    out.write(buffer, 0, read)
+                    cacheIo { out.write(buffer, 0, read) }
                     digest.update(buffer, 0, read)
                 }
             }
