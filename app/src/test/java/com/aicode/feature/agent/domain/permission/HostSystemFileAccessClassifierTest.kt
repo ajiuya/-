@@ -326,17 +326,25 @@ class HostSystemFileAccessClassifierTest {
 
     @Test fun analysisToolsClassifyOnlyTheInputsAsRead() {
         for (tool in listOf("apkInfo", "apkResources", "apkDex", "apkDecompile", "apkSmali", "apkXref",
-            "apkXml", "apkResourceRef", "apkDiff", "apkMethodDiff", "codeOutline", "findDefinition", "findReferences",
+            "apkXml", "apkResourceRef", "apkDiff", "apkMethodDiff", "apkStrings", "apkFind", "apkCallGraph",
+            "apkClassTree", "apkNative", "apkControlFlow", "apkRetrace", "apkResourceValues", "apkSdkDetect",
+            "apkVerify", "apkSplit", "apkDataFlow", "apkUiTrace", "apkComponentGraph", "apkDependencyGraph",
+            "apkCrashTrace", "apkSizeDiff", "apkAssetPreview", "apkReport", "codeOutline", "findDefinition", "findReferences",
             "buildDiagnostics", "androidCrash", "projectMap", "codeContext", "callHierarchy", "changeImpact",
             "findSimilarCode", "gradleInsight", "resourceTrace", "testReport")) {
             val assessment = HostSystemFileAccessClassifier.assessFileTool(tool, mapOf(
                 "path" to JsonPrimitive("/system/demo.apk"),
                 "basePath" to JsonPrimitive("/system/old.apk"),
+                "mappingPath" to JsonPrimitive("/system/mapping.txt"),
+                "stackTrace" to JsonPrimitive("/system/not-a-frame-path"),
+                "splitPaths" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("/system/other.apk"))),
                 "entry" to JsonPrimitive("/system/layout.xml"),
                 "query" to JsonPrimitive("/system/not-a-path"),
             ), Namespace.HOST)
             val targets = mutableSetOf("READ:/system/demo.apk")
-            if (tool == "apkDiff" || tool == "apkMethodDiff") targets.add("READ:/system/old.apk")
+            if (tool in setOf("apkDiff", "apkMethodDiff", "apkSizeDiff")) targets.add("READ:/system/old.apk")
+            if (tool == "apkCrashTrace") targets.add("READ:/system/mapping.txt")
+            if (tool == "apkSplit") targets.add("READ:/system/other.apk")
             assertEquals(tool, targets, assessment.targets)
             assertFalse(tool, asks(assessment))
         }

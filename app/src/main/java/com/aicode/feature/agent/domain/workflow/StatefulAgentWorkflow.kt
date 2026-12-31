@@ -408,7 +408,10 @@ class StatefulAgentWorkflow @Inject constructor(
                     } else if (action.response.isTruncated && !action.continuationAllowed) {
                         newState = newState.copy(isFinished = true, error = "", errorCode = "continuation_budget_exceeded")
                     } else if (action.response.isTruncated) {
-                        val continuation = AgentMessage.UserMessage(content = "Your response was truncated. Continue from where it stopped.")
+                        val continuation = AgentMessage.UserMessage(
+                            id = com.aicode.feature.agent.data.local.dao.AUTO_TRUNCATION_ID_PREFIX + UUID.randomUUID(),
+                            content = "Your response was truncated. Continue from where it stopped."
+                        )
                         newState = newState.copy(messages = newState.messages + continuation)
                         effects.add(AgentSideEffect.PersistUser(continuation))
                         effects.add(AgentSideEffect.CallLlm)
@@ -584,7 +587,7 @@ class StatefulAgentWorkflow @Inject constructor(
     private inner class TurnRunner(
         private val userRequest: String,
         private val currentContext: AgentContext,
-        private val allowedTools: List<AgentTool>,
+        allowedTools: List<AgentTool>,
         private val send: suspend (AgentEvent) -> Unit
     ) {
         private var selection = ToolSelection(allowedTools, currentContext.originalUserRequest ?: userRequest)
@@ -1194,7 +1197,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 pendingStreamRestartStep = reserved
             }
             recoveryAttempts = attempt
-            selection = ToolSelection(allowedTools.filter { toolRegistry.getTool(it.name) === it }, currentContext.originalUserRequest ?: userRequest)
+            selection = selection.forContinuation(toolRegistry)
             completedBeforeBreak = calls
             val input = continuationInput(attempt)
             pendingContinuation = input

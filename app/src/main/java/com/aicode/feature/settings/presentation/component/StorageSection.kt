@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,12 +44,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.StorageUsagePalette
 import com.aicode.core.theme.semanticColors
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress.Stage
 import com.aicode.feature.settings.domain.model.CleanupKind
 import com.aicode.feature.settings.domain.model.StorageCategory
 import com.aicode.feature.settings.domain.model.StorageDetail
@@ -57,6 +63,9 @@ import com.aicode.feature.settings.domain.model.StorageEntry
 import com.aicode.feature.settings.domain.model.formatStorageSize
 import com.aicode.feature.settings.presentation.StorageUiState
 import com.aicode.feature.settings.presentation.StorageViewModel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /** 分类色点缩进宽度：色点 10dp + 与标题的间距，明细行据此与标题左对齐。 */
 private val DetailIndent = 10.dp + Spacing.md
@@ -66,8 +75,21 @@ private val SelectionWidth = 48.dp
 @Composable
 internal fun StorageSectionHost(viewModel: StorageViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val stage by ApkAnalysisProgress.state.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(viewModel, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            combine(ApkAnalysisProgress.state, viewModel.state) { progress, storage ->
+                progress == null && !storage.cleaning
+            }.distinctUntilChanged().collectLatest { idle ->
+                if (idle) viewModel.refreshApkIndex()
+            }
+        }
+    }
     StorageSection(
         state = state,
+        apkStage = stage,
+        onCleanApkIndex = viewModel::cleanApkIndex,
         onToggleExpand = viewModel::toggleExpanded,
         onToggleCleanup = viewModel::toggleCleanup,
         onClean = viewModel::clean
@@ -82,11 +104,16 @@ internal fun StorageSectionHost(viewModel: StorageViewModel) {
 @Composable
 internal fun StorageSection(
     state: StorageUiState,
+    apkStage: Stage?,
+    onCleanApkIndex: () -> Unit,
     onToggleExpand: (StorageCategory) -> Unit,
     onToggleCleanup: (CleanupKind) -> Unit,
     onClean: (List<CleanupKind>) -> Unit
 ) {
     var pendingCleanup by remember { mutableStateOf<List<CleanupKind>?>(null) }
+    val apkBusy = apkStage != null
+    val apkBytes = state.entries[StorageCategory.ApkIndex]?.bytes
+    var confirmApkCleanup by remember(apkBytes, apkBusy, state.cleaning) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -99,12 +126,37 @@ internal fun StorageSection(
         ) {
             Spacer(Modifier.height(Spacing.sm))
             OverviewCard(state)
+            if (apkStage != null) {
+                SettingsGroup {
+                    SettingsRow(
+                        title = when (apkStage) {
+                            Stage.Analyzing -> stringResource(R.string.apk_cache_analyzing)
+                            is Stage.Dex -> stringResource(R.string.apk_cache_dex, apkStage.current, apkStage.total)
+                        },
+                        subtitle = stringResource(R.string.apk_cache_cancel_hint),
+                        trailing = { CircularProgressIndicator(modifier = Modifier.size(Spacing.lg), strokeWidth = 2.dp) }
+                    )
+                }
+            }
 
             SettingsGroupHeader(text = stringResource(R.string.storage_section_breakdown))
             SettingsGroup {
                 StorageCategory.entries.forEachIndexed { index, category ->
                     if (index > 0) SettingsDivider()
                     val entry = state.entries[category]
+                    if (category == StorageCategory.ApkIndex) {
+                        SettingsRow(
+                            title = stringResource(R.string.apk_cache_title),
+                            subtitle = apkBytes?.let { formatStorageSize(it) } ?: stringResource(R.string.storage_scanning),
+                            trailing = {
+                                TextButton(
+                                    onClick = { confirmApkCleanup = true },
+                                    enabled = !state.cleaning && !apkBusy && (apkBytes ?: 0L) > 0L
+                                ) { Text(stringResource(R.string.storage_clean)) }
+                            }
+                        )
+                        return@forEachIndexed
+                    }
                     val details = entry?.details.orEmpty().filter {
                         category != StorageCategory.AiConfig ||
                             it.key == StorageDetailKey.TOOL_OUTPUT || it.key == StorageDetailKey.VISION_SESSIONS
@@ -158,7 +210,8 @@ internal fun StorageSection(
                         it in state.selectedCleanup && (state.cleanableSizes[it] ?: 0L) > 0L
                     }
                 },
-                enabled = state.selectedBytes > 0L && !state.cleaning,
+                enabled = state.selectedBytes > 0L && !state.cleaning &&
+                    !(apkBusy && CleanupKind.Caches in state.selectedCleanup && (state.cleanableSizes[CleanupKind.Caches] ?: 0L) > 0L),
                 modifier = Modifier.fillMaxWidth().padding(Spacing.lg),
                 shape = RoundedCornerShape(Radius.lg)
             ) {
@@ -169,6 +222,23 @@ internal fun StorageSection(
                 }
             }
         }
+    }
+
+    if (confirmApkCleanup && apkBytes != null) {
+        AlertDialog(
+            onDismissRequest = { confirmApkCleanup = false },
+            title = { Text(stringResource(R.string.storage_clean_confirm_title)) },
+            text = { Text(stringResource(R.string.apk_cache_confirm, formatStorageSize(apkBytes))) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmApkCleanup = false
+                    onCleanApkIndex()
+                }) { Text(stringResource(R.string.storage_clean)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmApkCleanup = false }) { Text(stringResource(R.string.common_cancel)) }
+            }
+        )
     }
 
     pendingCleanup?.let { kinds ->
@@ -194,10 +264,13 @@ internal fun StorageSection(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    onClean(kinds)
-                    pendingCleanup = null
-                }) { Text(stringResource(R.string.storage_clean)) }
+                TextButton(
+                    enabled = !apkBusy || CleanupKind.Caches !in kinds,
+                    onClick = {
+                        onClean(kinds)
+                        pendingCleanup = null
+                    }
+                ) { Text(stringResource(R.string.storage_clean)) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingCleanup = null }) {
@@ -424,7 +497,7 @@ private fun StorageCategory.color(): Color = when (this) {
     StorageCategory.AiConfig -> StorageUsagePalette.AiConfig
     StorageCategory.Checkpoints -> StorageUsagePalette.Checkpoints
     StorageCategory.Logs -> StorageUsagePalette.Logs
-    StorageCategory.Caches -> StorageUsagePalette.Caches
+    StorageCategory.Caches, StorageCategory.ApkIndex -> StorageUsagePalette.Caches
     StorageCategory.OtherData -> StorageUsagePalette.OtherData
     StorageCategory.Apk -> StorageUsagePalette.Apk
 }

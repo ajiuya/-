@@ -22,7 +22,7 @@ private fun scalar(tag: Tag, value: String): String = when (tag) {
     Tag.STR -> JsonPrimitive(value).toString()
     Tag.BOOL -> value.also { require(it == "true" || it == "false") }
     Tag.INT -> value.also { require(integer.matches(it)) }
-    Tag.FLOAT -> value.also { require(decimal.matches(it)) }
+    Tag.FLOAT -> value.also { require(decimal.matches(it) && !integer.matches(it)) }
     else -> throw IllegalArgumentException()
 }
 
@@ -80,7 +80,6 @@ private fun yamlEdit(text: String, fields: List<String>, value: String, json: Bo
             }
         }
         require(verified is JsonPrimitive && verified.content == value && verified.isString == (node.tag == Tag.STR))
-        require(node.tag != Tag.FLOAT || !integer.matches(value))
     } else {
         val verified = yamlValue(result, fields, false)
         require(verified.value == value && verified.tag == node.tag)
@@ -89,7 +88,7 @@ private fun yamlEdit(text: String, fields: List<String>, value: String, json: Bo
 }
 
 private val section = Regex("""^\s*\[([\w.-]+)]\s*(?:#.*)?$""")
-private val assignment = Regex("""^\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s#]+)\s*(?:#.*)?$""")
+private val assignment = Regex("""^\s*([\w.-]+)\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s#"'\[\]{}]+)\s*(?:#.*)?$""")
 private fun tomlEdit(text: String, fields: List<String>, value: String): String {
     var table = emptyList<String>()
     val tables = mutableSetOf<List<String>>()
@@ -105,6 +104,7 @@ private fun tomlEdit(text: String, fields: List<String>, value: String): String 
         } else if (line.isNotBlank() && !line.trimStart().startsWith('#')) {
             val item = assignment.matchEntire(line)
             if (item == null) {
+                require("\"\"\"" !in line && "'''" !in line)
                 require(Regex("""^\s*[\w.-]+\s*=\s*(?:\{[^{}]*}|\[[^\[\]]*])\s*(?:#.*)?$""").matches(line))
                 require(keys.add(table + line.substringBefore('=').trim().split('.')))
             } else {

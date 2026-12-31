@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.aicode.feature.agent.data.local.dao.AUTO_TRUNCATION_ID_PREFIX
 import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
@@ -95,6 +96,52 @@ class ChatHistoryToolTest {
         assertEquals(JsonPrimitive(tail), last["content"])
         assertEquals(JsonPrimitive(false), last["has_more"])
         assertFalse("next_body_offset" in last)
+    }
+
+    @Test fun hidesSupplementalTruncationInputButKeepsIdenticalUserWords() = runBlocking<Unit> {
+        val text = "Your response was truncated. Continue from where it stopped."
+        val automatic = user("${AUTO_TRUNCATION_ID_PREFIX}test", text)
+        messages.insert(user("real", text))
+        assertTrue(recovery.commitSupplementalInput(checkNotNull(context.recoveryRunId), automatic))
+        assertEquals(automatic, messages.getMessageById(automatic.id))
+        assertEquals(listOf("real"), success("""{"action":"search"}""").ids())
+        assertEquals(listOf("real"), success("""{"action":"search","query":"truncated","role":"user"}""").ids())
+        assertEquals(JsonPrimitive(text), success("""{"action":"read","message_id":"real"}""")["content"])
+        assertEquals("MESSAGE_NOT_FOUND", (call("""{"action":"read","message_id":"${automatic.id}"}""") as ToolResult.Error).code)
+        assertEquals("INVALID_ARGUMENT", (call("""{"action":"search","cursor":"${automatic.id}"}""") as ToolResult.Error).code)
+    }
+
+    @Test fun readsAndSearchesThroughEmbeddedNul() = runBlocking<Unit> {
+        val text = "甲\u0000乙"
+        messages.insert(user("nul", text))
+        val hit = success("""{"action":"search","query":"乙"}""").getValue("items").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(text), hit["snippet"])
+        assertEquals(JsonPrimitive(3), hit["body_length"])
+        val first = success("""{"action":"read","message_id":"nul","body_limit":2}""")
+        assertEquals(JsonPrimitive("甲\u0000"), first["content"])
+        assertEquals(JsonPrimitive(2), first["next_body_offset"])
+        val last = success("""{"action":"read","message_id":"nul","body_offset":2}""")
+        assertEquals(JsonPrimitive("乙"), last["content"])
+        assertEquals(JsonPrimitive(false), last["has_more"])
+        messages.insertAll(listOf(user("without", "甲乙"), user("control", "甲\u0001乙")))
+        assertEquals(listOf("nul"), success("""{"action":"search","query":${JsonPrimitive(text)}}""").ids())
+        assertEquals(listOf("without"), success("""{"action":"search","query":"甲乙"}""").ids())
+    }
+
+    @Test fun boundsNulSlicesByCodePointEvenAfterSupplementaryCharacters() = runBlocking<Unit> {
+        val aroundHit = "\u0000\u0001" + "甲".repeat(46) + "𠮷TAG"
+        val text = "𠮷".repeat(255) + aroundHit + "乙".repeat(200) + "𠮷"
+        messages.insert(user("mixed", text).copy(role = "ASSISTANT"))
+        val hit = success("""{"action":"search","query":"𠮷tag"}""").getValue("items").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive(aroundHit + "乙".repeat(140)), hit["snippet"])
+        assertEquals(JsonPrimitive(508), hit["body_length"])
+        val middle = success("""{"action":"read","message_id":"mixed","body_offset":254,"body_limit":4}""")
+        assertEquals(JsonPrimitive("𠮷\u0000\u0001甲"), middle["content"])
+        assertEquals(JsonPrimitive(258), middle["next_body_offset"])
+        assertTrue(checkNotNull(messages.readChatHistory("chat", "mixed", 254, 4)).utf8.size <= 16)
+        val last = success("""{"action":"read","message_id":"mixed","body_offset":507,"body_limit":1}""")
+        assertEquals(JsonPrimitive("𠮷"), last["content"])
+        assertEquals(JsonPrimitive(false), last["has_more"])
     }
 
     @Test fun paginatesTiedTimestampsWithoutRepeatingMessages() = runBlocking<Unit> {

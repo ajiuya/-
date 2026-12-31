@@ -71,6 +71,23 @@ class ToolSelectionTest {
         assertEquals(subset, ToolSelection(subset, "hello").offered)
     }
 
+    @Test fun continuationRetainsLoadedGroupsButNotReplacedToolsOrNewPermissions() {
+        val initial = ToolSelection(all, "hello")
+        initial.activate(args("git"))
+        registry.register("gitDiff", Stub("gitDiff"))
+        val next = initial.forContinuation(registry)
+        assertTrue("gitStatus" in next.names())
+        assertFalse("gitDiff" in next.names())
+        assertFalse("runTests" in next.names())
+        assertNotNull(registry.forInvocation("loadTools", next.offered))
+        registry.register("loadTools", LoadToolsTool())
+        val withoutLoader = next.forContinuation(registry)
+        assertFalse("loadTools" in withoutLoader.names())
+        assertTrue("gitStatus" in withoutLoader.names())
+        assertFalse("runTests" in withoutLoader.names())
+        assertFalse("gitStatus" in ToolSelection(all, "hello").names())
+    }
+
     @Test fun allGroupsAreDiscoverableAndIntentLoadsOnlyTheNeededSchemas() {
         val selection = ToolSelection(all, "查看 Git 差异")
         assertTrue("gitDiff" in selection.names())

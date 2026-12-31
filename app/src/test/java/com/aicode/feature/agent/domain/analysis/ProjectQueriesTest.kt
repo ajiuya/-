@@ -100,6 +100,14 @@ class ProjectQueriesTest {
         assertEquals(listOf("1", "2"), outgoing.valuesOf("depth"))
     }
 
+    @Test fun expressionBodyOwnsBothBranchesButNotTheNextDeclaration() {
+        files["$home/App.kt"] = "fun pick(ok: Boolean) = if (ok) left()\n    else right()\nfun next() = other()"
+        val context = analyze(ProjectTool.CONTEXT) { put("symbol", "pick") }
+        assertEquals(JsonPrimitive(2), context.rows().single()["endLine"])
+        val calls = analyze(ProjectTool.CALLS) { put("symbol", "pick"); put("direction", "callees") }
+        assertEquals(listOf("left", "right"), calls.valuesOf("callee"))
+    }
+
     @Test fun impactSeparatesTestsAndIncludesReferencesAndIndirectCallers() {
         files["$home/Logic.kt"] = "fun load() {}\nfun launch() { load(); load() }"
         files["$home/src/test/kotlin/Suite.kt"] = "fun verify() { launch() }"
@@ -151,6 +159,20 @@ class ProjectQueriesTest {
         assertEquals(JsonPrimitive("test:ui:2.0"), tree.rows().last()["parent"])
         assertEquals(JsonPrimitive(true), tree.rows().last()["unresolved"])
         assertFalse("selected" in tree.rows().last())
+    }
+
+    @Test fun richVersionConstraintsPreserveRequestsAndDoNotInventVersions() {
+        files["$home/deps.txt"] = """
+            +--- org.example:lib:{strictly 2.0} -> 2.0 (c)
+            +--- org.example:lib:2.0
+            \--- org.example:lib:{strictly 2.0
+        """.trimIndent()
+        val report = analyze(ProjectTool.GRADLE) { put("path", "$home/deps.txt") }
+        assertEquals(JsonPrimitive("org.example:lib:{strictly 2.0}"), report.rows().first()["requested"])
+        assertEquals(JsonPrimitive("org.example:lib:2.0"), report.rows().first()["selected"])
+        assertEquals(JsonPrimitive(0), report["potentialVersionConflicts"])
+        assertEquals(JsonPrimitive(1), report["unresolved"])
+        assertFalse("selected" in report.rows().last())
     }
 
     @Test fun dynamicAndVersionlessDependenciesStayDistinctFromSelectedVersions() {

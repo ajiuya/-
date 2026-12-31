@@ -18,6 +18,7 @@ enum class StorageCategory(@param:StringRes val labelRes: Int) {
     Checkpoints(R.string.storage_category_checkpoints),
     Logs(R.string.storage_category_logs),
     Caches(R.string.storage_category_caches),
+    ApkIndex(R.string.apk_cache_title),
     OtherData(R.string.storage_category_other),
     Apk(R.string.storage_category_apk)
 }

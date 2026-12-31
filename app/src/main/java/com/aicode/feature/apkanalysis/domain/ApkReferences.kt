@@ -2,12 +2,8 @@ package com.aicode.feature.apkanalysis.domain
 
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
-import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
-import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
-import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import java.io.File
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipFile
@@ -29,19 +25,27 @@ internal fun MethodReference.descriptor(): String {
     }
 }
 
-private fun ApkQuery.match(instruction: Instruction, owner: String?): String? {
-    if (resourceId != null) {
-        if (instruction.opcode != Opcode.CONST && instruction.opcode != Opcode.CONST_HIGH16) return null
-        return "integer_candidate".takeIf { (instruction as? NarrowLiteralInstruction)?.narrowLiteral == resourceId }
-    }
-    val ref = (instruction as? ReferenceInstruction)?.reference ?: return null
-    return when (ref) {
-        is TypeReference -> "type".takeIf { section == "class" && ref.type.trimStart('[') == owner }
-        is MethodReference -> "method".takeIf { ref.definingClass == owner && (section == "class" ||
-            section == "method" && memberName == ref.name && (descriptor == null || descriptor == ref.descriptor())) }
-        is FieldReference -> "field".takeIf { ref.definingClass == owner && (section == "class" ||
-            section == "field" && memberName == ref.name && (descriptor == null || descriptor == ref.type)) }
-        else -> null
+internal fun AnalysisPage.indexedReferences(parts: List<DexAnalysisIndex>) {
+    for (part in parts) {
+        if (!part.callsComplete || !part.classesComplete) skip(part.dex, "partial_references")
+        instructionsScanned += part.instructions
+        part.references(request) { caller, address, opcode, kind, target ->
+            add {
+                val method = part.method(caller)
+                put("kind", kind)
+                put("dex", part.dex)
+                put("methodIndex", caller)
+                put("className", method.owner)
+                put("methodName", method.name)
+                put("descriptor", method.descriptor)
+                put("address", address)
+                put("opcode", dexOpcode(opcode, "040")?.mnemonic?.uppercase()?.replace('-', '_')?.replace('/', '_'))
+                if (target != null) {
+                    put("memberName", target.name)
+                    put("targetDescriptor", target.descriptor)
+                }
+            }
+        }
     }
 }
 
@@ -52,7 +56,6 @@ internal fun ApkReport.references(file: File, request: ApkQuery, checkpoint: () 
     var skipped = 0
     var instructions = 0
     var budgetReached = false
-    val owner = request.className?.dexDescriptor()
     ZipFile(file).use { zip ->
         if (request.tool == ApkTool.RESOURCE_REF && request.section != "dex") {
             var remaining = 16L * 1024 * 1024
@@ -121,9 +124,9 @@ internal fun ApkReport.references(file: File, request: ApkQuery, checkpoint: () 
                             if (instructions++ % 256 == 0) checkpoint()
                             val width = insn.codeUnits
                             if (width <= 0 || width > bodySize - address) throw InvalidApk()
-                            val kind = request.match(insn, owner)
-                            if (kind != null && !page.add { buildJsonObject {
-                                put("kind", kind)
+                            if ((insn.opcode == Opcode.CONST || insn.opcode == Opcode.CONST_HIGH16) &&
+                                (insn as? NarrowLiteralInstruction)?.narrowLiteral == request.resourceId && !page.add { buildJsonObject {
+                                put("kind", "integer_candidate")
                                 put("dex", entry.file.path)
                                 put("methodIndex", method.methodIndex)
                                 put("className", method.definingClass.removePrefix("L").removeSuffix(";").replace('/', '.'))
@@ -131,10 +134,6 @@ internal fun ApkReport.references(file: File, request: ApkQuery, checkpoint: () 
                                 put("descriptor", method.descriptor())
                                 put("address", address)
                                 put("opcode", insn.opcode.toString())
-                                when (val ref = (insn as? ReferenceInstruction)?.reference) {
-                                    is MethodReference -> { put("memberName", ref.name); put("targetDescriptor", ref.descriptor()) }
-                                    is FieldReference -> { put("memberName", ref.name); put("targetDescriptor", ref.type) }
-                                }
                             } }) return@use
                             address += width
                         }

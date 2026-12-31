@@ -7,23 +7,42 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal class ApkPage(private val request: ApkQuery) {
-    private val rows = ArrayList<JsonElement>(request.limit)
+internal class ApkPage(
+    private val limit: Int,
+    private val offset: Int = 0,
+    inlineOnly: Boolean = true,
+    metadata: JsonObject? = null,
+) {
+    constructor(request: ApkQuery) : this(request.limit, request.offset, request.inlineOnly)
+
+    private val rows = ArrayList<JsonElement>(limit)
     private var remaining = 52 * 1024
+    private var inlineChars = if (inlineOnly) 34_000 else Int.MAX_VALUE
     var matched = 0
         private set
-    val nextOffset get() = (request.offset + rows.size).takeIf { it < matched }
+    val nextOffset get() = (offset + rows.size).takeIf { it < matched }
     val items get() = JsonArray(rows)
 
+    init {
+        if (metadata != null) {
+            val text = metadata.toString()
+            remaining = minOf(remaining, 62 * 1024 - text.toByteArray().size)
+            inlineChars = minOf(inlineChars, 38_000 - text.length)
+            if (remaining < 0 || inlineChars < 0) throw ApkLimitExceeded()
+        }
+    }
+
     fun add(row: () -> JsonElement): Boolean {
-        if (matched < request.offset) {
+        if (matched < offset) {
             matched++
             return true
         }
-        if (rows.size < request.limit && remaining >= 0) {
+        if (rows.size < limit && remaining >= 0 && inlineChars >= 0) {
             val value = row()
-            remaining -= value.toString().toByteArray().size
-            if (remaining >= 0) rows.add(value) else if (rows.isEmpty()) throw ApkLimitExceeded()
+            val text = value.toString()
+            remaining -= text.toByteArray().size
+            inlineChars -= text.length
+            if (remaining >= 0 && inlineChars >= 0) rows.add(value) else if (rows.isEmpty()) throw ApkLimitExceeded()
         }
         matched++
         return nextOffset == null
@@ -172,8 +191,8 @@ internal fun ApkReport.answer(request: ApkQuery, checkpoint: () -> Unit): JsonOb
             put("methodIdsScanned", scan.methodIdsScanned)
             put("hasGaps", scan.hasGaps)
             put("definitionsComplete", scan.definitionsComplete)
-            put("nextOffset", scan.nextIndex)
-            put("items", JsonArray(scan.hits.map { item -> buildJsonObject {
+            val page = ApkPage(request.limit)
+            for (item in scan.hits) if (!page.add { buildJsonObject {
                 put("dex", item.dex)
                 put("methodIndex", item.methodIndex)
                 put("ownerClass", item.ownerClass)
@@ -181,32 +200,39 @@ internal fun ApkReport.answer(request: ApkQuery, checkpoint: () -> Unit): JsonOb
                 put("signature", item.signature)
                 put("definition", item.definition)
                 put("accessFlags", item.accessFlags)
-            } }))
+            } }) break
+            put("nextOffset", scan.hits.getOrNull(page.items.size)?.globalIndex ?: scan.nextIndex)
+            put("items", page.items)
         }
         "instructions" -> {
             val code = index.methodCodeScan?.code
             val decoded = code?.instructions
             val rows = decoded?.rows.orEmpty()
-            val more = rows.getOrNull(request.limit)?.address ?: decoded?.nextUnitOffset
-            put("available", code != null)
-            put("status", code?.status)
-            put("dex", request.dex)
-            put("methodIndex", request.methodIndex)
-            put("ownerClass", code?.ownerClass)
-            put("name", code?.name)
-            put("signature", code?.signature)
-            put("registers", code?.registers)
-            put("instructionUnits", code?.instructionUnits)
-            put("nextOffset", more)
-            put("stopReason", decoded?.stopReason?.takeIf { more == null })
-            put("items", JsonArray(rows.take(request.limit).map { row -> buildJsonObject {
+            val metadata = buildJsonObject {
+                put("available", code != null)
+                put("status", code?.status)
+                put("dex", request.dex)
+                put("methodIndex", request.methodIndex)
+                put("ownerClass", code?.ownerClass)
+                put("name", code?.name)
+                put("signature", code?.signature)
+                put("registers", code?.registers)
+                put("instructionUnits", code?.instructionUnits)
+            }
+            metadata.forEach { (key, value) -> put(key, value) }
+            val page = ApkPage(request.limit, metadata = metadata)
+            for (row in rows) if (!page.add { buildJsonObject {
                 put("address", row.address)
                 put("mnemonic", row.mnemonic)
                 put("operands", row.operands)
                 if (row.target != null) put("target", row.target)
                 val labels = row.references.filter { it.pool != DexPool.STRING }.mapNotNull { it.label }
                 if (labels.isNotEmpty()) put("references", JsonArray(labels.map(::JsonPrimitive)))
-            } }))
+            } }) break
+            val more = rows.getOrNull(page.items.size)?.address ?: decoded?.nextUnitOffset
+            put("nextOffset", more)
+            put("stopReason", decoded?.stopReason?.takeIf { more == null })
+            put("items", page.items)
         }
     }
 }

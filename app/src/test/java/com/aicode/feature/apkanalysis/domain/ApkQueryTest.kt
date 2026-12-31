@@ -1,6 +1,7 @@
 package com.aicode.feature.apkanalysis.domain
 
 import com.aicode.feature.apkanalysis.domain.DexCodeFixture.dexCode
+import com.aicode.feature.apkanalysis.domain.TracingFixture.Node
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
@@ -9,6 +10,8 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
 import java.io.ByteArrayOutputStream
@@ -18,6 +21,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -55,6 +59,186 @@ class ApkQueryTest {
     private fun ApkQuery.read(data: ByteArray) = inspect(cache.root, { data.inputStream() }, {}) { null }
     private fun JsonObject.item() = getValue("items").jsonArray.single().jsonObject
 
+    private fun digest(bytes: ByteArray) = JsonPrimitive(MessageDigest.getInstance("SHA-256").digest(bytes).digestHex())
+
+    @Test fun distinguishesControlFlowBranchesSwitchesAndHandlers() {
+        fun edges(words: IntArray, withTry: Boolean = false): List<JsonObject> {
+            val bytes = apk("classes.dex" to dexCode(insns = words, withTry = withTry).bytes)
+            val request = parse(ApkTool.CONTROL_FLOW, "edges", "dex" to JsonPrimitive("classes.dex"),
+                "className" to JsonPrimitive("com.example.Owner"), "methodIndex" to JsonPrimitive(0),
+                "expectedSha256" to digest(bytes))!!
+            return request.read(bytes).getValue("items").jsonArray.map { it.jsonObject }
+        }
+        val branch = edges(intArrayOf(0x0038, 3, 0xfe28, 0x000e))
+        assertThrows(InvalidApk::class.java) { edges(intArrayOf(0x0038, 3, 0xff28, 0x000e)) }
+        assertEquals(setOf("true", "false", "goto").map(::JsonPrimitive).toSet(), branch.map { it["kind"] }.toSet())
+        assertEquals(JsonPrimitive(true), branch.last()["backward"])
+        val cases = edges(intArrayOf(0x002b, 4, 0, 0x000e, 0x0100, 1, 42, 0, 3, 0))
+        assertEquals(JsonPrimitive(42), cases.first()["case"])
+        assertEquals(JsonPrimitive("default"), cases.last()["kind"])
+        assertEquals(JsonPrimitive("exception"), edges(intArrayOf(0x0027), true).single()["kind"])
+        assertThrows(InvalidApk::class.java) { edges(intArrayOf(0x0038, 1, 0x000e)) }
+    }
+
+    @Test fun comparesInstructionsWithBothHashesAndAlignsInsertions() {
+        val old = apk("classes.dex" to dexCode(insns = intArrayOf(0x0012, 0x000e)).bytes)
+        val new = apk("classes.dex" to dexCode(insns = intArrayOf(0x0012, 0x1012, 0x000e)).bytes)
+        val args = arrayOf("className" to JsonPrimitive("com.example.Owner"), "memberName" to JsonPrimitive("target"),
+            "descriptor" to JsonPrimitive("(I)V"), "basePath" to JsonPrimitive("~/workspace/old.apk"))
+        assertNull(parse(ApkTool.METHOD_DIFF, "instructions", *args))
+        val request = parse(ApkTool.METHOD_DIFF, "instructions", *args, "expectedSha256" to digest(new),
+            "expectedBaseSha256" to digest(old))!!
+        val result = request.inspect(cache.root, { new.inputStream() }, {}, { old.inputStream() }) { null }
+        assertEquals(JsonPrimitive(true), result["aligned"])
+        assertEquals(JsonPrimitive("added"), result.item()["change"])
+        assertEquals(JsonPrimitive(1), result.item()["address"])
+        assertTrue(result.item().getValue("instruction").toString().contains("1012"))
+    }
+
+    @Test fun retracesOnlyMatchingFramesPreservingAmbiguousAndUnknownEntries() {
+        val bytes = """# pg_map_id: 123abcd
+            |com.demo.Entry -> a:
+            |    java.lang.String title -> b
+            |    1:3:void com.demo.Helper.foo():40:42 -> c
+            |    1:3:void main():60 -> c
+            |    4:8:void other():70:74 -> c
+        """.trimMargin().toByteArray()
+        val mapping = "path" to JsonPrimitive("~/workspace/mapping.txt")
+        val trace = "stackTrace" to JsonPrimitive("at a.c(SourceFile:2)\nat a.c(SourceFile:5)\nat x.y(Unknown Source)")
+        val result = parse(ApkTool.RETRACE, "stack", mapping, trace)!!.read(bytes)
+        val rows = result.getValue("items").jsonArray.map { it.jsonObject }
+        assertEquals(listOf(JsonPrimitive(41), JsonPrimitive(60), JsonPrimitive(71), JsonNull), rows.map { it["originalLine"] })
+        assertEquals(JsonPrimitive(1), result["unresolved"])
+        assertEquals(JsonPrimitive(1), result["ambiguousOrInlined"])
+        assertEquals(JsonPrimitive("com.demo.Helper"), rows.first()["originalClass"])
+        val member = parse(ApkTool.RETRACE, "member", mapping, "className" to JsonPrimitive("a"), "memberName" to JsonPrimitive("b"))!!
+        assertEquals(JsonPrimitive("java.lang.String title"), member.read(bytes).item()["originalSignature"])
+        assertNull(parse(ApkTool.RETRACE, "stack", "path" to JsonPrimitive("~/workspace/../mapping.txt"), trace))
+        assertThrows(ApkSourceChanged::class.java) { member.copy(expectedSha256 = "0".repeat(64)).read(bytes) }
+        assertTrue(cache.root.listFiles()!!.isEmpty())
+    }
+
+    @Test fun handlesSplitSetsWithoutTreatingMetadataAsVerifiedSignatures() {
+        val sample = apk("assets/demo" to byteArrayOf(1))
+        val verify = parse(ApkTool.VERIFY, "verification")!!.read(sample)
+        assertEquals(JsonPrimitive(false), verify["verified"])
+        val xapk = "path" to JsonPrimitive("~/workspace/demo.xapk")
+        val archive = parse(ApkTool.SPLIT, "packages", xapk)!!
+        val result = archive.read(apk("base.apk" to sample, "lang.apk" to sample))
+        assertEquals(JsonPrimitive(2), result["packages"])
+        assertEquals(JsonPrimitive(false), result["sameVerifiedSigners"])
+        assertEquals(JsonPrimitive(false), result["consistent"])
+        assertThrows(InvalidApk::class.java) { archive.read(apk("../evil.apk" to sample)) }
+        assertThrows(InvalidApk::class.java) { archive.read(apk("nested.apks" to sample)) }
+        val parts = "splitPaths" to JsonArray(listOf(JsonPrimitive("~/workspace/lang.apk")))
+        assertNull(parse(ApkTool.SPLIT, "packages", xapk, parts))
+        val query = parse(ApkTool.SPLIT, "packages", parts, "limit" to JsonPrimitive(1))!!
+        fun read(q: ApkQuery, part: ByteArray) = q.inspect(cache.root, { sample.inputStream() }, {}, openSplit = { part.inputStream() }) { null }
+        val first = read(query, sample)
+        val second = parse(ApkTool.SPLIT, "packages", parts, "limit" to JsonPrimitive(1), "offset" to first.getValue("nextOffset"),
+            "expectedSha256" to first.getValue("sha256"), "expectedSetSha256" to first.getValue("setSha256"))!!
+        assertEquals(JsonPrimitive("~/workspace/lang.apk"), read(second, sample).item()["entry"])
+        assertThrows(ApkSourceChanged::class.java) { read(second, apk()) }
+        assertTrue(cache.root.listFiles()!!.isEmpty())
+    }
+
+    private fun splitApk(vararg attributes: Pair<String, Any>, required: Any? = null, usesSplit: String? = null): ByteArray {
+        val attrs = mapOf("package" to "dev.demo", "versionCode" to "42") + attributes
+        val children = buildList {
+            if (usesSplit != null) add(Node("uses-split", mapOf("name" to usesSplit)))
+            if (required != null) add(Node("application", mapOf("isSplitRequired" to required)))
+        }
+        val xml = TracingFixture.xml(Node("manifest", attrs, children))
+        val buffer = ByteBuffer.wrap(xml).order(ByteOrder.LITTLE_ENDIAN)
+        val firstAttr = 8 + buffer.getInt(12) + 36
+        for ((i, key) in attrs.keys.withIndex()) {
+            if (key == "split" || key == "configForSplit") buffer.putInt(firstAttr + 20 * i, -1)
+        }
+        return TracingFixture.apk(manifest = xml)
+    }
+
+    private fun inspectSplits(vararg parts: ByteArray): JsonObject {
+        if (parts.size == 1) return parse(ApkTool.SPLIT, "packages")!!.read(parts.single())
+        val archive = parse(ApkTool.SPLIT, "packages", "path" to JsonPrimitive("~/workspace/demo.apks"))!!
+        return archive.read(apk(*parts.mapIndexed { index, bytes -> "part$index.apk" to bytes }.toTypedArray()))
+    }
+
+    @Test fun distinguishesStandaloneBaseFromMissingRequiredSplitAndUnknownDeclarations() {
+        val standalone = inspectSplits(splitApk("splitTypes" to ""))
+        assertEquals(JsonPrimitive(true), standalone["splitRequirementsKnown"])
+        assertEquals(JsonPrimitive(false), standalone["missingRequiredSplit"])
+        assertEquals(JsonPrimitive(0), standalone["missingCount"])
+        assertEquals(JsonPrimitive(standalone.item()["status"] != JsonPrimitive("unavailable")), standalone["complete"])
+        val required = inspectSplits(splitApk(required = "true"))
+        assertEquals(JsonPrimitive(true), required.item()["isSplitRequired"])
+        assertEquals(JsonPrimitive(true), required["missingRequiredSplit"])
+        assertEquals(JsonPrimitive(1), required["missingCount"])
+        assertEquals(JsonPrimitive(false), required["complete"])
+        assertEquals(JsonPrimitive(false), required["consistent"])
+        for (unknown in listOf(splitApk(required = 0x7f010001), splitApk("requiredSplitTypes" to "base__abi,,x"),
+            splitApk("splitTypes" to "@string/types"))) {
+            val result = inspectSplits(unknown)
+            assertEquals(JsonPrimitive(false), result["splitRequirementsKnown"])
+            assertEquals(JsonNull, result["missingRequiredSplit"])
+            assertEquals(JsonPrimitive(false), result["complete"])
+            assertEquals(JsonPrimitive(false), result["consistent"])
+        }
+    }
+
+    @Test fun splitTypeRequirementsAreDistinctFromNamedDependenciesAndFileNames() {
+        val base = splitApk("requiredSplitTypes" to "base__abi, base__density,base__abi", required = "true")
+        val density = splitApk("split" to "config.hdpi", "splitTypes" to "base__density")
+        val abi = splitApk("split" to "config.arm64_v8a", "splitTypes" to "base__abi")
+        val alone = inspectSplits(base)
+        assertEquals(JsonPrimitive(2), alone["missingCount"])
+        assertEquals(JsonPrimitive(true), alone["missingRequiredSplit"])
+        val missing = inspectSplits(base, density)
+        assertEquals(JsonPrimitive(1), missing["missingCount"])
+        assertEquals(JsonPrimitive(1), missing["missingSplitTypeCount"])
+        assertEquals(JsonPrimitive(true), missing["missingRequiredSplit"])
+        assertEquals(JsonArray(listOf(JsonPrimitive("base__abi"))), missing["missingSplitTypes"])
+        assertEquals(JsonPrimitive(false), missing["consistent"])
+        assertEquals(JsonPrimitive(false), missing["complete"])
+        val named = inspectSplits(base, density, splitApk("split" to "base__abi", "configForSplit" to "feature", usesSplit = "other"))
+        assertEquals(JsonPrimitive(3), named["missingCount"])
+        assertEquals(listOf("feature", "other").map(::JsonPrimitive), named.getValue("missingDependencies").jsonArray.toList())
+        val namedOnly = inspectSplits(splitApk(usesSplit = "other"))
+        assertEquals(JsonPrimitive(true), namedOnly["missingRequiredSplit"])
+        assertEquals(JsonPrimitive(1), namedOnly["missingCount"])
+        assertEquals(JsonPrimitive(false), namedOnly["complete"])
+        val supplied = inspectSplits(base, density, abi)
+        assertEquals(JsonPrimitive(0), supplied["missingCount"])
+        assertEquals(JsonPrimitive(true), supplied["splitRequirementsKnown"])
+        assertEquals(JsonPrimitive(false), supplied["missingRequiredSplit"])
+        assertEquals(JsonPrimitive(false), supplied["sameVerifiedSigners"])
+        assertEquals(JsonPrimitive(false), supplied["consistent"])
+        assertEquals(JsonArray(listOf(JsonPrimitive("base__abi"))), supplied.getValue("items").jsonArray.last().jsonObject["splitTypes"])
+    }
+
+    @Test fun comparesHexadecimalVersionWordsAndKeepsUnresolvedVersionsUnknown() {
+        val decimal = splitApk("versionCodeMajor" to "2")
+        val hex = splitApk("split" to "lang", "versionCode" to "0x2a", "versionCodeMajor" to "0X02")
+        val result = inspectSplits(decimal, hex)
+        assertEquals(JsonPrimitive(true), result["sameVersion"])
+        assertEquals(JsonPrimitive(8589934634L), result.getValue("items").jsonArray.last().jsonObject["versionCode"])
+        assertEquals(JsonPrimitive(false), inspectSplits(decimal, splitApk("split" to "lang"))["sameVersion"])
+        for (invalid in listOf(splitApk("versionCode" to 0x7f010001), splitApk("versionCode" to "0x100000000"),
+            splitApk("versionCodeMajor" to "0x80000000"), splitApk("versionCode" to "0x+2a"))) {
+            val unknown = inspectSplits(invalid, hex)
+            assertEquals(JsonNull, unknown["sameVersion"])
+            assertEquals(JsonPrimitive(false), unknown["complete"])
+            assertEquals(JsonPrimitive(false), unknown["consistent"])
+        }
+    }
+
+    @Test fun separatesFrameworkHintsAndVersionFiles() {
+        val sample = apk("assets/flutter_assets/test" to byteArrayOf(1), "META-INF/androidx.demo_demo.version" to "1.2.3\n".toByteArray())
+        val framework = parse(ApkTool.SDK_DETECT, "frameworks")!!.read(sample).item()
+        assertEquals(JsonPrimitive("Flutter"), framework["sdk"])
+        assertEquals(JsonNull, framework["version"])
+        assertEquals(JsonPrimitive("1.2.3"), parse(ApkTool.SDK_DETECT, "libraries")!!.read(sample).item()["version"])
+    }
+
     @Test fun separatesToolSectionsAndBoundsArguments() {
         val owner = "className" to JsonPrimitive("demo.Home")
         val entry = "dex" to JsonPrimitive("classes.dex")
@@ -63,9 +247,15 @@ class ApkQueryTest {
         for (tool in ApkTool.entries) {
             val args = when (tool) {
                 ApkTool.DECOMPILE, ApkTool.SMALI -> path + owner + entry
-                ApkTool.XREF -> path + owner
-                ApkTool.RESOURCE_REF -> path + resource
-                ApkTool.DIFF, ApkTool.METHOD_DIFF -> path + base
+                ApkTool.XREF, ApkTool.CLASS_TREE -> path + owner
+                ApkTool.FIND, ApkTool.STRINGS -> path + ("query" to JsonPrimitive("Home"))
+                ApkTool.CALL_GRAPH -> path + owner + ("memberName" to JsonPrimitive("run"))
+                ApkTool.RESOURCE_REF, ApkTool.RESOURCE_VALUES, ApkTool.UI_TRACE -> path + resource
+                ApkTool.CRASH_TRACE -> path + ("stackTrace" to JsonPrimitive("at demo.Home.run(Home.kt:10)"))
+                ApkTool.ASSET_PREVIEW -> path + ("entry" to JsonPrimitive("res/layout/home.xml"))
+                ApkTool.DATA_FLOW, ApkTool.CONTROL_FLOW -> path + owner + entry + ("methodIndex" to JsonPrimitive(0)) + ("expectedSha256" to hash)
+                ApkTool.RETRACE -> mapOf("path" to JsonPrimitive("~/workspace/mapping.txt"), owner)
+                ApkTool.DIFF, ApkTool.METHOD_DIFF, ApkTool.SIZE_DIFF -> path + base
                 else -> path
             }
             assertEquals(tool.sections.first(), ApkQuery.parse(tool, args)?.section)
@@ -75,7 +265,9 @@ class ApkQueryTest {
             }
             for (bad in listOf("demo.apk", "/tmp/test.apk", "~/workspace/../app.apk", "~/workspace2/app.apk",
                 "~/workspace//app.apk", "~/workspace/a\\b.apk", "~/workspace/a\n.apk", "~/workspace/demo.apks")) {
-                assertNull(bad, ApkQuery.parse(tool, args + ("path" to JsonPrimitive(bad))))
+                if (tool == ApkTool.SPLIT && bad == "~/workspace/demo.apks") {
+                    assertNotNull(ApkQuery.parse(tool, args + ("path" to JsonPrimitive(bad))))
+                } else assertNull(bad, ApkQuery.parse(tool, args + ("path" to JsonPrimitive(bad))))
                 if (tool.comparesPackages) assertNull(ApkQuery.parse(tool, args + ("basePath" to JsonPrimitive(bad))))
             }
             for (value in listOf(JsonPrimitive(0), JsonPrimitive(21), JsonPrimitive("2"), JsonNull)) {
@@ -95,6 +287,15 @@ class ApkQueryTest {
             assertNull(parse(ApkTool.XML, "xml", "entry" to JsonPrimitive(bad)))
         }
         assertNull(parse(ApkTool.DEX, "members"))
+        assertNull(parse(ApkTool.NATIVE, "exports"))
+        assertNull(parse(ApkTool.NATIVE, "jni", "entry" to JsonPrimitive("lib/../test.so")))
+        assertNull(parse(ApkTool.NATIVE, "libraries", "entry" to JsonPrimitive("lib/arm64-v8a/test.so")))
+        assertNull(parse(ApkTool.FIND, "class", "query" to JsonPrimitive(" ")))
+        assertNull(parse(ApkTool.STRINGS, "resources", "query" to JsonPrimitive("Hello"), entry))
+        assertNull(parse(ApkTool.CALL_GRAPH, "callees", owner))
+        assertNull(parse(ApkTool.CLASS_TREE, "children", owner, "depth" to JsonPrimitive(5)))
+        assertNull(parse(ApkTool.CLASS_TREE, "parents", owner, "packagePrefix" to JsonPrimitive("demo..bad")))
+        assertNull(parse(ApkTool.INFO, "summary", "depth" to JsonPrimitive(1)))
         assertNull(parse(ApkTool.DEX, "methods", "query" to JsonPrimitive("  ")))
         assertNull(parse(ApkTool.DEX, "classes", "dex" to JsonPrimitive("classes01.dex")))
         assertNull(parse(ApkTool.INFO, "manifest", "offset" to JsonPrimitive(1)))
@@ -103,6 +304,87 @@ class ApkQueryTest {
         val selection = arrayOf("dex" to JsonPrimitive("classes.dex"), "methodIndex" to JsonPrimitive(1))
         assertNull(parse(ApkTool.DEX, "instructions", *selection))
         assertNotNull(parse(ApkTool.DEX, "instructions", *selection, "expectedSha256" to hash))
+    }
+
+    @Test fun crashTraceRequiresMatchingApkAndMappingOnEveryContinuation() {
+        val data = apk("classes.dex" to dexCode(insns = intArrayOf(0x000e)).bytes)
+        val map = "demo.Home -> com.example.Owner:\n    void run(int) -> target\n".toByteArray()
+        val stack = "stackTrace" to JsonPrimitive("at com.example.Owner.target(SourceFile:1)")
+        val mapping = "mappingPath" to JsonPrimitive("~/workspace/app.mapping")
+        val expected = "expectedSha256" to digest(data)
+        val expectedMapping = "expectedMappingSha256" to digest(map)
+        val offset = "offset" to JsonPrimitive(1)
+        fun query(vararg options: Pair<String, JsonElement>) = parse(ApkTool.CRASH_TRACE, "stack", stack, *options)
+        assertNotNull(query(mapping))
+        assertNull(query(mapping, offset, expected))
+        assertNull(query(mapping, "startDex" to JsonPrimitive(1), expected))
+        assertNull(query(mapping, expectedMapping))
+        assertNull(query(expected, expectedMapping))
+        assertNull(query("mappingPath" to JsonPrimitive("~/workspace/../app.map")))
+        assertNull(query("mappingPath" to JsonPrimitive("~/workspace/home.apk")))
+        val request = requireNotNull(query(mapping, offset, expected, expectedMapping))
+        assertThrows(ApkSourceChanged::class.java) {
+            request.inspect(cache.root, { data.inputStream() }, {}, openMapping = { (map + 32.toByte()).inputStream() }) { null }
+        }
+        assertThrows(ApkSourceChanged::class.java) {
+            request.inspect(cache.root, { apk().inputStream() }, {}, openMapping = { error("Unexpected mapping read") }) { null }
+        }
+        assertTrue(cache.root.listFiles()!!.isEmpty())
+    }
+
+    @Test fun keepsDiagnosticsSpecificToTheirSections() {
+        val owner = "className" to JsonPrimitive("demo.Home")
+        val dex = "dex" to JsonPrimitive("classes.dex")
+        val expected = "expectedSha256" to hash
+        val index = "methodIndex" to JsonPrimitive(0)
+        assertNull(parse(ApkTool.DECOMPILE, "paired", owner, dex, expected))
+        assertNull(parse(ApkTool.DECOMPILE, "paired", owner, dex, index))
+        assertNotNull(parse(ApkTool.DECOMPILE, "paired", owner, dex, expected, index))
+        assertNotNull(parse(ApkTool.DECOMPILE, "related", owner, dex))
+        for ((key, bad) in listOf("register" to 65536, "address" to 32768)) {
+            assertNotNull(parse(ApkTool.DATA_FLOW, "uses", owner, dex, expected, index, key to JsonPrimitive(0)))
+            assertNull(parse(ApkTool.CONTROL_FLOW, "blocks", owner, dex, expected, index, key to JsonPrimitive(0)))
+            for (value in listOf(JsonPrimitive(-1), JsonPrimitive(bad), JsonPrimitive("0"), JsonNull)) {
+                assertNull(parse(ApkTool.DATA_FLOW, "uses", owner, dex, expected, index, key to value))
+            }
+        }
+        val term = "query" to JsonPrimitive("Home")
+        val start = "startDex" to JsonPrimitive(1)
+        assertNull(parse(ApkTool.UI_TRACE, "all", term, "resourceId" to JsonPrimitive("0x7f010000")))
+        assertNull(parse(ApkTool.UI_TRACE, "xml", term, start, expected))
+        assertNull(parse(ApkTool.COMPONENT_GRAPH, "manifest", start, expected))
+        assertNull(parse(ApkTool.DEPENDENCY_GRAPH, "native", start, expected))
+        assertNotNull(parse(ApkTool.UI_TRACE, "dex", term, start, expected))
+        for (entry in listOf("res/../file", "assets//logo.png", "assets/https:logo", "/assets/home", "classes.dex")) {
+            assertNull(parse(ApkTool.ASSET_PREVIEW, "preview", "entry" to JsonPrimitive(entry)))
+        }
+        assertNull(parse(ApkTool.REPORT, "html", "outputPath" to JsonPrimitive("~/workspace/report.html")))
+        assertNull(parse(ApkTool.REPORT, "html", expected, "offset" to JsonPrimitive(1)))
+        assertNull(parse(ApkTool.SIZE_DIFF, "abi", expected, "basePath" to JsonPrimitive("~/workspace/base.apk")))
+    }
+
+    @Test fun diagnosticPagesRespectCharacterAndByteBudgetsWithoutLosingRows() {
+        val request = parse(ApkTool.DEPENDENCY_GRAPH, "packages", "expectedSha256" to hash)!!
+        for (text in listOf("a".repeat(3900), "界".repeat(3900), "\"".repeat(3900))) {
+            val seen = mutableListOf<Int>()
+            var offset = 0
+            do {
+                val page = ApkPage(request.copy(offset = offset))
+                for (id in 0 until 25) {
+                    if (!page.add { JsonArray(listOf(JsonPrimitive(id), JsonPrimitive(text))) }) break
+                }
+                val json = page.items.toString()
+                assertTrue(json.length < 40_000)
+                assertTrue(json.toByteArray().size < 64 * 1024)
+                assertTrue(page.items.isNotEmpty())
+                seen.addAll(page.items.map { it.jsonArray.first().toString().toInt() })
+                val next = page.nextOffset ?: break
+                assertTrue(next > offset && next < 25)
+                assertEquals(seen.size, next)
+                offset = next
+            } while (true)
+            assertEquals((0 until 25).toList(), seen)
+        }
     }
 
     @Test fun pagesFilteredFilesAndRejectsChangedBytesBeforeParsing() {
@@ -148,6 +430,77 @@ class ApkQueryTest {
             "className" to JsonPrimitive("demo.Second"))!!.read(data)
         assertEquals(second.item()["methodIndex"], members.item()["methodIndex"])
         assertTrue(cache.root.listFiles()!!.isEmpty())
+    }
+
+    private fun dexWithMethods(owner: String, methods: List<ImmutableMethod>): ByteArray {
+        val cls = ImmutableClassDef(owner, 1, "Ljava/lang/Object;", emptyList(), null, emptySet(), emptyList(), methods)
+        val store = MemoryDataStore()
+        DexPool.writeTo(store, ImmutableDexFile(Opcodes.getDefault(), listOf(cls)))
+        return store.data
+    }
+
+    @Test fun pagesLongMethodSignaturesByEncodedSizeAtFirstUnreturnedGlobalId() {
+        val dexNames = listOf("classes.dex", "classes2.dex")
+        val expectedIds = (0 until 50).filter { it % 25 % 2 == 1 }
+        for (symbol in listOf("a", "界", "\"")) {
+            val type = "Ldemo/${symbol.repeat(320)};"
+            val parameters = List(12) { ImmutableMethodParameter(type, emptySet(), null) }
+            fun dex(owner: String) = dexWithMethods(owner, List(25) { i ->
+                val suffix = if (i % 2 == 0) "skip" else "wanted"
+                ImmutableMethod(owner, "m${100 + i}$suffix", parameters, "V", 0x109, emptySet(), emptySet(), null)
+            })
+            val data = apk(dexNames[0] to dex("Ldemo/A;"), dexNames[1] to dex("Ldemo/B;"))
+            val query = "query" to JsonPrimitive("wanted")
+            val seen = mutableListOf<Int>()
+            var offset = 0
+            do {
+                val page = parse(ApkTool.DEX, "methods", query, "offset" to JsonPrimitive(offset), "expectedSha256" to digest(data))!!.read(data)
+                val encoded = page.toString()
+                assertTrue(encoded.length <= 40_000)
+                assertTrue(encoded.toByteArray().size <= 64 * 1024)
+                val rows = page.getValue("items").jsonArray
+                assertTrue(rows.size in 1..19)
+                for (row in rows.map { it.jsonObject }) {
+                    val dex = dexNames.map(::JsonPrimitive).indexOf(row.getValue("dex"))
+                    val local = row.getValue("methodIndex").toString().toInt()
+                    seen += dex * 25 + local
+                    assertEquals(JsonPrimitive("m${100 + local}wanted"), row["name"])
+                }
+                assertEquals(JsonPrimitive(expectedIds.getOrNull(seen.size)), page["nextOffset"])
+                offset = expectedIds.getOrNull(seen.size) ?: break
+            } while (true)
+            assertEquals(expectedIds, seen)
+        }
+    }
+
+    @Test fun pagesLargeInstructionLabelsAndMethodMetadataAtCodeUnitBoundaries() {
+        val owner = "Ldemo/Calls;"
+        val reference = ImmutableMethodReference(owner, "z" + "界".repeat(1990), emptyList(), "V")
+        val calls = List(20) { ImmutableInstruction35c(Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0, reference) }
+        val body = ImmutableMethodImplementation(15, calls + ImmutableInstruction10x(Opcode.RETURN_VOID), emptyList(), emptyList())
+        val parameters = List(15) { ImmutableMethodParameter("Ldemo/${"界".repeat(490)};", emptySet(), null) }
+        val method = ImmutableMethod(owner, "a" + "界".repeat(3900), parameters, "V", 9, emptySet(), emptySet(), body)
+        val data = apk("classes.dex" to dexWithMethods(owner, listOf(method)))
+        val args = arrayOf("dex" to JsonPrimitive("classes.dex"), "methodIndex" to JsonPrimitive(0), "expectedSha256" to digest(data))
+        val addresses = (0..60 step 3).toList()
+        val seen = mutableListOf<Int>()
+        var offset = 0
+        do {
+            val page = parse(ApkTool.DEX, "instructions", *args, "offset" to JsonPrimitive(offset))!!.read(data)
+            assertTrue(page.toString().length <= 40_000)
+            assertTrue(page.toString().toByteArray().size <= 64 * 1024)
+            assertEquals(JsonNull, page["stopReason"])
+            val rows = page.getValue("items").jsonArray
+            assertTrue(rows.size in 1..19)
+            for (row in rows.map { it.jsonObject }) {
+                val address = row.getValue("address").toString().toInt()
+                seen += address
+                if (address < 60) assertTrue(row.getValue("references").jsonArray.single().toString().length > 1900)
+            }
+            assertEquals(JsonPrimitive(addresses.getOrNull(seen.size)), page["nextOffset"])
+            offset = addresses.getOrNull(seen.size) ?: break
+        } while (true)
+        assertEquals(addresses, seen)
     }
 
     @Test fun readsAnExactClassAndPagesASingleSmaliMethod() {
@@ -247,6 +600,11 @@ class ApkQueryTest {
         val attribute = child.getValue("attributes").jsonArray.single().jsonObject
         assertEquals(JsonPrimitive("@color/sky"), attribute["value"])
         assertEquals(resource.second, attribute["resourceId"])
+        val nullXml = BinaryXmlFixture.encodedManifest(layout = true, referenceId = 0)
+        val nullNode = parse(ApkTool.XML, "xml", entry)!!.read(apk(name to nullXml)).getValue("items").jsonArray.last().jsonObject
+        val nullAttribute = nullNode.getValue("attributes").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("@null"), nullAttribute["value"])
+        assertFalse("resourceId" in nullAttribute)
         val refs = parse(ApkTool.RESOURCE_REF, "xml", resource, entry)!!.read(data)
         assertEquals(JsonPrimitive(true), refs["complete"])
         assertEquals(JsonPrimitive("xml_attribute"), refs.item()["kind"])

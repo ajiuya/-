@@ -59,11 +59,11 @@ internal fun Args.paths(): List<String> {
 }
 internal class EngineeringSession(
     val files: FileAccessProvider, val root: RootRead, val context: AgentContext, val ref: WorkspaceRef,
-    val identity: String, val checkpoint: () -> Unit,
+    val identity: String, val checkpoint: () -> Unit, private val checkSource: () -> Unit = checkpoint,
 ) {
-    fun checkPath(path: String) {
+    fun checkPath(path: String, restoring: Boolean = false) {
         require(workspaceFile(path))
-        checkpoint()
+        if (restoring) checkSource() else checkpoint()
         require(files.resolvePath(path) == files.resolvePath(HOME).trimEnd('/') + path.removePrefix(HOME))
     }
     fun read(path: String, limit: Long = FILE_LIMIT): String {
@@ -123,7 +123,7 @@ private fun parametersFor(name: String) = buildMap<String, ToolParameter> {
     if (name in setOf("gitDiff", "gitStatus", "symbolIndex", "composeTree", "roomSchema", "testSelector")) {
         number("offset", "Copy nextOffset for the next page.")
         number("limit", "Items per page, 1..100.")
-        text("expectedSha256", "Result fingerprint required for offset > 0.")
+        text("expectedSha256", "Copy sha256 for offset > 0. Keep the same tool, workspace and filters; restart at offset 0 if they change.")
     }
 }
 
@@ -173,16 +173,16 @@ class EngineeringTools @Inject internal constructor(
                 workspace?.available != true || (name == "gitStatus" || name == "gitDiff") && !workspace.canGit) {
                 return@withContext error(R.string.tool_analysis_workspace, "ANALYSIS_WORKSPACE_UNAVAILABLE")
             }
-            val checkpoint = {
-                coroutineContext.ensureActive()
+            val checkSource = {
                 execution.checkCurrent()
                 if (ref != workspaces.currentWorkspaceRef() || workspace !== workspaces.selection.value.workspace) throw CancellationException("Workspace changed")
             }
+            val checkpoint = { coroutineContext.ensureActive(); checkSource() }
             try {
                 require(args.keys.all { it in parameters } && parameters.values.none { it.required && it.name !in args })
                 checkpoint()
                 val root = reader.capture(HOME, execution, coroutineContext, retainDirectoryWorker = false)
-                val session = EngineeringSession(execution.fileAccess, root, context, ref, execution.fileCacheIdentity, checkpoint)
+                val session = EngineeringSession(execution.fileAccess, root, context, ref, execution.fileCacheIdentity, checkpoint, checkSource)
                 val result = when (name) {
                     in commandTools -> session.command(name, args, engine, workspace.path)
                     "verifyChanges" -> session.verify(args)

@@ -9,7 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 internal object BinaryXmlFixture {
-    fun encodedManifest(layout: Boolean = false): ByteArray {
+    fun encodedManifest(layout: Boolean = false, referenceId: Int = 0x7f010000, rawReference: Boolean = true): ByteArray {
         val strings = if (layout) listOf("FrameLayout", "color", "@color/sky", "TextView", "padding", "alpha", "ratio") else
             listOf("manifest", "package", "com.example.app", "android", "versionCode",
                 "application", "name", "Demo", "uses-sdk", "minSdkVersion")
@@ -51,7 +51,7 @@ internal object BinaryXmlFixture {
         val nodes = if (layout) listOf(
             start(0, listOf(intArrayOf(-1, 4, -1, 5, (16 shl 8) or 1),
                 intArrayOf(-1, 5, -1, 4, 0.5f.toBits()), intArrayOf(-1, 6, -1, 6, 0x4010))),
-            start(3, listOf(intArrayOf(-1, 1, 2, 1, 0x7f010000))), end(3), end(0),
+            start(3, listOf(intArrayOf(-1, 1, if (rawReference) 2 else -1, 1, referenceId))), end(3), end(0),
         ) else listOf(
             start(0, listOf(intArrayOf(-1, 1, 2, 3, 0))),
             start(8, listOf(intArrayOf(3, 9, -1, 0x10, 28))), end(8),
@@ -69,6 +69,15 @@ class BinaryManifestTest {
     @Test fun decodesDimensionsFloatsAndFractionsInLayouts() {
         val xml = parseBinaryXml(encodedManifest(layout = true)) {}!!
         assertEquals(listOf("16dp", "0.5", "50%"), xml.elements.first().attributes.map { it.value })
+    }
+
+    @Test fun zeroReferencesAreNullEvenWithRawText() {
+        for (raw in listOf(true, false)) {
+            val bytes = encodedManifest(layout = true, referenceId = 0, rawReference = raw)
+            val attr = parseBinaryXml(bytes) {}!!.elements.last().attributes.single()
+            assertEquals("@null", attr.value)
+            assertNull(attr.referenceId)
+        }
     }
 
     @Test fun readsPackageSdkAndApplicationAttributes() {

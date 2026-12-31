@@ -12,6 +12,8 @@ import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.WorkspaceFileLock
 import com.aicode.feature.workspace.domain.sha256Fingerprint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -164,29 +166,33 @@ internal class ChangeWriter(
                 checkpoint()
                 ToolResult.Success(report(true))
             } catch (revoked: LocalRuntimeAuthorizationRequired) {
-                attempted.forEach { versions.forget(sid, keys.getValue(it.path)) }
+                attempted.forEach { versions.invalidateWrite(sid, keys.getValue(it.path)) }
                 throw revoked
             } catch (failure: Exception) {
-                for (change in attempted.asReversed()) {
-                    val path = change.path
-                    val key = keys.getValue(path)
-                    states[path] = try {
-                        // Only restore a known result while the original execution source is still valid.
-                        checkPath(path)
-                        when (files.fingerprint(path)) {
-                            change.original -> "unchanged"
-                            change.updated -> {
-                                files.writeFile(path, change.before)
-                                if (files.fingerprint(path) == change.original) "restored" else "unknown"
+                // A cancelled edit can still unwind its own writes, but not after the captured source is revoked.
+                withContext(NonCancellable) {
+                    for (change in attempted.asReversed()) {
+                        val path = change.path
+                        val key = keys.getValue(path)
+                        states[path] = try {
+                            checkPath(path, restoring = true)
+                            when (files.fingerprint(path)) {
+                                change.original -> "unchanged"
+                                change.updated -> {
+                                    checkPath(path, restoring = true)
+                                    files.writeFile(path, change.before)
+                                    checkPath(path, restoring = true)
+                                    if (files.fingerprint(path) == change.original) "restored" else "unknown"
+                                }
+                                else -> "conflict"
                             }
-                            else -> "conflict"
-                        }
-                    } catch (revoked: LocalRuntimeAuthorizationRequired) {
-                        attempted.forEach { versions.forget(sid, keys.getValue(it.path)) }
-                        throw revoked
-                    } catch (_: Exception) { "unknown" }
-                    if (states[path] in setOf("restored", "unchanged")) versions.record(sid, key, change.original)
-                    else versions.forget(sid, key)
+                        } catch (revoked: LocalRuntimeAuthorizationRequired) {
+                            attempted.forEach { versions.invalidateWrite(sid, keys.getValue(it.path)) }
+                            throw revoked
+                        } catch (_: Exception) { "unknown" }
+                        if (states[path] in setOf("restored", "unchanged")) versions.record(sid, key, change.original)
+                        else versions.invalidateWrite(sid, key)
+                    }
                 }
                 if (failure is CancellationException) throw failure
                 checkpoint()

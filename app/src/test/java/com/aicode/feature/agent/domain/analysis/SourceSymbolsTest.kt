@@ -75,6 +75,21 @@ class SourceSymbolsTest {
         assertEquals(2, source(code, ProjectTool.DEFINITION, "target").rows().size)
     }
 
+    @Test fun dataModifierIsNotAReferenceButDataNamesArePreserved() {
+        val code = "data class Box(val data: Int)\nfun read(obj: Box) = obj.data + data"
+        assertEquals(listOf("data"), source(code, ProjectTool.DEFINITION, "data").names())
+        val refs = source(code, ProjectTool.REFERENCES, "data").rows()
+        assertEquals(listOf("member", "usage"), refs.map { it.getValue("kind").jsonPrimitive.content })
+    }
+
+    @Test fun numericLiteralsDoNotExposeRenameableSuffixesOrHideMembers() {
+        val kotlin = parseSource("Main.kt", "val f = 1f + 1L + 1e3 + 0xFF + 0b11uL + 1_000.5E-2F\nf + 1.toString()") {}
+        assertEquals(listOf("val", "f", "f", "toString"), kotlin.tokens.filter { it.identifier }.map { it.name })
+        assertEquals(JsonPrimitive("call"), source("1.toString()", ProjectTool.REFERENCES, "toString").rows().single()["kind"])
+        val java = parseSource("Main.java", "double f = 1f + 1L + 1e3 + 0xFF + 0x1.fp3D + f;") {}
+        assertEquals(listOf("double", "f", "f"), java.tokens.filter { it.identifier }.map { it.name })
+    }
+
     @Test fun javaDistinguishesConstructorsFieldsParametersCallsAndReturns() {
         val code = """
             class Main {
@@ -111,6 +126,13 @@ class SourceSymbolsTest {
         assertEquals(listOf("Box", "values", "fits"), source(code, suffix = "java").names())
         assertTrue(source(code, ProjectTool.DEFINITION, "limit", "java").rows().isEmpty())
         assertEquals(listOf("limit"), source(code, ProjectTool.REFERENCES, "limit", "java").names())
+    }
+
+    @Test fun javaCompoundComparisonsAreNotGenericDeclarations() {
+        val code = "class Box { boolean outside(int n) { return n < min || n > max; } }"
+        assertTrue(source(code, ProjectTool.DEFINITION, "max", "java").rows().isEmpty())
+        val ref = source(code, ProjectTool.REFERENCES, "max", "java").rows().single()
+        assertEquals(JsonPrimitive("Box.outside"), ref["owner"])
     }
 
     @Test fun recursiveJavaCallsAreNotConstructors() {

@@ -65,7 +65,7 @@ class ChatHistoryTool @Inject constructor(
 
     private suspend fun search(sessionId: String, args: Map<String, JsonElement>): ToolResult {
         val query = args.string("query")
-        if ("query" in args && (query.isNullOrBlank() || query.codePointCount(0, query.length) > 128 || '\u0000' in query)) {
+        if ("query" in args && (query.isNullOrBlank() || query.codePointCount(0, query.length) > 128)) {
             return invalid("query")
         }
         val role = args.string("role")
@@ -95,11 +95,12 @@ class ChatHistoryTool @Inject constructor(
         val row = messages.readChatHistory(sessionId, id, offset, limit)
             ?: return ToolResult.Error("Message not found in this chat.", "MESSAGE_NOT_FOUND")
         if (offset > row.bodyLength) return invalid("body_offset")
-        val next = offset + row.text.codePointCount(0, row.text.length)
+        val content = row.text
+        val next = offset + content.codePointCount(0, content.length)
         return ToolResult.Success(buildJsonObject {
             metadata(row)
             put("body_offset", offset)
-            put("content", row.text)
+            put("content", content)
             put("has_more", next < row.bodyLength)
             if (next < row.bodyLength) put("next_body_offset", next)
         })

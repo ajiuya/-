@@ -12,8 +12,10 @@ import com.aicode.feature.agent.domain.analysis.summary
 import com.aicode.feature.agent.domain.analysis.workspaceFile
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandResult
+import com.aicode.feature.agent.domain.container.MAX_UNBOUNDED_CHARS
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeAuthorizationRequired
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.git.domain.unquoteGitPath
 import com.aicode.feature.workspace.domain.sha256Fingerprint
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.intOrNull
@@ -77,11 +79,19 @@ internal fun engineeringCommand(name: String, args: Args): String = when (name) 
     else -> throw IllegalArgumentException()
 }
 
-internal fun pageRows(args: Args, sha256: String, rows: Sequence<JsonObject>, complete: Boolean, metadata: JsonObjectBuilder.() -> Unit = {}): JsonObject {
+internal fun pageRows(
+    session: EngineeringSession?, name: String, args: Args, source: String, filters: JsonObject,
+    rows: Sequence<JsonObject>, complete: Boolean, metadata: JsonObjectBuilder.() -> Unit = {},
+): JsonObject {
     val offset = args.number("offset", 0, 0..Int.MAX_VALUE)
     val limit = args.number("limit", 30, 1..100)
     val expected = args.optional("expectedSha256")
     require(offset == 0 || expected != null)
+    val query = buildJsonObject {
+        put("workspace", session?.ref?.stableKey); put("runtime", session?.identity)
+        put("tool", name); put("source", source); put("complete", complete); put("filters", filters)
+    }
+    val sha256 = sha256Fingerprint(query.toString().toByteArray()).substringAfter(':')
     if (expected != null && !expected.equals(sha256, true)) throw AnalysisChanged()
     var size = 0
     val result = mutableListOf<JsonObject>()
@@ -105,9 +115,71 @@ internal fun pageRows(args: Args, sha256: String, rows: Sequence<JsonObject>, co
 private val privateFile = Regex("""(?i)(?:^|/)(?:\.env(?:\..*)?|[^/]*(?:credential|secret|keystore)[^/]*|id_rsa|id_ed25519|local\.properties|[^/]*\.(?:pem|p12|pfx|key|jks))(?:/|$)""")
 internal fun sensitivePath(path: String) = privateFile.containsMatchIn(path)
 private val hunkHeader = Regex("""^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
-internal fun gitOutput(name: String, args: Args, result: CommandResult, checkpoint: () -> Unit): JsonObject {
+private val combinedDiff = Regex("""^(?:diff --(?:cc|combined) |@@@)""", RegexOption.MULTILINE)
+private val omittedTail = Regex("""\n\n…\[输出过长，已省略后续 [0-9]+ 个字符\]…\z""")
+
+private fun CommandResult.gitLines(checkpoint: () -> Unit) = sequence {
+    val end = if (outputTruncated) {
+        val notice = omittedTail.find(output, maxOf(0, output.length - 80))
+        val boundary = minOf(MAX_UNBOUNDED_CHARS, notice?.range?.first ?: output.length)
+        output.lastIndexOf('\n', boundary - 1) + 1
+    } else output.length
+    var start = 0
+    var count = 0
+    while (start < end) {
+        if (count++ % 128 == 0) checkpoint()
+        val stop = output.indexOf('\n', start).takeIf { it >= 0 } ?: end
+        yield(output.substring(start, stop).removeSuffix("\r"))
+        start = stop + 1
+    }
+}
+
+private fun renameSeparator(paths: String): Int {
+    if (!paths.startsWith('"')) return paths.indexOf(" -> ")
+    var i = 1
+    while (i < paths.length) {
+        when (paths[i++]) {
+            '\\' -> i++
+            '"' -> return if (paths.startsWith(" -> ", i)) i else -1
+        }
+    }
+    return -1
+}
+
+private fun hideGitPath(path: String) = path.length !in 1..1024 || sensitivePath(path)
+
+private fun statusRow(line: String): JsonObject? {
+    if (line.length < 4 || line[2] != ' ' || line[0] !in " MADRCUT?!" || line[1] !in " MADRCUT?!") return null
+    val paths = line.drop(3)
+    val separator = if (line[0] in "RC" || line[1] in "RC") renameSeparator(paths).takeIf { it > 0 } ?: return null else null
+    val old = separator?.let { unquoteGitPath(paths.substring(0, it)) }
+    val path = unquoteGitPath(if (separator != null) paths.substring(separator + 4) else paths)
+    return buildJsonObject {
+        put("path", if (hideGitPath(path)) "[redacted]" else path)
+        if (old != null) put("oldPath", if (hideGitPath(old)) "[redacted]" else old)
+        put("index", line[0].toString()); put("worktree", line[1].toString()); put("untracked", line.startsWith("??"))
+    }
+}
+
+private fun diffPath(line: String): String {
+    val names = line.removePrefix("diff --git ")
+    val split = names.length / 2
+    if (names.getOrNull(split) != ' ') return ""
+    val before = unquoteGitPath(names.substring(0, split))
+    val after = unquoteGitPath(names.substring(split + 1))
+    if (!before.startsWith("a/") || !after.startsWith("b/") || before.drop(2) != after.drop(2)) return ""
+    return after.drop(2)
+}
+
+internal fun gitOutput(name: String, args: Args, result: CommandResult, checkpoint: () -> Unit): JsonObject =
+    gitOutput(name, args, result, null, checkpoint)
+
+private fun gitOutput(name: String, args: Args, result: CommandResult, session: EngineeringSession?, checkpoint: () -> Unit): JsonObject {
     val status = name == "gitStatus"
     val wanted = args.number("hunk", 0, 1..Int.MAX_VALUE)
+    val staged = args.flag("staged")
+    val lines = result.gitLines(checkpoint)
+    val combined = !status && combinedDiff.containsMatchIn(result.output)
     val rows = sequence {
         var file = ""
         var hidden = false
@@ -116,28 +188,31 @@ internal fun gitOutput(name: String, args: Args, result: CommandResult, checkpoi
         var new = 0
         var inHunk = false
         var privateBlock = false
-        for ((i, line) in result.output.lineSequence().withIndex()) {
-            if (i % 128 == 0) checkpoint()
+        var skipCombined = false
+        for (line in lines) {
             if (line.isEmpty()) continue
             if (status) {
-                if (line.length < 4 || line[2] != ' ' || line[0] !in " MADRCUT?!" || line[1] !in " MADRCUT?!") continue
-                val path = line.drop(3)
-                yield(buildJsonObject {
-                    put("path", if (privateFile.containsMatchIn(path)) "[redacted]" else path.take(1024))
-                    put("index", line[0].toString()); put("worktree", line[1].toString()); put("untracked", line.startsWith("??"))
-                })
+                statusRow(line)?.let { yield(it) }
                 continue
             }
             when {
                 line.startsWith("diff --git ") -> {
-                    file = line.substringAfter(" b/", "").take(1024)
-                    hidden = file.isEmpty() || privateFile.containsMatchIn(file)
+                    file = diffPath(line)
+                    hidden = hideGitPath(file)
                     inHunk = false
                     privateBlock = false
+                    skipCombined = false
                 }
-                !inHunk && line.startsWith("+++ b/") -> {
-                    file = line.drop(6).trimEnd('\t').take(1024)
-                    hidden = privateFile.containsMatchIn(file)
+                combined && combinedDiff.matchesAt(line, 0) -> {
+                    skipCombined = true
+                    inHunk = false
+                    continue
+                }
+                skipCombined -> continue
+                !inHunk && (line.startsWith("+++ b/") || line.startsWith("+++ \"b/")) -> {
+                    val target = unquoteGitPath(line.drop(4).trimEnd('\t')).removePrefix("b/")
+                    hidden = hidden || hideGitPath(target) || file.isNotEmpty() && file != target
+                    file = target
                 }
                 line.startsWith("@@ ") -> {
                     val match = hunkHeader.find(line) ?: continue
@@ -146,6 +221,7 @@ internal fun gitOutput(name: String, args: Args, result: CommandResult, checkpoi
                     block++; inHunk = true
                 }
                 !inHunk && !line.startsWith("Binary files ") && !line.startsWith("new mode ") -> continue
+                inHunk && line.first() !in " +-\\" -> continue
             }
             val marker = line.first()
             val before = if (inHunk && (marker == '-' || marker == ' ')) old++ else null
@@ -170,9 +246,15 @@ internal fun gitOutput(name: String, args: Args, result: CommandResult, checkpoi
             })
         }
     }
-    return pageRows(args, sha256Fingerprint(result.output.toByteArray()).substringAfter(':'), rows, !result.outputTruncated) {
-        if (status) put("branch", result.output.lineSequence().firstOrNull { it.startsWith("## ") }?.drop(3)?.summary())
-        else put("staged", args.flag("staged"))
+    val filters = buildJsonObject {
+        if (!status) {
+            put("path", args.optional("path")); put("staged", staged); put("hunk", wanted)
+        }
+    }
+    val source = sha256Fingerprint(result.output.toByteArray()).substringAfter(':')
+    return pageRows(session, name, args, source, filters, rows, !result.outputTruncated && !combined) {
+        if (status) put("branch", lines.firstOrNull { it.startsWith("## ") }?.drop(3)?.summary())
+        else put("staged", staged)
     }
 }
 
@@ -234,7 +316,7 @@ internal suspend fun EngineeringSession.command(name: String, args: Args, engine
     }
     checkpoint()
     if (result.exitCode != 0 && name != "runTests") return ToolResult.Error("Command exit: ${result.exitCode ?: "unknown"}", "ENGINEERING_COMMAND_FAILED")
-    if (gitQuery) return ToolResult.Success(gitOutput(name, args, result, checkpoint))
+    if (gitQuery) return ToolResult.Success(gitOutput(name, args, result, this, checkpoint))
     if (name == "androidEnv") {
         if (result.outputTruncated) throw AnalysisLimit()
         return ToolResult.Success(environment(args, result.output))
@@ -252,7 +334,12 @@ internal suspend fun EngineeringSession.command(name: String, args: Args, engine
 
 internal fun EngineeringSession.verify(args: Args): ToolResult {
     val changed = args.paths()
-    val newest = changed.map { path -> checkPath(path); files.lastModified(path) }.let { times -> if (times.any { it <= 0L }) null else times.maxOrNull() }
+    fun sourceTime(path: String): Long {
+        checkPath(path)
+        return if (files.isFile(path)) files.lastModified(path) else 0L
+    }
+    val sourceTimes = changed.associateWith(::sourceTime)
+    val newest = sourceTimes.values.takeIf { times -> times.all { it > 0L } }?.maxOrNull()
     val evidence = buildJsonObject {
         for ((field, tool) in listOf("buildLog" to ProjectTool.BUILD, "testReport" to ProjectTool.TEST)) {
             val path = args.optional(field)
@@ -293,6 +380,7 @@ internal fun EngineeringSession.verify(args: Args): ToolResult {
             })
         }
     }
+    if (sourceTimes.any { (path, time) -> sourceTime(path) != time }) throw AnalysisChanged()
     return ToolResult.Success(buildJsonObject {
         put("changedFiles", JsonArray(changed.map(::JsonPrimitive))); put("evidence", evidence)
         put("executed", false); put("buildExitVerified", false)

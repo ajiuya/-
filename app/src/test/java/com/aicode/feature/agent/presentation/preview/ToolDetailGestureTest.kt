@@ -77,6 +77,11 @@ class ToolDetailGestureTest {
     fun longOutputScrollsNormallyAndOnlyHandsDownwardDragToTheSheetAtItsTop() =
         dragDetail(fromBody = true, longOutput = true)
 
+    @Test(timeout = 60_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun delayedApkThumbnailRemainsVisibleAboveScrollableMetadataOnCompactScreens() =
+        dragDetail(fromBody = true, longOutput = true, delayedApkThumbnail = true)
+
     @Test(timeout = 30_000)
     fun holdingTheDetailKeepsItsOutputFrameThenPublishesTheLatestOutputOnRelease() =
         dragDetail(fromBody = true, pauseUpdates = true)
@@ -132,9 +137,12 @@ class ToolDetailGestureTest {
         dragDuringButtonClose: Boolean = false,
         switchTargetDuringClose: Boolean = false,
         switchSessionDuringClose: Boolean = false,
+        delayedApkThumbnail: Boolean = false,
     ) = runTest(timeout = 20.seconds) {
         val output = if (emptyOutputOnly) "" else if (longOutput) List(if (releaseUpdates) 800 else 120) { "Line $it: public tool output" }.joinToString("\n") else "public output"
-        val target = ToolPreviewTarget("call", "Bash", if (emptyOutputOnly) "{}" else """{"command":"pwd"}""", output,
+        var enableImages by mutableStateOf(!delayedApkThumbnail)
+        val target = if (delayedApkThumbnail) asset(metadata = output).copy(sourceSessionId = "session")
+        else ToolPreviewTarget("call", "Bash", if (emptyOutputOnly) "{}" else """{"command":"pwd"}""", output,
             ToolPreviewStage.COMPLETED, actionTitle = "Inspect workspace", sourceSessionId = "session")
         var currentTarget by mutableStateOf(target)
         var state by mutableStateOf(ToolPreviewHostState("session").apply { openDetails(target.id) })
@@ -183,7 +191,7 @@ class ToolDetailGestureTest {
             view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             view.setParentCompositionContext(recomposer)
             view.setContent {
-                CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                CompositionLocalProvider(LocalDensity provides Density(1f), LocalUiWorkVisible provides enableImages) {
                     AIEditorTheme(darkTheme = false) {
                         if (plainControl) {
                             Box(Modifier.fillMaxSize().draggable(rememberDraggableState { controlDelta += it },
@@ -218,6 +226,27 @@ class ToolDetailGestureTest {
             val bodyHeight = body?.boundsInRoot?.height?.toInt() ?: 1000
             assertTrue("The actual output viewport must be visible: $bodyTop + $bodyHeight", bodyTop >= 0f && bodyTop + bodyHeight <= 1000f)
             if (body != null) assertTrue("The output starts at its scroll top", body.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)!!.value() == 0f)
+            if (delayedApkThumbnail) {
+                val range = requireNotNull(body).config[SemanticsProperties.VerticalScrollAxisRange]
+                assertTrue(range.maxValue() > 1f)
+                val description = activity.getString(R.string.tool_preview_image)
+                fun thumbnail() = root.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false).singleOrNull {
+                    description in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                }
+                assertTrue(thumbnail() == null)
+                requireNotNull(target.decodeApkThumbnail(ToolPreviewSafety(target.name, target.arguments))) {
+                    "Fixture must decode in the native graphics environment"
+                }.recycle()
+                enableImages = true
+                var attempts = 0
+                while (thumbnail() == null && attempts++ < 180) pump()
+                root.measureAndLayoutForTest()
+                val bounds = requireNotNull(thumbnail()) { "Image not visible after resuming work, scroll offset=${range.value()}" }.boundsInRoot
+                assertTrue(bounds.height > 0f && bounds.top >= bodyTop && bounds.bottom <= bodyTop + bodyHeight)
+                assertEquals(0f, range.value(), 0f)
+                assertTrue(containsText(visibleOutput))
+                return@runTest
+            }
             val startY = if (fromBody) bodyTop + 80f else bodyTop - 45f
             if ((wideDialogOnly && !buttonClose) || emptyOutputOnly) {
                 assertTrue("A wide dialog must render the output", containsText(visibleOutput))

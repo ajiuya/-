@@ -81,6 +81,17 @@ internal class ToolSelection(private val allowed: List<AgentTool>, request: Stri
         if (enabled.addAll(selected)) refresh()
     }
 
+    fun forContinuation(registry: ToolRegistry): ToolSelection {
+        val current = allowed.filter { registry.getTool(it.name) === it }
+        // Losing the loader must not turn previously hidden tools into standalone offers.
+        if (loader != null && current.none { it === loader.origin }) {
+            return ToolSelection(current.filter { it in offered }, "")
+        }
+        return ToolSelection(current, "").also { next ->
+            if (next.enabled.addAll(enabled.intersect(next.catalog.keys))) next.refresh()
+        }
+    }
+
     private fun refresh() {
         offered = allowed.mapNotNull { tool ->
             val group = groupOf[tool.name]

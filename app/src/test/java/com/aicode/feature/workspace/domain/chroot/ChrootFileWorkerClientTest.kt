@@ -100,6 +100,25 @@ class ChrootFileWorkerClientTest {
     }
 
     @Test
+    fun latePayloadCannotOverrideTimeoutOrExplicitClose() {
+        for (expire in listOf(false, true)) for (errno in listOf(0, 2)) {
+            val closed = CountDownLatch(1)
+            lateinit var client: ChrootFileWorkerClient
+            val input = object : ByteArrayInputStream(response(1, 1, errno) { if (errno == 0) statBody(this) }) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!expire) client.close()
+                    check(closed.await(5, TimeUnit.SECONDS))
+                    return super.read(b, off, len)
+                }
+            }
+            client = ChrootFileWorkerClient(input, ByteArrayOutputStream(), {}, { closed.countDown() },
+                requestTimeoutMs = if (expire) 50 else 30_000)
+            val failure = assertThrows(ChrootFileTransportException::class.java) { client.stat("/file") }
+            assertEquals(expire, failure.timedOut)
+        }
+    }
+
+    @Test
     fun permissionErrorsAreNotConvertedIntoMissingFilesOrTransportSuccess() {
         var closed = false
         val data = response(1, 1, 13) + response(1, 2) { statBody(this) }

@@ -32,11 +32,14 @@ private data class Dependency(
     val selected: String? = null, val parent: String? = null, val failed: Boolean = false,
 )
 private val declaration = Regex("""(?i)(?:^|[;{])\s*([a-z0-9_]*(?:implementation|compileOnly|runtimeOnly|api|annotationProcessor|classpath|ksp|kapt|coreLibraryDesugaring))\b\s*(?:\(\s*)?(?:(?:enforcedPlatform|platform|project)\s*\(\s*)?(?:["']([^"']{1,300})["']|(libs\.[\w.]+))""")
-private val dependencyLine = Regex("""^([| ]*)(?:\+---|\\---)\s+(?:project )?([^\s]+)(?:\s+->\s+(\S+))?""")
+private val dependencyLine = Regex("""^([| ]*)(?:\+---|\\---)\s+(?:project )?(.+)""")
+private val richRequest = Regex("""([\w.-]+:[\w.-]+):\{(?:strictly|prefer|require|reject)\s+[^{}]+\}""")
+private val projectPath = Regex(""":[\w.:-]+""")
+private val selectedVersion = Regex("""[\w.+-]+""")
 private val assignment = Regex("""^([\w.-]+)\s*=\s*(.+)""")
 private val quotedValue = Regex("""^["']([^"']+)["']""")
 private val field = Regex("""\b(module|group|name|version(?:\.ref)?)\s*=\s*["']([^"']{1,300})["']""")
-private val coordinate = Regex("""([\w.-]+:[\w.-]+)(?::([^: ]+))?(?::[^ ]+)?""")
+private val coordinate = Regex("""([\w.-]+:[\w.-]+)(?::([^:\s{}]+))?(?::[^\s{}]+)?""")
 private fun catalogKey(value: String) = value.replace('-', '.').replace('_', '.')
 
 internal class GradleDependencies(
@@ -82,20 +85,25 @@ internal class GradleDependencies(
                         if (" - " in line) { configuration = line.substringBefore(" - ").take(160); parents.clear() }
                         continue
                     }
-                    val (indent, requested, selected) = match.destructured
+                    val (indent, body) = match.destructured
                     val level = indent.length / 5
                     while (parents.size > level) parents.removeAt(parents.lastIndex)
                     val parent = parents.getOrNull(level - 1)
-                    val failed = " FAILED" in line || " (n)" in line
+                    val spec = body.trimEnd().removeSuffix(" (*)").removeSuffix(" (c)").removeSuffix(" (n)").removeSuffix(" FAILED")
+                    val requested = spec.substringBefore(" -> ").trim()
+                    val selected = spec.substringAfter(" -> ", "").trim().removePrefix("project ")
+                    val plain = coordinate.matchEntire(requested)
+                    val module = (plain ?: richRequest.matchEntire(requested))?.groupValues?.get(1)
                     val resolved = when {
-                        failed -> null
-                        selected.isEmpty() -> requested
-                        ':' in selected -> selected
-                        requested.count { it == ':' } == 1 -> "$requested:$selected"
-                        else -> requested.substringBeforeLast(':') + ":" + selected
+                        " FAILED" in line || " (n)" in line -> null
+                        module == null && !projectPath.matches(requested) -> null
+                        selected.isEmpty() -> requested.takeIf { plain != null || projectPath.matches(it) }
+                        coordinate.matches(selected) || projectPath.matches(selected) -> selected
+                        module != null && selectedVersion.matches(selected) -> "$module:$selected"
+                        else -> null
                     }
                     if (parents.size == level) parents.add(resolved ?: requested)
-                    entries.add(Dependency(path, i + 1, "report", configuration, requested, resolved, parent, failed))
+                    entries.add(Dependency(path, i + 1, "report", configuration, requested, resolved, parent, resolved == null))
                 }
                 else -> {
                     for (match in declaration.findAll(line)) {

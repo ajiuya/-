@@ -173,7 +173,9 @@ object HostSystemFileAccessClassifier {
             }
             in ApkTool.ids -> {
                 record(args["path"], Access.READ)
-                if (toolName == ApkTool.DIFF.id || toolName == ApkTool.METHOD_DIFF.id) record(args["basePath"], Access.READ)
+                if (ApkTool.entries.any { it.id == toolName && it.comparesPackages }) record(args["basePath"], Access.READ)
+                if (toolName == ApkTool.CRASH_TRACE.id) record(args["mappingPath"], Access.READ)
+                if (toolName == ApkTool.SPLIT.id) (args["splitPaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
             }
             "writeFile", "editFile" -> record(args["path"], Access.WRITE)
             "sendFile", "viewImage" -> {

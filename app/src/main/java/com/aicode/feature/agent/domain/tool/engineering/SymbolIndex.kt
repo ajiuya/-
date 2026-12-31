@@ -34,16 +34,18 @@ private data class IndexedSymbol(val name: String, val line: Int, val column: In
 private data class Composable(val path: String, val name: String, val line: Int, val calls: Set<String>)
 private data class IndexedFile(
     val sha: String, val pkg: String, val declarations: List<IndexedSymbol>, val composables: List<Composable>,
-    val room: List<JsonObject>, val references: Set<String>?, val complete: Boolean,
+    val room: List<JsonObject>, val references: Set<String>?, val testClass: String?, val complete: Boolean,
 ) {
     val weight = declarations.size + composables.sumOf { it.calls.size + 1 } + room.size * 10 + (references?.size ?: 0) + 1
 }
 
-private val testPath = Regex("""(?:^|/)(?:tests?|androidTest|commonTest|jvmTest|test[A-Z]\w*)/|(?:Test|Tests|Spec)\.(kt|java)$""")
-private val annotations = setOf("Composable", "Entity", "Dao", "Database", "Query", "Insert", "Update", "Upsert", "Delete", "Transaction", "PrimaryKey", "ColumnInfo", "Ignore", "Embedded")
-private fun SourceStructure.annotationsBefore(start: Int): Map<String, Int> {
+private val androidTestPath = Regex("""(?:^|/)androidTest(?:[A-Z0-9_]\w*)?/""")
+private val testPath = Regex("""(?:^|/)(?:tests?|commonTest|jvmTest|test[A-Z]\w*)/|(?:Tests?|Spec)\.(kt|java)$""")
+private val testClassName = Regex("""(?:Tests?|Spec)$""")
+private val annotations = setOf("Test", "Composable", "Entity", "Dao", "Database", "Query", "Insert", "Update", "Upsert", "Delete", "Transaction", "PrimaryKey", "ColumnInfo", "Ignore", "Embedded")
+private fun SourceStructure.annotationsBefore(start: Int, name: Int): Map<String, Int> {
     val result = mutableMapOf<String, Int>()
-    var j = start - 1
+    var j = name - 1
     var depth = 0
     while (j >= 0 && start - j < 1024) {
         val word = word(j)
@@ -56,7 +58,7 @@ private fun SourceStructure.annotationsBefore(start: Int): Map<String, Int> {
                 while (word(previous) == "." && previous >= 2) previous -= 2
                 if (word(previous) == "@") result[word] = j
             }
-            word in setOf("{", "}", ";", "=", ",", "fun", "class", "interface", "object", "val", "var") || j in declarations -> break
+            j < start && (word in setOf("{", "}", ";", "=", ",", "fun", "class", "interface", "object", "val", "var") || j in declarations) -> break
         }
         j--
     }
@@ -85,6 +87,8 @@ private fun extract(path: String, text: String, sha: String, checkpoint: () -> U
     val room = mutableListOf<JsonObject>()
     val entities = mutableSetOf<String>()
     val daos = mutableSetOf<String>()
+    val testFile = androidTestPath.containsMatchIn(path) || testPath.containsMatchIn(path)
+    val testOwners = mutableSetOf<String>()
     val hasAnnotations = '@' in text
     var edges = 0
     for ((i, decl) in src.declarations.toSortedMap()) {
@@ -93,7 +97,9 @@ private fun extract(path: String, text: String, sha: String, checkpoint: () -> U
         val name = token.name
         if (name.length > 256 || declarations.size >= 12000) throw AnalysisLimit()
         declarations.add(IndexedSymbol(name, token.line, token.column, decl.kind, decl.owner))
-        val tags = if (hasAnnotations) src.annotationsBefore(decl.start) else emptyMap()
+        val javaMember = decl.kind == "field" || decl.kind == "method"
+        val tags = if (hasAnnotations) src.annotationsBefore(decl.start, if (javaMember) i else decl.start) else emptyMap()
+        if (testFile && decl.callable && "Test" in tags) decl.owner?.let(testOwners::add)
         if (decl.callable && "Composable" in tags) {
             val calls = mutableSetOf<String>()
             for (j in decl.end + 1..(decl.bodyEnd ?: decl.end)) {
@@ -131,8 +137,14 @@ private fun extract(path: String, text: String, sha: String, checkpoint: () -> U
             })
         }
     }
-    val refs = if (testPath.containsMatchIn(path)) src.tokens.asSequence().filter { it.identifier }.map { it.name }.toSet() else null
-    return IndexedFile(sha, src.packageName(), declarations, compose, room, refs, src.complete)
+    val refs = if (testFile) src.tokens.asSequence().filter { it.identifier }.map { it.name }.toSet() else null
+    val testClass = if (testFile) {
+        val simple = path.substringAfterLast('/').substringBeforeLast('.')
+        val classes = declarations.filter { it.kind == "class" && it.owner == null }
+        val candidates = classes.filter { it.name in testOwners }.ifEmpty { classes.filter { testClassName.containsMatchIn(it.name) } }
+        candidates.singleOrNull { it.name == simple } ?: candidates.singleOrNull()
+    } else null
+    return IndexedFile(sha, src.packageName(), declarations, compose, room, refs, testClass?.name, src.complete)
 }
 
 internal class SymbolIndex {
@@ -145,6 +157,8 @@ internal class SymbolIndex {
         if (source != identity) { cache.clear(); weight = 0; source = identity }
         val scope = args.optional("path")?.removeSuffix("/") ?: HOME
         val filter = args.optional("symbol")?.also { require(it.length in 1..256) }
+        val depth = if (name == "composeTree") args.number("depth", 4, 1..8) else null
+        val changed = if (name == "testSelector") args.paths().also { paths -> require(paths.all { it == scope || it.startsWith("$scope/") }) } else null
         val indexed = linkedMapOf<String, IndexedFile>()
         var reused = 0
         var size = 0
@@ -174,15 +188,19 @@ internal class SymbolIndex {
                     })
                 }
             }
-            "composeTree" -> composeRows(indexed.values.flatMap { it.composables }, filter, args.number("depth", 4, 1..8), session.checkpoint)
+            "composeTree" -> composeRows(indexed.values.flatMap { it.composables }, filter, requireNotNull(depth), session.checkpoint)
             "roomSchema" -> indexed.values.asSequence().flatMap { it.room }.filter { filter == null || it["symbol"] == JsonPrimitive(filter) || it["owner"] == JsonPrimitive(filter) }
-            "testSelector" -> testRows(indexed, args.paths().also { paths -> require(paths.all { it == scope || it.startsWith("$scope/") }) })
+            "testSelector" -> testRows(indexed, requireNotNull(changed))
             else -> throw IllegalArgumentException()
         }
-        return pageRows(args, meta.getValue("sha256").jsonPrimitive.content, rows, complete) {
+        val filters = buildJsonObject {
+            put("path", scope); put("symbol", filter); put("depth", depth)
+            if (changed != null) put("paths", JsonArray(changed.map(::JsonPrimitive)))
+        }
+        return pageRows(session, name, args, meta.getValue("sha256").jsonPrimitive.content, filters, rows, complete) {
             put("scope", scope); put("analysis", "static_candidates"); put("reused", reused)
             for (key in listOf("filesScanned", "skipped", "budgetReached")) put(key, meta.getValue(key))
-            if (name == "testSelector") put("unindexed", JsonArray(args.paths().filterNot(indexed::containsKey).map(::JsonPrimitive)))
+            if (changed != null) put("unindexed", JsonArray(changed.filterNot(indexed::containsKey).map(::JsonPrimitive)))
         }
     }
 }
@@ -220,10 +238,10 @@ private fun testRows(files: Map<String, IndexedFile>, changed: List<String>) = s
         yield(buildJsonObject {
             put("path", path); put("changedTest", path in changed)
             put("nameMatches", JsonArray(names.take(12).map(::JsonPrimitive))); put("references", JsonArray(used.take(12).map(::JsonPrimitive)))
-            val android = "/androidTest/" in path
+            val android = androidTestPath.containsMatchIn(path)
             put("instrumented", android)
-            if (!android) file.declarations.firstOrNull { it.kind == "class" && it.owner == null }?.let {
-                put("selector", listOf(file.pkg, it.name).filter(String::isNotEmpty).joinToString("."))
+            if (!android) file.testClass?.let {
+                put("selector", listOf(file.pkg, it).filter(String::isNotEmpty).joinToString("."))
             }
         })
     }

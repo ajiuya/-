@@ -1,14 +1,17 @@
 package com.aicode.feature.apkanalysis.domain
 
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.ValueType
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.dexbacked.instruction.DexBackedInstruction
-import com.android.tools.smali.dexlib2.formatter.DexFormatter
+import com.android.tools.smali.dexlib2.formatter.DexFormattedWriter
 import com.android.tools.smali.dexlib2.iface.instruction.DualReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.UnknownInstruction
+import com.android.tools.smali.dexlib2.iface.reference.CallSiteReference
 import com.android.tools.smali.dexlib2.iface.reference.Reference
+import com.android.tools.smali.dexlib2.iface.value.EncodedValue
 import java.io.File
 import java.io.IOException
 import java.io.Writer
@@ -20,7 +23,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal data class MethodKey(val owner: String, val name: String, val descriptor: String)
-internal class MethodStamp(val dex: String, val index: Int, val digest: ByteArray)
+internal data class CodeLine(val address: Int, val text: String)
+internal class MethodStamp(val dex: String, val index: Int, val digest: ByteArray, val lines: List<CodeLine>? = null)
 internal class ApkMethodIndex {
     val methods = linkedMapOf<MethodKey, MethodStamp?>()
     var skippedDex = 0
@@ -29,13 +33,61 @@ internal class ApkMethodIndex {
     val complete get() = skippedDex == 0 && ambiguous == 0 && !budgetReached
 }
 
+private fun compareInstructions(
+    old: List<CodeLine>, new: List<CodeLine>, page: ApkPage, checkpoint: () -> Unit,
+): Boolean {
+    var start = 0
+    var endOld = old.size
+    var endNew = new.size
+    while (start < minOf(endOld, endNew) && old[start].text == new[start].text) start++
+    while (endOld > start && endNew > start && old[endOld - 1].text == new[endNew - 1].text) { endOld--; endNew-- }
+    val rows = endOld - start + 1
+    val cols = endNew - start + 1
+    val lcs = if (rows.toLong() * cols <= 1_000_000) IntArray(rows * cols) else null
+    if (lcs != null) for (i in rows - 2 downTo 0) {
+        if (i % 64 == 0) checkpoint()
+        for (j in cols - 2 downTo 0) {
+            val k = i * cols + j
+            lcs[k] = if (old[start + i].text == new[start + j].text) 1 + lcs[k + cols + 1]
+                else maxOf(lcs[k + 1], lcs[k + cols])
+        }
+    }
+    var i = start
+    var j = start
+    while (i < endOld || j < endNew) {
+        checkpoint()
+        if (lcs != null && i < endOld && j < endNew && old[i].text == new[j].text) { i++; j++; continue }
+        val k = (i - start) * cols + j - start
+        val remove = j == endNew || i < endOld && (lcs == null || lcs[k + cols] >= lcs[k + 1])
+        val line = if (remove) old[i++] else new[j++]
+        if (!page.add { buildJsonObject {
+            put("change", if (remove) "removed" else "added")
+            put("address", line.address)
+            put("instruction", line.text)
+        } }) break
+    }
+    return lcs != null
+}
+
 private fun MessageDigest.number(value: Int) {
     for (shift in 0..24 step 8) update((value ushr shift).toByte())
 }
 
 private class ReferenceText : Writer() {
     private val text = StringBuilder()
-    private val formatter = DexFormatter.INSTANCE.getWriter(this)
+    private val formatter = object : DexFormattedWriter(this@ReferenceText) {
+        override fun writeCallSite(callSite: CallSiteReference) {
+            super.writeCallSite(object : CallSiteReference by callSite {
+                override fun getName() = "call_site"
+            })
+        }
+
+        override fun writeEncodedValue(value: EncodedValue) {
+            write(ValueType.getValueTypeName(value.valueType))
+            write(":")
+            super.writeEncodedValue(value)
+        }
+    }
     private var remaining = DEX_BATCH_BYTES
 
     override fun write(buffer: CharArray, offset: Int, length: Int) {
@@ -63,6 +115,7 @@ private fun MessageDigest.symbol(value: String) {
 
 private fun MessageDigest.methodStamp(
     method: DexBackedMethod, bytes: ByteArray, references: ReferenceText, checkpoint: () -> Unit,
+    lines: MutableList<CodeLine>?,
 ): ByteArray {
     reset()
     number(method.accessFlags)
@@ -70,22 +123,47 @@ private fun MessageDigest.methodStamp(
     number(code.registerCount)
     number(code.instructionsSize)
     var units = 0
+    var chars = 1_000_000
     for ((index, instruction) in code.instructions.withIndex()) {
         if (index % 256 == 0) checkpoint()
         if (instruction is UnknownInstruction) throw InvalidApk()
         val start = (instruction as DexBackedInstruction).instructionStart
         val width = instruction.codeUnits
         if (width !in 1..(code.instructionsSize - units) || start !in 0..bytes.size - width * 2) throw InvalidApk()
+        val first = (instruction as? ReferenceInstruction)?.let { references.format(it.reference) }
+        val second = (instruction as? DualReferenceInstruction)?.let { references.format(it.reference2) }
+        if (lines != null) {
+            if (width > 512 || lines.size >= 32768 || (first?.length ?: 0) + (second?.length ?: 0) > 4096) throw ApkLimitExceeded()
+            val text = buildString {
+                append(instruction.opcode.toString())
+                for (i in 0 until width) {
+                    if (i == 2 && instruction.opcode == Opcode.CONST_STRING_JUMBO) continue
+                    append(' ')
+                    when {
+                        i == 1 && first != null -> append(first)
+                        i == 3 && second != null -> append(second)
+                        else -> {
+                            val pos = start + i * 2
+                            val word = (bytes[pos].toInt() and 255) or ((bytes[pos + 1].toInt() and 255) shl 8)
+                            append(word.toString(16).padStart(4, '0'))
+                        }
+                    }
+                }
+            }
+            chars -= text.length
+            if (chars < 0) throw ApkLimitExceeded()
+            lines.add(CodeLine(units, text))
+        }
         units += width
-        if (instruction !is ReferenceInstruction) {
+        if (first == null) {
             update(bytes, start, width * 2)
             continue
         }
         // Word 1 is a pool index. Invoke instructions keep registers in word 2 and may have another index in word 3.
         update(bytes, start, 2)
-        symbol(references.format(instruction.reference))
+        symbol(first)
         if (width >= 3 && instruction.opcode != Opcode.CONST_STRING_JUMBO) update(bytes, start + 4, 2)
-        if (instruction is DualReferenceInstruction) symbol(references.format(instruction.reference2))
+        if (second != null) symbol(second)
     }
     if (units != code.instructionsSize) throw InvalidApk()
     val blocks = code.tryBlocks
@@ -110,7 +188,7 @@ internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: 
     val result = ApkMethodIndex()
     val digest = MessageDigest.getInstance("SHA-256")
     val references = ReferenceText()
-    var bytesLeft = DEX_BATCH_BYTES
+    var bytesLeft = if (request.instructionDiff) 4 * DEX_BATCH_BYTES else DEX_BATCH_BYTES
     var textLeft = 4_000_000
     var unitsLeft = 4_000_000
     var visited = 0
@@ -135,7 +213,9 @@ internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: 
                         if (visited > 250_000) { result.budgetReached = true; return@use }
                         val name = method.name
                         if (name.length > 512 || method.returnType.length > 512) throw ApkLimitExceeded()
+                        if (request.instructionDiff && name != request.memberName) continue
                         val desc = method.descriptor()
+                        if (request.instructionDiff && desc != request.descriptor) continue
                         if (request.query.isNotEmpty() && !"$owner.$name$desc".contains(request.query, true)) continue
                         val key = MethodKey(owner, name, desc)
                         if (key in result.methods) {
@@ -150,8 +230,9 @@ internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: 
                             result.budgetReached = true
                             return@use
                         }
-                        val hash = digest.methodStamp(method, bytes, references, checkpoint)
-                        result.methods[key] = MethodStamp(entry.file.path, method.methodIndex, hash)
+                        val lines = if (request.instructionDiff) mutableListOf<CodeLine>() else null
+                        val hash = digest.methodStamp(method, bytes, references, checkpoint, lines)
+                        result.methods[key] = MethodStamp(entry.file.path, method.methodIndex, hash, lines)
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -173,6 +254,27 @@ internal fun ApkReport.methodDiff(base: ApkReport, request: ApkQuery, checkpoint
     val old = requireNotNull(base.methods)
     val new = requireNotNull(methods)
     val page = ApkPage(request)
+    if (request.instructionDiff) {
+        val key = MethodKey(request.className!!, request.memberName!!, request.descriptor!!)
+        val left = old.methods[key]
+        val right = new.methods[key]
+        val available = left != null && right != null
+        val aligned = available && compareInstructions(left!!.lines!!, right!!.lines!!, page, checkpoint)
+        return buildJsonObject {
+            put("sha256", sha256)
+            put("baseSha256", base.sha256)
+            put("section", request.section)
+            methodFields(key)
+            put("baseDex", left?.dex)
+            put("dex", right?.dex)
+            put("available", available)
+            put("uncertain", !old.complete || !new.complete)
+            put("aligned", aligned)
+            put("items", page.items)
+            put("nextOffset", page.nextOffset)
+            put("complete", old.complete && new.complete && available && aligned && page.nextOffset == null)
+        }
+    }
     val counts = linkedMapOf("added" to 0, "removed" to 0, "modified" to 0, "uncertain" to 0)
     val keys = (old.methods.keys + new.methods.keys).sortedWith(compareBy(MethodKey::owner, MethodKey::name, MethodKey::descriptor))
     for (key in keys) {

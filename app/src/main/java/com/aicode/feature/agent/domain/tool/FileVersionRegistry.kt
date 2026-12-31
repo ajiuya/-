@@ -39,7 +39,7 @@ import javax.inject.Singleton
 @Singleton
 class FileVersionRegistry @Inject constructor() {
 
-    private data class FileVersion(val fingerprint: String, val readSinceRecovery: Boolean)
+    private data class FileVersion(val fingerprint: String?, val readSinceRecovery: Boolean)
 
     /**
      * sessionId → (逻辑路径 → 指纹)。
@@ -47,7 +47,7 @@ class FileVersionRegistry @Inject constructor() {
      * 内层用**访问序** LinkedHashMap 并在超出上限时淘汰最久未用的条目；因为要维持访问序，
      * 内层所有访问都在 `synchronized` 下进行（[get] 用无副作用的定位，见其注释）。
      */
-    private val sessions = ConcurrentHashMap<String, MutableMap<String, FileVersion>>()
+    private val sessions = ConcurrentHashMap<String, SessionVersions>()
 
     /**
      * 记录 [sessionId] 最后一次看到的 [key] 的内容指纹。
@@ -57,20 +57,21 @@ class FileVersionRegistry @Inject constructor() {
     fun record(sessionId: String?, key: String, fingerprint: String) {
         val sid = sessionId?.trim().orEmpty()
         if (sid.isEmpty() || key.isEmpty()) return
-        val map = sessions.computeIfAbsent(sid) { newSessionMap() }
+        val map = sessions.computeIfAbsent(sid) { SessionVersions() }
         synchronized(map) {
             map[key] = FileVersion(fingerprint, map[key]?.readSinceRecovery == true)
         }
     }
 
     fun beginRecovery(sessionId: String) {
-        clearSession(sessionId)
+        val map = sessions[sessionId.trim()] ?: return
+        synchronized(map) { map.entries.removeAll { it.value.fingerprint != null } }
     }
 
     fun recordRead(sessionId: String?, key: String, fingerprint: String) {
         val sid = sessionId?.trim().orEmpty()
         if (sid.isEmpty() || key.isEmpty() || fingerprint.isBlank()) return
-        val map = sessions.computeIfAbsent(sid) { newSessionMap() }
+        val map = sessions.computeIfAbsent(sid) { SessionVersions() }
         synchronized(map) { map[key] = FileVersion(fingerprint, readSinceRecovery = true) }
     }
 
@@ -99,8 +100,21 @@ class FileVersionRegistry @Inject constructor() {
     fun recordExternal(key: String, fingerprint: String) {
         if (key.isEmpty()) return
         for (map in sessions.values) {
-            synchronized(map) { map[key] = FileVersion(fingerprint, readSinceRecovery = false) }
+            synchronized(map) {
+                if (!map.unresolved(key)) map[key] = FileVersion(fingerprint, readSinceRecovery = false)
+            }
         }
+    }
+
+    // A failed batch must revoke its read proof without making an unresolved conflict look like an untracked file.
+    internal fun invalidateWrite(sessionId: String, key: String) {
+        val map = sessions.computeIfAbsent(sessionId.trim()) { SessionVersions() }
+        synchronized(map) { map[key] = FileVersion(null, false) }
+    }
+
+    internal fun hasUnresolvedWrite(sessionId: String, key: String): Boolean {
+        val map = sessions[sessionId.trim()] ?: return false
+        synchronized(map) { return map.unresolved(key) }
     }
 
     /** 忘记某会话对某路径的记录（如文件被删除、或回滚后需要重新建立基线）。 */
@@ -123,13 +137,24 @@ class FileVersionRegistry @Inject constructor() {
         synchronized(map) { return map.size }
     }
 
-    private fun newSessionMap(): MutableMap<String, FileVersion> =
-        // 不用 Collections.synchronizedMap：包装器与内层 map 是两把不同的锁，
-        // 而所有访问点都显式 synchronized(map)，只用内层锁才是一致的。
-        object : LinkedHashMap<String, FileVersion>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FileVersion>): Boolean =
-                size > MAX_ENTRIES_PER_SESSION
+    private class SessionVersions : LinkedHashMap<String, FileVersion>(16, 0.75f, true) {
+        private var evictedConflict = false
+
+        fun unresolved(key: String) = get(key)?.let { it.fingerprint == null } ?: evictedConflict
+
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FileVersion>): Boolean {
+            if (size <= MAX_ENTRIES_PER_SESSION) return false
+            if (eldest.value.fingerprint != null) return true
+            val tracked = entries.firstOrNull { it.value.fingerprint != null }
+            if (tracked != null) {
+                remove(tracked.key)
+                return false
+            }
+            // Only an entire bucket of unresolved writes can force a conflict out of the bounded registry.
+            evictedConflict = true
+            return true
         }
+    }
 
     private companion object {
         /**

@@ -375,6 +375,7 @@ dependencies {
     implementation("com.squareup.retrofit2:converter-gson:2.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    implementation("com.android.tools.build:apksig:8.9.3")
     implementation("io.github.skylot:jadx-core:1.5.6")
     implementation("io.github.skylot:jadx-dex-input:1.5.6") {
         exclude(group = "com.google.guava", module = "guava")

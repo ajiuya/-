@@ -3,6 +3,7 @@ package com.aicode.feature.settings.presentation
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
 import com.aicode.feature.settings.domain.model.CleanupKind
 import com.aicode.feature.settings.domain.model.DeviceSpace
 import com.aicode.feature.settings.domain.model.StorageCategory
@@ -216,6 +217,40 @@ class StorageViewModelTest {
         assertEquals(R.string.storage_cleanup_failed, viewModel.state.value.error)
         assertEquals(initialEntries.associateBy { it.category }, viewModel.state.value.entries)
         verify(exactly = 1) { scanner.scan() }
+    }
+
+    @Test
+    fun indexRequiresOwnActionAndCannotBeCombinedWithDefaultCleanup() {
+        viewModel.cleanApkIndex()
+        settle()
+        coVerify(exactly = 0) { scanner.cleanApkIndex() }
+        val index = StorageEntry(StorageCategory.ApkIndex, 85)
+        every { scanner.scan() } returns flowOf(*initialEntries.toTypedArray(), index)
+        viewModel.refresh()
+        settle()
+        assertEquals(385L, viewModel.state.value.totalBytes)
+        assertEquals(300L, viewModel.state.value.selectedBytes)
+
+        coEvery { scanner.cleanApkIndex() } throws ApkAnalysisProgress.Busy()
+        viewModel.cleanApkIndex()
+        settle()
+        assertNull(viewModel.state.value.freedBytes)
+        assertEquals(R.string.apk_cache_busy, viewModel.state.value.error)
+        assertFalse(viewModel.state.value.cleaning)
+        assertEquals(index, viewModel.state.value.entries[StorageCategory.ApkIndex])
+
+        coEvery { scanner.cleanApkIndex() } returns 85L
+        every { scanner.scan() } returns flowOf(*initialEntries.toTypedArray(), index.copy(bytes = 0L))
+        viewModel.cleanApkIndex()
+        viewModel.cleanApkIndex()
+        viewModel.clean(listOf(CleanupKind.Caches))
+        settle()
+        coVerify(exactly = 2) { scanner.cleanApkIndex() }
+        coVerify(exactly = 0) { scanner.clean(any()) }
+        assertNull(viewModel.state.value.error)
+        assertEquals(85L, viewModel.state.value.freedBytes)
+        assertEquals(300L, viewModel.state.value.totalBytes)
+        assertEquals(300L, viewModel.state.value.selectedBytes)
     }
 
     private fun settle() = dispatcher.scheduler.runCurrent()

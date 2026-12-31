@@ -49,7 +49,7 @@ internal fun ToolPreviewThumbnail(
             onClickLabel = stringResource(R.string.tool_preview_open_detail),
             onLongClickLabel = stringResource(R.string.tool_preview_disable))) {
         if (bitmap != null) Image(bitmap.asImageBitmap(), stringResource(R.string.tool_preview_image),
-            Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Modifier.fillMaxSize(), contentScale = if (target.isApkAssetPreview) ContentScale.Fit else ContentScale.Crop)
         else Column(Modifier.padding(horizontal = ToolPreviewMetrics.thumbnailHorizontalPadding, vertical = ToolPreviewMetrics.thumbnailVerticalPadding)) {
             MiniText(previewStageLabel(target.stage),
                 if (target.stage == ToolPreviewStage.FAILED) ToolPreviewPalette.diffRemove else ToolPreviewPalette.thumbnailStatus,
@@ -57,6 +57,12 @@ internal fun ToolPreviewThumbnail(
             if (display != null) {
                 when {
                     display.bodyHidden -> MiniText(stringResource(R.string.tool_preview_sensitive), ToolPreviewPalette.thumbnailText)
+                    display.apkReport.isNotEmpty() -> {
+                        for (block in display.apkReport.take(5)) {
+                            val text = block.text.ifBlank { block.fields.joinToString(" · ") { "${it.first}: ${it.second}" } }
+                            MiniText(text.take(160).safeUnicodeEnd(), ToolPreviewPalette.thumbnailText, bold = block.heading, lines = 1)
+                        }
+                    }
                     display.diff.removed.isNotEmpty() || display.diff.added.isNotEmpty() -> {
                         if (display.diff.removed.isNotEmpty()) MiniText(
                             previewTailLines(display.diff.removed, 3, 512).lineSequence().joinToString("\n") { "- $it" },

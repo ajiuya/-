@@ -29,15 +29,19 @@ internal data class ApkManifest(
 
 internal data class ApkComponent(val kind: String, val name: String)
 
-private const val ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
+internal const val ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
 private val permissionNodes = setOf("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m")
 private val componentNodes = setOf("activity", "activity-alias", "service", "receiver", "provider")
 
-private fun ApkManifestElement.literal(key: String, ns: String? = ANDROID_NAMESPACE): String? =
-    attributes.singleOrNull { it.namespace == ns && it.name == key }?.value?.takeIf {
+internal fun ApkManifestElement.literal(key: String, ns: String? = ANDROID_NAMESPACE): String? =
+    attributes.singleOrNull { it.namespace == ns && it.name == key }?.takeIf { it.referenceId == null }?.value?.takeIf {
         it.isNotBlank() && it.length <= 512 && it.none(Char::isISOControl) &&
             !it.startsWith('@') && !it.startsWith('?') && !it.startsWith("typed(")
     }
+
+private fun String.versionWord(): UInt? = if (startsWith("0x", ignoreCase = true)) {
+    substring(2).takeUnless { it.startsWith('+') }?.toUIntOrNull(16)
+} else toUIntOrNull()
 
 internal fun ApkBinaryManifest.declarations(): ApkManifest? {
     val root = elements.firstOrNull()?.takeIf { it.name == "manifest" && it.namespace == null } ?: return null
@@ -70,10 +74,10 @@ internal fun ApkBinaryManifest.declarations(): ApkManifest? {
             }
         }
     }
-    val low = root.literal("versionCode")?.toUIntOrNull()
+    val low = root.literal("versionCode")?.versionWord()
     val high = if (root.attributes.any { it.name == "versionCodeMajor" && it.namespace == ANDROID_NAMESPACE }) {
-        root.literal("versionCodeMajor")?.toIntOrNull()?.takeIf { it >= 0 }
-    } else 0
+        root.literal("versionCodeMajor")?.versionWord()?.takeIf { it <= 0x7fff_ffffu }
+    } else 0u
     return ApkManifest(
         pkg, root.literal("versionName"),
         if (low != null && high != null) (high.toLong() shl 32) or low.toLong() else null,

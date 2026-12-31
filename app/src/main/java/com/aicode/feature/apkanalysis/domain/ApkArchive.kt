@@ -19,7 +19,7 @@ internal const val MAX_DEX_BYTES = 16L * 1024 * 1024
 internal const val DEX_BATCH_BYTES = 48L * 1024 * 1024
 private const val MAX_CLASSES = 30_000
 internal val dexPath = Regex("classes(?:[2-9]|[1-9][0-9]+)?\\.dex")
-private val libraryPath = Regex("lib/([a-zA-Z0-9_-]{1,40})/[^/]+\\.so")
+internal val libraryPath = Regex("lib/([a-zA-Z0-9_-]{1,40})/[^/]+\\.so")
 
 internal class ApkLimitExceeded : IOException("APK analysis limit exceeded")
 internal class InvalidApk : IOException("Invalid or unsupported APK")
@@ -58,7 +58,7 @@ internal data class ApkArchive(
 
 // Bound the central directory before ZipFile allocates its index. Android APKs use a
 // single-disk ZIP, not ZIP64. Content is never extracted to entry-controlled paths.
-private fun checkDirectory(file: File): Int = RandomAccessFile(file, "r").use { input ->
+internal fun checkDirectory(file: File): Int = RandomAccessFile(file, "r").use { input ->
     val length = input.length()
     if (length > MAX_APK_BYTES) throw ApkLimitExceeded()
     val tail = ByteArray(minOf(length, 22L + 65535).toInt())
@@ -113,16 +113,8 @@ internal fun ZipFile.readAnalysisDex(entry: ApkDex, checkpoint: () -> Unit): Byt
     val dex = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val dataStart = dex.getInt(108)
     val dataEnd = dataStart + dex.getInt(104)
-    val strings = dex.getInt(60)
     // Both JADX and dexlib allocate character buffers from the declared length before decoding.
-    repeat(header.strings) { i ->
-        if (i % 512 == 0) checkpoint()
-        val offset = dex.getInt(strings + i * 4)
-        if (offset < dataStart) throw InvalidApk()
-        val (length, start) = readMethodUleb(dex, offset, dataEnd) ?: throw InvalidApk()
-        if (length >= dataEnd - start) throw InvalidApk()
-        if (length > 262_144) throw ApkLimitExceeded()
-    }
+    validateDexStrings(dex, header, 262_144, checkpoint)
     val protos = dex.getInt(76)
     repeat(dex.getInt(72)) { i ->
         if (i % 512 == 0) checkpoint()
@@ -137,9 +129,24 @@ internal fun ZipFile.readAnalysisDex(entry: ApkDex, checkpoint: () -> Unit): Byt
     return bytes
 }
 
+internal fun validateDexStrings(dex: ByteBuffer, header: DexHeader, maxLength: Int, checkpoint: () -> Unit) {
+    if (header.strings > 524_288) throw ApkLimitExceeded()
+    val dataStart = dex.getInt(108)
+    val dataEnd = dataStart + dex.getInt(104)
+    val strings = dex.getInt(60)
+    repeat(header.strings) { i ->
+        if (i % 512 == 0) checkpoint()
+        val offset = dex.getInt(strings + i * 4)
+        if (offset < dataStart) throw InvalidApk()
+        val (length, start) = readMethodUleb(dex, offset, dataEnd) ?: throw InvalidApk()
+        if (length >= dataEnd - start) throw InvalidApk()
+        if (length > maxLength) throw ApkLimitExceeded()
+    }
+}
+
 // The snapshot lives in private cache. Map larger entries read-only to keep them off the Java heap.
-private fun ZipFile.dexBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit): ByteBuffer {
-    if (file.bytes !in 112L..DEX_BATCH_BYTES) throw InvalidApk()
+internal fun ZipFile.entryBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit): ByteBuffer {
+    if (file.bytes !in 1L..DEX_BATCH_BYTES) throw InvalidApk()
     val entry = getEntry(file.path) ?: throw InvalidApk()
     return getInputStream(entry).use { input ->
         if (file.bytes <= MAX_DEX_BYTES) {
@@ -147,7 +154,7 @@ private fun ZipFile.dexBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit
             if (input.read() != -1) throw InvalidApk()
             return@use ByteBuffer.wrap(bytes)
         }
-        val temp = File.createTempFile("apk-dex-", ".tmp", cache)
+        val temp = File.createTempFile("apk-entry-", ".tmp", cache)
         Closeable { Files.deleteIfExists(temp.toPath()) }.use {
             temp.outputStream().use { out ->
                 val buffer = ByteArray(64 * 1024)
@@ -187,6 +194,9 @@ internal fun inspectApkArchive(
     codeMethodIndex: Int? = null,
     decodeInstructions: Boolean = false,
     offset: Int = 0,
+    stringQuery: String? = null,
+    extraQueries: List<String> = emptyList(),
+    collectValues: Boolean = false,
     checkpoint: () -> Unit = {},
 ): ApkArchive {
     val count = checkDirectory(file)
@@ -203,7 +213,9 @@ internal fun inspectApkArchive(
         } else null
         val resourceTable = resourceEntry?.let { entry ->
             try {
-                parseResourceTable(zip.prefix(entry, entry.size.toInt(), checkpoint), checkpoint)
+                parseResourceTable(zip.prefix(entry, entry.size.toInt(), checkpoint), stringQuery, extraQueries, collectValues, checkpoint)
+            } catch (limit: ApkLimitExceeded) {
+                throw limit
             } catch (_: IOException) {
                 null // A corrupt resource stream degrades only the resource-table view.
             }
@@ -296,7 +308,7 @@ internal fun inspectApkArchive(
         } else if (memberClassName != null) {
             memberIndex = memberIndex?.copy(lookupComplete = memberLookupComplete)
         }
-        fun readDex(entry: ApkDex) = zip.dexBuffer(entry.file, file.absoluteFile.parentFile ?: throw InvalidApk(), checkpoint)
+        fun readDex(entry: ApkDex) = zip.entryBuffer(entry.file, file.absoluteFile.parentFile ?: throw InvalidApk(), checkpoint)
         if (selectedDex != null && dex.isEmpty()) throw InvalidDexPosition()
         val methodSearch = methodQuery?.let {
             scanMethods(dex, it, offset, methodLimit, checkpoint, ::readDex)

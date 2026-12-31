@@ -67,7 +67,35 @@ private class SourceLexer(val source: String, val kotlin: Boolean, val checkpoin
         tokens.add(Token(source.substring(at, pos), line, at - start + 1, at, true))
     }
 
-    fun scan(depth: Int = 0): List<Token> {
+    private fun number() {
+        val at = pos
+        val radix = when {
+            source.startsWith("0x", pos, true) -> 16
+            source.startsWith("0b", pos, true) -> 2
+            else -> 10
+        }
+        if (radix != 10) { advance(); advance() }
+        fun digits(base: Int) {
+            while (pos < source.length && (source[pos] == '_' || source[pos].digitToIntOrNull(base) != null)) advance()
+        }
+        digits(radix)
+        if (radix == 10 || !kotlin && radix == 16) {
+            if (source.getOrNull(pos) == '.' && (!kotlin || source.getOrNull(pos + 1)?.isDigit() == true)) {
+                advance()
+                digits(radix)
+            }
+            if (source.getOrNull(pos)?.lowercaseChar() == (if (radix == 10) 'e' else 'p')) {
+                advance()
+                if (source.getOrNull(pos) == '+' || source.getOrNull(pos) == '-') advance()
+                digits(10)
+            }
+        }
+        if (kotlin && source.getOrNull(pos)?.lowercaseChar() == 'u') advance()
+        if (pos < source.length && source[pos] in (if (kotlin) "LfF" else "lLfFdD")) advance()
+        tokens.add(Token(source.substring(at, pos), line, at - start + 1, at))
+    }
+
+    fun scan(depth: Int = 0): MutableList<Token> {
         if (depth > 32) throw AnalysisLimit()
         var braces = 0
         while (pos < source.length) {
@@ -89,6 +117,7 @@ private class SourceLexer(val source: String, val kotlin: Boolean, val checkpoin
                     if (source.getOrNull(pos) == '`') pos++ else complete = false
                     tokens.add(Token(source.substring(at, pos), line, col, at, true))
                 }
+                c in '0'..'9' -> number()
                 c.isJavaIdentifierStart() -> identifier()
                 else -> {
                     if (c == '}' && depth > 0 && braces == 0) { pos++; return tokens }
@@ -205,7 +234,7 @@ internal fun parseSource(path: String, text: String, checkpoint: () -> Unit): So
     val headerStops = setOf("{", "}", ";", "=", "fun", "val", "var", "class", "interface", "object", "typealias")
     val continuationStarts = setOf(":", "where", "<", ".", "(")
     val continuationEnds = setOf(":", ",", "<", ".", "&")
-    val expressionStarts = setOf(".", "?", "+", "-", "*", "/", "&", "|")
+    val expressionContinuations = setOf(".", "?", "+", "-", "*", "/", "&", "|", "else")
     fun header(index: Int, from: Int, kind: String, after: Int) {
         var j = after
         while (j < tokens.size && j < after + 128) {
@@ -217,8 +246,9 @@ internal fun parseSource(path: String, text: String, checkpoint: () -> Unit): So
         if (kotlin && kind == "function" && word(j) == "=") {
             var end = j + 1
             while (end < tokens.size && end < j + 256 && word(end) != ";" && word(end) != "}") {
-                if (end > j + 1 && tokens[end].line > tokens[end - 1].line && word(end) !in expressionStarts &&
-                    word(end - 1) !in expressionStarts) break
+                if (end > j + 1 && tokens[end].line > tokens[end - 1].line && word(end) !in expressionContinuations &&
+                    word(end - 1) !in expressionContinuations && word(end - 1) != "if" &&
+                    !(word(end - 1) == ")" && word(pairs[end - 1] - 1) == "if")) break
                 end = if (pairs[end] > end) pairs[end] + 1 else end + 1
             }
             declare(index, kind, from, j, bodyEnd = end - 1)
@@ -235,7 +265,8 @@ internal fun parseSource(path: String, text: String, checkpoint: () -> Unit): So
             when (word(i)) {
                 ">" -> depth++
                 "<" -> if (--depth == 0) return id(i - 1)
-                ";", "=", "(", ")", "{", "}" -> return false
+                ".", ",", "?", "[", "]", "@" -> Unit
+                else -> if (!id(i)) return false
             }
         }
         return false
@@ -261,6 +292,10 @@ internal fun parseSource(path: String, text: String, checkpoint: () -> Unit): So
             (if (kotlin) s != "enum" && s != "record" else s != "typealias" && s != "object")
         when {
             type -> {
+                if (kotlin && prev == "data" && (s == "class" || s == "object") && tokens[i - 1].line == t.line &&
+                    word(i - 2) != "." && i - 1 !in declarations) {
+                    tokens[i - 1] = tokens[i - 1].copy(identifier = false)
+                }
                 var open = i + 2
                 if (kotlin && word(open) == "<") {
                     var depth = 0

@@ -20,12 +20,22 @@ internal fun String.summary(): String {
 private val location = Regex("""(?i)^(.+?\.(?:kt|kts|java|xml|gradle|aidl|cpp|cc|c|h)):\s*\(?(\d{1,9})(?:[:,]\s*(\d{1,9}))?\)?(?:-\d+(?::\d+)?)?\s*:?\s*(.*)$""")
 private val gradleAt = Regex("""(?i)^(?:Build|Settings) file '([^']+)' line: (\d{1,9})""")
 private val severity = Regex("""(?i)^(error|warning|e|w):\s*""")
+private val informational = Regex("""(?i)^(?:note|info|i):""")
 private val task = Regex("""(?:^> Task |^Execution failed for task ')(:[\w.:-]+)""")
-private val logPrefix = Regex("""^.*?\b(?:AndroidRuntime|ActivityManager|DEBUG|libc)(?:\(\s*\d+\))?\s*:\s*""")
+private val logPrefix = Regex("""^.*?\b(?:AndroidRuntime|ActivityManager|DEBUG|debuggerd|libc)(?:\(\s*\d+\))?\s*:\s*""")
 private val exception = Regex("""^(Caused by: |Suppressed: )?([\w.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?$""")
 private val frame = Regex("""^at\s+([\w.$<>/-]+)\(([^():]*)(?::(\d{1,9}))?\)""")
 private val nativeFrame = Regex("""^#(\d+)\s+pc\s+([a-fA-F0-9]+)\s+(\S+)(?:\s+\(([^)]*)\))?""")
 private val signal = Regex("""(?i)^(?:fatal )?signal\s+(\d+)\s*\((SIG\w+)\)""")
+private val nativePid = Regex("""(?i)\bpid:?\s*(\d+)\b""")
+private val nativeTid = Regex("""(?i)\btid:?\s*(\d+)\b""")
+private data class NativeFatal(val index: Int, val code: String, val pid: String?, val tid: String?) {
+    fun matchesIds(line: String): Boolean {
+        val otherPid = nativePid.find(line)?.groupValues?.get(1)
+        val otherTid = nativeTid.find(line)?.groupValues?.get(1)
+        return (pid == null || otherPid == null || pid == otherPid) && (tid == null || otherTid == null || tid == otherTid)
+    }
+}
 private val thread = Regex("""^"([^"]+)"\s+.*\b(?:tid|sysTid)=\d+""")
 private val frameworkPrefixes = listOf("android.", "com.android.", "androidx.", "java.", "javax.", "dalvik.", "kotlin.", "kotlinx.", "sun.")
 
@@ -76,6 +86,7 @@ private fun buildIssues(
         val content = clean.substring(prefix?.value?.length ?: 0).removePrefix("file://")
         val at = location.matchEntire(content)
         val details = at?.groupValues?.get(4) ?: content
+        if (informational.containsMatchIn(clean) || at != null && informational.containsMatchIn(details)) continue
         val inner = severity.find(details)
         val explicit = inner ?: prefix
         val isFailure = clean.startsWith("Execution failed for task") || clean.startsWith("Caused by:") ||
@@ -118,6 +129,7 @@ private fun crashReport(lines: Sequence<String>, page: AnalysisPage, digest: Mes
     var cause: String? = null
     var candidate: String? = null
     var crashes = 0
+    var pendingFatal: NativeFatal? = null
     for ((index, raw) in lines.withIndex()) {
         if (raw.isBlank()) continue
         val line = logPrefix.replaceFirst(raw, "").trimStart()
@@ -130,6 +142,7 @@ private fun crashReport(lines: Sequence<String>, page: AnalysisPage, digest: Mes
         when {
             line.startsWith("FATAL EXCEPTION:") -> {
                 kinds.add("java")
+                pendingFatal = null
                 crashes++
                 currentThread = line.substringAfter(':').summary()
                 event("fatal", line)
@@ -141,6 +154,7 @@ private fun crashReport(lines: Sequence<String>, page: AnalysisPage, digest: Mes
             }
             line.startsWith("ANR in ") -> {
                 kinds.add("anr")
+                pendingFatal = null
                 crashes++
                 currentThread = null
                 process = line.removePrefix("ANR in ").substringBefore(' ').summary()
@@ -156,11 +170,19 @@ private fun crashReport(lines: Sequence<String>, page: AnalysisPage, digest: Mes
             }
             line.startsWith("Abort message:") -> { kinds.add("native"); event("abort", line.substringAfter(':')); continue }
         }
+        if (line.startsWith("pid:", true) && pendingFatal?.matchesIds(line) == false) pendingFatal = null
         val sig = signal.find(line)
         if (sig != null) {
             kinds.add("native")
-            crashes++
             currentThread = null
+            val code = sig.groupValues[1] + sig.groupValues[2].uppercase()
+            val previous = pendingFatal
+            pendingFatal = if (sig.value.startsWith("fatal", true)) {
+                NativeFatal(index, code, nativePid.find(line)?.groupValues?.get(1), nativeTid.find(line)?.groupValues?.get(1))
+            } else null
+            if (pendingFatal == null && previous != null && index - previous.index <= 128 &&
+                previous.code == code && previous.matchesIds(line)) continue
+            crashes++
             event("signal", sig.value)
             continue
         }
@@ -199,6 +221,7 @@ private fun crashReport(lines: Sequence<String>, page: AnalysisPage, digest: Mes
             continue
         }
         val native = nativeFrame.find(line) ?: continue
+        pendingFatal = null
         kinds.add("native")
         page.add {
             put("kind", "native_frame")

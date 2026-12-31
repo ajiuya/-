@@ -222,7 +222,8 @@ private class BinaryXml(private val bytes: ByteArray, private val checkpoint: ()
             if (typedSize !in 8..(attributeSize - 12) || bytes[at + 14].toInt() != 0) return false
             val type = bytes[at + 15].toInt() and 0xff
             val valueData = data.getInt(at + 16)
-            val value = raw ?: when (type) {
+            val nullReference = valueData == 0 && (type == 0x01 || type == 0x07)
+            val value = if (nullReference) "@null" else raw ?: when (type) {
                 0x01, 0x07 -> "@${valueData.resourceHex()}"
                 0x02, 0x08 -> "?${valueData.resourceHex()}"
                 0x03 -> string(valueData.toLong())
@@ -243,7 +244,7 @@ private class BinaryXml(private val bytes: ByteArray, private val checkpoint: ()
             if (value.length > MAX_MANIFEST_VALUE) return false
             totalText += attrName.length + value.length + (attrNamespace?.length ?: 0)
             if (totalText > MAX_MANIFEST_TEXT) return false
-            val reference = valueData.takeIf { type == 0x01 || type == 0x02 || type == 0x07 || type == 0x08 }
+            val reference = valueData.takeIf { it != 0 && (type == 0x01 || type == 0x02 || type == 0x07 || type == 0x08) }
             attributes.add(ApkManifestAttribute(attrNamespace, attrName, value, reference))
         }
         attributeCount += count

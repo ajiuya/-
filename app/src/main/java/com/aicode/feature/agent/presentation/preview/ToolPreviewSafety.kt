@@ -27,9 +27,9 @@ private val urlUserInfo = Regex("""(https?://)[^/\s@]+@""")
 private val secretQuery = Regex("""(?i)([?&](?:key|token|api_key|access_token|password|secret|signature|sig)=)[^&#\s]+""")
 private val privateKey = Regex("""(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)""")
 private val privateMapField = Regex("""(?im)["']?(?:headers|environment|env|auth)["']?\s*[:=]\s*""")
-private val hiddenKeys = setOf("reasoning", "reasoningcontent", "thinking", "analysis", "thoughts", "chainofthought", "thoughtsignature", "reasoningsignature")
+private val hiddenKeys = setOf("reasoning", "reasoningcontent", "thinking", "analysis", "thoughts", "chainofthought", "thoughtsignature", "reasoningsignature", "stacktrace")
 private val bodyKeys = setOf("removedexcerpt", "addedexcerpt", "content", "body", "text", "output", "stdout", "stderr", "result", "data", "edits", "oldstring", "newstring", "value", "snippet", "description", "script", "input")
-private val pathKeys = setOf("path", "buildlog", "testreport", "target", "basepath", "entry", "file", "filepath", "filename", "outputpath", "output", "input")
+private val pathKeys = setOf("path", "buildlog", "testreport", "target", "basepath", "mappingpath", "entry", "file", "filepath", "filename", "outputpath", "output", "input")
 private val pathListKeys = setOf("images", "paths")
 
 private fun JsonObject.hasSensitivePreviewPaths(): Boolean = any { (key, value) ->

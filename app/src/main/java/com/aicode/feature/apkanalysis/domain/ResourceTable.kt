@@ -19,14 +19,29 @@ private const val MAX_POOL_STRINGS = 100_000
 private const val MAX_RESOURCE_STRING = 4096
 private const val MAX_RESOURCE_TEXT = 4_000_000L
 
-internal data class ApkResourceTable(val packageCount: Int, val resources: List<ApkResource>)
+internal data class ApkResourceTable(
+    val packageCount: Int, val resources: List<ApkResource>, val values: Map<Long, List<ResourceValue>> = emptyMap(),
+)
+internal data class ResourceConfig(val locale: String, val density: Int, val sdk: Int, val raw: String) {
+    val orientation get() = byteAt(12)
+    val nightMode get() = byteAt(29) and 0x30
+
+    private fun byteAt(index: Int): Int = if (raw.length < 2 * index + 2) 0 else
+        raw.substring(2 * index, 2 * index + 2).toIntOrNull(16) ?: 0
+}
+internal data class ResourceValue(
+    val config: ResourceConfig, val type: Int, val value: String, val reference: Long? = null,
+    val attribute: Long? = null, val parent: Long? = null,
+)
 internal data class ApkResource(val id: Long, val name: String, val value: String?, val configurations: Int)
 
-/** Read resource names and one representative value without extracting files or resolving framework resources. */
-internal fun parseResourceTable(bytes: ByteArray, checkpoint: () -> Unit = {}): ApkResourceTable? {
+internal fun parseResourceTable(
+    bytes: ByteArray, stringQuery: String? = null, extraQueries: List<String> = emptyList(), collectValues: Boolean = false,
+    checkpoint: () -> Unit = {},
+): ApkResourceTable? {
     if (bytes.size !in 12..(32 * 1024 * 1024)) return null
     return try {
-        ResourceTableReader(bytes, checkpoint).parse()
+        ResourceTableReader(bytes, listOfNotNull(stringQuery) + extraQueries, collectValues, checkpoint).parse()
     } catch (_: java.nio.BufferUnderflowException) {
         null
     } catch (_: IndexOutOfBoundsException) {
@@ -44,10 +59,15 @@ private data class ResChunk(val type: Int, val headerSize: Int, val size: Int, v
 
 private class ResourceTextBudget(var remaining: Long = MAX_RESOURCE_TEXT)
 
-private class ResourceTableReader(private val bytes: ByteArray, private val checkpoint: () -> Unit) {
+private class ResourceTableReader(
+    private val bytes: ByteArray, private val queries: List<String>, private val collectValues: Boolean,
+    private val checkpoint: () -> Unit,
+) {
     private val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     private val textBudget = ResourceTextBudget()
     private val resources = LinkedHashMap<Long, MutableResource>()
+    private val values = HashMap<Long, MutableList<ResourceValue>>()
+    private var valuesLeft = 200_000
 
     private data class MutableResource(val name: String, var value: String?, var configurations: Int)
     private data class TypeSpec(val id: Int, val entryCount: Int)
@@ -92,7 +112,7 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
         if (offset != root.end || packages.toLong() != declaredPackages) return null
         return ApkResourceTable(packages, resources.entries
             .sortedBy { it.key }
-            .map { (id, item) -> ApkResource(id, item.name, item.value, item.configurations) })
+            .map { (id, item) -> ApkResource(id, item.name, item.value, item.configurations) }, values)
     }
 
     private fun parsePackage(packageChunk: ResChunk, globalStrings: List<String>): Boolean {
@@ -167,6 +187,7 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
             configSize < 4 || configSize > type.headerSize - 20L ||
             (flags and (FLAG_SPARSE or FLAG_OFFSET16)).countOneBits() > 1 ||
             flags and (FLAG_SPARSE or FLAG_OFFSET16).inv() != 0) return false
+        val config = if (collectValues) configuration(type.start + 20, configSize.toInt()) else null
         val effectiveTypeId = rawId + typeIdOffset
         if (effectiveTypeId != spec.id || effectiveTypeId !in 1..255) return false
         val typeName = typeNames[rawId - 1]
@@ -226,10 +247,11 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
             val nextEntry = orderedOffsets.getOrNull(orderedIndex + 1)?.let { entriesBase + it } ?: type.end.toLong()
             if (nextEntry <= entryStart) return false
             val at = entryStart.toInt()
-            val entrySize = u16(at)
             val entryFlags = u16(at + 2)
-            if (entryFlags and 0x0008 != 0 || entryFlags and 0xfff0 != 0) return false
-            val keyIndex = u32(at + 4)
+            val compact = entryFlags and 8 != 0
+            if (entryFlags and 0xf0 != 0 || compact && entryFlags and 1 != 0 || !compact && entryFlags > 7) return false
+            val entrySize = if (compact) 8 else u16(at)
+            val keyIndex = if (compact) u16(at).toLong() else u32(at + 4)
             if (entrySize < 8 || entryStart + entrySize > nextEntry || keyIndex >= keyNames.size) return false
             val keyName = keyNames[keyIndex.toInt()]
             if (keyName.isBlank() || keyName.any { it.isISOControl() }) return false
@@ -237,18 +259,48 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
             val name = "$packageName:$typeName/$keyName"
             if (name.length > 512 || name.length.toLong() > textBudget.remaining) return false
             textBudget.remaining -= name.length
-            val value = if (entryFlags and 0x0001 != 0) {
-                if (entrySize < 16 || entryStart + entrySize > nextEntry) return false
-                "complex"
-            } else readValue(at.toLong() + entrySize, nextEntry, globalStrings) ?: return false
+            val complex = entryFlags and 1 != 0
+            val valueAt = if (compact) at else at + entrySize
+            val value = when {
+                complex -> {
+                    if (entrySize < 16) return false
+                    "complex"
+                }
+                compact -> formatValue(entryFlags ushr 8, u32(at + 4), globalStrings) ?: return false
+                else -> readValue(valueAt.toLong(), nextEntry, globalStrings) ?: return false
+            }
+            val kind = if (complex) -1 else bytes[valueAt + 3].toInt() and 255
+            if (config != null) {
+                val rows = values.getOrPut(id) { mutableListOf() }
+                fun record(type: Int, raw: Long, text: String, key: Long? = null, parent: Long? = null) {
+                    if (--valuesLeft < 0) throw ApkLimitExceeded()
+                    val reference = raw.takeIf { it != 0L && (type == 1 || type == 2 || type == 7 || type == 8) }
+                    rows.add(ResourceValue(config, type, text, reference, key, parent))
+                }
+                if (complex) {
+                    val parent = u32(at + 8).takeIf { it != 0L }
+                    val size = u32(at + 12)
+                    if (size > (nextEntry - valueAt) / 12) return false
+                    record(-1, 0L, value, parent = parent)
+                    repeat(size.toInt()) { n ->
+                        if (n % 256 == 0) checkpoint()
+                        val pair = valueAt + n * 12
+                        val text = readValue(pair + 4L, pair + 12L, globalStrings) ?: return false
+                        record(bytes[pair + 7].toInt() and 255, u32(pair + 8), text, u32(pair))
+                    }
+                } else record(kind, u32(valueAt + 4), value)
+            }
+            val selected = if (queries.isEmpty()) value else value.takeIf { text ->
+                typeName == "string" && kind == 3 && queries.any { text.contains(it, ignoreCase = true) }
+            }
             val current = resources[id]
             if (current == null) {
                 if (resources.size >= MAX_RESOURCE_ITEMS) return false
-                resources[id] = MutableResource(name, value, 1)
+                resources[id] = MutableResource(name, selected, 1)
             } else {
                 if (current.name != name || current.configurations == Int.MAX_VALUE) return false
                 current.configurations++
-                if (current.value == null) current.value = value
+                if (current.value == null) current.value = selected
             }
         }
         return true
@@ -259,8 +311,26 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
         val at = start.toInt()
         val valueSize = u16(at)
         if (valueSize < 8 || start + valueSize > limit || bytes[at + 2].toInt() != 0) return null
-        val kind = bytes[at + 3].toInt() and 0xff
-        val value = u32(at + 4)
+        return formatValue(bytes[at + 3].toInt() and 255, u32(at + 4), strings)
+    }
+
+    private fun configuration(at: Int, size: Int): ResourceConfig {
+        if (size > 256) throw ApkLimitExceeded()
+        fun code(offset: Int, base: Char): String {
+            if (size < offset + 2) return ""
+            val a = bytes[at + offset].toInt() and 255
+            val b = bytes[at + offset + 1].toInt() and 255
+            if (a == 0) return ""
+            if (a and 128 == 0) return "${a.toChar()}${b.toChar()}"
+            return "${base + (b and 31)}${base + ((b ushr 5) or ((a and 3) shl 3))}${base + ((a ushr 2) and 31)}"
+        }
+        val script = if (size >= 40) String(bytes, at + 36, 4, Charsets.US_ASCII).trimEnd('\u0000') else ""
+        val locale = listOf(code(8, 'a'), script, code(10, '0')).filter { it.isNotEmpty() }.joinToString("-")
+        return ResourceConfig(locale, if (size >= 16) u16(at + 14) else 0, if (size >= 26) u16(at + 24) else 0,
+            bytes.copyOfRange(at, at + size).digestHex())
+    }
+
+    private fun formatValue(kind: Int, value: Long, strings: List<String>): String? {
         return when (kind) {
             0x00 -> when (value) {
                 0L -> "null"
@@ -271,6 +341,15 @@ private class ResourceTableReader(private val bytes: ByteArray, private val chec
             0x02 -> "?0x${value.toString(16).padStart(8, '0')}"
             0x03 -> value.toIntOrNull()?.let(strings::getOrNull)
             0x04 -> java.lang.Float.intBitsToFloat(value.toInt()).toString()
+            0x05, 0x06 -> {
+                val scale = intArrayOf(0, 7, 15, 23)[(value.toInt() ushr 4) and 3]
+                val number = (value.toInt() shr 8).toDouble() / (1 shl scale)
+                val unit = value.toInt() and 15
+                if (kind == 5) "$number${listOf("px", "dp", "sp", "pt", "in", "mm").getOrNull(unit) ?: "?"}"
+                else "${number * 100}${if (unit == 1) "%p" else "%"}"
+            }
+            0x07 -> "@${value.toInt().resourceHex()}"
+            0x08 -> "?${value.toInt().resourceHex()}"
             0x10 -> value.toInt().toString()
             0x11 -> "0x${value.toString(16)}"
             0x12 -> if (value != 0L) "true" else "false"

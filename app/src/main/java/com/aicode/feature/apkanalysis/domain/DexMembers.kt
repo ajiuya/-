@@ -83,7 +83,7 @@ internal fun readDexClassMembers(
         val type = tableIndex(index, typeCount, 4, typeOffset.toInt()) ?: return null
         val descriptor = dexString(uint(type)) ?: return null
         if (descriptor.isEmpty() || descriptor.length > MAX_DESCRIPTOR_LENGTH) return null
-        return descriptorToName(descriptor)
+        return methodDescriptorToName(descriptor)
     }
 
     val def = classDefsOffset + classIndex.toLong() * 32L
@@ -164,28 +164,6 @@ internal fun readDexClassMembers(
         !readEncodedIds(directMethods, methodCount, 8, "method", ::methodSignature) ||
         !readEncodedIds(virtualMethods, methodCount, 8, "method", ::methodSignature)) return null
     return ApkClassMembers(className, dexPath, items)
-}
-
-private fun descriptorToName(descriptor: String): String? {
-    var arrays = 0
-    while (arrays < descriptor.length && descriptor[arrays] == '[') arrays++
-    if (arrays > 8 || arrays >= descriptor.length) return null
-    val base = descriptor.substring(arrays)
-    val name = when {
-        base.startsWith("L") && base.endsWith(";") && base.length > 2 -> {
-            val body = base.substring(1, base.length - 1)
-            if (body.startsWith('/') || body.endsWith('/') || body.contains("//") ||
-                body.any { it == '.' || it == ';' || it.isISOControl() }) return null
-            body.replace('/', '.')
-        }
-        else -> when (base) {
-            "V" -> if (arrays == 0) "void" else return null; "Z" -> "boolean"; "B" -> "byte"; "S" -> "short"
-            "C" -> "char"; "I" -> "int"; "J" -> "long"; "F" -> "float"; "D" -> "double"
-            else -> return null
-        }
-    }
-    if (name.any { it.isISOControl() } || name.contains("..") || name.startsWith('.') || name.endsWith('.')) return null
-    return name + "[]".repeat(arrays)
 }
 
 private fun readUleb(bytes: ByteArray, start: Int, limit: Int): Pair<Long, Int>? {

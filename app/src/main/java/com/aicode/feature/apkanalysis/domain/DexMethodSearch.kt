@@ -26,6 +26,7 @@ internal data class ApkMethodHit(
     val signature: String,
     val definition: String,
     val accessFlags: Long?,
+    val globalIndex: Int = methodIndex,
 )
 
 internal data class DexMethodScan(
@@ -68,10 +69,10 @@ internal fun scanMethods(
         }
         val first = maxOf(0, offset - base)
         if (first < count) {
-            if (budget.hitsRemaining <= 0 || budget.idsRemaining <= 0 || budget.charsRemaining <= 0 ||
+            if (budget.idsRemaining <= 0 || budget.charsRemaining <= 0 ||
                 budget.bytesRemaining < entry.file.bytes) return result(base + first)
             val part = searchDexMethods(read(entry), entry.file.path, query, budget, first, checkpoint)
-            hits.addAll(part.hits)
+            part.hits.mapTo(hits) { it.copy(globalIndex = base + it.methodIndex) }
             scanned += part.methodIdsScanned
             definitions = definitions && part.definitionsComplete
             gaps = gaps || part.hasGaps
@@ -184,15 +185,23 @@ internal class DexMethodTable private constructor(
         return decoded
     }
 
-    fun typeName(index: Long): String? {
-        val typeOffset = tableOffset(index, header.types, 4, typesOffset) ?: return null
-        val descriptor = dexString(uint(typeOffset)) ?: return null
-        return methodDescriptorToName(descriptor)
+    fun literal(index: Long, maxUnits: Int): String? {
+        val id = tableOffset(index, header.strings, 4, stringsOffset) ?: return null
+        val offset = uint(id)
+        if (offset !in dataStart until dataEnd) return null
+        return readMethodDexString(bytes, offset.toInt(), dataEnd.toInt(), maxUnits)
     }
+
+    fun typeDescriptor(index: Long): String? {
+        val typeOffset = tableOffset(index, header.types, 4, typesOffset) ?: return null
+        return dexString(uint(typeOffset))
+    }
+
+    fun typeName(index: Long): String? = typeDescriptor(index)?.let(::methodDescriptorToName)
 
     data class DefinitionIndex(val complete: Boolean, val accessFlags: LongArray, val codeOffsets: IntArray)
 
-    fun collectDefinitions(withCode: Boolean = false): DefinitionIndex {
+    fun collectDefinitions(withCode: Boolean = false, definedFields: BooleanArray? = null): DefinitionIndex {
         val definitions = LongArray(header.methods) { -1L }
         val codeOffsets = IntArray(if (withCode) header.methods else 0) { -1 }
         val seenClassTypes = HashSet<Long>()
@@ -234,6 +243,10 @@ internal class DexMethodTable private constructor(
                     if (previous !in 0 until header.fields.toLong()) return false
                     val fieldOffset = tableOffset(previous, header.fields, 8, uint(84)) ?: return false
                     if (u16(fieldOffset).toLong() != classTypeIndex) return false
+                    if (definedFields != null) {
+                        if (definedFields[previous.toInt()]) return false
+                        definedFields[previous.toInt()] = true
+                    }
                 }
                 return true
             }
@@ -316,9 +329,13 @@ internal class DexMethodTable private constructor(
         return MethodIdentity(owner, name, protoSignature(protoIndex) ?: return null)
     }
 
-    fun protoSignature(protoIndex: Long): String? {
+    fun protoSignature(protoIndex: Long, raw: Boolean = false): String? {
         val protoOffset = tableOffset(protoIndex, protosCount, 12, protosOffset) ?: return null
-        val returnType = typeName(uint(protoOffset + 4)) ?: return null
+        fun type(index: Long): String? {
+            val label = typeName(index) ?: return null
+            return if (raw) typeDescriptor(index) else label
+        }
+        val returnType = type(uint(protoOffset + 4)) ?: return null
         val parametersOffset = uint(protoOffset + 8)
         var length = returnType.length + 4
         val parameters = if (parametersOffset == 0L) {
@@ -333,14 +350,14 @@ internal class DexMethodTable private constructor(
                 repeat(count.toInt()) { index ->
                     if (index % 64 == 0) checkpoint()
                     val typeIndex = u16(parametersOffset.toInt() + 4 + index * 2).toLong()
-                    val parameterType = typeName(typeIndex) ?: return null
+                    val parameterType = type(typeIndex) ?: return null
                     length += parameterType.length + if (index == 0) 0 else 1
-                    if (parameterType == "void" || length > MAX_METHOD_SIGNATURE_LENGTH) return null
+                    if (parameterType == (if (raw) "V" else "void") || length > MAX_METHOD_SIGNATURE_LENGTH) return null
                     add(parameterType)
                 }
             }
         }
-        val signature = "(${parameters.joinToString(",")}): $returnType"
+        val signature = if (raw) "(${parameters.joinToString("")})$returnType" else "(${parameters.joinToString(",")}): $returnType"
         if (signature.length > MAX_METHOD_SIGNATURE_LENGTH) return null
         return signature
     }
@@ -369,7 +386,7 @@ internal class DexMethodTable private constructor(
         fun pause(index: Int) = DexMethodScan(false, definitions.complete, index - startIndex, hits, index, !complete)
         for (id in startIndex until header.methods) {
             if (id % 256 == 0) checkpoint()
-            if (budget.idsRemaining <= 0 || budget.charsRemaining <= 0 || budget.hitsRemaining <= 0) return pause(id)
+            if (budget.idsRemaining <= 0 || budget.charsRemaining <= 0) return pause(id)
             budget.idsRemaining--
             val flags = definitions.accessFlags[id].takeIf { it >= 0L }
             val metadata = checkedIdentity(id)
@@ -378,6 +395,7 @@ internal class DexMethodTable private constructor(
             val (owner, name, signature) = metadata
             if (!owner.contains(query, true) && !name.contains(query, true) &&
                 !signature.contains(query, true)) continue
+            if (budget.hitsRemaining <= 0) return pause(id)
             val definition = when {
                 flags != null -> "defined"
                 definitions.complete -> "referenced"
@@ -390,7 +408,7 @@ internal class DexMethodTable private constructor(
     }
 }
 
-private fun methodDescriptorToName(descriptor: String): String? {
+internal fun methodDescriptorToName(descriptor: String): String? {
     if (descriptor.isEmpty() || descriptor.length > MAX_METHOD_STRING_LENGTH) return null
     var dimensions = 0
     while (dimensions < descriptor.length && descriptor[dimensions] == '[') dimensions++

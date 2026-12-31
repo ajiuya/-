@@ -163,6 +163,23 @@ class DexMethodSearchTest {
         assertEquals("classes2.dex", second.dex)
     }
 
+    @Test fun globalCursorCountsNonMatchesAcrossDexBoundaries() {
+        val bytes = dexMethods().bytes
+        val size = bytes.size.toLong()
+        val dex = listOf("classes.dex", "classes2.dex", "classes3.dex").map {
+            ApkDex(ApkFile(it, size, size), parseDexHeader(bytes, size))
+        }
+        fun scan(offset: Int, limit: Int) = scanMethods(dex, "Bar", offset, limit, {}) { ByteBuffer.wrap(bytes) }
+        val first = scan(0, 2)
+        assertEquals(listOf(1, 4), first.hits.map { it.globalIndex })
+        assertEquals(listOf(1, 1), first.hits.map { it.methodIndex })
+        assertEquals(7, first.nextIndex)
+        val last = scan(first.nextIndex!!, 1)
+        assertEquals(7, last.hits.single().globalIndex)
+        assertEquals("classes3.dex", last.hits.single().dex)
+        assertNull(last.nextIndex)
+    }
+
     @Test fun propagatesCancellationFromCheckpoint() {
         val cancelled = CancellationException("stop")
         try {

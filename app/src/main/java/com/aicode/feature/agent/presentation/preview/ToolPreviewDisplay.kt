@@ -25,6 +25,7 @@ internal data class ToolPreviewDisplay(
     val bodyHidden: Boolean = false,
     val truncated: Boolean = false,
     val resultHunks: List<EditHunk> = emptyList(),
+    val apkReport: List<ApkReportBlock> = emptyList(),
 ) {
     val parameterText: String get() = parameters.joinToString("\n") { "${it.name}: ${it.value}" }
     val body: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -88,7 +89,7 @@ internal fun buildToolPreviewDisplay(target: ToolPreviewTarget, safety: ToolPrev
     val args = safety.safeArgs
     val raw = target.content.withoutToolStatusPrefix()
     val safeResult = if (hidden || target.stage == ToolPreviewStage.PREPARING) "" else
-        if (target.kind == ToolPreviewKind.COMMAND) safeToolPreviewTail(raw) else safeToolPreviewText(raw)
+        if (target.kind == ToolPreviewKind.COMMAND) safeToolPreviewTail(raw) else safeToolPreviewText(target.apkPreviewText(raw))
     val hunks = if (!hidden && target.stage != ToolPreviewStage.FAILED && target.kind == ToolPreviewKind.FILE) {
         runCatching { parseEditDiff(safeResult)?.hunks.orEmpty() }.getOrDefault(emptyList())
     } else emptyList()
@@ -111,7 +112,7 @@ internal fun buildToolPreviewDisplay(target: ToolPreviewTarget, safety: ToolPrev
             ?.contentOrNull?.let(::safeToolPreviewText)?.takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_-]{0,39}")) },
         result = result, diff = diff, taskArgs = args.toString(), taskResult = safeResult, bodyHidden = hidden,
         truncated = raw.length > PREVIEW_ARGUMENT_LIMIT || raw.length > PREVIEW_TEXT_LIMIT || target.arguments.length > PREVIEW_ARGUMENT_LIMIT || draft?.truncated == true,
-        resultHunks = hunks,
+        resultHunks = hunks, apkReport = target.apkReportBlocks(safety),
     )
 }
 

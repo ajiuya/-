@@ -9,6 +9,7 @@ import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import jadx.api.JadxArgs
 import jadx.api.JadxDecompiler
+import jadx.api.impl.AnnotatedCodeWriter
 import jadx.api.plugins.JadxPlugin
 import jadx.api.plugins.input.ICodeLoader
 import jadx.api.plugins.input.data.IClassData
@@ -31,31 +32,40 @@ private data class Listing(val text: String, val incomplete: Boolean, val warnin
 
 internal fun String.dexDescriptor() = "L${replace('.', '/')};"
 
-internal fun ApkReport.codeView(file: File, request: ApkQuery, checkpoint: () -> Unit): JsonObject {
+internal fun <T> ApkReport.withCodeTarget(
+    file: File, request: ApkQuery, checkpoint: () -> Unit,
+    read: (ByteArray, DexBackedClassDef, DexBackedMethod?) -> T,
+): T {
     val path = requireNotNull(request.dex)
     val type = requireNotNull(request.className).dexDescriptor()
     val entry = archive.dex.singleOrNull { it.file.path == path } ?: throw ApkEntryMissing()
     if ((entry.header ?: throw InvalidApk()).classes > 30_000) throw ApkLimitExceeded()
     val bytes = ZipFile(file).use { it.readAnalysisDex(entry, checkpoint) }
-    val listing = try {
-        val cls = DexBackedDexFile(null, bytes).classes.firstOrNull { checkpoint(); it.type == type }
-            ?: throw ApkEntryMissing()
+    return try {
+        val classes = DexBackedDexFile(null, bytes).classes
+        val context = request.section == "paired" || request.section == "related"
+        val cls = if (context) classes.singleOrNull { checkpoint(); it.type == type }
+        else classes.firstOrNull { checkpoint(); it.type == type }
+        if (cls == null) throw ApkEntryMissing()
         var units = 0L
         var count = 0
         var selected: DexBackedMethod? = null
         for (method in cls.methods) {
             checkpoint()
             if (++count > 4096) throw ApkLimitExceeded()
-            if (request.methodIndex != null && request.methodIndex != method.methodIndex) continue
-            if (request.methodIndex != null) selected = method
+            if (request.methodIndex != null) {
+                if (request.methodIndex == method.methodIndex) {
+                    if (context && selected != null) throw InvalidApk()
+                    selected = method
+                } else if (request.tool == ApkTool.SMALI) continue
+            }
             val size = method.implementation?.instructionsSize ?: 0
             if (size < 0) throw InvalidApk()
             units += size
             if (size > 32_768 || units > 131_072) throw ApkLimitExceeded()
         }
         if (request.methodIndex != null && selected == null) throw ApkEntryMissing()
-        if (request.tool == ApkTool.DECOMPILE) decompile(file, bytes, path, type, checkpoint)
-        else smali(cls, selected, checkpoint)
+        read(bytes, cls, selected)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: RuntimeException) {
@@ -65,9 +75,21 @@ internal fun ApkReport.codeView(file: File, request: ApkQuery, checkpoint: () ->
     } catch (_: LinkageError) {
         throw ApkDecodeFailed()
     }
+}
+
+private fun Listing.checked(checkpoint: () -> Unit): Listing {
     checkpoint()
-    if (listing.text.isBlank()) throw ApkDecodeFailed()
-    if (listing.text.length > MAX_SOURCE_CHARS) throw ApkLimitExceeded()
+    if (text.isBlank()) throw ApkDecodeFailed()
+    if (text.length > MAX_SOURCE_CHARS) throw ApkLimitExceeded()
+    return this
+}
+
+internal fun ApkReport.codeView(file: File, request: ApkQuery, checkpoint: () -> Unit): JsonObject {
+    val path = requireNotNull(request.dex)
+    val listing = withCodeTarget(file, request, checkpoint) { bytes, cls, selected ->
+        if (request.tool == ApkTool.DECOMPILE) decompile(file, bytes, path, cls.type, selected, checkpoint)
+        else smali(cls, selected, checkpoint)
+    }.checked(checkpoint)
     val page = ApkPage(request)
     for ((index, line) in listing.text.lineSequence().withIndex()) {
         if (index % 256 == 0) checkpoint()
@@ -92,9 +114,61 @@ internal fun ApkReport.codeView(file: File, request: ApkQuery, checkpoint: () ->
     }
 }
 
-private fun decompile(file: File, bytes: ByteArray, path: String, type: String, checkpoint: () -> Unit): Listing {
+internal fun ApkReport.pairedCode(file: File, request: ApkQuery, checkpoint: () -> Unit): JsonObject {
+    val path = requireNotNull(request.dex)
+    val owner = requireNotNull(request.className)
+    val (key, javaView, smaliView) = withCodeTarget(file, request, checkpoint) { bytes, cls, selected ->
+        val method = selected ?: throw ApkEntryMissing()
+        val identity = method.codeKey(owner)
+        val java = decompile(file, bytes, path, cls.type, method, checkpoint).checked(checkpoint)
+        Triple(identity, java, smali(cls, method, checkpoint).checked(checkpoint))
+    }
+    val page = ApkPage(request)
+    val listings = listOf("java" to javaView, "smali" to smaliView)
+    val starts = IntArray(listings.size)
+    blocks@ while (listings.indices.any { starts[it] < listings[it].second.text.length }) {
+        for ((i, entry) in listings.withIndex()) {
+            checkpoint()
+            val (language, listing) = entry
+            val text = listing.text
+            val start = starts[i]
+            if (start >= text.length) continue
+            var end = minOf(start + 2048, text.length)
+            if (end < text.length && text[end - 1].isHighSurrogate()) end--
+            if (!page.add { buildJsonObject {
+                put("language", language)
+                put("engine", if (language == "java") "jadx" else "baksmali")
+                put("memberName", key.name)
+                put("descriptor", key.descriptor)
+                put("startChar", start)
+                put("text", text.substring(start, end))
+                put("incomplete", listing.incomplete)
+            } }) break@blocks
+            starts[i] = end
+        }
+    }
+    return buildJsonObject {
+        put("sha256", sha256)
+        put("section", request.section)
+        put("dex", path)
+        put("className", owner)
+        put("methodIndex", request.methodIndex)
+        put("alignment", "method_only")
+        put("offset", request.offset)
+        put("items", page.items)
+        put("nextOffset", page.nextOffset)
+        put("incomplete", javaView.incomplete || smaliView.incomplete)
+        put("warnings", javaView.warnings + smaliView.warnings)
+        put("complete", page.nextOffset == null && !javaView.incomplete && !smaliView.incomplete)
+    }
+}
+
+private fun decompile(
+    file: File, bytes: ByteArray, path: String, type: String, selected: DexBackedMethod?, checkpoint: () -> Unit,
+): Listing {
     val args = JadxArgs().apply {
         setThreadsCount(1)
+        if (selected != null) setCodeWriterProvider(::AnnotatedCodeWriter)
         setSkipResources(true)
         setSkipFilesSave(true)
         setMoveInnerClasses(false)
@@ -126,7 +200,14 @@ private fun decompile(file: File, bytes: ByteArray, path: String, type: String, 
             })
             jadx.load()
             checkpoint()
-            val java = jadx.classes.singleOrNull()?.code ?: throw ApkDecodeFailed()
+            val cls = jadx.classes.singleOrNull() ?: throw ApkDecodeFailed()
+            val source = cls.code
+            if (source.length > MAX_SOURCE_CHARS) throw ApkLimitExceeded()
+            val java = if (selected == null) source else {
+                val method = cls.searchMethodByShortId(selected.name + selected.descriptor()) ?: throw ApkDecodeFailed()
+                if (method.defPos <= 0) throw ApkDecodeFailed()
+                method.codeStr ?: throw ApkDecodeFailed()
+            }
             return Listing(java, jadx.errorsCount > 0 || java.contains("Method not decompiled:"), jadx.warnsCount)
         }
     }

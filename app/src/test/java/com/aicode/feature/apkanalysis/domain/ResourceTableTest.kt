@@ -1,9 +1,15 @@
 package com.aicode.feature.apkanalysis.domain
 
+import com.aicode.feature.apkanalysis.domain.TracingFixture.Variant
+import com.aicode.feature.apkanalysis.domain.TracingFixture.rows
+import com.aicode.feature.apkanalysis.domain.TracingFixture.value
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -53,6 +59,88 @@ class ResourceTableTest {
         }
     }
 
+    @Test fun matchesAnAlternateStringConfigurationAndIgnoresNonStringValues() {
+        val data = arsc(configurations = 2)
+        assertEquals("你好", parseResourceTable(data, "你好")!!.resources.single().value)
+        assertNull(parseResourceTable(data, "absent")!!.resources.single().value)
+        assertNull(parseResourceTable(arsc(valueType = 0x10, valueData = 123), "123")!!.resources.single().value)
+    }
+
+    @Test fun preservesConfigurationsAndStopsOnCircularAndExternalReferences() {
+        val configs = parseResourceTable(arsc(configurations = 2), collectValues = true)!!.values.getValue(0x7f010000L)
+        assertEquals(listOf("Hello", "你好"), configs.map { it.value })
+        assertEquals(2, configs.map { it.config.raw }.distinct().size)
+        val query = ApkQuery.parse(ApkTool.RESOURCE_VALUES, mapOf("path" to JsonPrimitive("~/workspace/test.apk"),
+            "section" to JsonPrimitive("references"), "query" to JsonPrimitive("string/app_name")))!!
+        fun read(target: Int): kotlinx.serialization.json.JsonObject {
+            val table = parseResourceTable(arsc(valueType = 1, valueData = target), collectValues = true)!!
+            val archive = ApkArchive(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), resourceTable = table)
+            return ApkReport("a".repeat(64), 0, archive, null).resourceValues(query) {}
+        }
+        assertEquals(JsonPrimitive(true), read(0x7f010000)["cycle"])
+        assertEquals(JsonPrimitive(true), read(0x01010000)["unresolved"])
+        assertEquals(JsonPrimitive(false), read(0x01010000)["complete"])
+    }
+
+    private val a = 0x7f010000
+    private val b = a + 1
+    private val c = a + 2
+
+    private fun references(vararg variants: Variant, offset: Int = 0, limit: Int = 20): JsonObject {
+        val bytes = TracingFixture.resources("string", listOf("a", "b", "c"), *variants)
+        val table = parseResourceTable(bytes, collectValues = true)!!
+        val archive = ApkArchive(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), resourceTable = table)
+        val hash = "a".repeat(64)
+        val query = ApkQuery.parse(ApkTool.RESOURCE_VALUES, mapOf(
+            "path" to JsonPrimitive("~/workspace/test.apk"), "section" to JsonPrimitive("references"),
+            "query" to JsonPrimitive("string/a"), "expectedSha256" to JsonPrimitive(hash),
+            "offset" to JsonPrimitive(offset), "limit" to JsonPrimitive(limit),
+        ))!!
+        return ApkReport(hash, 0, archive, null).resourceValues(query) {}
+    }
+
+    @Test fun oppositeOrientationReferencesAreNotACycleAndOnlyCompatibleRowsArePaged() {
+        val land = Variant(b, "Wide", orientation = 2)
+        val port = Variant("Tall", a, orientation = 1)
+        val result = references(land, port)
+        assertEquals("false", result.value("cycle"))
+        assertEquals("true", result.value("complete"))
+        assertEquals(listOf("@0x7f010001", "Wide", "Tall"), result.rows().map { it.value("value") })
+        assertEquals(listOf("0", "1", "0"), result.rows().map { it.value("depth") })
+        val first = references(land, port, limit = 2)
+        assertEquals("2", first.value("nextOffset"))
+        val last = references(land, port, offset = 2, limit = 2)
+        assertEquals(JsonNull, last["nextOffset"])
+        assertEquals(result.rows(), first.rows() + last.rows())
+    }
+
+    @Test fun retainsAllConfigurationConstraintsAcrossDefaultIntermediateReferences() {
+        val incompatible = listOf(
+            Variant(b, orientation = 1) to Variant(null, null, a, orientation = 2),
+            Variant(b, night = 0x10) to Variant(null, null, a, night = 0x20),
+            Variant(b, language = "en") to Variant(null, null, a, language = "fr"),
+            Variant(b, language = "en", region = "US") to Variant(null, null, a, language = "en", region = "GB"),
+            Variant(b, language = "zh", script = "Hans") to Variant(null, null, a, language = "zh", script = "Hant"),
+        )
+        for ((first, last) in incompatible) {
+            val result = references(first, Variant(null, c, "fallback"), last)
+            assertEquals("false", result.value("cycle"))
+            assertEquals("true", result.value("complete"))
+            assertEquals(listOf("@0x7f010001", "@0x7f010002", "fallback"), result.rows().map { it.value("value") })
+        }
+    }
+
+    @Test fun preservesFeasibleCyclesOnIndependentBranchesAndWithUnknownQualifiers() {
+        val result = references(Variant(b, orientation = 1), Variant(b, orientation = 2, language = "zh", region = "CN"),
+            Variant(null, c, night = 0x20), Variant(null, null, a, orientation = 2, language = "zh"))
+        assertEquals("true", result.value("cycle"))
+        assertEquals("false", result.value("complete"))
+        assertEquals(listOf("0", "1", "0", "1", "2"), result.rows().map { it.value("depth") })
+        assertEquals("true", result.rows().last().value("cycle"))
+        val unknown = references(Variant(b, orientation = 1, night = 0x10), Variant(null, a, orientation = 255, night = 0x30))
+        assertEquals("true", unknown.value("cycle"))
+    }
+
     private fun arsc(
         configurations: Int = 1,
         utf8: Boolean = true,
@@ -61,7 +149,7 @@ class ResourceTableTest {
         malformedEntryBoundary: Boolean = false,
         extraChunks: Int = 0,
     ): ByteArray {
-        val globalPool = stringPool(listOf("Hello"), utf8)
+        val globalPool = stringPool(listOf("Hello", "你好"), utf8)
         val typePool = stringPool(listOf("string"), utf8)
         val entryCount = if (malformedEntryBoundary) 2 else 1
         val keyNames = if (malformedEntryBoundary) listOf("first", "second") else listOf("app_name")
@@ -83,7 +171,7 @@ class ResourceTableTest {
                 if (malformedEntryBoundary) {
                     putShort(8); putShort(0); putInt(1)
                 }
-                putShort(8); put(0); put(valueType.toByte()); putInt(valueData)
+                putShort(8); put(0); put(valueType.toByte()); putInt(if (index == 1 && valueType == 3) 1 else valueData)
             }
         }
         val packageHeader = ByteArray(288).also { bytes ->

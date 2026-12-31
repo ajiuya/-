@@ -33,6 +33,18 @@ class LogDiagnosticsTest {
         assertFalse(result.toString().contains("unrelated"))
     }
 
+    @Test fun compilerNotesAndInformationWithLocationsAreNotErrors() {
+        val result = report("""
+            src/Main.java:12: Note: unchecked operations
+            src/Main.java:13:5: info: inlined here
+            info: src/Main.java:14: details
+            src/Main.java:15: warning: unused
+        """.trimIndent(), ProjectTool.BUILD)
+        assertEquals(JsonPrimitive(0), result["errors"])
+        assertEquals(JsonPrimitive(1), result["warnings"])
+        assertEquals(JsonPrimitive(15), result.rows().single()["line"])
+    }
+
     @Test fun keepsGradleFailureContextAndHidesCredentials() {
         val result = report("""
             * Where:
@@ -103,6 +115,19 @@ class LogDiagnosticsTest {
         assertEquals(JsonPrimitive("com.example.Home.load"), result["firstAppFrameCandidate"])
         assertEquals(JsonPrimitive(18), result.rows().last()["line"])
         assertFalse(result.toString().contains("private-data"))
+    }
+
+    @Test fun pairsNativeFatalWithOnlyItsOwnTombstone() {
+        val fatal = "F libc: Fatal signal 11 (SIGSEGV), code 1 in tid 123, pid 120"
+        val summary = "F DEBUG: signal 11 (SIGSEGV), code 1"
+        val crash = "$fatal\nF DEBUG: Cmdline: dev.demo\nF DEBUG: pid: 120, tid: 123\n$summary"
+        val result = report(crash)
+        assertEquals(JsonPrimitive(false), result["multipleReports"])
+        assertEquals(JsonPrimitive("dev.demo"), result["process"])
+        assertEquals(JsonPrimitive("signal"), result.rows().single()["kind"])
+        assertEquals(JsonPrimitive(true), report("$crash\n$crash")["multipleReports"])
+        assertEquals(JsonPrimitive(true), report("$fatal\nF DEBUG: pid: 221, tid: 222\n$summary")["multipleReports"])
+        assertEquals(JsonPrimitive(true), report("$summary\n$summary")["multipleReports"])
     }
 
     @Test fun distinguishesAnrMainThreadAndNativeFrames() {

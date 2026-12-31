@@ -12,10 +12,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aicode.feature.agent.domain.tool.browser.BrowserManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
 
 /** The host captures an immutable source and supplies the version/target validation callbacks. */
 class PreviewFileReader(
@@ -65,11 +69,24 @@ internal fun rememberToolPreviewBitmap(
     maxEdge: Int = TOOL_PREVIEW_MAX_EDGE_PX,
     safety: ToolPreviewSafety = rememberToolPreviewSafety(target),
     samplingPaused: Boolean = false,
+    workDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ): Bitmap? {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val workEnabled = enabled && LocalUiWorkVisible.current && lifecycle.isAtLeast(Lifecycle.State.STARTED)
     val samplingEnabled = workEnabled && !samplingPaused
-    if (safety.bodyHidden) return null
+    if (safety.bodyHidden || target.isApkReport) return null
+    if (target.isApkAssetPreview) {
+        if (!workEnabled || target.stage != ToolPreviewStage.COMPLETED) return null
+        return key(target) {
+            val thumbnail by produceState<Bitmap?>(null, samplingEnabled, workDispatcher) {
+                if (!samplingEnabled || value != null) return@produceState
+                val bitmap = withContext(workDispatcher) { target.decodeApkThumbnail(safety) }
+                currentCoroutineContext().ensureActive()
+                value = bitmap
+            }
+            thumbnail
+        }
+    }
     val path = remember(target.imagePath, target.name, target.arguments, target.content, target.stage) {
         target.imagePath ?: browserScreenshotPath(target)
     }
@@ -152,6 +169,28 @@ internal fun rememberToolPreviewBitmap(
             }
         }
         if (workEnabled) bitmap else null
+    }
+}
+
+internal fun ToolPreviewTarget.decodeApkThumbnail(safety: ToolPreviewSafety): Bitmap? {
+    val bytes = apkThumbnailBytes(safety) ?: return null
+    val header = ByteBuffer.wrap(bytes)
+    val width = header.getInt(16)
+    val height = header.getInt(20)
+    return try {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true; inScaled = false }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        if (options.outMimeType != "image/png" || options.outWidth != width || options.outHeight != height) return null
+        options.inJustDecodeBounds = false
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        if (bitmap.width == width && bitmap.height == height) bitmap else {
+            bitmap.recycle()
+            null
+        }
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
     }
 }
 

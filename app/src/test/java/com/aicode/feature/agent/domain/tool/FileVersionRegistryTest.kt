@@ -65,6 +65,23 @@ class FileVersionRegistryTest {
     }
 
     @Test
+    fun unresolvedWritesSurviveExternalSavesAndOrdinaryEvictionWithoutBlockingOtherFiles() {
+        registry.invalidateWrite("s1", "keep")
+        registry.recordExternal("keep", "external")
+        repeat(600) { registry.recordRead("s1", "other$it", "seen") }
+        assertEquals(512, registry.trackedEntryCount("s1"))
+        assertTrue(registry.hasUnresolvedWrite("s1", "keep"))
+        assertNull(registry.get("s1", "keep"))
+        assertFalse(registry.hasUnresolvedWrite("s1", "unrelated"))
+        registry.beginRecovery("s1")
+        assertTrue(registry.hasUnresolvedWrite("s1", "keep"))
+        assertFalse(registry.wasReadSinceRecovery("s1", "keep"))
+        registry.recordRead("s1", "keep", "reviewed")
+        assertFalse(registry.hasUnresolvedWrite("s1", "keep"))
+        assertEquals("reviewed", registry.get("s1", "keep"))
+    }
+
+    @Test
     fun recordExternal_updatesEveryExistingSession() {
         registry.record("s1", "k", "old")
         registry.record("s2", "k", "old")

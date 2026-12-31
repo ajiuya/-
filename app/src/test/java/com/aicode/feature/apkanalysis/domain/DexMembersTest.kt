@@ -27,10 +27,11 @@ class DexMembersTest {
         return result.toByteArray()
     }
 
-    private fun fixture(): ByteArray {
-        val strings = listOf("A.kt", "I", "Ldemo/Widget;", "Ljava/lang/Object;", "V", "VI", "count", "run")
+    private fun fixture(type: String = "I"): ByteArray {
+        val shorty = if (type == "I") "VI" else "VL"
+        val strings = listOf("A.kt", type, "Ldemo/Widget;", "Ljava/lang/Object;", "V", shorty, "count", "run")
         val stringIdOffset = 112
-        val typeStrings = listOf("I", "Ldemo/Widget;", "Ljava/lang/Object;", "V")
+        val typeStrings = listOf(type, "Ldemo/Widget;", "Ljava/lang/Object;", "V")
         val typeOffset = stringIdOffset + strings.size * 4
         val protoOffset = typeOffset + typeStrings.size * 4
         val fieldOffset = protoOffset + 12
@@ -52,7 +53,7 @@ class DexMembersTest {
         while ((dataStart + data.size()) % 4 != 0) data.write(0)
         val typeListOffset = dataStart + data.size()
         data.write(byteArrayOf(1, 0, 0, 0))
-        data.write(byteArrayOf(0, 0, 0, 0)) // type_idx 0 is int, then 4-byte alignment
+        data.write(byteArrayOf(0, 0, 0, 0))
         while ((dataStart + data.size()) % 4 != 0) data.write(0)
         val mapOffset = dataStart + data.size()
         val sections = listOf(
@@ -76,9 +77,9 @@ class DexMembersTest {
             putInt(104, dataSize).putInt(108, dataStart)
             position(stringIdOffset); strings.forEach { putInt(stringOffsets.getValue(it)) }
             position(typeOffset); typeStrings.forEach { putInt(strings.indexOf(it)) }
-            putInt(protoOffset, strings.indexOf("VI")); putInt(protoOffset + 4, typeStrings.indexOf("V")); putInt(protoOffset + 8, typeListOffset)
+            putInt(protoOffset, strings.indexOf(shorty)); putInt(protoOffset + 4, typeStrings.indexOf("V")); putInt(protoOffset + 8, typeListOffset)
             putShort(fieldOffset, typeStrings.indexOf("Ldemo/Widget;").toShort())
-            putShort(fieldOffset + 2, typeStrings.indexOf("I").toShort()); putInt(fieldOffset + 4, strings.indexOf("count"))
+            putShort(fieldOffset + 2, typeStrings.indexOf(type).toShort()); putInt(fieldOffset + 4, strings.indexOf("count"))
             putShort(methodOffset, typeStrings.indexOf("Ldemo/Widget;").toShort()); putShort(methodOffset + 2, 0)
             putInt(methodOffset + 4, strings.indexOf("run"))
             putInt(classOffset, typeStrings.indexOf("Ldemo/Widget;")); putInt(classOffset + 4, 1)
@@ -100,6 +101,23 @@ class DexMembersTest {
         assertEquals(0x9L, result.items[0].accessFlags)
         assertEquals("method", result.items[1].kind)
         assertEquals("run(int): void", result.items[1].signature)
+    }
+
+    @Test fun membersAndSearchAgreeThrough255ArrayDimensions() {
+        for (dimensions in listOf(9, 255)) {
+            val bytes = fixture("[".repeat(dimensions) + "I")
+            val label = "int" + "[]".repeat(dimensions)
+            val members = readDexClassMembers(bytes, "demo.Widget", "classes.dex")!!.items
+            assertEquals("count: $label", members.first().signature)
+            assertEquals("run($label): void", members.last().signature)
+            val hit = searchDexMethods(bytes, "classes.dex", "run", DexMethodBudget()).hits.single()
+            assertEquals(hit.name + hit.signature, members.last().signature)
+        }
+        for (type in listOf("[".repeat(256) + "I", "[V", "[")) {
+            val bytes = fixture(type)
+            assertNull(readDexClassMembers(bytes, "demo.Widget", "classes.dex"))
+            assertEquals(false, searchDexMethods(bytes, "classes.dex", "run", DexMethodBudget()).complete)
+        }
     }
 
     @Test fun archiveReadsMembersOnlyOnRequestAndDistinguishesCompleteAbsence() {

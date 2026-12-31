@@ -172,6 +172,31 @@ class CheckpointManagerSessionIsolationTest {
     }
 
     @Test
+    fun unresolvedBatchWriteIsNotAnUntrackedFileDuringRestore() = runTest {
+        val modified = File(workspace, "existing.txt").apply { writeText("before") }
+        val created = File(workspace, "created.txt")
+        val cp = manager.createCheckpoint("sessionA", "msgA", "Test")
+        val paths = listOf(modified, created)
+        for (file in paths) {
+            manager.beforeFileModified("sessionA", file.absolutePath)
+            file.writeText("external")
+            val key = fileAccess.toDisplayPath(file.absolutePath)
+            versions.invalidateWrite("sessionA", key)
+            versions.recordExternal(key, requireNotNull(fileAccess.fingerprint(file.absolutePath)))
+            assertTrue(versions.hasUnresolvedWrite("sessionA", key))
+        }
+        repeat(520) { versions.recordRead("sessionA", "other$it", "other") }
+        val result = manager.restoreCodeToCheckpoint("sessionA", cp.id)
+        assertEquals(0, result.restored)
+        assertEquals(paths.map { fileAccess.toDisplayPath(it.absolutePath) }.toSet(), result.skipped.toSet())
+        assertTrue(paths.all { it.readText() == "external" })
+        versions.recordRead("sessionA", fileAccess.toDisplayPath(modified.absolutePath), requireNotNull(fileAccess.fingerprint(modified.absolutePath)))
+        assertEquals(1, manager.restoreCodeToCheckpoint("sessionA", cp.id).restored)
+        assertEquals("before", modified.readText())
+        assertEquals("external", created.readText())
+    }
+
+    @Test
     fun restoreRevertsOwnChangesEvenWhenTheyDiffer() = runTest {
         // 反向保证：本会话自己改过、且这是本会话见过的版本 → 必须照常回滚（这正是回滚的用途）。
         val path = File(workspace, "mine.txt").apply { writeText("v1") }.absolutePath

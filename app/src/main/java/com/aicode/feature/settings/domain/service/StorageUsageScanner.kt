@@ -10,6 +10,8 @@ import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.tool.ToolOutputStore
 import com.aicode.feature.agent.domain.tool.file.VisionSessionStore
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
+import com.aicode.feature.apkanalysis.domain.ApkIndexCache
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.domain.model.CleanupKind
 import com.aicode.feature.settings.domain.model.DeviceSpace
@@ -23,20 +25,25 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 
 /**
  * 统计 App 各部分磁盘占用，并清理可安全重建的临时数据。
@@ -63,6 +70,7 @@ class StorageUsageScanner @Inject constructor(
         val job = currentCoroutineContext()[Job]
         val cancelled: () -> Boolean = { job?.isActive == false }
 
+        emit(apkIndexEntry())
         emit(chatEntry())
         emit(cacheEntry(cancelled))
         emit(logsEntry())
@@ -86,7 +94,12 @@ class StorageUsageScanner @Inject constructor(
     /** 执行一项清理，返回释放的字节数。 */
     suspend fun clean(kind: CleanupKind): Long = withContext(Dispatchers.IO) {
         when (kind) {
-            CleanupKind.Caches -> clearDirContents(context.cacheDir) + clearDirContents(context.codeCacheDir)
+            CleanupKind.Caches -> ApkAnalysisProgress.whileIdle {
+                ordinaryCacheFiles().sumOf { file ->
+                    ensureActive()
+                    clearCacheFile(file)
+                }
+            }
             CleanupKind.Logs -> FileLogger.clearLogs() + AILogger.clearLogs()
             CleanupKind.ToolOutput -> clearDirContents(toolOutputStore.outputDir)
             CleanupKind.VisionSessions -> clearDirContents(visionSessionStore.sessionDir)
@@ -224,11 +237,34 @@ class StorageUsageScanner @Inject constructor(
         return StorageEntry(StorageCategory.Logs, appLogs + aiLogs, details)
     }
 
-    private fun cacheEntry(cancelled: () -> Boolean): StorageEntry =
-        StorageEntry(
-            category = StorageCategory.Caches,
-            bytes = dirSize(context.cacheDir, cancelled) + dirSize(context.codeCacheDir, cancelled)
-        )
+    internal suspend fun apkIndexEntry(): StorageEntry = withContext(Dispatchers.IO) {
+        StorageEntry(StorageCategory.ApkIndex, ApkIndexCache.bytes(context.cacheDir) { !isActive })
+    }
+
+    internal suspend fun cleanApkIndex(): Long = withContext(Dispatchers.IO) {
+        ApkIndexCache.clear(context.cacheDir) { ensureActive() }
+    }
+
+    private fun ordinaryCacheFiles(): Sequence<File> {
+        val cache = context.cacheDir
+        val reserved = File(cache, ApkIndexCache.DIRECTORY_NAME)
+        return sequenceOf(cache, context.codeCacheDir)
+            .filter { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) }
+            .flatMap { it.listFiles().orEmpty().asSequence() }
+            .filterNot { it == reserved }
+    }
+
+    internal fun cacheEntry(cancelled: () -> Boolean): StorageEntry = StorageEntry(
+        category = StorageCategory.Caches,
+        bytes = ordinaryCacheFiles().takeWhile { !cancelled() }.sumOf { dirSize(it, cancelled) }
+    )
+
+    @OptIn(ExperimentalPathApi::class)
+    private fun clearCacheFile(file: File): Long {
+        val size = dirSize(file)
+        file.toPath().deleteRecursively()
+        return size
+    }
 
     /** 其他数据：filesDir 里未被上述分类覆盖的部分（DataStore、背景图、字体、SSH 私钥等）加 shared_prefs。 */
     private fun otherDataEntry(cancelled: () -> Boolean): StorageEntry {
@@ -305,7 +341,7 @@ class StorageUsageScanner @Inject constructor(
                     override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult =
                         if (cancelled()) FileVisitResult.TERMINATE else FileVisitResult.CONTINUE
                 })
-            }.onFailure { FileLogger.w(TAG, "统计目录占用失败: ${target.absolutePath}", it) }
+            }.onFailure { FileLogger.w(TAG, "统计目录占用失败: ${it.javaClass.simpleName}") }
             return total
         }
     }

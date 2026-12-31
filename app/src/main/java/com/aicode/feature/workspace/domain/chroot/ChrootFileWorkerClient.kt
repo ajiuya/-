@@ -13,7 +13,6 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal class ChrootFileOperationException(
@@ -219,9 +218,15 @@ internal class ChrootFileWorkerClient(
         val frame = buffer.toByteArray()
         ByteBuffer.wrap(frame).putInt(HEADER_BYTES - Int.SIZE_BYTES, size)
         nextRequestId = if (requestId == Int.MAX_VALUE) 1 else requestId + 1
-        val pending = AtomicBoolean(true)
+        val completion = Any()
+        var pending = true
+        fun finishResponse(): Unit = synchronized(completion) {
+            pending = false
+            closed.get()?.let { throw ChrootFileTransportException(it == CloseReason.TIMEOUT) }
+        }
         val timeout = deadlines.schedule({
-            if (pending.compareAndSet(true, false) && closed.compareAndSet(null, CloseReason.TIMEOUT)) closeTransport()
+            val expired = synchronized(completion) { pending && closed.compareAndSet(null, CloseReason.TIMEOUT) }
+            if (expired) closeTransport()
         }, requestTimeoutMs, TimeUnit.MILLISECONDS)
         try {
             val payload = exchange(frame, opcode, requestId)
@@ -231,12 +236,13 @@ internal class ChrootFileWorkerClient(
             if (errno !in 0..4095) throw ProtocolException("Invalid chroot file errno")
             if (errno != 0) {
                 if (result.available() != 0) throw ProtocolException("Unexpected chroot file error body")
+                finishResponse()
                 throw ChrootFileOperationException(errno, path, OPERATIONS[opcode], targetPath)
             }
             val value = result.decode()
             if (result.available() != 0) throw ProtocolException("Trailing chroot file response bytes")
             checkCurrent()
-            if (!pending.compareAndSet(true, false)) throw ChrootFileTransportException(true)
+            finishResponse()
             value
         } catch (failure: ChrootFileOperationException) {
             throw failure
@@ -244,7 +250,7 @@ internal class ChrootFileWorkerClient(
             runCatching { close() }.exceptionOrNull()?.let { if (it !== failure) failure.addSuppressed(it) }
             throw failure
         } finally {
-            pending.set(false)
+            synchronized(completion) { pending = false }
             timeout.cancel(false)
         }
     }

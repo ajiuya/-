@@ -78,6 +78,9 @@ internal fun EngineeringSession.renamePlan(args: Args): RenamePlan {
         val positions = mutableListOf<Int>()
         val checkImplicitIt = (old == "it" || new == "it") && sourceLanguage(file) == "kotlin"
         var nestedBraces = 0
+        var inInitializer = false
+        var initializerDepth = 0
+        var pendingElse = 0
         for ((i, token) in src.tokens.withIndex()) {
             if (i % 512 == 0) checkpoint()
             if (block != null && i !in block.start..requireNotNull(block.bodyEnd)) continue
@@ -86,6 +89,21 @@ internal fun EngineeringSession.renamePlan(args: Args): RenamePlan {
                 when (token.text) {
                     "{" -> nestedBraces++
                     "}" -> nestedBraces--
+                }
+            }
+            if (local && i == at) inInitializer = true
+            else if (inInitializer) {
+                // A name used in its own Kotlin initializer can still refer to an outer property.
+                if (initializerDepth == 0 && (token.text == ";" || language == "kotlin" && pendingElse == 0 &&
+                        token.line > src.tokens[i - 1].line && token.text != "else" &&
+                        src.word(i - 1) !in setOf("=", "by", ",", "+", "-", "*", "/", ":", "?", "else", ">", "&", "|"))) {
+                    inInitializer = false
+                }
+                when (token.text) {
+                    "if" -> if (initializerDepth == 0) pendingElse++
+                    "else" -> if (initializerDepth == 0 && pendingElse > 0) pendingElse--
+                    "(", "[", "{" -> initializerDepth++
+                    ")", "]", "}" -> initializerDepth--
                 }
             }
             if (!token.identifier || token.name != old && token.name != new) continue
@@ -103,7 +121,10 @@ internal fun EngineeringSession.renamePlan(args: Args): RenamePlan {
                 declaration != null -> "same_name_declaration"
                 previous == "@" || next == "@" || next == ":" || next == "-" && src.word(i + 2) == ">" -> "label_or_binding"
                 local -> when {
-                    i <= requireNotNull(at) || previous == "." || previous == ":" || next == "=" && src.word(i - 1) in setOf("(", ",") -> "uncertain_local_reference"
+                    inInitializer || i <= requireNotNull(at) || previous == "." || previous == ":" || next in setOf("(", "{") ||
+                        language == "kotlin" && next == "," && previous == "{" ||
+                        language == "kotlin" && next == "<" && src.tokens[i + 1].offset == token.offset + token.text.length ||
+                        next == "=" && previous in setOf("(", ",") -> "uncertain_local_reference"
                     else -> null
                 }
                 next == "as" || previous == "as" || previous == ":" && src.word(i - 2) == ":" -> "alias_or_callable_reference"
