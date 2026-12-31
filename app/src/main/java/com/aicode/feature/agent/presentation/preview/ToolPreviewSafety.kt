@@ -14,7 +14,7 @@ import kotlinx.serialization.json.contentOrNull
 
 private const val MASK = "•••"
 private const val PREVIEW_FIELD_LIMIT = 8_192
-private val sensitivePath = Regex("""(?i)(^|[/\\])(?:\.env(?:\.[^/\\]*)?|[^/\\]*(?:credential|keystore|secret)[^/\\]*|id_rsa|id_ed25519|[^/\\]*\.(?:pem|p12|pfx|jks|key))($|[/\\])""")
+private val sensitivePath = Regex("""(?i)(^|[/\\])(?:local\.properties|\.env(?:\.[^/\\]*)?|[^/\\]*(?:credential|keystore|secret)[^/\\]*|id_rsa|id_ed25519|[^/\\]*\.(?:pem|p12|pfx|jks|key))($|[/\\])""")
 private val privateSections = Regex("""(?is)<(?:think|thinking|reasoning|analysis)>.*?(?:</(?:think|thinking|reasoning|analysis)>|$)""")
 private val privateFields = Regex("""(?im)(["']?(?:reasoning(?:_content)?|thinking|analysis|thoughts|chain_of_thought)["']?\s*[:=])[^\n]*""")
 private val privateJsonField = Regex("""(?i)["'](?:reasoning(?:_content)?|thinking|analysis|thoughts|chain_of_thought)["']\s*:""")
@@ -28,8 +28,8 @@ private val secretQuery = Regex("""(?i)([?&](?:key|token|api_key|access_token|pa
 private val privateKey = Regex("""(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)""")
 private val privateMapField = Regex("""(?im)["']?(?:headers|environment|env|auth)["']?\s*[:=]\s*""")
 private val hiddenKeys = setOf("reasoning", "reasoningcontent", "thinking", "analysis", "thoughts", "chainofthought", "thoughtsignature", "reasoningsignature")
-private val bodyKeys = setOf("content", "body", "text", "output", "stdout", "stderr", "result", "data", "edits", "oldstring", "newstring", "value", "snippet", "description", "script", "input")
-private val pathKeys = setOf("path", "file", "filepath", "filename", "outputpath", "output", "input")
+private val bodyKeys = setOf("removedexcerpt", "addedexcerpt", "content", "body", "text", "output", "stdout", "stderr", "result", "data", "edits", "oldstring", "newstring", "value", "snippet", "description", "script", "input")
+private val pathKeys = setOf("path", "buildlog", "testreport", "target", "basepath", "entry", "file", "filepath", "filename", "outputpath", "output", "input")
 private val pathListKeys = setOf("images", "paths")
 
 private fun JsonObject.hasSensitivePreviewPaths(): Boolean = any { (key, value) ->

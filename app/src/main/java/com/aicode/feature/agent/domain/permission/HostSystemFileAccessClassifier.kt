@@ -1,8 +1,11 @@
 package com.aicode.feature.agent.domain.permission
 
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import java.util.Collections
 
 /**
@@ -156,7 +159,22 @@ object HostSystemFileAccessClassifier {
             evidence.record(path, access, null, false, typed = true)
         }
         when (toolName) {
-            "readFile" -> record(args["path"], Access.READ)
+            "readFile", "androidEnv", "gitDiff", "symbolIndex", "roomSchema", "composeTree", in ProjectTool.ids -> record(args["path"], Access.READ)
+            "verifyChanges", "testSelector" -> {
+                record(args["path"], Access.READ)
+                record(args["buildLog"], Access.READ)
+                record(args["testReport"], Access.READ)
+                (args["paths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+            }
+            "structuredEdit", "renameSymbol", "batchEdit" -> {
+                val mode = if (args["apply"] == JsonPrimitive(true)) Access.WRITE else Access.READ
+                if (toolName == "batchEdit") (args["edits"] as? JsonArray)?.forEach { record((it as? JsonObject)?.get("path"), mode) }
+                else record(args["path"], mode)
+            }
+            in ApkTool.ids -> {
+                record(args["path"], Access.READ)
+                if (toolName == ApkTool.DIFF.id || toolName == ApkTool.METHOD_DIFF.id) record(args["basePath"], Access.READ)
+            }
             "writeFile", "editFile" -> record(args["path"], Access.WRITE)
             "sendFile", "viewImage" -> {
                 val key = if (toolName == "sendFile") "paths" else "images"

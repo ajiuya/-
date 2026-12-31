@@ -237,7 +237,7 @@ class ChrootFileAccess internal constructor(
         }
     }
 
-    internal fun captureReadRoot(path: String, previewOwner: Job? = null): BoundedReadRoot {
+    internal fun captureReadRoot(path: String, previewOwner: Job? = null, toolRead: Boolean = false): BoundedReadRoot {
         val guest = guestPath(path)
         val identity = cacheIdentity()
         fun readRoot(operation: Operation): BoundedReadRoot {
@@ -245,7 +245,7 @@ class ChrootFileAccess internal constructor(
             if (resolved == "/") throw IOException("Bounded directory read root required")
             val stat = operation.request(guest) { it.stat(guest, true) }
             if (stat.kind != DIRECTORY) throw IOException("Readable directory root required")
-            return BoundedReadRoot(guest, resolved, stat, identity, operation.takeIf { previewOwner != null })
+            return BoundedReadRoot(guest, resolved, stat, identity, operation.takeIf { previewOwner != null }, toolRead)
                 .also { it.checkRoot(operation) }
         }
         if (previewOwner == null) return capture(identity).use(::readRoot)
@@ -270,7 +270,27 @@ class ChrootFileAccess internal constructor(
         private val stat: ChrootFileStat,
         private val identity: String,
         private val metadata: Operation?,
+        internal val toolRead: Boolean,
+        private val sequentialScan: Boolean = false,
     ) {
+        // Only synchronous scans consume and close each stream before opening the next one.
+        fun <T> withScan(block: (FileAccessProvider, BoundedReadRoot) -> T): T = capture(identity).use { operation ->
+            val root = BoundedReadRoot(path, resolved, stat, identity, operation, toolRead, sequentialScan = true)
+            val files = object : FileAccessProvider by this@ChrootFileAccess {
+                override fun resolvePath(path: String, followFinalLink: Boolean) =
+                    resolvedIdentity(operation, guestPath(path), followFinalLink)
+                override fun isDirectory(path: String) = statOrNull(operation, guestPath(path))?.kind == DIRECTORY
+                override fun listFiles(path: String): List<FileEntry> {
+                    val guest = guestPath(path)
+                    val directory = resolvedIdentity(operation, guest, true)
+                    if (directory != resolved && !directory.startsWith("$resolved/")) throw IOException("Directory outside read root")
+                    return entries(operation, guest, directory)
+                }
+            }
+            root.checkCurrent()
+            block(files, root).also { root.checkCurrent() }
+        }
+
         fun closeMetadata() {
             val operation = metadata ?: return
             runCatching { operation.close() }.onFailure {
@@ -280,7 +300,10 @@ class ChrootFileAccess internal constructor(
 
         // Only metadata lives with the preview. Each stream needs its own independently cancellable worker.
         private fun <T> withMetadata(block: (Operation) -> T): T {
-            if (metadata == null) return capture(identity).use(block)
+            if (metadata == null) return capture(identity).use { operation ->
+                if (toolRead) checkPreviewMounts()
+                block(operation)
+            }
             if (WorkspaceExecutionContext.current() !== metadata.execution) {
                 throw CancellationException("Preview read source changed")
             }
@@ -334,7 +357,7 @@ class ChrootFileAccess internal constructor(
             require(maxBytes in 0..MAX_STREAM_BYTES)
             metadata?.checkCurrent()
             val guest = guestPath(path)
-            val operation = capture(identity)
+            val operation = if (sequentialScan) requireNotNull(metadata) else capture(identity)
             var input: InputStream? = null
             try {
                 val expected = target(operation, guest)
@@ -363,14 +386,14 @@ class ChrootFileAccess internal constructor(
                     }
                     override fun close() {
                         if (!closed.compareAndSet(false, true)) return
-                        try { opened.close() } finally { operation.close() }
+                        try { opened.close() } finally { if (!sequentialScan) operation.close() }
                     }
                 }
                 val checked = identityCheckedRead(bounded, ::checkTarget)
                 return operation.execution?.protectRead(checked) ?: checked
             } catch (failure: Throwable) {
                 runCatching { input?.close() }.exceptionOrNull()?.let(failure::addSuppressed)
-                runCatching { operation.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+                if (!sequentialScan) runCatching { operation.close() }.exceptionOrNull()?.let(failure::addSuppressed)
                 throw failure
             }
         }
@@ -538,21 +561,21 @@ class ChrootFileAccess internal constructor(
 
     override fun listFiles(path: String): List<FileEntry> {
         val guest = guestPath(path)
-        return access { operation ->
-            val identity = resolvedIdentity(operation, guest, true)
-            operation.request(guest) { it.list(guest) }.map { (name, stat) ->
-                operation.checkCurrent()
-                FileEntry(
-                    name = name,
-                    isDirectory = stat.kind == DIRECTORY,
-                    size = stat.size,
-                    lastModified = stat.modifiedMs,
-                    localFile = null,
-                    permissions = permissions(stat, child(identity, name), operation.session)
-                )
-            }
-        }
+        return access { operation -> entries(operation, guest, resolvedIdentity(operation, guest, true)) }
     }
+
+    private fun entries(operation: Operation, guest: String, identity: String): List<FileEntry> =
+        operation.request(guest) { it.list(guest) }.map { (name, stat) ->
+            operation.checkCurrent()
+            FileEntry(
+                name = name,
+                isDirectory = stat.kind == DIRECTORY,
+                size = stat.size,
+                lastModified = stat.modifiedMs,
+                localFile = null,
+                permissions = permissions(stat, child(identity, name), operation.session)
+            )
+        }
 
     override fun listFilesRecursive(path: String, maxDepth: Int): List<String> {
         require(maxDepth >= 0)

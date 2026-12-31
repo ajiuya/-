@@ -39,6 +39,10 @@ import com.aicode.feature.agent.domain.container.SshHostKeyStore
 import com.aicode.feature.agent.domain.container.SshLoginKeyStore
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.agent.domain.tool.LoadToolsTool
+import com.aicode.feature.agent.domain.tool.engineering.EngineeringTools
+import com.aicode.feature.agent.domain.tool.explorer.ProjectAnalysisTools
+import com.aicode.feature.agent.domain.tool.file.ApkTools
 import com.aicode.feature.agent.domain.tool.file.ReadFileTool
 import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.tool.file.GenerateImageTool
@@ -357,6 +361,9 @@ object AgentModule {
     @Singleton
     fun provideToolRegistry(
         readFileTool: ReadFileTool,
+        apkTools: ApkTools,
+        projectAnalysisTools: ProjectAnalysisTools,
+        engineeringTools: EngineeringTools,
         sendFileTool: SendFileTool,
         viewImageTool: ViewImageTool,
         writeFileTool: WriteFileTool,
@@ -383,6 +390,10 @@ object AgentModule {
     ): ToolRegistry {
         return ToolRegistry().apply {
             register("readFile", readFileTool)
+            register("loadTools", LoadToolsTool())
+            engineeringTools.tools.forEach { register(it.name, it) }
+            apkTools.tools.forEach { register(it.name, it) }
+            projectAnalysisTools.tools.forEach { register(it.name, it) }
             register("sendFile", sendFileTool)
             register("viewImage", viewImageTool)
             register("writeFile", writeFileTool)

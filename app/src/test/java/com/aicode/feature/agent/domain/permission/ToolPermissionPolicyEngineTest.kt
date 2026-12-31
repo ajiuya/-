@@ -76,6 +76,23 @@ class ToolPermissionPolicyEngineTest {
         return ToolPermissionPolicyEngine(repository, grants, context, rootManager, shizukuManager, modes, profiles, workspaces)
     }
 
+    @Test fun engineeringToolsCheckTheirOwnAndUnderlyingDenials() = runTest {
+        val deny = PermissionDecision.DENY
+        val task = mapOf("task" to JsonPrimitive(":app:testDebugUnitTest"))
+        for (pattern in listOf("*", "./gradlew", "gradlew :app:testDebugUnitTest")) {
+            val policy = engine(PermissionRule("Bash", pattern, deny))
+            assertEquals(Verdict.DENY, policy.evaluate("runTests", task).verdict)
+        }
+        assertEquals(Verdict.DENY, engine(PermissionRule("runTests", "*", deny)).evaluate("runTests", task).verdict)
+        val git = engine(PermissionRule("Bash", "git diff --cached", deny))
+        assertEquals(Verdict.DENY, git.evaluate("gitDiff", mapOf("staged" to JsonPrimitive(true))).verdict)
+        assertEquals(Verdict.DENY, engine().evaluate("runTests", commandArgs("echo bad")).verdict)
+        val edits = engine(PermissionRule("editFile", "*", deny))
+        for (name in listOf("batchEdit", "structuredEdit", "renameSymbol")) {
+            assertEquals(Verdict.DENY, edits.evaluate(name, emptyMap()).verdict)
+        }
+    }
+
     private fun commandArgs(
         command: String,
         toolName: String = "Bash",

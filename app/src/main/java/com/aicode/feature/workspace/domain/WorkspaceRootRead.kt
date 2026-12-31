@@ -23,6 +23,7 @@ internal class WorkspaceRootRead @Inject constructor(
         rootPath: String,
         execution: WorkspaceExecutionContext,
         ownerContext: CoroutineContext,
+        retainDirectoryWorker: Boolean = true,
     ): RootRead = runBlocking(ownerContext + execution.ownedBlockingContext(requireNotNull(ownerContext[Job])) + Dispatchers.IO) {
         execution.checkCurrent()
         if (rootPath == "/" || rootPath == "~" || rootPath == "~/") throw IOException("Bounded directory read root required")
@@ -38,8 +39,10 @@ internal class WorkspaceRootRead @Inject constructor(
             ExecutionMode.LOCAL_PROOT -> {
                 val guest = execution.fileAccess as? ChrootFileAccess
                 if (guest != null) {
+                    // A tool may outlive the directory worker's idle timeout while a separate worker streams a file.
+                    val previewOwner = if (retainDirectoryWorker) requireNotNull(ownerContext[Job]) else null
                     RootRead(rootPath, execution, ownerContext, pathMapper, remoteAccess, null, null,
-                        guestRoot = guest.captureReadRoot(rootPath, requireNotNull(ownerContext[Job])))
+                        guestRoot = guest.captureReadRoot(rootPath, previewOwner, toolRead = !retainDirectoryWorker))
                 } else {
                     if (execution.localRuntimeCapture != null) throw IOException("Captured chroot file backend required")
                     val root = pathMapper.resolveFile(rootPath).canonicalFile
@@ -73,24 +76,39 @@ internal class RootRead internal constructor(
             captureOwner, guestRoot)
     }
 
-    private fun <T> inContext(block: () -> T): T =
-        runBlocking(ownerContext + execution.ownedBlockingContext(requireNotNull(ownerContext[Job])) + Dispatchers.IO) {
-            coroutineContext.ensureActive()
+    fun <T> withScan(files: FileAccessProvider, block: (FileAccessProvider, RootRead) -> T): T {
+        if (guestRoot?.toolRead != true) return block(files, this)
+        return inContext {
+            guestRoot.withScan { access, scanRoot ->
+                block(access, RootRead(rootPath, execution, ownerContext, pathMapper, remoteAccess, localRoot, remoteRoot,
+                    hostAccess, captureOwner, scanRoot))
+            }
+        }
+    }
+
+    private fun <T> inContext(block: () -> T): T {
+        val owner = requireNotNull(ownerContext[Job])
+        fun checked(context: CoroutineContext): T {
+            context.ensureActive()
             captureOwner.ensureActive()
             execution.checkCurrent()
             hostAccess?.cacheIdentity()
             val result = block()
             try {
-                coroutineContext.ensureActive()
+                context.ensureActive()
                 captureOwner.ensureActive()
                 execution.checkCurrent()
                 hostAccess?.cacheIdentity()
-                result
+                return result
             } catch (failure: Throwable) {
                 if (result is InputStream) runCatching { result.close() }.exceptionOrNull()?.let(failure::addSuppressed)
                 throw failure
             }
         }
+        if (guestRoot?.toolRead == true && WorkspaceExecutionContext.current() === execution &&
+            WorkspaceExecutionContext.blockingContext()[Job] === owner) return checked(ownerContext)
+        return runBlocking(ownerContext + execution.ownedBlockingContext(owner) + Dispatchers.IO) { checked(coroutineContext) }
+    }
 
     fun closePreviewDirectory() {
         if (ownerContext[Job] === captureOwner) guestRoot?.closeMetadata()

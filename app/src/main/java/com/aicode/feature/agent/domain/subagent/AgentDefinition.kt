@@ -1,6 +1,11 @@
 package com.aicode.feature.agent.domain.subagent
 
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.engineeringReads
+import com.aicode.feature.agent.domain.tool.engineeringWrites
+import com.aicode.feature.agent.domain.tool.engineering.commandTools
 import com.aicode.feature.agent.domain.plugin.PluginDefinitionOrigin
+import com.aicode.feature.apkanalysis.domain.ApkTool
 
 /** 子代理定义的来源作用域。 */
 enum class AgentDefinitionScope { GLOBAL, PROJECT, PLUGIN }
@@ -84,7 +89,8 @@ data class AgentDefinition(
 
     /** 该定义是否允许 [toolName]：[filterToolNames] 与 [capabilitySummary] 共用同一判定，不维护第二套配置。 */
     fun allowsTool(toolName: String): Boolean =
-        !isDenied(toolName) && (allowedTools.isEmpty() || allowedTools.any { matches(it, toolName) })
+        !isDenied(toolName) && (allowedTools.isEmpty() || allowedTools.any { matches(it, toolName) }) &&
+            !(toolName in commandTools && isDenied("Bash")) && !(toolName in engineeringWrites && isDenied("editFile"))
 
     /** [toolName] 是否被黑名单（含通配）命中。 */
     private fun isDenied(toolName: String): Boolean =
@@ -123,9 +129,9 @@ data class AgentDefinition(
          * browser 归入写组：浏览器自动化会修改页面状态。
          * MCP 动态工具（`mcp__*`）性质未知，不归组——定义绑定 MCP 时以描述文本为准。
          */
-        private val READ_TOOLS = setOf("readFile", "list", "search", "viewImage")
-        private val WRITE_TOOLS = setOf("writeFile", "editFile", "generateImage", "browser")
-        private val EXEC_TOOLS = setOf("Bash", "terminal", "Shizuku")
+        private val READ_TOOLS = setOf("readFile", "list", "search", "viewImage") + ApkTool.ids + ProjectTool.ids + engineeringReads
+        private val WRITE_TOOLS = setOf("writeFile", "editFile", "generateImage", "browser") + engineeringWrites
+        private val EXEC_TOOLS = setOf("Bash", "terminal", "Shizuku", "runTests")
     }
 }
 

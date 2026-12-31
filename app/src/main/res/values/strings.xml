@@ -1,5 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tool_not_offered">本次请求未提供该工具。请检查允许的工具和分组，加载后再单独调用。</string>
+    <string name="tool_engineering_args">请核对工作区路径、参数和预览指纹，确认目标存在且匹配唯一。</string>
+    <string name="tool_engineering_failed">工程工具未能完成操作，请检查文件、格式和执行环境。写入或测试结果不明确时，请先核实再重试。</string>
+    <string name="tool_analysis_args">请核对工作区路径、查询条件和分页指纹。构建诊断只接受日志文件或任务历史中的一种。</string>
+    <string name="tool_analysis_workspace">请先选择可用的本地或 SSH 工作区。</string>
+    <string name="tool_analysis_limit">超出分析上限。请缩小源码范围，或截取相关日志后重试。</string>
+    <string name="tool_analysis_changed">分析内容已变化，请从第一页重新查询。</string>
+    <string name="tool_analysis_history">无法读取任务历史，请确认任务由本会话在此本地工作区发起，或改用已保存的构建日志。</string>
+    <string name="tool_analysis_read">无法分析文件，请检查路径、读取权限、文件格式和 UTF-8 编码。</string>
+    <string name="tool_function_scope_invalid">无法确认唯一的函数块体。请核对工作区文件、函数名、声明行和文件指纹，再重新获取源码上下文。</string>
+    <string name="tool_function_read_required">按函数编辑前，请先在本会话中读取目标文件。</string>
+    <string name="tool_function_edit_failed">函数编辑遇到读写错误。请重新读取文件确认内容，再决定是否重试。</string>
+    <string name="tool_apk_arguments">请检查 APK 路径和查询参数。翻页或指定方法索引时需要文件指纹，对比翻页时需要两个 APK 的指纹。</string>
+    <string name="tool_apk_entry_missing">未找到指定的文件、类或方法，请核对包内路径、DEX 和类名。</string>
+    <string name="tool_apk_decode_failed">无法解码所选内容，请检查 DEX 或二进制 XML 是否完整且格式受支持。</string>
+    <string name="tool_apk_workspace">需要在本地或 SSH 工作区中读取 APK，请核对工作区后重试。</string>
+    <string name="tool_apk_changed">APK 内容已变化，请从第一页重新查询并使用新的文件指纹。</string>
+    <string name="tool_apk_limit">APK 超过 256 MiB，或解析量、结果大小超出限制。请缩小查询范围或减少每页条数。</string>
+    <string name="tool_apk_invalid">无法解析 APK，请检查文件是否完整且包含 AndroidManifest.xml。</string>
+    <string name="tool_apk_read_failed">读取 APK 失败，请检查文件、工作区权限和可用缓存空间。</string>
     <string name="tool_browser_workspace_changed">浏览器工作区已切换或不可用，请在当前工作区重新发起请求。</string>
     <string name="chat_context_usage_calculating">正在估算上下文用量</string>
     <string name="chat_queue_stopping">上一轮正在停止，随后发送</string>

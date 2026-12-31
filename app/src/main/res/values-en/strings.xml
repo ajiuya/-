@@ -1,5 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tool_not_offered">This tool was unavailable for this request. Check the permitted tools and groups, then call it separately after loading.</string>
+    <string name="tool_engineering_args">Check the workspace path, arguments and preview fingerprint. The target must exist and match uniquely.</string>
+    <string name="tool_engineering_failed">Check the files, format and execution environment. If a write or test result is unknown, verify its status before retrying.</string>
+    <string name="tool_analysis_args">Check the workspace path, filters and pagination fingerprint. For build diagnostics, supply either a log file or a task history ID.</string>
+    <string name="tool_analysis_workspace">Select an available local or SSH workspace first.</string>
+    <string name="tool_analysis_limit">Analysis limit reached. Narrow the source scope or use a shorter log excerpt.</string>
+    <string name="tool_analysis_changed">The input changed. Restart the query from the first page.</string>
+    <string name="tool_analysis_history">Task history unavailable. Check that this session started the task in this local workspace, or use a saved build log.</string>
+    <string name="tool_analysis_read">Unable to analyze the file. Check its path, read permissions, format and UTF-8 encoding.</string>
+    <string name="tool_function_scope_invalid">Cannot identify a unique function block. Check the workspace file, function name, declaration line and fingerprint, then refresh the code context.</string>
+    <string name="tool_function_read_required">Read the target file in this session before editing a function.</string>
+    <string name="tool_function_edit_failed">A file operation failed during the function edit. Read the file again to verify its contents before retrying.</string>
+    <string name="tool_apk_arguments">Check the APK path and query parameters. Include the fingerprint for pagination or method indices. Use both fingerprints when paging through a comparison.</string>
+    <string name="tool_apk_entry_missing">File, class or method not found. Check the archive entry, DEX file and class name.</string>
+    <string name="tool_apk_decode_failed">Unable to decode the selected content. Check that the DEX or binary XML is complete and supported.</string>
+    <string name="tool_apk_workspace">APK inspection requires an active local or SSH workspace. Check the workspace and try again.</string>
+    <string name="tool_apk_changed">The APK changed. Start from the first page and use the new file fingerprint.</string>
+    <string name="tool_apk_limit">The APK exceeds 256 MiB or the analysis or response limit was reached. Narrow the search or reduce the page size.</string>
+    <string name="tool_apk_invalid">Unable to parse the APK. Check that the file is complete and includes AndroidManifest.xml.</string>
+    <string name="tool_apk_read_failed">Cannot read the APK. Check the file, workspace permissions and available cache space.</string>
     <string name="tool_browser_workspace_changed">The browser workspace changed or is unavailable. Start a new request in the current workspace.</string>
     <string name="chat_context_usage_calculating">Estimating context usage</string>
     <string name="chat_queue_stopping">Previous turn is stopping; queued messages will be sent next.</string>

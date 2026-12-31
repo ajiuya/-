@@ -1,12 +1,14 @@
 package com.aicode.feature.agent.domain.workflow
 
 import com.aicode.core.net.NetworkStatus
+import com.aicode.feature.agent.domain.analysis.ProjectTool
 import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
 import com.aicode.feature.agent.domain.provider.StreamApiException
 import com.aicode.feature.agent.domain.provider.StreamIdleTimeoutException
 import com.aicode.feature.agent.domain.provider.UnexpectedStreamEndException
 import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 import javax.net.ssl.SSLHandshakeException
@@ -33,6 +35,18 @@ class StreamContinuationTest {
         assertTrue(changed.repeatsAction(listOf(call)))
         val read = call.copy(arguments = mapOf("action" to JsonPrimitive("read"), "tab_id" to JsonPrimitive("term-1")))
         assertFalse(read.repeatsAction(listOf(read)))
+    }
+
+    @Test
+    fun analysisQueriesRemainReadOnlyDuringContinuation() {
+        for (name in setOf("runTests", "renameSymbol", "batchEdit", "structuredEdit")) {
+            val write = ToolCall("action", name, emptyMap())
+            assertTrue(name, write.repeatsAction(listOf(write)))
+        }
+        for (name in ApkTool.ids + ProjectTool.ids + com.aicode.feature.agent.domain.tool.engineeringReads + "loadTools") {
+            val query = ToolCall("read", name, mapOf("path" to JsonPrimitive("~/workspace/demo.apk")))
+            assertFalse(name, query.repeatsAction(listOf(query)))
+        }
     }
 
     @Test

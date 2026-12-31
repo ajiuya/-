@@ -12,6 +12,9 @@ import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.shizuku.ShizukuIdentity
 import com.aicode.feature.agent.domain.shizuku.ShizukuManager
+import com.aicode.feature.agent.domain.tool.engineering.commandTools
+import com.aicode.feature.agent.domain.tool.engineering.engineeringCommand
+import com.aicode.feature.agent.domain.tool.engineeringWrites
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -154,16 +157,32 @@ class ToolPermissionPolicyEngine @Inject constructor(
         effectiveRules: List<PermissionRule>,
         captureSource: suspend () -> CapturedPermissionSource
     ): EvalResult {
-        val rules = effectiveRules.filter { it.toolName == toolName && it.decision == PermissionDecision.DENY }
+        val derivedCommand = if (toolName in commandTools) try {
+            engineeringCommand(toolName, args)
+        } catch (_: IllegalArgumentException) {
+            return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_engineering_args))
+        } else null
+        val rules = effectiveRules.filter {
+            it.decision == PermissionDecision.DENY && (it.toolName == toolName ||
+                derivedCommand != null && it.toolName == "Bash" || toolName in engineeringWrites && it.toolName == "editFile")
+        }
         if (rules.any { it.pattern == PermissionRule.WHOLE_TOOL }) {
             return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_permission_rule_denied))
         }
         val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase()
-        val bashOrTerminal = toolName == "Bash" || (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
+        val bashOrTerminal = derivedCommand != null || toolName == "Bash" || (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
         val shellTool = bashOrTerminal || toolName == SHIZUKU_TOOL || toolName == ROOT_TOOL
         val commandKey = if (toolName == TERMINAL_TOOL && action == "send") "input" else "command"
-        val command = if (shellTool) (args[commandKey] as? JsonPrimitive)?.takeIf { it.isString }?.content else null
-        val executableSegments = command?.let(ShellCommandParser::executableSegments).orEmpty()
+        val command = derivedCommand ?: if (shellTool) (args[commandKey] as? JsonPrimitive)?.takeIf { it.isString }?.content else null
+        val segments = command?.let(ShellCommandParser::executableSegments).orEmpty()
+        val executableSegments = segments + when (toolName) {
+            "gitDiff", "gitStatus" -> segments.map { tokens ->
+                listOf("git") + tokens.dropWhile { it != "diff" && it != "status" }
+            }
+            "runTests" -> segments.map { listOf("gradlew") + it.drop(1) }
+            "androidEnv" -> listOf(listOf("java", "-version"), listOf("javac", "-version"))
+            else -> emptyList()
+        }
         val denied = rules.firstOrNull { rule ->
             executableSegments.any { ShellCommandParser.matches(rule.pattern, it) }
         }

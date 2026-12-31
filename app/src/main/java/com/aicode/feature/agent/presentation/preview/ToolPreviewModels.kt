@@ -6,10 +6,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.engineeringReadIds
+import com.aicode.feature.agent.domain.tool.engineeringWriteIds
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.agent.presentation.RunningToolOutput
 import com.aicode.feature.agent.presentation.component.isToolRunning
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.util.Locale
@@ -79,10 +83,10 @@ internal data class ToolPreviewTarget(
     val sourceSessionId: String? = null,
 ) {
     val kind: ToolPreviewKind get() = when (name.lowercase(Locale.ROOT)) {
-        "bash", "terminal", "root", "shizuku" -> ToolPreviewKind.COMMAND
+        "bash", "terminal", "root", "shizuku", "runtests" -> ToolPreviewKind.COMMAND
         "writefile", "editfile" -> ToolPreviewKind.FILE
         "browser" -> if (wantsBrowserFrames(arguments) || producesBrowserScreenshot(arguments)) ToolPreviewKind.BROWSER else ToolPreviewKind.GENERAL
-        "readfile", "list", "search", "webfetch" -> ToolPreviewKind.TEXT
+        "readfile", "list", "search", "webfetch", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds, in engineeringWriteIds -> ToolPreviewKind.TEXT
         else -> ToolPreviewKind.GENERAL
     }
     val active: Boolean get() = stage == ToolPreviewStage.RUNNING || stage == ToolPreviewStage.PREPARING

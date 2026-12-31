@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.permission
 import com.aicode.feature.agent.domain.permission.HostSystemFileAccessClassifier.Namespace
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -18,6 +20,21 @@ class HostSystemFileAccessClassifierTest {
 
     private fun asks(assessment: HostSystemFileAccessClassifier.Assessment) =
         assessment.hostLinkedUncertainties.isNotEmpty() || assessment.targets.any { it.startsWith("WRITE:") || it.startsWith("READ_WRITE:") }
+
+    @Test fun engineeringEditsReviewOnlyPathOperandsAndDistinguishPreviewFromApply() {
+        val entries = JsonArray(listOf(buildJsonObject {
+            put("path", "/sys/probe"); put("old_string", "/sys/old"); put("new_string", "/sys/new")
+        }))
+        val op = HostSystemFileAccessClassifier
+        val preview = op.assessFileTool("batchEdit", mapOf("edits" to entries), Namespace.CHROOT_GUEST)
+        assertEquals(setOf("READ:/sys/probe"), preview.targets)
+        val apply = op.assessFileTool("batchEdit", mapOf("edits" to entries, "apply" to JsonPrimitive(true)), Namespace.CHROOT_GUEST)
+        assertEquals(setOf("WRITE:/sys/probe"), apply.targets)
+        for (name in listOf("structuredEdit", "renameSymbol")) {
+            val args = mapOf("path" to JsonPrimitive("/sys/probe"), "apply" to JsonPrimitive(true))
+            assertTrue(asks(op.assessFileTool(name, args, Namespace.CHROOT_GUEST)))
+        }
+    }
 
     @Test fun reviewRegression_fdDuplicationAndCloseAreNotFilesButNumericFilesRemainTargets() {
         for ((namespace, directory) in listOf(Namespace.HOST to "/system", Namespace.CHROOT_GUEST to "/sys")) {
@@ -305,6 +322,24 @@ class HostSystemFileAccessClassifierTest {
             "cat <<EOF\n\$(unknown-program)\nEOF"
         )) assertTrue(command, asks(assess(command)))
         assertEquals(setOf("WRITE:/system/1"), targets("cd /system; printf x >1"))
+    }
+
+    @Test fun analysisToolsClassifyOnlyTheInputsAsRead() {
+        for (tool in listOf("apkInfo", "apkResources", "apkDex", "apkDecompile", "apkSmali", "apkXref",
+            "apkXml", "apkResourceRef", "apkDiff", "apkMethodDiff", "codeOutline", "findDefinition", "findReferences",
+            "buildDiagnostics", "androidCrash", "projectMap", "codeContext", "callHierarchy", "changeImpact",
+            "findSimilarCode", "gradleInsight", "resourceTrace", "testReport")) {
+            val assessment = HostSystemFileAccessClassifier.assessFileTool(tool, mapOf(
+                "path" to JsonPrimitive("/system/demo.apk"),
+                "basePath" to JsonPrimitive("/system/old.apk"),
+                "entry" to JsonPrimitive("/system/layout.xml"),
+                "query" to JsonPrimitive("/system/not-a-path"),
+            ), Namespace.HOST)
+            val targets = mutableSetOf("READ:/system/demo.apk")
+            if (tool == "apkDiff" || tool == "apkMethodDiff") targets.add("READ:/system/old.apk")
+            assertEquals(tool, targets, assessment.targets)
+            assertFalse(tool, asks(assessment))
+        }
     }
 
     @Test fun hostWritePolicyRegression_typedPathsDoNotScanContentOrExpandShellText() {

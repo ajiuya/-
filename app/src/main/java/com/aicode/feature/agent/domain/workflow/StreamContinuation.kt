@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.workflow
 import com.aicode.core.net.NetworkStatus
 import com.aicode.core.net.TransportFault
 import com.aicode.core.net.transportFault
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.engineeringReads
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.provider.ResponsesWebSocketOutcomeUnknownException
 import com.aicode.feature.agent.domain.provider.StreamApiException
@@ -10,6 +12,7 @@ import com.aicode.feature.agent.domain.provider.StreamIdleTimeoutException
 import com.aicode.feature.agent.domain.provider.UnexpectedStreamEndException
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import com.aicode.feature.settings.data.repository.StreamRecoverySettings
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -64,7 +67,7 @@ internal fun continuationInput(attempt: Int) = AgentMessage.UserMessage(
 )
 
 internal fun ToolCall.repeatsAction(previous: Collection<ToolCall>): Boolean {
-    if (name in setOf("readFile", "list", "search", "viewImage") ||
+    if (name in setOf("readFile", "list", "search", "viewImage", "loadTools") || name in ApkTool.ids || name in ProjectTool.ids || name in engineeringReads ||
         name == "terminal" && (arguments["action"] as? JsonPrimitive)?.content == "read") return false
     val args = arguments - AgentTool.TOOL_TITLE_PARAM
     return previous.any { it.name == name && it.arguments - AgentTool.TOOL_TITLE_PARAM == args }

@@ -42,10 +42,12 @@ class WorkspaceChrootRootReadTest {
         val streamCloses = AtomicInteger()
         val workerOpens = AtomicInteger()
         val workerCloses = AtomicInteger()
+        var expiredThrough = 0
         val access = ChrootFileAccess({ "guest" }, {
-            workerOpens.incrementAndGet()
+            val worker = workerOpens.incrementAndGet()
             ChrootFileSession("guest", client, temporary.root, {
                 if (!sourceCurrent) throw CancellationException("Source changed")
+                if (worker <= expiredThrough) throw IOException("Idle worker expired")
             }, emptyList(), closeOwner = {})
         })
         val execution = WorkspaceExecutionContext(ExecutionMode.LOCAL_PROOT, "guest", access, null, null) {
@@ -102,6 +104,51 @@ class WorkspaceChrootRootReadTest {
             assertEquals(0, fixture.workerCloses.get())
         } finally { operation.cancel(); fixture.finish() }
         verify(exactly = 1, timeout = 5_000) { fixture.client.close() }
+    }
+
+    @Test fun toolReadRechecksTheOriginalDirectoryAfterIdleWorkersExpire() {
+        val fixture = Fixture()
+        try {
+            val read = fixture.facade.capture(root, fixture.execution, fixture.owner, retainDirectoryWorker = false)
+            assertEquals(3L, read.size(path))
+            fixture.afterRead = { fixture.expiredThrough = fixture.workerOpens.get() - 1 }
+            assertArrayEquals(fixture.bytes, read.openRead(path, 3).use { it.readBytes() })
+            read.checkCurrent()
+            assertEquals(fixture.workerOpens.get(), fixture.workerCloses.get())
+            fixture.expiredThrough = fixture.workerOpens.get()
+            fixture.stats[root] = directory().copy(inode = 99)
+            assertThrows(CancellationException::class.java) { read.checkCurrent() }
+            fixture.sourceCurrent = false
+            assertThrows(CancellationException::class.java) { read.size(path) }
+            assertEquals(fixture.workerOpens.get(), fixture.workerCloses.get())
+            verify(exactly = 1) { fixture.client.openRead(path) }
+        } finally { fixture.finish() }
+    }
+
+    @Test fun toolScanReusesOneWorkerButRevalidatesEachFileAndClosesOnFailure() {
+        val fixture = Fixture()
+        try {
+            val read = fixture.facade.capture(root, fixture.execution, fixture.owner, retainDirectoryWorker = false)
+            every { fixture.client.list(root) } returns listOf("entry" to regular(3))
+            assertThrows(CancellationException::class.java) {
+                read.withScan(fixture.access) { files, scoped ->
+                    assertEquals(root, files.resolvePath(root))
+                    assertTrue(files.isDirectory(root))
+                    assertEquals("entry", files.listFiles(root).single().name)
+                    repeat(32) {
+                        assertEquals(3L, scoped.size(path))
+                        assertArrayEquals(fixture.bytes, scoped.openRead(path, 3).use { it.readBytes() })
+                    }
+                    assertEquals(2, fixture.workerOpens.get())
+                    fixture.afterRead = { fixture.stats[path] = regular(3).copy(inode = 123) }
+                    scoped.openRead(path, 3).use { it.readBytes() }
+                }
+            }
+            assertEquals(33, fixture.streamCloses.get())
+            assertEquals(2, fixture.workerCloses.get())
+            read.checkCurrent()
+            assertEquals(3, fixture.workerCloses.get())
+        } finally { fixture.finish() }
     }
 
     @Test fun cancellingOneOperationLeavesTheDirectoryAndSiblingStreamUsable() {

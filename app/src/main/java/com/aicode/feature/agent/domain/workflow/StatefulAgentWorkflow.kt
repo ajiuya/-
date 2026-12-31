@@ -56,6 +56,8 @@ import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import com.aicode.feature.agent.domain.tool.plan.SubmitPlanTool
 import com.aicode.feature.agent.domain.tool.ToolRegistry
+import com.aicode.feature.agent.domain.tool.ToolSelection
+import com.aicode.feature.agent.domain.tool.engineeringWrites
 import com.aicode.feature.agent.domain.tool.forInvocation
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.ToolOutputStore
@@ -326,7 +328,7 @@ class StatefulAgentWorkflow @Inject constructor(
         val config = getEffectiveProviderConfig(context.sessionId)
         val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
         val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(context) }
-        val tokens = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt, context.history, tools) }
+        val tokens = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt, context.history, ToolSelection(tools, context.originalUserRequest.orEmpty()).offered) }
         return ContextUsageEstimate(config.id, config.effectiveModel,
             AgentEvent.ContextUsage(tokens, ModelContextPolicy.effectiveInputBudget(metadata), estimated = true))
     }
@@ -351,7 +353,7 @@ class StatefulAgentWorkflow @Inject constructor(
         val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(context.copy(history = history)) }
         // 摘要模型独立选择；窗口、固定开销与有效工具仍按同一主会话快照校验。
         suspend fun compact() = contextCompactor.compactIfNeeded(history, compactionProvider, sessionId,
-            force = true, windowProvider = provider, systemPrompt = systemPrompt, tools = tools, onEvent = onEvent)
+            force = true, windowProvider = provider, systemPrompt = systemPrompt, tools = ToolSelection(tools, context.originalUserRequest.orEmpty()).offered, onEvent = onEvent)
         val runId = context.recoveryRunId
         val result = if (runId == null) compact() else withContext(CommandCompaction(sessionId, runId, recoveryRepository)) { compact() }
         if (result.compacted) pluginHooks.observe(PluginHookEvents.AGENT_COMPACTION, context, buildJsonObject { put("compacted", true) })
@@ -582,9 +584,11 @@ class StatefulAgentWorkflow @Inject constructor(
     private inner class TurnRunner(
         private val userRequest: String,
         private val currentContext: AgentContext,
-        private val currentTools: List<AgentTool>,
+        private val allowedTools: List<AgentTool>,
         private val send: suspend (AgentEvent) -> Unit
     ) {
+        private var selection = ToolSelection(allowedTools, currentContext.originalUserRequest ?: userRequest)
+        private val currentTools get() = selection.offered
         private val childPool = if (currentContext.isSubagent && currentContext.turn == null) SubagentHttpPool() else null
         private val turnStartedElapsed = SystemClock.elapsedRealtime()
         private val toolTimer = ToolCallTimer(System::currentTimeMillis, SystemClock::elapsedRealtime)
@@ -1190,6 +1194,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 pendingStreamRestartStep = reserved
             }
             recoveryAttempts = attempt
+            selection = ToolSelection(allowedTools.filter { toolRegistry.getTool(it.name) === it }, currentContext.originalUserRequest ?: userRequest)
             completedBeforeBreak = calls
             val input = continuationInput(attempt)
             pendingContinuation = input
@@ -1303,16 +1308,19 @@ class StatefulAgentWorkflow @Inject constructor(
             val tool = toolRegistry.forInvocation(effect.toolCall.name, currentTools)
             val executionArgs = tool?.let { ToolPresentation.executionArguments(it, effect.toolCall.arguments) }
                 ?: effect.toolCall.arguments
-            val mutation = pluginHooks.beforeTool(currentContext, effect.toolCall, JsonObject(executionArgs))
-            val finalArguments = JsonObject(mutation.arguments.toMap())
+            val mutation = tool?.let { pluginHooks.beforeTool(currentContext, effect.toolCall, JsonObject(executionArgs)) }
+            val finalArguments = JsonObject(mutation?.arguments?.toMap() ?: executionArgs)
             val effectiveCall = effect.toolCall.copy(arguments = finalArguments)
             val argsPreview = finalArguments.toString()
             val actionTitle = ToolPresentation.titleOf(effect.toolCall)
             hookToolCalls++
             val checkResult = try {
-                if (mutation.denied) PermissionCheckResult(false, mutation.reason ?: "Plugin rejected this tool call", "PLUGIN_DENIED")
-                else requestPermissionIfNeeded(tool, effect.toolCall.id, effectiveCall.arguments, argsPreview, currentContext,
-                    delegated = mutation.delegation != null)
+                when {
+                    tool == null || mutation == null -> PermissionCheckResult(false, appContext.getString(R.string.tool_not_offered), "TOOL_NOT_OFFERED")
+                    mutation.denied -> PermissionCheckResult(false, mutation.reason ?: "Plugin rejected this tool call", "PLUGIN_DENIED")
+                    else -> requestPermissionIfNeeded(tool, effect.toolCall.id, effectiveCall.arguments, argsPreview, currentContext,
+                        delegated = mutation.delegation != null)
+                }
             } catch (_: ExecutionSourceChangedException) {
                 PermissionCheckResult(false, appContext.getString(R.string.tool_execution_source_changed), "EXECUTION_SOURCE_CHANGED")
             }
@@ -1336,7 +1344,7 @@ class StatefulAgentWorkflow @Inject constructor(
                     put("callId", effectiveCall.id); put("toolName", effectiveCall.name); put("status", "error"); put("durationMs", 0)
                 })
             } else {
-                mutation.delegation?.let { delegations[effectiveCall.id] = it }
+                mutation?.delegation?.let { delegations[effectiveCall.id] = it }
                 checkResult.permissionProof?.let { permissionProofs[effectiveCall.id] = it }
                 checkResult.rootApprovalId?.let { rootApprovals[effect.toolCall.id] = it }
                 checkResult.shizukuApprovalId?.let { shizukuApprovals[effect.toolCall.id] = it }
@@ -1405,6 +1413,9 @@ class StatefulAgentWorkflow @Inject constructor(
                 is ToolBatchExecution.Finished -> {
                     val batchResults = toolCalls.mapIndexed { index, toolCall ->
                         val runResult = batch.results[index]
+                        if (toolCall.name == "loadTools" && !runResult.isError && toolCall.id !in delegations) {
+                            selection.activate(toolCall.arguments)
+                        }
                         ToolBatchResult(
                             toolCall.id, toolCall.name, runResult.raw, runResult.isError,
                             runResult.attachments, runResult.images
@@ -1466,15 +1477,13 @@ class StatefulAgentWorkflow @Inject constructor(
                         val execution = workspaceExecutionContextFactory.freeze(context.projectMemoryCapture, runtimeOwner = runtimeOwner)
                         withContext(execution) {
                             context.projectMemoryCapture?.assertCurrent()
-                            val tool = toolRegistry.forInvocation(toolCall.name, tools)
+                            val tool = toolRegistry.forInvocation(toolCall.name, tools) ?: throw ExecutionSourceChangedException()
                             val delegation = delegations[toolCall.id]
-                            val verdict = tool?.let {
-                                freezePermissionEvaluation(policyEngine.evaluate(it.name, toolCall.arguments, context.sessionId, execution,
-                                    delegated = delegation != null))
-                            }
+                            val verdict = freezePermissionEvaluation(policyEngine.evaluate(tool.name, toolCall.arguments,
+                                context.sessionId, execution, delegated = delegation != null))
                             // A lost native channel invalidates the queued permit, unlike an explicit policy DENY.
-                            if (verdict?.channelUnavailable == true) throw ExecutionSourceChangedException()
-                            if (verdict != null && verdict.verdict != ToolPermissionPolicyEngine.Verdict.DENY) {
+                            if (verdict.channelUnavailable) throw ExecutionSourceChangedException()
+                            if (verdict.verdict != ToolPermissionPolicyEngine.Verdict.DENY) {
                                 val proof = permissionProofs[toolCall.id] ?: throw ExecutionSourceChangedException()
                                 proof.check(verdict)
                             }
@@ -1490,16 +1499,16 @@ class StatefulAgentWorkflow @Inject constructor(
                             pluginHooks.observe(PluginHookEvents.AGENT_TOOL_STARTED, executionContext, buildJsonObject {
                                 put("callId", toolCall.id); put("toolName", toolCall.name)
                             })
-                            if (verdict?.verdict != ToolPermissionPolicyEngine.Verdict.DENY && toolCall.name in setOf("editFile", "writeFile")) {
+                            if (verdict.verdict != ToolPermissionPolicyEngine.Verdict.DENY && toolCall.name in setOf("editFile", "writeFile")) {
                                 (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { path ->
                                     context.sessionId?.let { checkpointManager.beforeFileModified(it, path) }
                                 }
                             }
                             val result = when {
-                                verdict?.verdict == ToolPermissionPolicyEngine.Verdict.DENY -> ToolRunResult(
+                                verdict.verdict == ToolPermissionPolicyEngine.Verdict.DENY -> ToolRunResult(
                                     ToolResult.Error(verdict.denyReason ?: "Tool is denied by the current policy", "SYSTEM_DENIED").toTransportString(), true
                                 )
-                                delegation != null && tool != null -> {
+                                delegation != null -> {
                                     val delegated = pluginHooks.executeDelegated(delegation, toolCall, context.recoveryRunId ?: context.inputMessageId) { chunk ->
                                         onEvent(AgentEvent.ToolCallProgress(toolCall.id, toolCall.name, chunk.takeLast(LIVE_TAIL_CHARS)))
                                     }
@@ -1799,7 +1808,9 @@ class StatefulAgentWorkflow @Inject constructor(
             val text = processed.toTransportString()
             val cards = if (batch != null && processed is ToolResult.Success) batch.publish()
                 else fileAttachments.ifEmpty { previewAttachments }
-            ToolRunResult(text, processed is ToolResult.Error, cards, images)
+            val incomplete = (call.name == "runTests" || call.name in engineeringWrites || call.name == "loadTools") &&
+                (result !is ToolResult.Success || processed !is ToolResult.Success)
+            ToolRunResult(text, processed is ToolResult.Error || incomplete, cards, images)
         }
     }
 
@@ -2081,7 +2092,7 @@ class StatefulAgentWorkflow @Inject constructor(
     )
 
     private suspend fun requestPermissionIfNeeded(
-        tool: AgentTool?,
+        tool: AgentTool,
         callId: String,
         arguments: Map<String, JsonElement>,
         argsPreview: String,
@@ -2089,10 +2100,6 @@ class StatefulAgentWorkflow @Inject constructor(
         delegated: Boolean
     ): PermissionCheckResult {
         val sessionId = context.sessionId
-        if (tool == null) {
-            return PermissionCheckResult(true)
-        }
-
         val eval = freezePermissionEvaluation(policyEngine.evaluate(tool.name, arguments, sessionId, null, delegated))
         if (eval.verdict == ToolPermissionPolicyEngine.Verdict.DENY) {
             val reason = eval.denyReason ?: "该工具被项目安全规则策略禁止执行"

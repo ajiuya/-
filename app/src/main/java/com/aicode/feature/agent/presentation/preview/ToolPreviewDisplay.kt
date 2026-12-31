@@ -99,7 +99,7 @@ internal fun buildToolPreviewDisplay(target: ToolPreviewTarget, safety: ToolPrev
         (args["content"] as? JsonPrimitive)?.contentOrNull?.let { params += ToolPreviewField("content", it) }
         args["edits"]?.let { params += ToolPreviewField("edits", previewReadableValue(it)) }
     }
-    if (!hidden && target.name.equals("editFile", true) && target.stage != ToolPreviewStage.FAILED) {
+    if (!hidden && (target.name.equals("editFile", true) || target.name.equals("batchEdit", true)) && target.stage != ToolPreviewStage.FAILED) {
         args["edits"]?.let { params += ToolPreviewField("edits", previewReadableValue(it)) }
     }
     val commandFields = listOf("command", "cmd", "script") + if (target.name.equals("terminal", true)) listOf("input", "key") else emptyList()
