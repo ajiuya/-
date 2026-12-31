@@ -460,7 +460,7 @@ class PluginHostIntegrationTest {
 
     @Test fun callerCannotSelectAnotherSessionOrNestedPrivilegedTool() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
-        for (tool in listOf("Root", "Shizuku", "submitPlan", "task", "terminal", name)) {
+        for (tool in listOf("Root", "Shizuku", "submitPlan", "task", "terminal", "chatHistory", name)) {
             assertEquals("TOOL_NOT_ALLOWED", error { gateway.call(source, "tools.execute", buildJsonObject { put("name", tool) }) })
         }
         assertEquals("PARAM_INVALID", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("sessionId", "other"); put("name", "Bash") }) })

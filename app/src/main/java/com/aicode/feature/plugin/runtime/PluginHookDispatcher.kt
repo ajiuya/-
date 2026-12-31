@@ -4,6 +4,7 @@ import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.agent.domain.tool.history.ChatHistoryTool
 import com.aicode.feature.plugin.data.PluginCapabilityRepository
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginContribution
@@ -281,7 +282,7 @@ class PluginHookDispatcher @Inject constructor(
     private fun argumentsHash(arguments: JsonObject): String = MessageDigest.getInstance("SHA-256")
         .digest(arguments.toString().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
     private companion object {
-        val PROTECTED_TOOLS = setOf("Root", "submitPlan", "askUserQuestion")
+        val PROTECTED_TOOLS = setOf("Root", "submitPlan", "askUserQuestion", ChatHistoryTool.NAME)
         val NO_DELEGATION = PROTECTED_TOOLS + "Shizuku"
     }
 }

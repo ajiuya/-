@@ -247,6 +247,9 @@ class RecoveryRepository private constructor(
 
     suspend fun isCurrent(runId: String): Boolean = recoveryDao.ownedRunning(runId, ownerFence) != null
 
+    internal suspend fun isCurrentForSession(runId: String, sessionId: String): Boolean =
+        recoveryDao.ownedRunning(runId, ownerFence)?.sessionId == sessionId
+
     suspend fun canDispatch(sessionId: String): Boolean {
         val session = recoveryDao.sessionGate(sessionId) ?: return false
         return session.autoDispatchBlockedReason == null

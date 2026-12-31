@@ -1339,6 +1339,7 @@
     <string name="chat_status_updating_todo">正在整理待办</string>
     <string name="chat_status_starting_subagent">正在启动子代理</string>
     <string name="chat_status_reading_memory">正在读取记忆</string>
+    <string name="chat_status_reading_history">正在回查历史消息</string>
     <string name="chat_tool_running">工具执行中</string>
     <string name="chat_tool_succeeded">工具执行成功</string>
     <string name="chat_tool_failed">工具执行失败</string>
@@ -1403,6 +1404,7 @@
     <string name="chat_tool_action_delete_memory_named">删除记忆：%1$s</string>
     <string name="chat_tool_action_list_memories">列出已有记忆</string>
     <string name="chat_tool_action_manage_memory">管理记忆条目</string>
+    <string name="chat_tool_action_read_history">回查历史消息</string>
     <string name="chat_tool_action_open_page">打开网页</string>
     <string name="chat_tool_action_open_page_named">打开网页：%1$s</string>
     <string name="chat_tool_action_new_browser_tab">新建浏览器标签页</string>

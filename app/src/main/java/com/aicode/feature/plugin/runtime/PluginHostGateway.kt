@@ -15,6 +15,7 @@ import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
+import com.aicode.feature.agent.domain.tool.history.ChatHistoryTool
 import com.aicode.feature.agent.domain.tool.toTransportString
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginManager
@@ -566,7 +567,7 @@ class PluginHostGateway @Inject constructor(
     }?.content ?: invalid()
 
     private fun bridgeToolAllowed(name: String): Boolean = !name.startsWith("plugin__") && name !in setOf(
-        "Root", "Shizuku", "submitPlan", "askUserQuestion", "goalStatus", "todo", "task", "messageParent", "terminal")
+        "Root", "Shizuku", "submitPlan", "askUserQuestion", "goalStatus", "todo", "task", "messageParent", "terminal", ChatHistoryTool.NAME)
 
     private fun unsupportedHost(): Nothing = throw PluginHostException("METHOD_NOT_SUPPORTED", "This host API is not supported")
     private fun forbidden(): Nothing = throw PluginHostException("TOOL_NOT_ALLOWED", "This operation is not available through the plugin bridge")

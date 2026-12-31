@@ -522,7 +522,7 @@ private fun toolIcon(toolName: String?): ImageVector = when (toolName?.lowercase
     "editfile", "writefile", "generateimage", in engineeringWriteIds -> FeatherIcons.Edit3
     "readfile", "list", "sendfile", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds -> FeatherIcons.FileText
     "viewimage" -> FeatherIcons.Image
-    "search", "websearch", "webfetch" -> FeatherIcons.Search
+    "search", "websearch", "webfetch", "chathistory" -> FeatherIcons.Search
     "browser" -> FeatherIcons.Globe
     "bash", "terminal", "root", "shizuku", "runtests" -> FeatherIcons.Terminal
     "askuserquestion" -> FeatherIcons.HelpCircle
@@ -556,6 +556,7 @@ internal fun toolRunningLabelRes(toolName: String?): Int = when (toolName?.lower
     "todo" -> R.string.chat_status_updating_todo
     "task" -> R.string.chat_status_starting_subagent
     "memory" -> R.string.chat_status_reading_memory
+    "chathistory" -> R.string.chat_status_reading_history
     else -> R.string.chat_status_calling_tool
 }
 

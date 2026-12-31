@@ -3,10 +3,14 @@ package com.aicode.feature.agent.presentation.preview
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.graphics.Color
+import com.aicode.R
 import com.aicode.feature.agent.domain.analysis.ProjectTool
 import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.MessageRole
+import com.aicode.feature.agent.presentation.component.formatToolResult
+import com.aicode.feature.agent.presentation.component.toolActionPlaceholderRes
+import com.aicode.feature.agent.presentation.component.toolRunningLabelRes
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -65,6 +69,7 @@ class ToolPreviewDisplayTest {
         "list" to Case("""{"args":"-la /work"}""", "-la /work"),
         "search" to Case("""{"args":"-n public /work"}""", "-n public /work"),
         "history" to Case("""{"action":"search","query":"public caller history","limit":5}""", "public caller history"),
+        "chatHistory" to Case("""{"action":"read","message_id":"original-input","body_limit":768}""", "original-input"),
         "loadSkill" to Case("""{"skill_name":"dev-god"}""", "dev-god"),
         "askUserQuestion" to Case("""{"questions":[{"question":"Choose a color?","header":"Color","options":[{"label":"Blue","description":"Ocean"}],"multiSelect":false}]}""", "Choose a color?"),
         "manageMcp" to Case("""{"action":"add_stdio","server_name":"public-server","command":"node","args":["server.js"]}""", "public-server"),
@@ -88,7 +93,7 @@ class ToolPreviewDisplayTest {
         ToolPreviewTarget("id", name, args, content, stage)
 
     @Test fun allProfilesRenderKnownFieldsBeforeOutputAndActualResultsAfterward() {
-        assertEquals(67, cases.size)
+        assertEquals(68, cases.size)
         assertEquals(cases.keys, toolPreviewProfiles.keys)
         cases.forEach { (name, case) ->
             val waiting = buildToolPreviewDisplay(target(name, case.args))
@@ -100,6 +105,16 @@ class ToolPreviewDisplayTest {
             assertEquals(finished.result, finished.body)
             assertEquals(ToolPreviewDiff(), finished.diff)
         }
+    }
+
+    @Test fun historyReadShowsMessageTextInTheCardAndPreview() {
+        val name = "chatHistory"
+        val response = """{"status":"success","data":{"message_id":"original-input","role":"user","content":"导出格式用 CSV","has_more":false}}"""
+        val preview = buildToolPreviewDisplay(target(name, cases.getValue(name).args, response, ToolPreviewStage.COMPLETED))
+        assertEquals("导出格式用 CSV", formatToolResult(response))
+        assertEquals("导出格式用 CSV", preview.result)
+        assertEquals(R.string.chat_tool_action_read_history, toolActionPlaceholderRes(name))
+        assertEquals(R.string.chat_status_reading_history, toolRunningLabelRes(name))
     }
 
     @Test fun kindsFollowRc2InsteadOfTreatingEveryTextLookingToolAsText() {

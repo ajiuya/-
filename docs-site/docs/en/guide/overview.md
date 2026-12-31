@@ -11,6 +11,7 @@ Entries marked with a version (e.g. "since 1.11.0") were introduced in that vers
 | Feature | Description |
 | --- | --- |
 | Chat & workspace | Title bar, sidebar, toolbar, message queue, workspace switching |
+| Check chat history | Ask “What export format did I originally request? Quote my message.” The built-in assistant can use `chatHistory` to search by keyword and speaker and read saved messages in sections, even after compression. Only user and assistant text from this chat is available. Attachments, reasoning, notifications and tool output are excluded. Results appear in the tool record and can be sent to the selected model. Earlier approvals remain inactive. |
 | [Slash commands](/en/guide/quick-start#slash-commands) | Built-in commands and skills from user input; automatic and recovered bodies retain their original meaning |
 | Context compression | Known upstream connection interruptions are retried within the existing budget: at most two ordinary attempts per block, 32 model calls and 35 minutes per compression. Partial or unconfirmed summaries never replace the original history. |
 | Confirmed recovery | Continue accepts the earliest pending request in each idle session. Pending items for running sessions are temporarily hidden; the input bubble disappears when no other items need a decision. Unaccepted requests remain stored and reappear when idle or interrupted. Discard only affects the visible batch, not running tasks or hidden later requests. |

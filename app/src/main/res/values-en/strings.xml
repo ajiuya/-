@@ -1339,6 +1339,7 @@
     <string name="chat_status_updating_todo">Updating to-dos</string>
     <string name="chat_status_starting_subagent">Starting sub-agent</string>
     <string name="chat_status_reading_memory">Reading memory</string>
+    <string name="chat_status_reading_history">Checking chat history</string>
     <string name="chat_tool_running">Tool running</string>
     <string name="chat_tool_succeeded">Tool succeeded</string>
     <string name="chat_tool_failed">Tool failed</string>
@@ -1403,6 +1404,7 @@
     <string name="chat_tool_action_delete_memory_named">Delete memory: %1$s</string>
     <string name="chat_tool_action_list_memories">List saved memories</string>
     <string name="chat_tool_action_manage_memory">Manage memories</string>
+    <string name="chat_tool_action_read_history">Check chat history</string>
     <string name="chat_tool_action_open_page">Open page</string>
     <string name="chat_tool_action_open_page_named">Open page: %1$s</string>
     <string name="chat_tool_action_new_browser_tab">Open browser tab</string>

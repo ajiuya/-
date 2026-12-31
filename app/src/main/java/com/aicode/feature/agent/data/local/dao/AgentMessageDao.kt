@@ -372,6 +372,26 @@ interface AgentMessageDao {
         interruptedContent: String
     ): Int
 
+    @Query(HISTORY_COLUMNS + """
+        substr(m.content, max(1, instr(lower(m.content), lower(:query)) - 48), 192) AS text
+        """ + HISTORY_ROWS + """
+        AND (:role IS NULL OR m.role = :role)
+        AND (:query = '' OR instr(lower(m.content), lower(:query)) > 0)
+        AND (:beforeTime IS NULL OR m.timestamp < :beforeTime
+             OR (m.timestamp = :beforeTime AND m.rowid < :beforeRow))
+        ORDER BY m.timestamp DESC, m.rowid DESC LIMIT :limit
+    """)
+    suspend fun searchChatHistory(
+        sessionId: String, query: String, role: String?, beforeTime: Long?, beforeRow: Long?, limit: Int
+    ): List<ChatHistorySlice>
+
+    @Query(HISTORY_COLUMNS + """
+        substr(m.content, :bodyOffset + 1, :bodyLimit) AS text
+        """ + HISTORY_ROWS + " AND m.id = :messageId")
+    suspend fun readChatHistory(
+        sessionId: String, messageId: String, bodyOffset: Int, bodyLimit: Int
+    ): ChatHistorySlice?
+
     @Query("SELECT * FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC")
     suspend fun searchMessages(query: String): List<AgentMessageEntity>
 
@@ -494,6 +514,29 @@ interface AgentMessageDao {
     )
     suspend fun sessionStorageUsage(limit: Int): List<SessionStorageUsage>
 }
+
+private const val HISTORY_COLUMNS = """
+    SELECT m.rowid AS rowNumber, m.id, m.role, m.timestamp, m.isCompacted, length(m.content) AS bodyLength,
+"""
+
+// 压缩仅改变上下文回放范围。按 ID 读取和搜索必须共用同一套正文可见条件。
+private const val HISTORY_ROWS = """
+    FROM agent_messages m
+    WHERE m.sessionId = :sessionId AND m.role IN ('USER', 'ASSISTANT')
+      AND m.isContextSummary = 0 AND m.isCompactionMarker = 0 AND m.isContextExcluded = 0
+      AND m.continuationOfMessageId IS NULL AND m.content != ''
+      AND (m.role != 'USER' OR instr(m.content, '$BACKGROUND_NOTIFICATION_PREFIX') != 1)
+"""
+
+data class ChatHistorySlice(
+    val rowNumber: Long,
+    val id: String,
+    val role: String,
+    val timestamp: Long,
+    val isCompacted: Boolean,
+    val bodyLength: Int,
+    val text: String
+)
 
 // 旧交互恢复需要 messageParent 的公开调用参数；两类历史均不物化私有思考块。
 private const val SUB_AGENT_VISIBLE_MESSAGE_COLUMNS = """

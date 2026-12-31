@@ -25,6 +25,7 @@ internal fun toolActionPlaceholderRes(toolName: String?): Int = when (val name =
     "task" -> R.string.chat_tool_action_manage_subagent
     "todo" -> R.string.chat_tool_action_update_todo
     "memory" -> R.string.chat_tool_action_manage_memory
+    "chathistory" -> R.string.chat_tool_action_read_history
     "browser" -> R.string.chat_tool_action_operate_browser
     "askuserquestion" -> R.string.chat_tool_action_ask_user
     "submitplan" -> R.string.chat_tool_action_submit_plan

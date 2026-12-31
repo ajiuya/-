@@ -55,6 +55,7 @@ internal val toolPreviewProfiles: Map<String, ToolPreviewProfile> = linkedMapOf(
     "list" to profile("files", "args"),
     "search" to profile("files", "args", "query", "path"),
     "history" to profile("memory", "action", "query", "limit", "cursor", "message_id", "tool_call_id", "body_offset", "body_limit", "expected_version"),
+    "chatHistory" to profile("memory", "action", "query", "role", "limit", "cursor", "message_id", "body_offset", "body_limit"),
     "loadSkill" to profile("skills", "skill_name"),
     "askUserQuestion" to profile("questions", "questions", "question", "header", "options", "label", "description", "multiSelect"),
     "manageMcp" to profile("mcp", "action", "server_name", "command", "args", "url", "scope"),
