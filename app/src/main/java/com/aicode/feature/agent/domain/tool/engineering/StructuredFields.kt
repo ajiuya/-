@@ -105,7 +105,7 @@ private fun tomlEdit(text: String, fields: List<String>, value: String): String 
             val item = assignment.matchEntire(line)
             if (item == null) {
                 require("\"\"\"" !in line && "'''" !in line)
-                require(Regex("""^\s*[\w.-]+\s*=\s*(?:\{[^{}]*}|\[[^\[\]]*])\s*(?:#.*)?$""").matches(line))
+                require(Regex("""^\s*[\w.-]+\s*=\s*(?:\{[^{}]*\}|\[[^\[\]]*\])\s*(?:#.*)?$""").matches(line))
                 require(keys.add(table + line.substringBefore('=').trim().split('.')))
             } else {
                 val key = table + item.groupValues[1].split('.')

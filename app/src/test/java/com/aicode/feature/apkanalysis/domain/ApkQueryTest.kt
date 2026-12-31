@@ -249,8 +249,16 @@ class ApkQueryTest {
                 ApkTool.DECOMPILE, ApkTool.SMALI -> path + owner + entry
                 ApkTool.XREF, ApkTool.CLASS_TREE -> path + owner
                 ApkTool.FIND, ApkTool.STRINGS -> path + ("query" to JsonPrimitive("Home"))
-                ApkTool.CALL_GRAPH -> path + owner + ("memberName" to JsonPrimitive("run"))
-                ApkTool.RESOURCE_REF, ApkTool.RESOURCE_VALUES, ApkTool.UI_TRACE -> path + resource
+                ApkTool.VALUE_TRACE, ApkTool.CALL_GRAPH -> path + owner + ("memberName" to JsonPrimitive("run"))
+                ApkTool.SOURCE_LINK -> path + owner + ("sourcePaths" to JsonArray(listOf(JsonPrimitive("~/workspace/Home.kt"))))
+                ApkTool.NATIVE_CRASH -> path + mapOf("entry" to JsonPrimitive("lib/arm64-v8a/libapp.so"),
+                    "symbolsPath" to JsonPrimitive("~/workspace/libapp.so"), "stackTrace" to JsonPrimitive("#00 pc 00000214 libapp.so"))
+                ApkTool.ANR_TRACE, ApkTool.THREAD_GRAPH, ApkTool.MEMORY_PROFILE -> path + ("logPath" to JsonPrimitive("~/workspace/report.txt"))
+                ApkTool.PERFORMANCE_TRACE -> path + ("logPath" to JsonPrimitive("~/workspace/report.perfetto-trace"))
+                ApkTool.SPLIT_VIEW -> path + ("splitPaths" to JsonArray(listOf(JsonPrimitive("~/workspace/part.apk"))))
+                ApkTool.REGRESSION_TRACE -> path + base + ("stackTrace" to JsonPrimitive("at demo.Home.run(Home.kt:10)"))
+                ApkTool.BUNDLE -> mapOf("path" to JsonPrimitive("~/workspace/demo.aab"))
+                ApkTool.RESOURCE_REF, ApkTool.RESOURCE_VALUES, ApkTool.UI_TRACE, ApkTool.RESOURCE_RESOLVE -> path + resource
                 ApkTool.CRASH_TRACE -> path + ("stackTrace" to JsonPrimitive("at demo.Home.run(Home.kt:10)"))
                 ApkTool.ASSET_PREVIEW -> path + ("entry" to JsonPrimitive("res/layout/home.xml"))
                 ApkTool.DATA_FLOW, ApkTool.CONTROL_FLOW -> path + owner + entry + ("methodIndex" to JsonPrimitive(0)) + ("expectedSha256" to hash)

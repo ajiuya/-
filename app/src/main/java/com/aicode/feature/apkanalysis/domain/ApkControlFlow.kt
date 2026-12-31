@@ -90,7 +90,7 @@ internal fun ApkReport.controlFlow(file: File, request: ApkQuery, checkpoint: ()
     }
 }
 
-private fun buildFlow(code: DexBackedMethodImplementation, checkpoint: () -> Unit, unknownOpcode: (Int) -> Nothing): MethodFlow {
+internal fun buildFlow(code: DexBackedMethodImplementation, checkpoint: () -> Unit, unknownOpcode: (Int) -> Nothing): MethodFlow {
     val length = code.instructionsSize
     if (length !in 1..32768 || code.tryBlocks.size > 1024) throw ApkLimitExceeded()
     val instructions = linkedMapOf<Int, Instruction>()

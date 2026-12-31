@@ -12,12 +12,12 @@
     <string name="tool_function_scope_invalid">Cannot identify a unique function block. Check the workspace file, function name, declaration line and fingerprint, then refresh the code context.</string>
     <string name="tool_function_read_required">Read the target file in this session before editing a function.</string>
     <string name="tool_function_edit_failed">A file operation failed during the function edit. Read the file again to verify its contents before retrying.</string>
-    <string name="tool_apk_arguments">Check the file path, query parameters and fingerprints. Use both package fingerprints for comparison pages and include the set fingerprint for separate split APK pages.</string>
+    <string name="tool_apk_arguments">Check paths, file types and parameters. For another page, copy the package fingerprint and any set, baseline or mapping fingerprints returned on the previous page.</string>
     <string name="tool_apk_entry_missing">File, resource or method definition not found. Check the archive entry, DEX file and class name.</string>
-    <string name="tool_apk_decode_failed">Unable to decode the selected content. Check the DEX, resource table, binary XML or mapping file for missing data or an unsupported format.</string>
+    <string name="tool_apk_decode_failed">Unable to decode the selected content. Check the package, resources, mapping, symbols or exported records for missing data or an unsupported format.</string>
     <string name="tool_apk_workspace">Select files in an active local or SSH workspace for analysis.</string>
-    <string name="tool_apk_changed">The input file or split APK set changed. Start from the first page with the new fingerprints.</string>
-    <string name="tool_apk_limit">APKs and split sets are limited to 256 MiB and mapping files to 64 MiB. For analysis or response limits, narrow the search or reduce the page size.</string>
+    <string name="tool_apk_changed">The inputs, workspace source or filters changed. Start from the first page with the new fingerprints.</string>
+    <string name="tool_apk_limit">Each APK, app bundle or split set is limited to 256 MiB. Check the size limits for accompanying files. For analysis or response limits, narrow the search or reduce the page size.</string>
     <string name="tool_apk_invalid">Unable to parse the package. Check the archive structure, manifests and split entry paths.</string>
     <string name="tool_apk_read_timeout">A file request timed out while reading an input file. Check the workspace connection and storage responsiveness.</string>
     <string name="tool_apk_channel_closed">The CHROOT file channel closed while reading an input file. Check the container status.</string>
@@ -2912,7 +2912,8 @@
     <string name="container_chroot_host_add">Choose phone folder</string>
     <string name="container_chroot_host_count">%1$d of %2$d folders selected. These are shared with this container, not added as workspaces.</string>
     <string name="container_chroot_host_next_writable">Allow writes to the next folder</string>
-    <string name="container_chroot_host_mode_hint">Folders are read-only by default. With write access, the container can change or delete phone files in that folder. To change access, remove the folder and select it again with the new mode.</string>
+    <string name="container_chroot_host_writable">Allow writes</string>
+    <string name="container_chroot_host_mode_hint">Folders are read-only by default. Write access lets the container change or delete phone files. To enable it for an existing folder, select the same folder again. Saved changes apply only to new tasks.</string>
     <string name="container_chroot_host_remove">Remove %1$s from this profile</string>
     <string name="container_chroot_host_remove_hint">Removing a folder does not delete phone files or revoke folder access used by other profiles or workspaces.</string>
     <string name="container_chroot_host_selecting">Choosing and checking the folder…</string>
@@ -2920,6 +2921,11 @@
     <string name="container_chroot_host_save_failed">The configuration was not saved. Check phone folder permissions, then select the folders again or remove them and retry.</string>
     <string name="container_chroot_host_picker_missing">Could not open the system folder picker. Enable the system Files app and try again.</string>
     <string name="container_chroot_host_pick_failed">Cannot access this folder. Choose a subfolder in internal storage, not the storage root, the Android folder, or cloud storage. Grant access for the selected mode.</string>
+    <string name="container_chroot_host_pick_cancelled">Selection cancelled. Folders and access modes are unchanged.</string>
+    <string name="container_chroot_host_wrong_folder">The folder does not match the original. Write access was not enabled. Select the same folder again. If it was replaced, remove the old entry and add the new folder.</string>
+    <string name="container_chroot_host_grant_missing">The system did not grant lasting access for the selected mode. Select the folder again and allow access.</string>
+    <string name="container_chroot_host_access_denied">The app cannot access this folder directly in the selected mode. Check storage permissions or choose another folder.</string>
+    <string name="container_chroot_host_volume_read_only">This folder is on a read-only volume. Write access cannot be enabled.</string>
     <string name="container_chroot_host_list_invalid">Share up to 8 folders. Remove duplicate folders or folders with the same name. Do not select both a parent folder and its subfolder.</string>
     <string name="container_chroot_host_verify_failed">Cannot access %1$s with the selected mode. Remove it and choose the folder again, or save without it.</string>
     <string name="container_chroot_use_bundled">Use the bundled minimal Alpine image</string>
@@ -3055,6 +3061,7 @@
     <string name="git_execution_source_changed">The Git execution source has changed. Check the current workspace and try again.</string>
     <string name="git_execution_workspace_required">Git operations require an actual workspace. Open a project first.</string>
     <string name="local_runtime_authorization_required">The current container workspace is unavailable. Check the container state and Root connection, then retry.</string>
+    <string name="tool_command_classification_failed">Could not complete the command permission check. The tool did not run.</string>
     <string name="tool_host_system_file_confirmation_title">Confirm changes to host system files</string>
     <string name="tool_host_system_file_uncertain_title">Cannot confirm whether this operation is read-only</string>
     <string name="tool_chroot_system_write_once">This CHROOT operation may change phone system files:\n%1$s\nAllow Once covers only this request. If the source can be verified, Always Allow This Session covers later host changes and operations not confirmed read-only in this chat, even with different commands or targets. It requires the same tool, workspace, profile, instance, and Root activation. It clears on process restart; runtime file-write confirmation remains separate.</string>

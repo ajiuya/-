@@ -17,7 +17,7 @@ internal class RetraceMapping(
 private val lineRange = Regex("^(\\d+):(\\d+):")
 private val originalLines = Regex(":(\\d+)(?::(\\d+))?$")
 
-private fun stackFrame(value: String, strict: Boolean): RetraceFrame? {
+internal fun stackFrame(value: String, strict: Boolean): RetraceFrame? {
     val text = value.trim().removePrefix("at ")
     val qualified = text.substringBefore('(')
     val method = qualified.substringAfterLast('/')

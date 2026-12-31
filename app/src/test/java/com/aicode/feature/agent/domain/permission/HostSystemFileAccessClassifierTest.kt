@@ -329,7 +329,11 @@ class HostSystemFileAccessClassifierTest {
             "apkXml", "apkResourceRef", "apkDiff", "apkMethodDiff", "apkStrings", "apkFind", "apkCallGraph",
             "apkClassTree", "apkNative", "apkControlFlow", "apkRetrace", "apkResourceValues", "apkSdkDetect",
             "apkVerify", "apkSplit", "apkDataFlow", "apkUiTrace", "apkComponentGraph", "apkDependencyGraph",
-            "apkCrashTrace", "apkSizeDiff", "apkAssetPreview", "apkReport", "codeOutline", "findDefinition", "findReferences",
+            "apkCrashTrace", "apkSizeDiff", "apkAssetPreview", "apkReport", "apkValueTrace", "apkAsyncTrace",
+            "apkKotlin", "apkComposeTree", "apkNavigation", "apkSourceLink", "apkNativeCrash", "apkRoomSchema",
+            "apkStartup", "apkApiCompat", "apkResourceResolve", "apkSplitView", "apkAnrTrace", "apkThreadGraph",
+            "apkLifecycle", "apkArchitecture", "apkModuleMap", "apkDeadCode", "apkUnusedResources", "apkDuplicate",
+            "apkMemoryProfile", "apkPerformanceTrace", "apkRegressionTrace", "apkBundle", "codeOutline", "findDefinition", "findReferences",
             "buildDiagnostics", "androidCrash", "projectMap", "codeContext", "callHierarchy", "changeImpact",
             "findSimilarCode", "gradleInsight", "resourceTrace", "testReport")) {
             val assessment = HostSystemFileAccessClassifier.assessFileTool(tool, mapOf(
@@ -337,14 +341,21 @@ class HostSystemFileAccessClassifierTest {
                 "basePath" to JsonPrimitive("/system/old.apk"),
                 "mappingPath" to JsonPrimitive("/system/mapping.txt"),
                 "stackTrace" to JsonPrimitive("/system/not-a-frame-path"),
+                "logPath" to JsonPrimitive("/system/report.txt"), "apiPath" to JsonPrimitive("/system/api.xml"),
+                "symbolsPath" to JsonPrimitive("/system/libdemo.so"),
+                "sourcePaths" to JsonArray(listOf(JsonPrimitive("/system/App.kt"))),
                 "splitPaths" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("/system/other.apk"))),
                 "entry" to JsonPrimitive("/system/layout.xml"),
                 "query" to JsonPrimitive("/system/not-a-path"),
             ), Namespace.HOST)
             val targets = mutableSetOf("READ:/system/demo.apk")
-            if (tool in setOf("apkDiff", "apkMethodDiff", "apkSizeDiff")) targets.add("READ:/system/old.apk")
-            if (tool == "apkCrashTrace") targets.add("READ:/system/mapping.txt")
-            if (tool == "apkSplit") targets.add("READ:/system/other.apk")
+            if (tool in setOf("apkDiff", "apkMethodDiff", "apkSizeDiff", "apkRegressionTrace")) targets.add("READ:/system/old.apk")
+            if (tool in setOf("apkCrashTrace", "apkSourceLink")) targets.add("READ:/system/mapping.txt")
+            if (tool in setOf("apkSplit", "apkSplitView")) targets.add("READ:/system/other.apk")
+            if (tool in setOf("apkAnrTrace", "apkThreadGraph", "apkMemoryProfile", "apkPerformanceTrace")) targets.add("READ:/system/report.txt")
+            if (tool == "apkSourceLink") targets.add("READ:/system/App.kt")
+            if (tool == "apkNativeCrash") targets.add("READ:/system/libdemo.so")
+            if (tool == "apkApiCompat") targets.add("READ:/system/api.xml")
             assertEquals(tool, targets, assessment.targets)
             assertFalse(tool, asks(assessment))
         }

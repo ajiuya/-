@@ -173,9 +173,14 @@ object HostSystemFileAccessClassifier {
             }
             in ApkTool.ids -> {
                 record(args["path"], Access.READ)
-                if (ApkTool.entries.any { it.id == toolName && it.comparesPackages }) record(args["basePath"], Access.READ)
-                if (toolName == ApkTool.CRASH_TRACE.id) record(args["mappingPath"], Access.READ)
-                if (toolName == ApkTool.SPLIT.id) (args["splitPaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+                val tool = ApkTool.entries.first { it.id == toolName }
+                if (tool.comparesPackages) record(args["basePath"], Access.READ)
+                if (tool == ApkTool.CRASH_TRACE || tool == ApkTool.SOURCE_LINK) record(args["mappingPath"], Access.READ)
+                if (tool == ApkTool.SPLIT || tool == ApkTool.SPLIT_VIEW) (args["splitPaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+                if (tool == ApkTool.SOURCE_LINK) (args["sourcePaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+                for (key in listOf("logPath", "symbolsPath", "apiPath")) {
+                    if (tool.studyFields?.contains(key) == true) record(args[key], Access.READ)
+                }
             }
             "writeFile", "editFile" -> record(args["path"], Access.WRITE)
             "sendFile", "viewImage" -> {
@@ -468,7 +473,7 @@ object HostSystemFileAccessClassifier {
             if (args.size != 2) return false
             val script = args[0]
             return script == "{print}" || script.matches(
-                Regex("""\s*\$[0-9]+\s*==\s*(['"])[A-Za-z0-9_./-]*\1\s*\{\s*print\s*}\s*""")
+                Regex("""\s*\$[0-9]+\s*==\s*(['"])[A-Za-z0-9_./-]*\1\s*\{\s*print\s*\}\s*""")
             )
         }
 

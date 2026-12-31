@@ -51,7 +51,7 @@ internal class ElfTables(
         return ElfSection(u32(at), type, start, size, data.getInt(at + if (wide) 40 else 24), word(at + if (wide) 56 else 36))
     }
 
-    private fun text(pool: ElfSection, index: Long): String {
+    internal fun text(pool: ElfSection, index: Long): String {
         if (pool.type != 3 || index !in 0 until pool.size) throw InvalidApk()
         val start = pool.offset + index.toInt()
         val end = pool.offset + pool.size.toInt()
@@ -90,7 +90,7 @@ internal class ElfTables(
         }
     }
 
-    private fun records(type: Int, stride: Int, visit: (Int, ElfSection) -> Boolean): Boolean {
+    internal fun records(type: Int, stride: Int, visit: (Int, ElfSection) -> Boolean): Boolean {
         shared?.visit(header.sectionHeaders)
         var found = false
         repeat(header.sectionHeaders) { id ->

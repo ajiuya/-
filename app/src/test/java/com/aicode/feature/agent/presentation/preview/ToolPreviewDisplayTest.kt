@@ -11,6 +11,8 @@ import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.agent.presentation.component.formatToolResult
 import com.aicode.feature.agent.presentation.component.toolActionPlaceholderRes
 import com.aicode.feature.agent.presentation.component.toolRunningLabelRes
+import com.aicode.feature.apkanalysis.domain.ApkQuery
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -51,6 +53,30 @@ class ToolPreviewDisplayTest {
         "apkSizeDiff" to Case("""{"path":"~/workspace/app.apk","basePath":"~/workspace/old.apk","section":"abi"}""", "old.apk"),
         "apkAssetPreview" to Case("""{"path":"~/workspace/app.apk","entry":"assets/banner.png","section":"structure"}""", "banner.png"),
         "apkReport" to Case("""{"path":"~/workspace/app.apk","section":"html"}""", "html"),
+        "apkValueTrace" to Case("""{"path":"~/workspace/app.apk","section":"arguments","className":"demo.App","memberName":"run","descriptor":"(I)V","depth":3}""", "descriptor: (I)V"),
+        "apkAsyncTrace" to Case("""{"path":"~/workspace/app.apk","section":"coroutines","query":"refresh"}""", "coroutines"),
+        "apkKotlin" to Case("""{"path":"~/workspace/app.apk","section":"metadata","className":"demo.Home"}""", "demo.Home"),
+        "apkComposeTree" to Case("""{"path":"~/workspace/app.apk","section":"tree","query":"HomeScreen","depth":2}""", "depth: 2"),
+        "apkNavigation" to Case("""{"path":"~/workspace/app.apk","section":"code","query":"settings"}""", "settings"),
+        "apkSourceLink" to Case("""{"path":"~/workspace/app.apk","section":"source","className":"demo.App","sourcePaths":["~/workspace/Main.kt"],"mappingPath":"~/workspace/r8.txt"}""", "demo.App"),
+        "apkNativeCrash" to Case("""{"path":"~/workspace/app.apk","section":"frames","entry":"lib/arm64-v8a/libapp.so","symbolsPath":"~/workspace/native.debug","stackTrace":"#00 pc 1234 libapp.so"}""", "libapp.so"),
+        "apkRoomSchema" to Case("""{"path":"~/workspace/app.apk","section":"migrations","query":"User"}""", "migrations"),
+        "apkStartup" to Case("""{"path":"~/workspace/app.apk","section":"chain","depth":4}""", "depth: 4"),
+        "apkApiCompat" to Case("""{"path":"~/workspace/app.apk","section":"calls","sdk":28,"apiPath":"~/workspace/api.xml"}""", "sdk: 28"),
+        "apkResourceResolve" to Case("""{"path":"~/workspace/app.apk","section":"values","resourceId":"0x7f010010","locale":"zh-CN","density":320,"sdk":31,"night":true,"orientation":"land","smallestWidthDp":600}""", "smallestWidthDp: 600"),
+        "apkSplitView" to Case("""{"path":"~/workspace/app.apk","section":"classes","query":"demo.App","splitPaths":["~/workspace/features.apk"]}""", "demo.App"),
+        "apkAnrTrace" to Case("""{"path":"~/workspace/app.apk","section":"frames","logPath":"~/workspace/anr.txt"}""", "section: frames"),
+        "apkThreadGraph" to Case("""{"path":"~/workspace/app.apk","section":"waits","logPath":"~/workspace/threads.log"}""", "section: waits"),
+        "apkLifecycle" to Case("""{"path":"~/workspace/app.apk","section":"callbacks","query":"onCreate"}""", "onCreate"),
+        "apkArchitecture" to Case("""{"path":"~/workspace/app.apk","section":"layers","query":"Repository"}""", "layers"),
+        "apkModuleMap" to Case("""{"path":"~/workspace/app.apk","section":"modules","query":"feature"}""", "feature"),
+        "apkDeadCode" to Case("""{"path":"~/workspace/app.apk","section":"methods","query":"helper"}""", "helper"),
+        "apkUnusedResources" to Case("""{"path":"~/workspace/app.apk","section":"resources","query":"icon"}""", "icon"),
+        "apkDuplicate" to Case("""{"path":"~/workspace/app.apk","section":"files","query":"assets"}""", "assets"),
+        "apkMemoryProfile" to Case("""{"path":"~/workspace/app.apk","section":"memory","logPath":"~/workspace/meminfo.txt"}""", "section: memory"),
+        "apkPerformanceTrace" to Case("""{"path":"~/workspace/app.apk","section":"events","logPath":"~/workspace/startup.pftrace"}""", "section: events"),
+        "apkRegressionTrace" to Case("""{"path":"~/workspace/app.apk","section":"frames","basePath":"~/workspace/baseline.apk","stackTrace":"at demo.App.run(App.kt:42)"}""", "section: frames"),
+        "apkBundle" to Case("""{"path":"~/workspace/release.aab","section":"delivery","query":"feature","offset":1,"limit":2,"expectedSha256":"$apkHash","expectedSetSha256":"$apkHash"}""", "release.aab"),
         "codeOutline" to Case("""{"path":"~/workspace/App.kt"}""", "App.kt"),
         "findDefinition" to Case("""{"symbol":"App","language":"kotlin"}""", "App"),
         "findReferences" to Case("""{"symbol":"loadData","language":"java"}""", "loadData"),
@@ -113,9 +139,10 @@ class ToolPreviewDisplayTest {
         ToolPreviewTarget("id", name, args, content, stage)
 
     @Test fun allProfilesRenderKnownFieldsBeforeOutputAndActualResultsAfterward() {
-        assertEquals(87, cases.size)
+        assertEquals(111, cases.size)
         assertEquals(cases.keys, toolPreviewProfiles.keys)
-        for (name in cases.keys.filter { it.startsWith("apk") }) assertEquals(name, "files", toolPreviewProfileOf(name).family)
+        assertEquals(ApkTool.ids, cases.keys.filter { it.startsWith("apk") }.toSet())
+        for (name in ApkTool.ids) assertEquals(name, "files", toolPreviewProfileOf(name).family)
         cases.forEach { (name, case) ->
             val waiting = buildToolPreviewDisplay(target(name, case.args))
             assertTrue("$name: ${waiting.copyText}", waiting.copyText.contains(case.visible))
@@ -125,6 +152,19 @@ class ToolPreviewDisplayTest {
             assertEquals("$name", "first\n  indented\nlast", finished.result)
             assertEquals(finished.result, finished.body)
             assertEquals(ToolPreviewDiff(), finished.diff)
+        }
+    }
+
+    @Test fun apkStudySummariesUseOnlyPublicFieldsOfValidQueries() {
+        val privateInputs = setOf("logPath", "symbolsPath", "apiPath", "mappingPath", "sourcePaths", "splitPaths", "basePath",
+            "stackTrace", "expectedSha256", "expectedSetSha256", "expectedMappingSha256", "expectedBaseSha256")
+        for (tool in ApkTool.entries) {
+            val fields = tool.studyFields ?: continue
+            val args = cases.getValue(tool.id).args
+            val input = Json.parseToJsonElement(args) as JsonObject
+            assertNotNull(tool.id, ApkQuery.parse(tool, input))
+            assertEquals(tool.id, setOf("path", "section", "offset", "limit") + (fields - privateInputs), toolPreviewProfileOf(tool.id).fields)
+            assertEquals(tool.id, JsonObject(input - privateInputs), safePreviewArgs(target(tool.id, args)))
         }
     }
 
@@ -138,9 +178,10 @@ class ToolPreviewDisplayTest {
     }
 
     @Test fun apkStackFramesStayOutOfArgumentsDetailsAndCopy() {
-        for (name in listOf("apkCrashTrace", "apkRetrace")) {
-            val path = if (name == "apkCrashTrace") "app.apk" else "mapping.txt"
-            val args = """{"path":"~/workspace/$path","section":"stack","stackTrace":"at demo.PrivateFrame.run(App.kt:42)"}"""
+        for (name in listOf("apkCrashTrace", "apkRetrace", "apkNativeCrash", "apkRegressionTrace")) {
+            val path = if (name == "apkRetrace") "mapping.txt" else "app.apk"
+            val section = if (name == "apkCrashTrace" || name == "apkRetrace") "stack" else "frames"
+            val args = """{"path":"~/workspace/$path","section":"$section","stackTrace":"at demo.PrivateFrame.run(App.kt:42)"}"""
             for (stage in listOf(ToolPreviewStage.PREPARING, ToolPreviewStage.RUNNING, ToolPreviewStage.COMPLETED)) {
                 val input = if (stage == ToolPreviewStage.PREPARING) args.dropLast(2) else args
                 val display = buildToolPreviewDisplay(target(name, input, stage = stage))

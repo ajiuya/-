@@ -1,9 +1,12 @@
 package com.aicode.feature.settings.presentation.component
 
+import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -20,8 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import com.aicode.R
 import com.aicode.core.ui.AppSwitch
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
@@ -30,6 +32,7 @@ import com.aicode.feature.agent.domain.container.chroot.ChrootHostMountPolicy.MA
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.Trash2
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -43,7 +46,7 @@ internal fun validHostDirectoryList(directories: List<ChrootHostDirectory>, uid:
 }
 
 internal class ChrootHostDirectoryDraft(initial: List<ChrootHostDirectory>) {
-    class Pick(val readOnly: Boolean)
+    class Pick(val readOnly: Boolean, val original: ChrootHostDirectory? = null)
 
     private val selectedHere = mutableSetOf<ChrootHostDirectory>()
 
@@ -56,19 +59,44 @@ internal class ChrootHostDirectoryDraft(initial: List<ChrootHostDirectory>) {
         private set
     var pending by mutableStateOf<Pick?>(null)
         private set
-    var error by mutableStateOf<Int?>(null)
-        private set
+    private class Failure(@StringRes val message: Int, val directory: ChrootHostDirectory?)
+    private var failure by mutableStateOf<Failure?>(null)
+    val error get() = failure?.message
+    val errorDirectory get() = failure?.directory
 
     fun start(readOnly: Boolean) {
         if (pending != null || directories.size >= MAX_DIRECTORIES) return
-        error = null
+        failure = null
         pending = Pick(readOnly)
+    }
+
+    fun setWritable(directory: ChrootHostDirectory, writable: Boolean) {
+        if (pending != null || directory !in directories || directory.readOnly == !writable) return
+        failure = null
+        if (writable) {
+            pending = Pick(readOnly = false, original = directory)
+        } else {
+            val readOnly = directory.copy(readOnly = true)
+            if (selectedHere.remove(directory)) selectedHere.add(readOnly)
+            directories = directories.map { if (it == directory) readOnly else it }
+        }
     }
 
     fun finish(request: Pick, @StringRes failure: Int? = null) {
         if (pending !== request) return
-        error = failure
+        this.failure = failure?.let { Failure(it, request.original) }
         pending = null
+    }
+
+    fun fail(request: Pick, cause: Exception) {
+        val message = when (cause) {
+            is CancellationException -> throw cause
+            is ChrootHostDirectories.MissingGrant -> R.string.container_chroot_host_grant_missing
+            is ChrootHostDirectories.ReadOnlyVolume -> R.string.container_chroot_host_volume_read_only
+            is IOException, is SecurityException -> R.string.container_chroot_host_access_denied
+            else -> R.string.container_chroot_host_pick_failed
+        }
+        finish(request, message)
     }
 
     fun accept(request: Pick, directory: ChrootHostDirectory, uid: Int) {
@@ -77,11 +105,21 @@ internal class ChrootHostDirectoryDraft(initial: List<ChrootHostDirectory>) {
             finish(request, R.string.container_chroot_host_pick_failed)
             return
         }
-        val updated = directories + directory
+        val original = request.original
+        val updated = if (original == null) {
+            directories + directory
+        } else {
+            if (original !in directories || directory != original.copy(readOnly = false)) {
+                finish(request, R.string.container_chroot_host_wrong_folder)
+                return
+            }
+            directories.map { if (it == original) directory else it }
+        }
         if (!validHostDirectoryList(updated, uid)) {
             finish(request, R.string.container_chroot_host_list_invalid)
             return
         }
+        if (original != null) selectedHere.remove(original)
         selectedHere.add(directory)
         directories = updated
         finish(request)
@@ -91,7 +129,7 @@ internal class ChrootHostDirectoryDraft(initial: List<ChrootHostDirectory>) {
         if (pending != null) return
         selectedHere.remove(directory)
         directories = directories - directory
-        error = null
+        failure = null
     }
 }
 
@@ -99,8 +137,8 @@ internal class ChrootHostDirectoryDraft(initial: List<ChrootHostDirectory>) {
 internal fun ChrootHostDirectoryEditor(draft: ChrootHostDirectoryDraft, enabled: Boolean, listValid: Boolean) {
     val request = draft.pending
     var writable by remember { mutableStateOf(false) }
-    val canAdd = enabled && request == null && draft.directories.size < MAX_DIRECTORIES
-    val writeLabel = stringResource(R.string.container_chroot_host_next_writable)
+    val canEdit = enabled && request == null
+    val canAdd = canEdit && draft.directories.size < MAX_DIRECTORIES
     SettingsGroupHeader(stringResource(R.string.container_chroot_host_directories))
     SettingsGroup {
         if (draft.directories.isEmpty()) {
@@ -109,23 +147,31 @@ internal fun ChrootHostDirectoryEditor(draft: ChrootHostDirectoryDraft, enabled:
             draft.directories.forEachIndexed { index, directory ->
                 if (index > 0) SettingsDivider()
                 SettingsRow(
-                    title = chrootMountLabel(directory.sourcePath, directory.targetPath, directory.readOnly),
+                    title = stringResource(R.string.container_chroot_host_writable),
+                    subtitle = chrootMountLabel(directory.sourcePath, directory.targetPath, directory.readOnly),
+                    enabled = canEdit,
+                    modifier = Modifier.toggleable(value = !directory.readOnly, enabled = canEdit && listValid, role = Role.Switch) {
+                        if (canEdit && listValid) draft.setWritable(directory, it)
+                    },
                     trailing = {
-                        IconButton(onClick = { draft.remove(directory) }, enabled = enabled && request == null) {
+                        AppSwitch(checked = !directory.readOnly, onCheckedChange = null, enabled = canEdit && listValid)
+                        IconButton(onClick = { draft.remove(directory) }, enabled = canEdit) {
                             Icon(FeatherIcons.Trash2, stringResource(R.string.container_chroot_host_remove, directory.targetPath))
                         }
                     }
                 )
+                if (directory == draft.errorDirectory) draft.error?.let { HostDirectoryMessage(it) }
             }
         }
         SettingsDivider()
         SettingsRow(
-            title = writeLabel,
+            title = stringResource(R.string.container_chroot_host_next_writable),
             subtitle = stringResource(R.string.container_chroot_host_mode_hint),
-            trailing = {
-                AppSwitch(checked = writable, onCheckedChange = { writable = it }, enabled = canAdd,
-                    modifier = Modifier.semantics { contentDescription = writeLabel })
-            }
+            enabled = canAdd,
+            modifier = Modifier.toggleable(value = writable, enabled = canAdd, role = Role.Switch) {
+                if (canAdd) writable = it
+            },
+            trailing = { AppSwitch(checked = writable, onCheckedChange = null, enabled = canAdd) }
         )
         SettingsDivider()
         SettingsRow(
@@ -148,9 +194,15 @@ internal fun ChrootHostDirectoryEditor(draft: ChrootHostDirectoryDraft, enabled:
             draft.pending?.let { draft.finish(it) }
         }
     }
-    (draft.error ?: R.string.container_chroot_host_list_invalid.takeUnless { listValid })?.let {
-        Text(stringResource(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-    }
+    val message = draft.error?.takeIf { draft.errorDirectory == null } ?: R.string.container_chroot_host_list_invalid.takeUnless { listValid }
+    if (message != null) HostDirectoryMessage(message)
+}
+
+@Composable
+private fun HostDirectoryMessage(@StringRes message: Int) {
+    val colors = MaterialTheme.colorScheme
+    Text(stringResource(message), style = MaterialTheme.typography.bodySmall,
+        color = if (message == R.string.container_chroot_host_pick_cancelled) colors.onSurfaceVariant else colors.error)
 }
 
 @Composable
@@ -171,19 +223,23 @@ internal fun ChrootHostRootEditor(checked: Boolean, enabled: Boolean, onCheckedC
 private fun ChrootDirectoryPicker(draft: ChrootHostDirectoryDraft, request: ChrootHostDirectoryDraft.Pick) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (draft.pending !== request) return@rememberLauncherForActivityResult
-        if (uri == null) {
-            draft.finish(request)
-        } else {
-            scope.launch {
+        val data = result.data
+        val uri = data?.data
+        when {
+            result.resultCode == Activity.RESULT_CANCELED -> draft.finish(request, R.string.container_chroot_host_pick_cancelled)
+            result.resultCode != Activity.RESULT_OK || data == null || uri == null -> draft.finish(request, R.string.container_chroot_host_pick_failed)
+            request.original != null && uri.toString() != request.original.treeUri ->
+                draft.finish(request, R.string.container_chroot_host_wrong_folder)
+            else -> scope.launch {
                 try {
-                    val directory = withContext(Dispatchers.IO) { ChrootHostDirectories.select(context, uri, request.readOnly) }
+                    val directory = withContext(Dispatchers.IO) {
+                        ChrootHostDirectories.select(context, uri, request.readOnly, data.flags)
+                    }
                     draft.accept(request, directory, context.applicationInfo.uid)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    draft.finish(request, R.string.container_chroot_host_pick_failed)
+                } catch (failure: Exception) {
+                    draft.fail(request, failure)
                 }
             }
         }
@@ -192,7 +248,10 @@ private fun ChrootDirectoryPicker(draft: ChrootHostDirectoryDraft, request: Chro
     LaunchedEffect(request) {
         if (draft.pending !== request) return@LaunchedEffect
         try {
-            launcher.launch(null)
+            val initialUri = request.original?.treeUri?.let(Uri::parse)
+            val intent = ActivityResultContracts.OpenDocumentTree().createIntent(context, initialUri)
+                .addFlags(ChrootHostDirectories.pickerFlags(request.readOnly))
+            launcher.launch(intent)
         } catch (_: android.content.ActivityNotFoundException) {
             draft.finish(request, R.string.container_chroot_host_picker_missing)
         } catch (_: SecurityException) {

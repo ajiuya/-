@@ -1,9 +1,15 @@
 package com.aicode.feature.agent.presentation.preview
 
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import java.util.Locale
 
 internal data class ToolPreviewProfile(val family: String, val fields: Set<String>)
 private fun profile(family: String, vararg fields: String) = ToolPreviewProfile(family, fields.toSet())
+
+private val apkStudyPreviewFields = setOf(
+    "query", "className", "memberName", "descriptor", "depth", "entry", "resourceId",
+    "locale", "density", "sdk", "night", "orientation", "smallestWidthDp",
+)
 
 internal val toolPreviewProfiles: Map<String, ToolPreviewProfile> = linkedMapOf(
     "readFile" to profile("files", "path", "file", "filePath", "start_line", "end_line"),
@@ -93,7 +99,13 @@ internal val toolPreviewProfiles: Map<String, ToolPreviewProfile> = linkedMapOf(
     "virtualDisplay" to profile("device", "action", "displayId", "include_screenshot", "packageName", "uri", "observation_id", "node_id", "x", "y", "x1", "y1", "x2", "y2", "durationMs", "direction", "text", "key"),
     "ffmpeg" to profile("media", "action", "input", "output", "customArgs", "startTime", "duration", "crf", "preset", "width", "timeout"),
     "scheduleTask" to profile("schedule", "action", "taskId", "label", "prompt", "hour", "minute", "repeat", "days", "afterMinutes", "intervalMinutes", "maxRuns", "afterTask", "startDate", "endDate", "targetSession", "targetSessionId", "targetMessageId", "providerId", "modelId", "reasoningEffort", "prefillToolCall", "enabled", "confirmRunNow"),
-)
+).apply {
+    for (tool in ApkTool.entries) {
+        val fields = tool.studyFields ?: continue
+        val summary = setOf("path", "section", "offset", "limit") + fields.intersect(apkStudyPreviewFields)
+        put(tool.id, ToolPreviewProfile("files", summary))
+    }
+}
 private val unknownProfile = profile("other", "action", "path", "file", "filePath", "query", "command", "cmd", "script", "url", "tab_id", "tabId", "selector", "filter", "direction", "packageName")
 internal fun toolPreviewProfileOf(name: String): ToolPreviewProfile =
     toolPreviewProfiles.entries.firstOrNull { it.key.equals(name.trim(), true) }?.value ?: unknownProfile

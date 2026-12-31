@@ -25,6 +25,7 @@ import com.aicode.feature.apkanalysis.domain.InvalidDexPosition
 import com.aicode.feature.apkanalysis.domain.MAX_APK_BYTES
 import com.aicode.feature.apkanalysis.domain.MAX_MAPPING_BYTES
 import com.aicode.feature.apkanalysis.domain.digestHex
+import com.aicode.feature.apkanalysis.domain.studyInputs
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.FileReadTooLargeException
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
@@ -55,6 +56,30 @@ class ApkTools @Inject internal constructor(
         override val name = kind.id
         override val capabilities = setOf(ToolCapability.READ_WORKSPACE)
         override val description = when (kind) {
+            ApkTool.VALUE_TRACE -> "Trace argument, return and field links around a method across explicit calls. Distinguish candidates and unsupported flows."
+            ApkTool.ASYNC_TRACE -> "Connect scheduling sites to asynchronous callbacks and coroutine candidates. Static evidence only."
+            ApkTool.KOTLIN -> "Inspect Kotlin metadata and compiled method clues. Inferred signatures are not original source."
+            ApkTool.COMPOSE_TREE -> "Trace static Compose component calls in DEX, not a rendered layout."
+            ApkTool.NAVIGATION -> "Associate declared navigation graphs and static routing calls with destinations."
+            ApkTool.SOURCE_LINK -> "Match an APK class or method to declarations in specified workspace sources, optionally with the matching R8 mapping."
+            ApkTool.NATIVE_CRASH -> "Symbolize redacted relative PC frames using the matching packaged library and symbol ELF. Check ABI and build ID evidence."
+            ApkTool.ROOM_SCHEMA -> "Infer Room tables and migrations from generated DEX evidence, not a live database."
+            ApkTool.STARTUP -> "Trace initialization from manifest entry points and flag potentially costly calls, not measured latency."
+            ApkTool.API_COMPAT -> "Compare Android call signatures against an SDK level. Use apiPath for platform data. Runtime version guards may apply."
+            ApkTool.RESOURCE_RESOLVE -> "Rank resource configurations by supplied device qualifiers. Specify either resourceId or query."
+            ApkTool.SPLIT_VIEW -> "Check a base APK and its split set, then query classes or resources with their package of origin."
+            ApkTool.ANR_TRACE -> "Relate main-thread frames in a redacted ART ANR report to this APK."
+            ApkTool.THREAD_GRAPH -> "Extract thread waits and lock-owner evidence from a redacted Android thread dump."
+            ApkTool.LIFECYCLE -> "Find candidate Android component lifecycle implementations from compiled code and declarations."
+            ApkTool.ARCHITECTURE -> "Infer application layers from class structure and dependencies. Heuristics, not a source project model."
+            ApkTool.MODULE_MAP -> "Summarize package dependencies and packaged module clues. Not a Gradle build graph."
+            ApkTool.DEAD_CODE -> "List methods without observed references under static analysis. Reflection and generated calls may be missing. Never infer safe deletion."
+            ApkTool.UNUSED_RESOURCES -> "Find potentially unused resources from compiled references. Dynamic loading may be missed. Never infer safe deletion."
+            ApkTool.DUPLICATE -> "Identify repeated file content, resource values or method bodies. Similar code need not be interchangeable."
+            ApkTool.MEMORY_PROFILE -> "Read a redacted exported Android meminfo summary, not a live process or a heap dump."
+            ApkTool.PERFORMANCE_TRACE -> "Analyze supported events in an exported Perfetto trace or Chrome trace JSON and correlate with APK code."
+            ApkTool.REGRESSION_TRACE -> "Match redacted JVM frames against changed methods from basePath (old) to path (new). Changes are not proof of cause."
+            ApkTool.BUNDLE -> "Inspect modules, resource entries and delivery declarations in an Android App Bundle (.aab)."
             ApkTool.INFO -> "Read APK metadata, binary manifest, declared permissions, components and certificate fingerprints. Signer metadata does not verify signatures."
             ApkTool.RESOURCES -> "List APK files by size, look up resource IDs and names, or inspect native library ABIs and ELF headers."
             ApkTool.DEX -> "Inspect APK DEX headers, classes, members and method signatures. For instructions, copy dex, methodIndex and sha256 from a defined method."
@@ -88,6 +113,7 @@ class ApkTools @Inject internal constructor(
 
         override val parameters = buildMap {
             put("path", ToolParameter("path", ParameterType.STRING, when (kind) {
+                ApkTool.BUNDLE -> "Android App Bundle (.aab) under ~/workspace/, at most 256 MiB."
                 ApkTool.RETRACE -> "Corresponding .txt, .map or .mapping under ~/workspace/, up to 64 MiB."
                 ApkTool.SPLIT -> "APKS, XAPK or first APK under ~/workspace/. Up to 32 APKs and 256 MiB total."
                 else -> "APK under ~/workspace/ in the active local or SSH workspace, up to 256 MiB."
@@ -95,7 +121,7 @@ class ApkTools @Inject internal constructor(
             put("section", ToolParameter("section", ParameterType.STRING, "Default ${kind.sections.first()}.", false, kind.sections))
             if (kind.hasFilter) put("query", ToolParameter("query", ParameterType.STRING, when (kind) {
                 ApkTool.RESOURCES -> "Filter by path, resource name, resource ID (e.g. 0x7f020000) or ABI, up to 128 characters."
-                ApkTool.RESOURCE_VALUES -> "Exact name such as string/app_name. Supply either query or resourceId."
+                ApkTool.RESOURCE_VALUES, ApkTool.RESOURCE_RESOLVE -> "Exact name such as string/app_name. Supply either query or resourceId."
                 ApkTool.UI_TRACE -> "Nonblank UI text or resource name, up to 128 characters. Supply either query or resourceId."
                 ApkTool.FIND, ApkTool.STRINGS -> "Nonblank literal substring, ignoring case. Up to 128 characters."
                 ApkTool.NATIVE -> "Filter names, ABI, dependencies, symbols or section/segment names. Up to 128 characters."
@@ -103,6 +129,15 @@ class ApkTools @Inject internal constructor(
                 ApkTool.DEX -> "Case-insensitive substring, up to 128 characters. Required for methods (class, name or signature). Omit for instructions."
                 else -> "Case-insensitive name or path filter, up to 128 characters. Omit for summary."
             }, kind.search))
+            kind.studyFields?.let { fields ->
+                for (field in fields) {
+                    if (field != "query" && field != "basePath" && field != "expectedBaseSha256") {
+                        put(field, studyParameter(kind, field))
+                    }
+                }
+                put("expectedSetSha256", ToolParameter("expectedSetSha256", ParameterType.STRING,
+                    "Copy setSha256 with expectedSha256 for any offset > 0. Keep the same workspace, inputs and filters.", false))
+            }
             if (kind.search) put("alsoQuery", ToolParameter("alsoQuery", ParameterType.ARRAY,
                 "Up to 3 additional literal terms. Match any term using the same snapshot and page.", false))
             if (kind == ApkTool.STRINGS) put("context", ToolParameter("context", ParameterType.INTEGER,
@@ -213,18 +248,18 @@ class ApkTools @Inject internal constructor(
                             execution.checkCurrent()
                             val root = reader.capture(WorkspacePathMapper.CONTAINER_ROOT, execution, coroutineContext, retainDirectoryWorker = false)
                             val size = root.size(request.path)
-                            if (size > request.inputLimit || request.basePath != null && root.size(request.basePath) > MAX_APK_BYTES) throw ApkLimitExceeded()
-                            if (request.mappingPath != null && root.size(request.mappingPath) > MAX_MAPPING_BYTES) throw ApkLimitExceeded()
-                            var remaining = MAX_APK_BYTES - size
-                            for (split in request.splitPaths) {
-                                val bytes = root.size(split)
-                                if (bytes !in 1L..remaining) throw ApkLimitExceeded()
+                            if (size > request.inputLimit) throw ApkLimitExceeded()
+                            val inputs = request.studyInputs().associateBy { it.path }
+                            var remaining = if (kind == ApkTool.SPLIT || kind == ApkTool.SPLIT_VIEW) MAX_APK_BYTES - size else MAX_APK_BYTES
+                            for (input in inputs.values) {
+                                val bytes = root.size(input.path)
+                                if (bytes > minOf(remaining, input.maxBytes) || input.role == "split" && bytes <= 0) throw ApkLimitExceeded()
                                 remaining -= bytes
                             }
                             val data = request.inspect(
                                 app.cacheDir,
                                 open = { root.openRead(request.path, request.inputLimit, forSnapshot = true) },
-                                openSplit = { path -> root.openRead(path, MAX_APK_BYTES, forSnapshot = true) },
+                                openSplit = { path -> root.openRead(path, inputs.getValue(path).maxBytes, forSnapshot = true) },
                                 openBase = request.basePath?.let { path -> { root.openRead(path, MAX_APK_BYTES, forSnapshot = true) } },
                                 openMapping = request.mappingPath?.let { path -> { root.openRead(path, MAX_MAPPING_BYTES, forSnapshot = true) } },
                                 checkpoint = {
@@ -269,6 +304,39 @@ class ApkTools @Inject internal constructor(
             } catch (_: Exception) {
                 failure(R.string.tool_apk_read_failed, "APK_READ_FAILED")
             }
+        }
+    }
+
+    private fun studyParameter(kind: ApkTool, key: String): ToolParameter {
+        fun optional(description: String, type: ParameterType = ParameterType.STRING) = ToolParameter(key, type, description, false)
+        fun text(description: String, required: Boolean = true) = ToolParameter(key, ParameterType.STRING, description, required)
+        return when (key) {
+            "className" -> text("Exact dotted class name.", kind == ApkTool.SOURCE_LINK || kind == ApkTool.VALUE_TRACE)
+            "memberName" -> text("Exact method name.", kind == ApkTool.VALUE_TRACE)
+            "descriptor" -> optional("DEX prototype such as (I)V. Only with memberName.")
+            "depth" -> optional("Depth 1..4, default 2.", ParameterType.INTEGER)
+            "resourceId" -> optional("Eight-digit hexadecimal resource ID, e.g. 0x7f010000. Omit query.")
+            "locale" -> optional("Locale tag such as zh-CN.")
+            "density" -> optional("Screen density in dpi (1..65533).", ParameterType.INTEGER)
+            "orientation" -> ToolParameter(key, ParameterType.STRING, "Screen orientation.", false, listOf("port", "land"))
+            "night" -> optional("Whether night mode is active.", ParameterType.BOOLEAN)
+            "smallestWidthDp" -> optional("Smallest width in dp.", ParameterType.INTEGER)
+            "sdk" -> optional("Android API level.", ParameterType.INTEGER)
+            "sourcePaths" -> ToolParameter(key, ParameterType.ARRAY, "1..16 explicit .kt or .java paths under ~/workspace/, up to 1 MiB each.")
+            "splitPaths" -> ToolParameter(key, ParameterType.ARRAY, "1..31 other .apk files under ~/workspace/; at most 256 MiB including the base.")
+            "mappingPath" -> optional("Matching R8 .txt, .map or .mapping under ~/workspace/, up to 64 MiB.")
+            "expectedMappingSha256" -> optional("Copy mappingSha256 when both mappingPath and expectedSha256 are set.")
+            "apiPath" -> optional("SDK data/api-versions.xml copied under ~/workspace/, up to 12 MiB. Omit for built-in subset.")
+            "entry" -> text("Exact lib/<abi>/<name>.so entry in the APK.")
+            "symbolsPath" -> text("Matching symbol ELF under ~/workspace/ (.so, .elf, .sym, .dbg or .debug), up to 64 MiB.")
+            "stackTrace" -> text(if (kind == ApkTool.NATIVE_CRASH) "Redacted native frames with relative PC, up to 128 frames and 16384 characters."
+                else "Redacted Java/Kotlin frames only, up to 128 frames and 16384 characters.")
+            "logPath" -> text("Redacted exported file under ~/workspace/. " + when (kind) {
+                ApkTool.PERFORMANCE_TRACE -> "Perfetto (.trace, .pftrace, .perfetto-trace, .perfetto) up to 32 MiB or .json up to 4 MiB."
+                ApkTool.MEMORY_PROFILE -> "Android meminfo .txt or .log up to 4 MiB."
+                else -> "ART thread dump .txt, .log or .trace up to 4 MiB."
+            })
+            else -> error("Unsupported study field")
         }
     }
 

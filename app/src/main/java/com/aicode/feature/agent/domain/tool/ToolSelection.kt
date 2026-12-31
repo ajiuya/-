@@ -23,10 +23,14 @@ private val groups = linkedMapOf(
     "code" to (ProjectTool.ids - setOf("resourceTrace", "androidCrash", "testReport", "buildDiagnostics", "gradleInsight") + "symbolIndex"),
 )
 private val groupOf = groups.flatMap { (group, tools) -> tools.map { it to group } }.toMap()
+private val packagedAndroidTools = Regex("(?i)${ApkTool.COMPOSE_TREE.id}|${ApkTool.ROOM_SCHEMA.id}")
 private val hints = mapOf(
     "git" to Regex("(?i)\\bgit\\b|暂存|未提交|工作区差异"),
     "android" to Regex("(?i)\\b(?:compose|room|android sdk|ndk|anr)\\b|资源引用|崩溃日志|安卓环境"),
-    "apk" to Regex("(?i)\\b(?:apk|smali|dex)\\b|安装包分析|反编译"),
+    "apk" to Regex(
+        """(?i)(?<![a-z0-9_])(?:apks?|xapk|aab|smali|dex|android\s+app\s+bundle|perfetto|pftrace|""" +
+            """chrome\s+trace|tombstone|art\s+thread\s+dump|(?:android|dumpsys)\s+meminfo)(?![a-z0-9_])|安装包分析|反编译""",
+    ),
     "edit" to Regex("(?i)\\brename\\b|重命名|批量修改|跨文件替换|结构化编辑"),
     "test" to Regex("(?i)\\b(?:junit|gradle|gradlew)\\b|单测|运行测试|测试报告|编译错误|构建失败"),
     "code" to Regex("调用链|调用关系|函数定义|查找引用|影响范围|相似代码|符号索引|项目结构"),
@@ -70,7 +74,8 @@ internal class ToolSelection(private val allowed: List<AgentTool>, request: Stri
         if (loader != null) {
             val input = request.take(8192)
             for ((key, names) in catalog) {
-                if (names.any { input.contains(it, ignoreCase = true) } || hints.getValue(key).containsMatchIn(input)) enabled.add(key)
+                val text = if (key == "android") packagedAndroidTools.replace(input, " ") else input
+                if (names.any { text.contains(it, ignoreCase = true) } || hints.getValue(key).containsMatchIn(text)) enabled.add(key)
             }
             refresh()
         }

@@ -31,9 +31,9 @@ private const val MAX_USE_PREVIEW = 24
 private const val MAX_FLOW_WORK = 2_000_000
 private const val UNDEFINED = -1
 
-private class FlowStop(val reason: String, val address: Int? = null) : IOException()
+internal class FlowStop(val reason: String, val address: Int? = null) : IOException()
 
-private class RegisterSite(
+internal class RegisterSite(
     val address: Int?, val register: Int, val width: Int, val kind: String,
     val operand: Int? = null, val parameter: Int? = null, val producer: Int? = null,
     var unknown: Boolean = false,
@@ -46,7 +46,7 @@ private class RegisterSite(
         (request.register == null || request.register in register until register + width)
 }
 
-private class RegisterFlow(private val graph: MethodFlow, private val checkpoint: () -> Unit) {
+internal class RegisterFlow(private val graph: MethodFlow, private val checkpoint: () -> Unit) {
     private val words = graph.code.registerCount
     private val length = graph.code.instructionsSize
     private val blocks = graph.blocks.associateBy { it.start }
@@ -54,8 +54,10 @@ private class RegisterFlow(private val graph: MethodFlow, private val checkpoint
     private val outgoing = graph.edges.groupBy { it.from }
     private val writes = arrayOfNulls<IntArray>(length)
     private val entries = arrayOfNulls<Array<IntArray>>(length)
-    private val definitions = mutableListOf<RegisterSite>()
-    private val uses = mutableListOf<RegisterSite>()
+    private val writesBySite = mutableListOf<RegisterSite>()
+    private val readsBySite = mutableListOf<RegisterSite>()
+    val definitions: List<RegisterSite> get() = writesBySite
+    val uses: List<RegisterSite> get() = readsBySite
     private var work = MAX_FLOW_WORK
     private var typeChars = 262_144
     private var previous = -1
@@ -99,8 +101,8 @@ private class RegisterFlow(private val graph: MethodFlow, private val checkpoint
         if (write) {
             if (site.unknown) unknownWrites = true
             if (site.address != null) writes[site.address] = intArrayOf(definitions.size)
-            definitions.add(site)
-        } else uses.add(site)
+            writesBySite.add(site)
+        } else readsBySite.add(site)
     }
 
     private fun parameters() {
@@ -371,7 +373,7 @@ private class RegisterFlow(private val graph: MethodFlow, private val checkpoint
         }
     }
 
-    fun analyze(request: ApkQuery, page: ApkPage) {
+    fun resolve() {
         if (words > MAX_FRAME_WORDS || words * blocks.size > MAX_STATE_CELLS) throw FlowStop("state_limit")
         parameters()
         val reachable = BooleanArray(length)
@@ -398,6 +400,10 @@ private class RegisterFlow(private val graph: MethodFlow, private val checkpoint
         }
         solve()
         collectLinks()
+    }
+
+    fun analyze(request: ApkQuery, page: ApkPage) {
+        resolve()
         val sites = if (request.section == "uses") uses else definitions
         for ((i, site) in sites.withIndex()) {
             if (i % 128 == 0) checkpoint()

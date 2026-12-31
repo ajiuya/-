@@ -24,7 +24,9 @@ import kotlinx.serialization.json.put
 
 internal data class MethodKey(val owner: String, val name: String, val descriptor: String)
 internal data class CodeLine(val address: Int, val text: String)
-internal class MethodStamp(val dex: String, val index: Int, val digest: ByteArray, val lines: List<CodeLine>? = null)
+internal class MethodStamp(
+    val dex: String, val index: Int, val digest: ByteArray, val lines: List<CodeLine>? = null, val codeUnits: Int = 0,
+)
 internal class ApkMethodIndex {
     val methods = linkedMapOf<MethodKey, MethodStamp?>()
     var skippedDex = 0
@@ -184,11 +186,16 @@ private fun MessageDigest.methodStamp(
     return digest()
 }
 
-internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: () -> Unit): ApkMethodIndex {
+internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: () -> Unit): ApkMethodIndex =
+    indexMethods(file, request, checkpoint, null)
+
+internal fun ApkArchive.indexMethods(
+    file: File, request: ApkQuery, checkpoint: () -> Unit, wanted: Map<String, Set<String>>?,
+): ApkMethodIndex {
     val result = ApkMethodIndex()
     val digest = MessageDigest.getInstance("SHA-256")
     val references = ReferenceText()
-    var bytesLeft = if (request.instructionDiff) 4 * DEX_BATCH_BYTES else DEX_BATCH_BYTES
+    var bytesLeft = if (request.instructionDiff || wanted != null) 4 * DEX_BATCH_BYTES else DEX_BATCH_BYTES
     var textLeft = 4_000_000
     var unitsLeft = 4_000_000
     var visited = 0
@@ -208,10 +215,13 @@ internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: 
                     val owner = cls.type.removePrefix("L").removeSuffix(";").replace('/', '.')
                     if (owner.length > 512) throw ApkLimitExceeded()
                     if (request.className != null && request.className != owner) continue
+                    val members = wanted?.get(owner)
+                    if (wanted != null && members == null) continue
                     for (method in cls.methods) {
                         if (visited++ % 128 == 0) checkpoint()
                         if (visited > 250_000) { result.budgetReached = true; return@use }
                         val name = method.name
+                        if (members != null && name !in members) continue
                         if (name.length > 512 || method.returnType.length > 512) throw ApkLimitExceeded()
                         if (request.instructionDiff && name != request.memberName) continue
                         val desc = method.descriptor()
@@ -232,7 +242,7 @@ internal fun ApkArchive.indexMethods(file: File, request: ApkQuery, checkpoint: 
                         }
                         val lines = if (request.instructionDiff) mutableListOf<CodeLine>() else null
                         val hash = digest.methodStamp(method, bytes, references, checkpoint, lines)
-                        result.methods[key] = MethodStamp(entry.file.path, method.methodIndex, hash, lines)
+                        result.methods[key] = MethodStamp(entry.file.path, method.methodIndex, hash, lines, units)
                     }
                 }
             } catch (cancelled: CancellationException) {

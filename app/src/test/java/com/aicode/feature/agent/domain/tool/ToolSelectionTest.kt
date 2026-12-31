@@ -88,6 +88,39 @@ class ToolSelectionTest {
         assertFalse("gitStatus" in ToolSelection(all, "hello").names())
     }
 
+    @Test fun packageAndRuntimeReportHintsLoadTheApkGroupWithoutSourceAliases() {
+        val expected = ToolSelection(all, "hello").apply { activate(args("apk")) }.names()
+        assertEquals(ApkTool.ids, expected.toSet() - basic - "loadTools")
+        for (request in listOf("分析安装包 demo.apk", "解读AAB模块", "查看 release.aab 交付方式", "Android App Bundle",
+            "sample.apks", "应用.xapk", "检查Perfetto事件", "launch.pftrace", "startup.perfetto-trace", "Chrome trace JSON",
+            "tombstone", "ART thread dump", "dumpsys meminfo", "Android meminfo", "用 APKROOMSCHEMA 看表") + ApkTool.ids) {
+            assertEquals(request, expected, ToolSelection(all, request).names())
+        }
+    }
+
+    @Test fun sourceQueriesRemainIndependentOfApkStudyTools() {
+        for (request in listOf("用composeTree读取源码", "roomSchema 查看表", "Compose tree in Home.kt", "Room migrations", "检查 ANR 日志")) {
+            val offered = ToolSelection(all, request).names()
+            assertTrue(request, "composeTree" in offered && "roomSchema" in offered)
+            assertTrue(request, offered.none { it in ApkTool.ids })
+        }
+        for (request in listOf("Kotlin 协程", "看启动流程", "trace.json", "bundle.js", "AABuilder", "PerfettoConfig", "cat /proc/meminfo")) {
+            assertTrue(request, ToolSelection(all, request).names().none { it in ApkTool.ids })
+        }
+        val mixed = ToolSelection(all, "对比 apkComposeTree 与 composeTree").names()
+        assertTrue("apkComposeTree" in mixed && "composeTree" in mixed)
+    }
+
+    @Test fun studyHintsAndExplicitLoadingStayInsideTheRoleCatalog() {
+        val allowed = all.filter { it.name in setOf("loadTools", "apkBundle", "composeTree", "readFile") }
+        val selection = ToolSelection(allowed, "分析 release.aab")
+        assertEquals(setOf("loadTools", "apkBundle", "readFile"), selection.names().toSet())
+        assertFalse(selection.offered.first().description.contains("apkPerformanceTrace"))
+        selection.activate(args("apk"))
+        assertEquals(selection.names(), selection.forContinuation(registry).names())
+        assertFalse("apkPerformanceTrace" in selection.names())
+    }
+
     @Test fun allGroupsAreDiscoverableAndIntentLoadsOnlyTheNeededSchemas() {
         val selection = ToolSelection(all, "查看 Git 差异")
         assertTrue("gitDiff" in selection.names())

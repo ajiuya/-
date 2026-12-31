@@ -156,6 +156,7 @@ private data class SplitPart(
 
 internal fun ApkQuery.splitPackages(
     file: File, hash: String, openSplit: ((String) -> InputStream)?, checkpoint: () -> Unit,
+    onPart: ((path: String, fingerprint: String, split: String?, archive: ApkArchive) -> Unit)? = null,
 ): JsonObject {
     val parts = mutableListOf<SplitPart>()
     val cache = requireNotNull(file.parentFile)
@@ -180,6 +181,7 @@ internal fun ApkQuery.splitPackages(
                 }
             }
         }
+        onPart?.invoke(name, fingerprint, split, archive)
         parts.add(SplitPart(name, fingerprint, xml?.declarations(), split, dependencies.toList(),
             xml?.splitRequirements() ?: SplitRequirements(), verify(apk, checkpoint)))
     }

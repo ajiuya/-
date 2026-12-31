@@ -4,6 +4,7 @@ import com.aicode.feature.apkanalysis.domain.ApkTool
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.zip.CRC32
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.jsoup.Jsoup
@@ -36,10 +37,30 @@ private fun ToolPreviewTarget.apkPreviewData(safety: ToolPreviewSafety, section:
     return data
 }
 
+private fun JsonObject.withoutStudyPaths(field: String): JsonObject {
+    val fields = toMutableMap()
+    (get("items") as? JsonArray)?.let { rows ->
+        fields["items"] = JsonArray(rows.take(32).map { if (it is JsonObject) JsonObject(it - field) else it })
+    }
+    (get("gaps") as? JsonArray)?.let { gaps ->
+        fields["gaps"] = JsonArray(gaps.take(32).map { gap ->
+            val text = (gap as? JsonPrimitive)?.content
+            if (text != null && text.startsWith("~/workspace/")) JsonPrimitive(text.substringAfterLast(": ", "…")) else gap
+        })
+    }
+    return JsonObject(fields)
+}
+
 internal fun ToolPreviewTarget.apkPreviewText(raw: String): String {
-    if (!isApkAssetPreview && !isApkReport) return raw
+    val pathField = when (name) {
+        ApkTool.SOURCE_LINK.id -> "sourcePath"
+        ApkTool.SPLIT_VIEW.id -> "apk"
+        else -> null
+    }
+    if (pathField == null && !isApkAssetPreview && !isApkReport) return raw
     val envelope = parsePreviewObject(raw) ?: return raw
     val data = envelope["data"] as? JsonObject ?: return raw
+    if (pathField != null) return JsonObject(envelope + ("data" to data.withoutStudyPaths(pathField))).toString()
     val text = (data["html"] as? JsonPrimitive)?.content
     if ("thumbnailPng" !in data && (text == null || text.length <= 8_192)) return raw
     val fields = data.toMutableMap()

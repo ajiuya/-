@@ -6,6 +6,7 @@ import com.aicode.feature.agent.domain.tool.toTransportString
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.zip.CRC32
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -146,6 +147,83 @@ class ApkToolPreviewTest {
         for (value in listOf("", "data:image/png;base64,$PIXEL", PIXEL + "\n", PIXEL.dropLast(1), "!!!!", encode(png + 0.toByte()),
             encode(png.copyOf(png.size - 1)), encode(png.copyOf().apply { this[0] = 0 }), encode(png.copyOf().apply { this[40] = 0 }),
             encode(beforePixels("tEXt", 24 * 1024 - png.size - 11)))) assertNull(asset(value).thumbnail())
+    }
+
+    @Test fun studyInputsAreNeverEchoedAndSensitiveInputsAlsoHideResults() {
+        val cases = listOf(
+            "apkAnrTrace" to "logPath", "apkThreadGraph" to "logPath", "apkMemoryProfile" to "logPath",
+            "apkPerformanceTrace" to "logPath", "apkNativeCrash" to "symbolsPath", "apkApiCompat" to "apiPath",
+            "apkSourceLink" to "mappingPath", "apkSourceLink" to "sourcePaths", "apkSplitView" to "splitPaths",
+            "apkRegressionTrace" to "basePath",
+        )
+        for ((name, key) in cases) {
+            for (sensitive in listOf(true, false)) {
+                val file = if (sensitive) "~/workspace/secret/operand.txt" else "~/workspace/operand.txt"
+                val value = if (key.endsWith("Paths")) JsonArray(listOf(JsonPrimitive("~/workspace/first"), JsonPrimitive(file))) else JsonPrimitive(file)
+                val data = buildJsonObject {
+                    put("kind", "visible-metadata")
+                    put("nested", buildJsonObject { put(key, value); put("stack_trace", "private-frame") })
+                }
+                val args = buildJsonObject { put("path", "~/workspace/demo.apk"); put(key, value); put("tool_title", "Read operand.txt") }
+                val target = apkTarget(name, data).copy(arguments = args.toString())
+                assertNull(name, safePreviewActionTitle(target))
+                assertEquals("Inspect package", safePreviewActionTitle(target.copy(actionTitle = "Inspect package")))
+                for (stage in ToolPreviewStage.entries) {
+                    val display = buildToolPreviewDisplay(target.copy(stage = stage))
+                    assertEquals("$name: $key", sensitive, display.bodyHidden)
+                    assertEquals(!sensitive && stage != ToolPreviewStage.PREPARING, display.result.contains("visible-metadata"))
+                    for (text in listOf(display.parameterText, display.taskArgs, display.taskResult, display.body, display.copyText)) {
+                        assertFalse("$name: $key", text.contains("operand.txt") || text.contains("private-frame") || text.contains("~/workspace/first"))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun linkedSourceAndSplitRowsAndTruncatedGapsDoNotEchoWorkspacePaths() {
+        for ((name, field) in listOf("apkSourceLink" to "sourcePath", "apkSplitView" to "apk")) {
+            val file = "~/workspace/private-operand/" + "dir/".repeat(20) + "file"
+            val target = apkTarget(name, buildJsonObject {
+                put("items", JsonArray(listOf(buildJsonObject { put(field, file); put("className", "demo.App") })))
+                put("gaps", JsonArray(listOf(JsonPrimitive("${file.take(100)}: source_limit"), JsonPrimitive("sources: missing"))))
+            })
+            val display = buildToolPreviewDisplay(target)
+            for (text in listOf(display.taskResult, display.body, display.copyText)) {
+                assertFalse(text.contains("private-operand"))
+                for (expected in listOf("demo.App", "source_limit", "sources: missing")) assertTrue(text.contains(expected))
+            }
+            assertTrue(target.content.contains("private-operand"))
+        }
+    }
+
+    @Test fun incompleteOrMalformedApkPathsNeverUnlockOutput() {
+        val target = apkTarget("apkSourceLink", buildJsonObject { put("kind", "unlabelled-body") })
+        for (args in listOf(
+            """{"sourcePaths":["~/workspace/secret/operand.kt""",
+            """{"sourcePaths":[null]}""", """{"sourcePaths":"~/workspace/operand.kt"}""",
+            """{"mappingPath":["~/workspace/operand.map"]}""",
+            """{"source_paths":["~/workspace/credentials/operand.kt"]}""",
+            """{"sourcePaths":${JsonArray(List(33) { JsonPrimitive("~/workspace/operand.kt") })}}""",
+        )) {
+            val display = buildToolPreviewDisplay(target.copy(arguments = args))
+            assertTrue(display.bodyHidden)
+            assertFalse(display.copyText.contains("unlabelled-body"))
+            assertFalse(display.copyText.contains("operand"))
+        }
+        val split = target.copy(name = "apkSplit", arguments = """{"splitPaths":["~/workspace/secret/part.apk"]}""")
+        assertTrue(hidesPreviewBody(split))
+        assertFalse(buildToolPreviewDisplay(split).copyText.contains("part.apk"))
+        val publicSplit = split.copy(arguments = """{"splitPaths":["~/workspace/part.apk"]}""")
+        assertFalse(hidesPreviewBody(publicSplit))
+        assertTrue(buildToolPreviewDisplay(publicSplit).parameterText.contains("part.apk"))
+    }
+
+    @Test fun stackFramesAreNotReusedAsActionTitles() {
+        val target = apkTarget("apkRegressionTrace", buildJsonObject { put("kind", "app") }).copy(
+            arguments = """{"stackTrace":"at demo.Frame.run(App.kt:1)\n  at demo.Other.run(App.kt:2)","tool_title":"at demo.Other.run(App.kt:2)"}""",
+        )
+        assertNull(safePreviewActionTitle(target))
+        assertFalse(buildToolPreviewDisplay(target).taskArgs.contains("demo.Other"))
     }
 
     @Test fun mappingPathAndStackTraceFollowExistingPreviewRedaction() {

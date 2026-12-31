@@ -23,6 +23,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -80,8 +81,24 @@ class ApkToolsTest {
             "apkAssetPreview" to mapOf("entry" to "res/layout/home.xml"), "apkReport" to emptyMap(),
             "apkRetrace" to emptyMap(), "apkResourceValues" to emptyMap(), "apkSdkDetect" to emptyMap(),
             "apkVerify" to emptyMap(), "apkSplit" to emptyMap(),
+            "apkValueTrace" to mapOf("className" to "demo.Home", "memberName" to "run"),
+            "apkAsyncTrace" to emptyMap(), "apkKotlin" to emptyMap(), "apkComposeTree" to emptyMap(),
+            "apkNavigation" to emptyMap(), "apkRoomSchema" to emptyMap(), "apkApiCompat" to emptyMap(),
+            "apkStartup" to emptyMap(), "apkResourceResolve" to emptyMap(),
+            "apkSourceLink" to mapOf("className" to "demo.Home", "sourcePaths" to "~/workspace/Home.kt"),
+            "apkNativeCrash" to mapOf("entry" to "lib/arm64-v8a/libdemo.so", "symbolsPath" to "~/workspace/libdemo.so",
+                "stackTrace" to "#00 pc 00000100 libdemo.so"),
+            "apkSplitView" to mapOf("splitPaths" to "~/workspace/feature.apk"),
+            "apkAnrTrace" to mapOf("logPath" to "~/workspace/anr.txt"),
+            "apkThreadGraph" to mapOf("logPath" to "~/workspace/threads.txt"),
+            "apkLifecycle" to emptyMap(), "apkArchitecture" to emptyMap(), "apkModuleMap" to emptyMap(),
+            "apkDeadCode" to emptyMap(), "apkUnusedResources" to emptyMap(), "apkDuplicate" to emptyMap(),
+            "apkMemoryProfile" to mapOf("logPath" to "~/workspace/memory.txt"),
+            "apkPerformanceTrace" to mapOf("logPath" to "~/workspace/profile.pftrace"),
+            "apkRegressionTrace" to (mapOf("stackTrace" to "at demo.Home.run(Home.kt:42)") + base),
+            "apkBundle" to emptyMap(),
         )
-        assertEquals(29, tools.size)
+        assertEquals(53, tools.size)
         assertEquals(required.keys, tools.keys)
         for (tool in tools.values) {
             val options = required.getValue(tool.name)
@@ -90,8 +107,13 @@ class ApkToolsTest {
             assertEquals(tool.name in setOf("apkDex", "apkSmali", "apkControlFlow", "apkDataFlow", "apkDecompile"), "methodIndex" in tool.parameters)
             val input = when (tool.name) {
                 "apkRetrace" -> mapOf("path" to JsonPrimitive("~/workspace/mapping.txt"), "className" to JsonPrimitive("a"))
-                "apkResourceValues", "apkUiTrace" -> args + ("query" to JsonPrimitive("string/app_name"))
-                else -> args + options.mapValues { if (it.key == "methodIndex") JsonPrimitive(it.value.toInt()) else JsonPrimitive(it.value) }
+                "apkBundle" -> mapOf("path" to JsonPrimitive("~/workspace/demo.aab"))
+                "apkResourceValues", "apkUiTrace", "apkResourceResolve" -> args + ("query" to JsonPrimitive("string/app_name"))
+                else -> args + options.mapValues { (key, value) -> when (key) {
+                    "methodIndex" -> JsonPrimitive(value.toInt())
+                    "sourcePaths", "splitPaths" -> JsonArray(listOf(JsonPrimitive(value)))
+                    else -> JsonPrimitive(value)
+                } }
             }
             val error = runBlocking { tool.executeWithContext(input, agent) } as ToolResult.Error
             assertEquals("APK_WORKSPACE_UNAVAILABLE", error.code)
@@ -171,6 +193,25 @@ class ApkToolsTest {
         assertFalse(result.toString().contains(mappingPath))
         assertTrue(cache.listFiles()!!.isEmpty())
         verify(exactly = 0) { app.cacheDir }
+    }
+
+    @Test fun rejectsEveryAuxiliaryInputOutsideTheCapturedRootBeforeTakingSnapshots() {
+        file.writeBytes(ByteArray(8))
+        for ((tool, options) in mapOf(
+            "apkSourceLink" to mapOf("className" to JsonPrimitive("demo.Home"), "sourcePaths" to JsonArray(listOf(JsonPrimitive("~/workspace/Home.kt")))),
+            "apkPerformanceTrace" to mapOf("logPath" to JsonPrimitive("~/workspace/demo.pftrace")),
+            "apkApiCompat" to mapOf("apiPath" to JsonPrimitive("~/workspace/api-versions.xml")),
+            "apkSplitView" to mapOf("splitPaths" to JsonArray(listOf(JsonPrimitive("~/workspace/part.apk")))),
+            "apkNativeCrash" to mapOf("symbolsPath" to JsonPrimitive("~/workspace/demo.elf"),
+                "entry" to JsonPrimitive("lib/arm64-v8a/libdemo.so"), "stackTrace" to JsonPrimitive("#00 pc 02 libdemo.so"))
+        )) {
+            val outside = folder.newFile(tool)
+            every { paths.resolveFile(match { it != path && it != "~/workspace" }) } returns outside
+            val result = runBlocking(execution) { tools.getValue(tool).executeWithContext(args + options, agent) }
+            assertEquals(tool, "APK_READ_FAILED", (result as ToolResult.Error).code)
+        }
+        verify(exactly = 0) { app.cacheDir }
+        assertTrue(cache.listFiles()!!.isEmpty())
     }
 
     @Test fun checksEverySplitAgainstTheCapturedRoot() {

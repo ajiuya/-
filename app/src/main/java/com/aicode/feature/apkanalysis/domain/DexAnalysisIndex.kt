@@ -312,6 +312,18 @@ internal class DexAnalysisIndex(val dex: String, private val data: ByteBuffer, p
         }
     }
 
+    fun staticIntReads(visit: (String, String) -> Unit) {
+        val seen = hashSetOf<Int>()
+        val input = data.duplicate()
+        scan(false) { _, _, opcode, target, _ ->
+            if (opcode != 0x60 || !seen.add(target)) return@scan
+            input.position(target + 4)
+            val owner = input.text()
+            val name = input.text()
+            if (input.text() == "I") visit(owner, name)
+        }
+    }
+
     fun references(request: ApkQuery, visit: (Int, Int, Int, String, MethodKey?) -> Unit) {
         val owner = requireNotNull(request.className)
         val hash = owner.hashCode()

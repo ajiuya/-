@@ -66,6 +66,21 @@ internal class AnalysisPage(val request: ApkQuery) {
             put("unresolvedInvokeCustom", dynamicCalls)
         }
         if (request.tool == ApkTool.NATIVE && request.section == "jni") put("binding", "name_candidates_only")
+        request.tool.studyFields?.let { fields ->
+            if ("depth" in fields) put("depth", request.depth)
+            if (ambiguous) put("ambiguousDefinitions", true)
+            if (dynamicCalls > 0) put("unresolvedInvokeCustom", dynamicCalls)
+            put("evidenceScope", when (request.tool) {
+                ApkTool.STARTUP -> "manifest_and_declared_calls_only"
+                ApkTool.LIFECYCLE -> "manifest_callbacks_and_declared_calls_only"
+                ApkTool.ROOM_SCHEMA -> "room_ddl_and_migration_candidates_only"
+                ApkTool.API_COMPAT -> "signatures_without_guard_analysis"
+                ApkTool.DEAD_CODE, ApkTool.UNUSED_RESOURCES -> "static_candidates_not_safe_deletion_proof"
+                ApkTool.MEMORY_PROFILE, ApkTool.PERFORMANCE_TRACE, ApkTool.ANR_TRACE, ApkTool.THREAD_GRAPH -> "supplied_report_only"
+                ApkTool.REGRESSION_TRACE, ApkTool.NATIVE_CRASH -> "frame_candidates_not_causation"
+                else -> "static_candidates_only"
+            })
+        }
         when (request.tool) {
             ApkTool.UI_TRACE -> put("evidenceScope", "layout_references_and_static_candidates_only")
             ApkTool.COMPONENT_GRAPH -> put("evidenceScope", "manifest_and_intramethod_explicit_candidates_only")

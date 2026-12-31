@@ -199,6 +199,57 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 
 版本对比按名称识别权限和组件的增减，按压缩前后大小及包内记录的 CRC32 判断文件变化。重新压缩也可能被列为变化。证书指纹可用于比对，不能证明签名有效。
 
+### 从安装包回到源码与页面
+
+例如「在我构建的 `~/workspace/demo.apk` 里，查 `demo.Home.refresh` 的参数从哪里来，再对照 `~/workspace/app/src/main/java/demo/Home.kt` 定位声明」。请先提供同一次构建的源码和符号，重载方法尽量给出完整签名。对照结果只显示候选位置和依据，不会改写源码。
+
+| Agent 工具 | 可查看的内容 |
+| --- | --- |
+| `apkValueTrace` | 围绕指定类和方法，查跨方法的参数、返回值和字段读写候选，可分别选 `arguments`、`returns`、`fields` |
+| `apkAsyncTrace` | 协程、调度与回调线索，可按 `coroutines` 或 `callbacks` 筛选 |
+| `apkKotlin` | Kotlin 编译元数据、函数及挂起等线索，并非原始源码 |
+| `apkComposeTree` | 根据已编译的 Compose 调用查看可能的组件层级，不是屏幕实际布局 |
+| `apkNavigation` | 对照导航 XML 和代码中的路由与目标线索 |
+| `apkSourceLink` | 指定 `className` 和 `sourcePaths`（1–16 个工作区内的 `.kt` 或 `.java`，每个至多 1 MiB），可加方法名、签名与对应的 `mappingPath` |
+| `apkRoomSchema` | 从 Room 生成代码查表结构和迁移线索，不访问用户数据库 |
+| `apkStartup` | 启动入口、初始化调用和潜在耗时点，不能替代性能测量 |
+| `apkLifecycle` | 组件与生命周期回调候选 |
+| `apkArchitecture` | 根据类、继承与调用等证据推断分层 |
+| `apkModuleMap` | 包和模块关联线索，不等同于实际 Gradle 项目结构 |
+
+例如「从 `demo.Home` 看 Compose 调用树，最多看三层，哪些异步回调可能影响这个页面？」调用树、启动分析和值追踪的深度 `depth` 默认 2，可选 1–4。动态分派、反射、混淆和内联都可能造成缺项。不能从静态结果推断运行顺序。
+
+### 对照已有的性能与故障记录
+
+先把已脱敏的记录放在与 APK 相同的工作区，指定 APK 和导出文件，不需要启动目标应用。例：「对照 `~/workspace/demo.apk` 和 `~/workspace/anr.txt`，查主线程在哪个方法等待，能否找到持锁线程？」
+
+| Agent 工具 | 需要提供的材料 |
+| --- | --- |
+| `apkAnrTrace` | 用 `logPath` 指明已导出的 ART 主线程栈（`.txt`、`.log`、`.trace`），定位 APK 方法候选 |
+| `apkThreadGraph` | 使用同类线程转储，查看能从记录中对应的锁等待和持有关系 |
+| `apkMemoryProfile` | `logPath` 指向 Android meminfo 文本（`.txt` 或 `.log`），查看内存统计，不读取堆转储 |
+| `apkPerformanceTrace` | `logPath` 指向 Perfetto 二进制（`.trace`、`.perfetto-trace`、`.pftrace`、`.perfetto`）或 Chrome 轨迹 `.json`，分析支持的事件与方法候选 |
+| `apkNativeCrash` | APK 中的 `entry`（例如 `lib/arm64-v8a/libdemo.so`）、同构建的 `symbolsPath` 符号 ELF 和已脱敏的相对 PC 栈帧，按 ABI、Build ID 和函数范围定位 |
+| `apkRegressionTrace` | 旧 APK `basePath`、新 APK `path` 和脱敏 Java/Kotlin 栈帧，对比栈上方法的签名和实现变化 |
+
+`logPath` 文本至多 4 MiB，Perfetto 二进制至多 32 MiB。可查看未压缩 TrackEvent 的时间片、瞬时事件和计数事件线索，不支持压缩数据包或系统 ftrace。原生帧只按模块相对 PC 定位函数及偏移，不还原 DWARF 源码行。符号文件须是 ELF（`.so`、`.elf`、`.sym`、`.dbg` 或 `.debug`），至多 64 MiB，不是同后缀的任意文本。`stackTrace` 只给栈帧，最多 128 行、16384 字符。**先移除原始异常消息、认证信息和私人路径**。事件格式、符号缺失或两个构建不对应都可能导致无法匹配；方法发生变化并不证明它引起了崩溃。
+
+### 检查资源、兼容性与交付文件
+
+| Agent 工具 | 可查看的内容 |
+| --- | --- |
+| `apkApiCompat` | 针对 `sdk` 检查 Android 调用的版本要求。可用 `apiPath` 指向工作区内从 SDK 复制的 `api-versions.xml`（至多 12 MiB）。未提供时只对照内置子集，不判断运行时版本保护分支 |
+| `apkResourceResolve` | 给资源名 `query` 或 `resourceId`，根据语言 `locale`、密度 `density`、系统版本 `sdk`、夜间模式 `night`、方向 `orientation`（`port` 或 `land`）和最小宽度 `smallestWidthDp` 推断匹配项 |
+| `apkSplitView` | 基包 `path` 加 1–31 个明确的 `.apk` 路径 `splitPaths`（合计至多 256 MiB），核对分包组合并按来源查类或资源 |
+| `apkBundle` | 直接提供 `.aab`，查看模块、资源和交付声明；不会构建或安装 APK |
+| `apkDeadCode` | 查静态分析未观察到引用的候选方法 |
+| `apkUnusedResources` | 从资源表、XML 与代码引用查可能未使用的资源 |
+| `apkDuplicate` | 查重复内容，可分别看 `files` 或 `code`，相同内容可能仍有独立用途 |
+
+例如「在中文、横屏、夜间模式下，`drawable/banner` 可能使用哪一份？」「在应用包中查找重复图片，列出来源，但不要修改文件」。缺少设备配置、动态加载或只扫描到部分 DEX 时要检查未覆盖项。**不要根据候选列表直接删除资源或代码。**
+
+以上三节的查询使用同一工作区内的文件。翻页时除了 `expectedSha256`，还需将 `setSha256` 传给 `expectedSetSha256`，保留相同的输入文件、顺序和筛选条件。用到旧包或映射时还要提供相应的 `expectedBaseSha256` 或 `expectedMappingSha256`。任何输入变化都应重新从首页开始。`complete` 表示在支持范围内是否已查完，遇到 `gaps` 或 `budgetReached` 要查看原因，不能把缺项当成否定结论。
+
 ### 分页、限制和隐私
 
 每个 APK 最大 256 MiB。工具只读分析，不安装或运行目标应用。每次分析会把 APK 分块读入手机的应用私有缓存，重新核实文件内容，分析结束后清理临时副本。**查询结果可能包含代码、字符串、布局、映射名称和栈帧信息，会随对话发送给所选模型。离线 HTML 报告和资源预览也可能包含私有内容，请先检查并去除敏感信息。**

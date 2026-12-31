@@ -12,7 +12,7 @@ import kotlinx.serialization.json.intOrNull
 
 internal const val MAX_MAPPING_BYTES = 64L * 1024 * 1024
 
-internal enum class ApkTool(val id: String, val sections: List<String>) {
+internal enum class ApkTool(val id: String, val sections: List<String>, val studyFields: Set<String>? = null) {
     INFO("apkInfo", listOf("summary", "manifest", "permissions", "components", "signers")),
     RESOURCES("apkResources", listOf("files", "resources", "libraries")),
     DEX("apkDex", listOf("dex", "classes", "members", "methods", "instructions")),
@@ -41,15 +41,39 @@ internal enum class ApkTool(val id: String, val sections: List<String>) {
     COMPONENT_GRAPH("apkComponentGraph", listOf("all", "manifest", "navigation")),
     DEPENDENCY_GRAPH("apkDependencyGraph", listOf("packages", "inheritance", "native")),
     ASSET_PREVIEW("apkAssetPreview", listOf("preview", "structure")),
-    REPORT("apkReport", listOf("html"));
+    REPORT("apkReport", listOf("html")),
+    VALUE_TRACE("apkValueTrace", listOf("all", "arguments", "returns", "fields"), setOf("className", "memberName", "descriptor", "depth")),
+    ASYNC_TRACE("apkAsyncTrace", listOf("all", "coroutines", "callbacks"), setOf("query")),
+    KOTLIN("apkKotlin", listOf("all", "metadata", "functions"), setOf("query", "className")),
+    COMPOSE_TREE("apkComposeTree", listOf("tree"), setOf("query", "className", "depth")),
+    NAVIGATION("apkNavigation", listOf("all", "xml", "code"), setOf("query")),
+    SOURCE_LINK("apkSourceLink", listOf("source"), setOf("className", "memberName", "descriptor", "sourcePaths", "mappingPath", "expectedMappingSha256")),
+    NATIVE_CRASH("apkNativeCrash", listOf("frames"), setOf("entry", "symbolsPath", "stackTrace")),
+    ROOM_SCHEMA("apkRoomSchema", listOf("all", "tables", "migrations"), setOf("query")),
+    STARTUP("apkStartup", listOf("chain"), setOf("query", "depth")),
+    API_COMPAT("apkApiCompat", listOf("calls"), setOf("query", "sdk", "apiPath")),
+    RESOURCE_RESOLVE("apkResourceResolve", listOf("values"), setOf("query", "resourceId", "locale", "density", "sdk", "night", "orientation", "smallestWidthDp")),
+    SPLIT_VIEW("apkSplitView", listOf("all", "classes", "resources"), setOf("query", "splitPaths")),
+    ANR_TRACE("apkAnrTrace", listOf("frames"), setOf("logPath")),
+    THREAD_GRAPH("apkThreadGraph", listOf("waits"), setOf("logPath")),
+    LIFECYCLE("apkLifecycle", listOf("callbacks"), setOf("query")),
+    ARCHITECTURE("apkArchitecture", listOf("layers"), setOf("query")),
+    MODULE_MAP("apkModuleMap", listOf("modules"), setOf("query")),
+    DEAD_CODE("apkDeadCode", listOf("methods"), setOf("query")),
+    UNUSED_RESOURCES("apkUnusedResources", listOf("resources"), setOf("query")),
+    DUPLICATE("apkDuplicate", listOf("all", "files", "code"), setOf("query")),
+    MEMORY_PROFILE("apkMemoryProfile", listOf("memory"), setOf("logPath")),
+    PERFORMANCE_TRACE("apkPerformanceTrace", listOf("events"), setOf("logPath")),
+    REGRESSION_TRACE("apkRegressionTrace", listOf("frames"), setOf("basePath", "expectedBaseSha256", "stackTrace")),
+    BUNDLE("apkBundle", listOf("modules", "resources", "delivery"), setOf("query"));
 
     val codeView get() = this == DECOMPILE || this == SMALI
-    val comparesPackages get() = this == DIFF || this == METHOD_DIFF || this == SIZE_DIFF
+    val comparesPackages get() = this == DIFF || this == METHOD_DIFF || this == SIZE_DIFF || this == REGRESSION_TRACE
     val search get() = this == STRINGS || this == FIND
     val graph get() = this == CALL_GRAPH || this == CLASS_TREE
-    val hasFilter get() = this == INFO || this == RESOURCES || this == DEX || comparesPackages || search ||
+    val hasFilter get() = studyFields?.contains("query") ?: (this == INFO || this == RESOURCES || this == DEX || comparesPackages || search ||
         this == NATIVE || this == RESOURCE_VALUES || this == SDK_DETECT || this == UI_TRACE ||
-        this == COMPONENT_GRAPH || this == DEPENDENCY_GRAPH
+        this == COMPONENT_GRAPH || this == DEPENDENCY_GRAPH)
     val needsMethod get() = this == CONTROL_FLOW || this == DATA_FLOW
     val needsDex get() = codeView || needsMethod
     val usesDex get() = needsDex || this == DEX || this == XREF || this == RESOURCE_REF || search || graph || this == SDK_DETECT
@@ -97,9 +121,19 @@ internal data class ApkQuery(
     val address: Int? = null,
     val mappingPath: String? = null,
     val expectedMappingSha256: String? = null,
+    val sourcePaths: List<String> = emptyList(),
+    val symbolsPath: String? = null,
+    val logPath: String? = null,
+    val apiPath: String? = null,
+    val locale: String? = null,
+    val density: Int? = null,
+    val sdk: Int? = null,
+    val night: Boolean? = null,
+    val orientation: String? = null,
+    val smallestWidthDp: Int? = null,
 ) {
     val instructionDiff get() = tool == ApkTool.METHOD_DIFF && section == "instructions"
-    val inlineOnly get() = when (tool) {
+    val inlineOnly get() = tool.studyFields != null || when (tool) {
         ApkTool.DATA_FLOW, ApkTool.UI_TRACE, ApkTool.CRASH_TRACE, ApkTool.SIZE_DIFF, ApkTool.COMPONENT_GRAPH,
         ApkTool.DEPENDENCY_GRAPH, ApkTool.ASSET_PREVIEW, ApkTool.REPORT -> true
         ApkTool.DECOMPILE -> section == "related" || section == "paired"
@@ -114,13 +148,15 @@ internal data class ApkQuery(
             "depth", "packagePrefix", "targetClassName", "targetMemberName", "targetDescriptor", "stackTrace",
             "splitPaths", "expectedSetSha256", "expectedSignerSha256", "startDex", "context", "alsoQuery",
             "register", "address", "mappingPath", "expectedMappingSha256")
+        private val studyKeys = setOf("path", "section", "offset", "limit", "expectedSha256", "expectedSetSha256")
         private val mappingExtensions = setOf("txt", "map", "mapping")
         private val hash = Regex("[a-fA-F0-9]{64}")
 
         fun parse(tool: ApkTool, args: Map<String, JsonElement>): ApkQuery? {
             fun text(key: String) = (args[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             fun int(key: String) = (args[key] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
-            if (args.keys.any { it !in keys }) return null
+            val acceptedKeys = tool.studyFields?.let { studyKeys + it } ?: keys
+            if (args.keys.any { it !in acceptedKeys }) return null
             fun workspacePath(value: String) = value.length <= 4096 && value.startsWith("~/workspace/") && validSegments(value)
             fun texts(key: String, max: Int): List<String>? {
                 if (key !in args) return emptyList()
@@ -135,6 +171,7 @@ internal data class ApkQuery(
             val path = text("path")?.takeIf(::workspacePath) ?: return null
             val suffix = path.substringAfterLast('.').lowercase()
             when (tool) {
+                ApkTool.BUNDLE -> if (suffix != "aab") return null
                 ApkTool.RETRACE -> if (suffix !in mappingExtensions) return null
                 ApkTool.SPLIT -> if (suffix !in setOf("apk", "apks", "xapk")) return null
                 else -> if (suffix != "apk") return null
@@ -149,6 +186,70 @@ internal data class ApkQuery(
             val expected = if ("expectedSha256" in args) fingerprint("expectedSha256") ?: return null else null
             if (offset < 0 || limit !in 1..20 || query.length > 128 || query.any(Char::isISOControl)) return null
             if ((offset > 0 || section == "instructions") && expected == null) return null
+            if (tool.studyFields != null) {
+                val sourcePaths = texts("sourcePaths", 16) ?: return null
+                val splits = texts("splitPaths", 31) ?: return null
+                if (sourcePaths.any { !workspacePath(it) || it.substringAfterLast('.').lowercase() !in setOf("kt", "java") } ||
+                    splits.any { !workspacePath(it) || !it.endsWith(".apk", true) }) return null
+                val setHash = if ("expectedSetSha256" in args) fingerprint("expectedSetSha256") ?: return null else null
+                if (setHash != null && expected == null || offset > 0 && setHash == null) return null
+                val baseHash = if ("expectedBaseSha256" in args) fingerprint("expectedBaseSha256") ?: return null else null
+                val mappingHash = if ("expectedMappingSha256" in args) fingerprint("expectedMappingSha256") ?: return null else null
+                if (("basePath" in args && expected != null) != (baseHash != null) ||
+                    ("mappingPath" in args && expected != null) != (mappingHash != null)) return null
+                for (key in listOf("mappingPath", "basePath", "logPath", "symbolsPath", "apiPath")) {
+                    if (key !in args) continue
+                    val operand = text(key)?.takeIf(::workspacePath) ?: return null
+                    val extensions = when (key) {
+                        "mappingPath" -> mappingExtensions
+                        "basePath" -> setOf("apk")
+                        "symbolsPath" -> setOf("so", "sym", "debug", "elf", "dbg")
+                        "apiPath" -> setOf("xml")
+                        else -> when (tool) {
+                            ApkTool.PERFORMANCE_TRACE -> setOf("json", "trace", "perfetto-trace", "pftrace", "perfetto")
+                            ApkTool.MEMORY_PROFILE -> setOf("log", "txt")
+                            else -> setOf("log", "txt", "trace")
+                        }
+                    }
+                    if (operand.substringAfterLast('.').lowercase() !in extensions) return null
+                }
+                val paths = listOfNotNull(path, text("basePath"), text("mappingPath"), text("logPath"), text("symbolsPath"), text("apiPath")) + sourcePaths + splits
+                if (paths.distinct().size != paths.size) return null
+                if (tool == ApkTool.SOURCE_LINK && sourcePaths.isEmpty() || tool == ApkTool.SPLIT_VIEW && splits.isEmpty() ||
+                    tool == ApkTool.REGRESSION_TRACE && "basePath" !in args || "logPath" in tool.studyFields && "logPath" !in args) return null
+                if (tool == ApkTool.NATIVE_CRASH && ("symbolsPath" !in args || text("entry")?.let {
+                        it.length <= 512 && validSegments(it) && libraryPath.matches(it)
+                    } != true)) return null
+                if ("stackTrace" in tool.studyFields) {
+                    val stack = text("stackTrace") ?: return null
+                    if (stack.isBlank() || stack.length > 16_384 || stack.count { it == '\n' } >= 128 ||
+                        stack.any { it.isISOControl() && it !in "\r\n\t" }) return null
+                }
+                if ("className" in args || tool == ApkTool.VALUE_TRACE || tool == ApkTool.SOURCE_LINK) {
+                    if (label("className")?.none { it == '/' || it == ';' || it.isWhitespace() } != true) return null
+                }
+                if (("memberName" in args || tool == ApkTool.VALUE_TRACE) && label("memberName") == null) return null
+                if ("descriptor" in args && ("memberName" !in args || label("descriptor", MAX_METHOD_SIGNATURE_LENGTH)?.startsWith('(') != true)) return null
+                if ("query" in args && query.isBlank()) return null
+                if (tool == ApkTool.RESOURCE_RESOLVE && (("query" in args) == ("resourceId" in args))) return null
+                val resource = if ("resourceId" in args) {
+                    val id = text("resourceId")?.takeIf { Regex("0[xX][a-fA-F0-9]{8}").matches(it) } ?: return null
+                    id.substring(2).toUInt(16).toInt().takeIf { it ushr 24 != 0 } ?: return null
+                } else null
+                if ("locale" in args && label("locale", 64)?.matches(Regex("[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")) != true ||
+                    "orientation" in args && text("orientation") !in setOf("port", "land") ||
+                    "night" in args && args["night"] !in setOf(JsonPrimitive(true), JsonPrimitive(false))) return null
+                for ((key, max) in mapOf("depth" to 4, "sdk" to 1000, "density" to 65_533, "smallestWidthDp" to 65_535)) {
+                    if (key in args && (int(key) ?: return null) !in 1..max) return null
+                }
+                return ApkQuery(path, section, query, offset, limit, expected, null, text("className"), null, tool, text("entry"),
+                    text("memberName"), text("descriptor"), resource, text("basePath"), baseHash, depth = int("depth") ?: 2,
+                    stackTrace = text("stackTrace"), splitPaths = splits, expectedSetSha256 = setHash, mappingPath = text("mappingPath"),
+                    expectedMappingSha256 = mappingHash, sourcePaths = sourcePaths, symbolsPath = text("symbolsPath"),
+                    logPath = text("logPath"), apiPath = text("apiPath"), locale = text("locale"), density = int("density"),
+                    sdk = int("sdk"), night = args["night"]?.let { it == JsonPrimitive(true) }, orientation = text("orientation"),
+                    smallestWidthDp = int("smallestWidthDp"))
+            }
             if ((section == "summary" || tool == ApkTool.VERIFY || tool == ApkTool.REPORT) &&
                 (offset != 0 || query.isNotEmpty())) return null
             val mapping = if ("mappingPath" in args) text("mappingPath")?.takeIf {
@@ -287,14 +388,16 @@ internal data class ApkQuery(
             return ApkReport(hash, file.length(), archive, certs, methods)
         }
         try {
-            val baseline = if (tool.comparesPackages) withApkSnapshot(cache, requireNotNull(openBase), checkpoint) { file, hash ->
+            val baseline = if (tool.comparesPackages && tool.studyFields == null) withApkSnapshot(cache, requireNotNull(openBase), checkpoint) { file, hash ->
                 if (expectedBaseSha256 != null && expectedBaseSha256 != hash) throw ApkSourceChanged()
                 report(file, hash)
             } else null
             return withApkSnapshot(cache, open, checkpoint, inputLimit) { file, hash ->
                 if (expectedSha256 != null && expectedSha256 != hash) throw ApkSourceChanged()
                 val current by lazy { report(file, hash) }
-                val result = when (tool) {
+                val result = if (tool.studyFields != null) {
+                    inspectStudy(file, hash, indexSource, openSplit, openBase, openMapping, checkpoint)
+                } else when (tool) {
                     ApkTool.RETRACE -> retrace(file, hash, checkpoint)
                     ApkTool.SPLIT -> splitPackages(file, hash, openSplit, checkpoint)
                     ApkTool.VERIFY -> current.verifySignatures(file, this, checkpoint)

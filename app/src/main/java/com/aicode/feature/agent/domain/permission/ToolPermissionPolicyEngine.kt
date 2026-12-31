@@ -31,6 +31,7 @@ import kotlinx.serialization.json.booleanOrNull
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.regex.PatternSyntaxException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -211,10 +212,17 @@ class ToolPermissionPolicyEngine @Inject constructor(
         if (source.namespace == PermissionNamespace.HOST || source.namespace == PermissionNamespace.CHROOT_GUEST) {
             val namespace = if (source.namespace == PermissionNamespace.HOST) HostSystemFileAccessClassifier.Namespace.HOST
                 else HostSystemFileAccessClassifier.Namespace.CHROOT_GUEST
-            val assessment = if (toolName == TERMINAL_TOOL && action in setOf("send", "key"))
-                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
-            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace)
-            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+            val assessment = try {
+                if (command != null && !(toolName == TERMINAL_TOOL && action in setOf("send", "key"))) {
+                    HostSystemFileAccessClassifier.assessCommand(command, namespace)
+                } else {
+                    HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+                }
+            } catch (_: PatternSyntaxException) {
+                sourceCapture.checkCurrent()
+                return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_command_classification_failed),
+                    permissionSource = source)
+            }
             val targets = immutable(assessment.targets)
             // Host proof contains only review evidence. Preserve ordinary guest uncertainty in
             // a separate diagnostic snapshot so it cannot be mistaken for approval authority.
