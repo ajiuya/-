@@ -36,6 +36,7 @@ import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.forInvocation
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import com.aicode.feature.plugin.domain.PluginCapability
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginOperationResult
@@ -460,7 +461,7 @@ class PluginHostIntegrationTest {
 
     @Test fun callerCannotSelectAnotherSessionOrNestedPrivilegedTool() = runBlocking<Unit> {
         val source = gateway.captureContext(capture)
-        for (tool in listOf("Root", "Shizuku", "submitPlan", "task", "terminal", "chatHistory", name)) {
+        for (tool in listOf("Root", "Shizuku", "submitPlan", "task", "terminal", "chatHistory", name) + DeviceToolsCatalog.names) {
             assertEquals("TOOL_NOT_ALLOWED", error { gateway.call(source, "tools.execute", buildJsonObject { put("name", tool) }) })
         }
         assertEquals("PARAM_INVALID", error { gateway.call(source, "host.tools.execute", buildJsonObject { put("sessionId", "other"); put("name", "Bash") }) })
@@ -1429,6 +1430,9 @@ class PluginHostIntegrationTest {
             override suspend fun execute(args: Map<String, JsonElement>): ToolResult { calls++; return ToolResult.Success(empty) }
         }
         registry.register("webfetch", web); registry.register(name, tool())
+        for (deviceName in DeviceToolsCatalog.names) {
+            registry.register(deviceName, mockk<AgentTool> { every { name } returns deviceName })
+        }
         val source = gateway.captureContext(capture)
         val listed = gateway.call(source, "tools.list", buildJsonObject { put("includeSchema", true) }).jsonObject.getValue("tools").jsonArray
         assertEquals(JsonPrimitive("webfetch"), listed.single().jsonObject["name"])
@@ -1726,7 +1730,7 @@ class PluginHostIntegrationTest {
             assertTrue(background.background)
             assertFalse(background.allowIdleCallbacks)
             assertNull(background.execution)
-            for (tool in listOf("Root", "Shizuku", "Bash", "terminal")) assertFalse(background.allowsTool(tool))
+            for (tool in listOf("Root", "Shizuku", "Bash", "terminal") + DeviceToolsCatalog.names) assertFalse(background.allowsTool(tool))
             assertEquals("PARAM_INVALID", error { gateway.captureBackgroundContext(overlay, PluginCapability.AUTOSTART, previousToken) })
             assertEquals(PluginOperationResult.Success, capabilities.revoke(overlay.id, PluginCapability.OVERLAY))
             assertFalse(capabilities.checkGranted(overlay, PluginCapability.OVERLAY))

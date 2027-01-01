@@ -22,7 +22,9 @@ import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.NotificationOutcome
 import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.plan.SubmitPlanTool
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import com.aicode.feature.agent.domain.workflow.ToolPreviewImageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -293,6 +295,27 @@ class RecoveryRepository private constructor(
                 if (denied.toolName != SubmitPlanTool.NAME || denied.status != "STARTED") return
             } else if (denied.status != "WAITING_APPROVAL") return
             val proof = RecoveryResumeSnapshot(RecoveryStage.TOOLS_NOT_EXECUTED, "", run.id, run.step, run.revision,
+                rejectedToolCallId = denied.toolCallId)
+            recoveryDao.updateRunRow(run.copy(resumeSnapshotJson = json.encodeToString(proof)))
+        }
+        if (database != null) database.withTransaction { record() } else record()
+    }
+
+    internal suspend fun recordDeviceToolRejection(runId: String, callId: String) {
+        suspend fun record() {
+            val run = recoveryDao.ownedRunning(runId, ownerFence) ?: return
+            if (run.step <= 0 || run.step != run.committedStep || run.confirmedFinalMessageId() != null) return
+            val denied = recoveryDao.toolRow(run.id, callId) ?: return
+            if (denied.toolName !in DeviceToolsCatalog.names || denied.status != "STARTED" ||
+                denied.step != run.step || denied.revision != run.revision
+            ) return
+            val assistant = denied.assistantMessageId?.let { recoveryDao.messageRow(it) } ?: return
+            if (assistant.sessionId != run.sessionId || assistant.role != "ASSISTANT") return
+            val calls = assistant.toolCallsJson?.let {
+                runCatching { json.decodeFromString<List<ToolCall>>(it) }.getOrNull()
+            } ?: return
+            if (calls.none { it.id == callId && it.name == denied.toolName }) return
+            val proof = RecoveryResumeSnapshot(RecoveryStage.TOOLS_UNKNOWN, "", run.id, run.step, run.revision,
                 rejectedToolCallId = denied.toolCallId)
             recoveryDao.updateRunRow(run.copy(resumeSnapshotJson = json.encodeToString(proof)))
         }

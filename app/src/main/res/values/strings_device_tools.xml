@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_tool_action_device_session">管理真机会话</string>
+    <string name="chat_tool_action_device_info">读取设备信息</string>
+    <string name="chat_tool_action_device_apps">查询应用状态</string>
+    <string name="chat_tool_action_device_screenshot">截取应用窗口</string>
+    <string name="chat_tool_action_device_ui_tree">读取控件层级</string>
+    <string name="chat_tool_action_device_action">操作应用界面</string>
+    <string name="chat_tool_action_device_wait">等待控件状态</string>
+    <string name="chat_tool_action_device_install">管理应用安装</string>
+    <string name="chat_tool_action_device_launch">启动测试应用</string>
+    <string name="chat_tool_action_device_logcat">读取应用日志</string>
+    <string name="chat_tool_action_device_crash_trace">分析崩溃记录</string>
+    <string name="chat_tool_action_device_performance">采集性能数据</string>
+    <string name="chat_tool_action_device_ui_test">运行界面测试</string>
+    <string name="chat_tool_action_device_visual_diff">对比界面截图</string>
+
+    <string name="chat_status_device_session">正在管理真机调试会话</string>
+    <string name="chat_status_device_info">正在读取本机信息</string>
+    <string name="chat_status_device_apps">正在查询本机应用状态</string>
+    <string name="chat_status_device_screenshot">正在截取测试应用窗口</string>
+    <string name="chat_status_device_ui_tree">正在读取应用控件层级</string>
+    <string name="chat_status_device_action">正在操作测试应用界面</string>
+    <string name="chat_status_device_wait">正在等待控件达到指定状态</string>
+    <string name="chat_status_device_install">正在处理测试应用安装</string>
+    <string name="chat_status_device_launch">正在启动测试应用</string>
+    <string name="chat_status_device_logcat">正在读取测试应用日志</string>
+    <string name="chat_status_device_crash_trace">正在分析应用崩溃记录</string>
+    <string name="chat_status_device_performance">正在采集应用性能数据</string>
+    <string name="chat_status_device_ui_test">正在运行真机界面测试</string>
+    <string name="chat_status_device_visual_diff">正在对比应用界面截图</string>
+</resources>

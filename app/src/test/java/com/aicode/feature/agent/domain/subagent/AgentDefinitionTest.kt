@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.subagent
 
 import com.aicode.core.watch.FileChangeHub
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.ProjectAicodeRoot
 import io.mockk.Called
@@ -230,6 +231,43 @@ class AgentDefinitionTest {
         val summary = def(disallowed = listOf("mcp__*")).capabilitySummary()
 
         assertEquals("文件读取 是 · 文件修改 是 · 执行命令 是", summary)
+    }
+
+    @Test
+    fun deviceToolsAreNeverAddedToAnExistingReadOnlyAllowlist() {
+        val reads = listOf("readFile", "list", "search", "viewImage")
+        assertEquals(reads, def(allowed = reads).filterToolNames(reads + DeviceToolsCatalog.names))
+    }
+
+    @Test
+    fun deviceAliasesRespectReadFileEditFileWriteFileAndShizukuDenials() {
+        val all = DeviceToolsCatalog.names.toList()
+        fun allowedAfterDeny(pattern: String) = def(allowed = listOf("device*"), disallowed = listOf(pattern))
+        assertEquals(DeviceToolsCatalog.controls - "deviceInstall", allowedAfterDeny("readFile").filterToolNames(all).toSet())
+        for (pattern in listOf("editFile", "writeFile")) {
+            assertEquals(DeviceToolsCatalog.reads, allowedAfterDeny(pattern).filterToolNames(all).toSet())
+        }
+        for (pattern in listOf("Shizuku", "SHIZ*")) {
+            val limited = allowedAfterDeny(pattern)
+            assertEquals(DeviceToolsCatalog.names - DeviceToolsCatalog.hostCommands, limited.filterToolNames(all).toSet())
+            assertTrue(DeviceToolsCatalog.hostCommands.none { limited.allowsTool(it.uppercase()) })
+            assertEquals("文件读取 是 · 文件修改 是 · 执行命令 否", limited.capabilitySummary())
+        }
+    }
+
+    @Test
+    fun deviceCapabilitySummariesReflectWorkspaceReadControlAndHostExecution() {
+        fun summary(name: String) = def(allowed = listOf(name)).capabilitySummary()
+        for (name in DeviceToolsCatalog.reads - DeviceToolsCatalog.hostCommands) {
+            assertEquals(name, "文件读取 是 · 文件修改 否 · 执行命令 否", summary(name))
+        }
+        for (name in DeviceToolsCatalog.controls - "deviceInstall") {
+            assertEquals(name, "文件读取 否 · 文件修改 是 · 执行命令 否", summary(name))
+        }
+        assertEquals("文件读取 是 · 文件修改 是 · 执行命令 否", summary("deviceInstall"))
+        for (name in DeviceToolsCatalog.hostCommands) {
+            assertEquals(name, "文件读取 是 · 文件修改 否 · 执行命令 是", summary(name))
+        }
     }
 
     /** 同名定义项目级覆盖全局，结果按名称排序。 */

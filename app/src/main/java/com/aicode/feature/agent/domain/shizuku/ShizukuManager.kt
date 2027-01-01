@@ -113,6 +113,8 @@ class ShizukuManager @Inject constructor(
     )
 
     private val gate = Any()
+    @Volatile private var identityGenerationValue = 0L
+    val identityGeneration: Long get() = identityGenerationValue
     private val bindMutex = Mutex()
     private val permits = mutableMapOf<String, CommandPermit>()
     private val pluginCancellations = mutableSetOf<() -> Unit>()
@@ -229,6 +231,7 @@ class ShizukuManager @Inject constructor(
         if (current?.uid != uid || shizukuBinder !== binder || cacheInvalid) {
             invalidateIdentityLocked()
             shizukuBinder = binder
+            identityGenerationValue++
             _identity.value = ShizukuIdentity(uid, UUID.randomUUID().toString())
         }
         _state.value = if (uid == 0) ShizukuState.READY_ROOT else ShizukuState.READY
@@ -242,6 +245,7 @@ class ShizukuManager @Inject constructor(
     }
 
     private fun invalidateIdentityLocked() {
+        if (_identity.value != null) identityGenerationValue++
         pluginCancellations.toList().forEach { cancel -> runCatching { cancel() } }
         pluginCancellations.clear()
         mainHandler.removeCallbacks(releaseIdleService)

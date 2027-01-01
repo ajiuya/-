@@ -43,6 +43,7 @@ import com.aicode.feature.agent.domain.tool.LoadToolsTool
 import com.aicode.feature.agent.domain.tool.engineering.EngineeringTools
 import com.aicode.feature.agent.domain.tool.explorer.ProjectAnalysisTools
 import com.aicode.feature.agent.domain.tool.file.ApkTools
+import com.aicode.feature.devicedebug.domain.DeviceTools
 import com.aicode.feature.agent.domain.tool.file.ReadFileTool
 import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.tool.file.GenerateImageTool
@@ -363,6 +364,7 @@ object AgentModule {
     fun provideToolRegistry(
         readFileTool: ReadFileTool,
         apkTools: ApkTools,
+        deviceTools: DeviceTools,
         projectAnalysisTools: ProjectAnalysisTools,
         engineeringTools: EngineeringTools,
         sendFileTool: SendFileTool,
@@ -395,6 +397,7 @@ object AgentModule {
             register("loadTools", LoadToolsTool())
             engineeringTools.tools.forEach { register(it.name, it) }
             apkTools.tools.forEach { register(it.name, it) }
+            deviceTools.tools.forEach { register(it.name, it) }
             projectAnalysisTools.tools.forEach { register(it.name, it) }
             register("sendFile", sendFileTool)
             register("viewImage", viewImageTool)

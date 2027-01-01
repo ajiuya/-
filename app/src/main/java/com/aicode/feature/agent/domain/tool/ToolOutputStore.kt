@@ -5,10 +5,12 @@ import com.aicode.R
 import com.aicode.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.PathHomeResolver
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -39,6 +41,11 @@ class ToolOutputStore @Inject constructor(
         const val HEAD_CHARS = 20_000
         const val TAIL_CHARS = 20_000
         const val MAX_INLINE_CHARS = HEAD_CHARS + TAIL_CHARS
+        const val DEVICE_DATA_LIMIT = MAX_INLINE_CHARS - 2_048
+        val DEVICE_ROWS = setOf("nodes", "items", "reports", "durations")
+        val DEVICE_SECTIONS = setOf("result", "observation", "memory", "frames", "launch")
+        val DEVICE_OUTCOMES = setOf("passed", "completedSteps", "totalSteps", "dispatched", "accepted", "targetVisible", "matched",
+            "step", "state", "action", "code", "status", "id", "screenshotId", "installId", "sessionId", "absenceIsEvidence")
         val LARGE_TEXT_FIELDS = listOf("output", "content", "text", "stdout", "stderr", "body", "result")
         val TIMESTAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")
     }
@@ -55,6 +62,11 @@ class ToolOutputStore @Inject constructor(
     fun process(toolName: String, callId: String, result: ToolResult): ToolResult {
         // 宿主输出由执行器限长，不能沿当前 SSH 环境自动归档到远端。
         if (toolName == "Root" || toolName == "Shizuku") return result
+        if (toolName in DeviceToolsCatalog.names) return when (result) {
+            is ToolResult.Success -> ToolResult.Success(deviceData(result.data))
+            is ToolResult.Partial -> ToolResult.Partial(deviceData(result.data), result.message.take(256))
+            is ToolResult.Error -> result.copy(message = result.message.take(2_048))
+        }
         return when (result) {
             is ToolResult.Success -> ToolResult.Success(processElement(toolName, callId, result.data))
             is ToolResult.Partial -> ToolResult.Partial(processElement(toolName, callId, result.data), result.message)
@@ -71,6 +83,9 @@ class ToolOutputStore @Inject constructor(
             )
         }
 
+        if (toolName in DeviceToolsCatalog.names) {
+            return StoredToolOutput(text.take(HEAD_CHARS) + "…", true, text.length.toLong())
+        }
         val writeResult = writeFullOutput(toolName, callId, text)
         val preview = buildPreview(text, writeResult.outputPath)
         return StoredToolOutput(
@@ -80,6 +95,47 @@ class ToolOutputStore @Inject constructor(
             outputPath = writeResult.outputPath,
             storageError = writeResult.storageError
         )
+    }
+
+    private fun deviceData(data: JsonElement): JsonElement {
+        val size = data.toString().length
+        if (size <= DEVICE_DATA_LIMIT) return data
+        val source = data as? JsonObject ?: JsonObject(emptyMap())
+        val metadata = mapOf(
+            "output_truncated" to JsonPrimitive(true), "output_total_chars" to JsonPrimitive(size),
+            "truncated" to JsonPrimitive(true), "absenceIsEvidence" to JsonPrimitive(false),
+        )
+        var rowBudget = HEAD_CHARS
+        fun project(obj: JsonObject, summaryOnly: Boolean): JsonObject {
+            val fields = linkedMapOf<String, JsonElement>()
+            var omitted = false
+            for ((key, value) in obj) {
+                when {
+                    key == "steps" && value is JsonArray -> fields[key] = JsonArray(
+                        value.take(20).filterIsInstance<JsonObject>().map { project(it, summaryOnly) }
+                    )
+                    key in DEVICE_SECTIONS && value is JsonObject -> fields[key] = project(value, summaryOnly)
+                    key in DEVICE_ROWS && value is JsonArray -> {
+                        val rows = value.takeWhile { row ->
+                            val cost = row.toString().length + 1
+                            if (cost > rowBudget) false else { rowBudget -= cost; true }
+                        }
+                        fields[key] = JsonArray(rows)
+                        if (rows.size < value.size) omitted = true
+                    }
+                    (!summaryOnly || key in DEVICE_OUTCOMES) && value.toString().length <= 1_024 -> fields[key] = value
+                    else -> omitted = true
+                }
+            }
+            if (omitted) fields["truncated"] = JsonPrimitive(true)
+            return JsonObject(fields)
+        }
+        val projected = JsonObject(project(source, false) + metadata)
+        if (projected.toString().length <= DEVICE_DATA_LIMIT) return projected
+        rowBudget = 0
+        val summary = JsonObject(project(source, true) + metadata)
+        if (summary.toString().length <= DEVICE_DATA_LIMIT) return summary
+        return JsonObject(source.filter { (key, value) -> key in DEVICE_OUTCOMES && value is JsonPrimitive && value.content.length <= 256 } + metadata)
     }
 
     private fun processElement(toolName: String, callId: String, element: JsonElement): JsonElement {

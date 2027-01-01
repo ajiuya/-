@@ -1400,6 +1400,11 @@ fun SettingsScreen(
                     val mobileBuildSaving by mobileBuildViewModel.saving.collectAsStateWithLifecycle()
                     val mobileBuildError by mobileBuildViewModel.error.collectAsStateWithLifecycle()
                     val mobileBuildOptionsSavedVersion by mobileBuildViewModel.optionsSavedVersion.collectAsStateWithLifecycle()
+                    val deviceDebugViewModel = androidx.hilt.navigation.compose.hiltViewModel<
+                        com.aicode.feature.devicedebug.presentation.DeviceDebugViewModel
+                    >()
+                    val connectedDeviceService by deviceDebugViewModel.connected.collectAsStateWithLifecycle()
+                    val activeDevicePackage by deviceDebugViewModel.activePackage.collectAsStateWithLifecycle()
                     AppPermissionsSection(
                         shizukuState = shizukuState,
                         onRequestShizukuPermission = { shizukuViewModel.requestPermission() },
@@ -1416,7 +1421,11 @@ fun SettingsScreen(
                         mobileBuildOptionsSaveOwnerId = mobileBuildViewModel.optionsSaveOwnerId,
                         onSetMobileBuildEnabled = mobileBuildViewModel::setEnabled,
                         onSaveMobileBuildOptions = mobileBuildViewModel::saveOptions,
-                        onClearMobileBuildError = mobileBuildViewModel::clearError
+                        onClearMobileBuildError = mobileBuildViewModel::clearError,
+                        connectedDeviceService = connectedDeviceService,
+                        activeDevicePackage = activeDevicePackage,
+                        onRefreshDeviceService = deviceDebugViewModel::refresh,
+                        onStopDeviceTest = deviceDebugViewModel::stopAll
                     )
                 }
                 SettingsSection.BackgroundRun -> BackgroundRunSection(

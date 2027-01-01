@@ -2,9 +2,11 @@ package com.aicode.feature.agent.presentation.preview
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import com.aicode.feature.agent.domain.tool.deviceToolsById
 import com.aicode.feature.agent.presentation.component.taskOperationAction
 import com.aicode.feature.agent.presentation.component.taskOperationActionResource
 import com.aicode.feature.apkanalysis.domain.ApkTool
+import com.aicode.feature.devicedebug.domain.deviceArgumentsForDisplay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -170,6 +172,7 @@ internal class ToolPreviewSafety(val name: String, val arguments: String) {
     val parsed: JsonObject = complete ?: JsonObject(previewPartialStrings(arguments).mapValues { JsonPrimitive(it.value) })
     private val kind = ToolPreviewTarget("safety", name, arguments, "", ToolPreviewStage.PREPARING).kind
     val isApk = name.trim().lowercase() in ApkTool.lowercaseIds
+    val deviceName = deviceToolsById[name.trim().lowercase()]
     val bodyHidden: Boolean = (isApk && !argumentsComplete) || hidesPreviewBody(name, arguments, parsed, kind)
     val safeArgs: JsonObject by lazy { safePreviewArgs(this, 0) }
     val fileDraft: FileToolDraft? by lazy { fileToolDraftOf(name, arguments) }
@@ -250,9 +253,9 @@ internal fun safePreviewArgs(target: ToolPreviewTarget): JsonObject = ToolPrevie
 
 private fun safePreviewArgs(safety: ToolPreviewSafety, depth: Int): JsonObject {
     if (depth > 6) return JsonObject(emptyMap())
-    val parsed = safety.parsed
+    val parsed = safety.deviceName?.let { deviceArgumentsForDisplay(it, safety.parsed) } ?: safety.parsed
     val profile = toolPreviewProfileOf(safety.name)
-    val allowed = if (safety.isApk) profile.fields else profile.fields + setOf("tool_title", "description")
+    val allowed = if (safety.isApk || safety.deviceName != null) profile.fields else profile.fields + setOf("tool_title", "description")
     val hidden = safety.bodyHidden
     val allowedFields = parsed.filterKeys { key -> key in allowed &&
         !(hidden && (normalizedKey(key) in bodyKeys || key in setOf("command", "cmd", "title", "tool_title"))) }
@@ -275,6 +278,7 @@ private fun safePreviewArgs(safety: ToolPreviewSafety, depth: Int): JsonObject {
 }
 
 internal fun safePreviewActionTitle(target: ToolPreviewTarget, safety: ToolPreviewSafety = ToolPreviewSafety(target.name, target.arguments)): String? {
+    if (safety.deviceName != null) return null
     val title = (target.actionTitle ?: (safety.parsed["tool_title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull)
         ?.takeIf { it.isNotBlank() && it.length <= 512 && safety.argumentsComplete } ?: return null
     if (actionTitleContainsSensitiveValue(title, safety.parsed)) return null

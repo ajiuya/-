@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_debug_title">Device debugging Agent</string>
+    <string name="device_debug_connection_title">UI reading and control</string>
+    <string name="device_debug_service_hint">Reuses the accessibility service above. A connection does not grant authorization; operations require an explicitly approved target, with optional current-chat approval.</string>
+    <string name="device_debug_connected">Connected</string>
+    <string name="device_debug_disconnected">Not connected</string>
+    <string name="device_debug_target_title">Bound test app</string>
+    <string name="device_debug_target_none">Not authorized (no test app bound)</string>
+    <string name="device_debug_stop">Stop debugging and revoke access</string>
+    <string name="device_debug_stop_hint">Immediately stop device debugging and revoke the current test app authorization without disabling the system accessibility service.</string>
+    <string name="device_debug_approval_title">Authorize test app debugging</string>
+    <string name="device_debug_approval_details">Package: %1$s\nVersion code: %2$d\nSigning certificates:\n%3$s\n\nAuthorize only apps you have permission to test. The Agent can read and control this test app. UI content, input, and logs may be sent to your selected AI provider. Redaction is not guaranteed to identify all private data. Do not enter real credentials or other sensitive information in the test app. Both debug and release builds can be authorized. Always allow for this chat only reuses valid approval for the same target and source in this chat; it does not authorize other apps. Stopping and revoking, identity or connection changes, and restarts invalidate approval. Verify the package, version, and signers before authorizing. You can stop and revoke access at any time in App permissions.</string>
+    <string name="device_debug_install_title">Confirm test app installation</string>
+    <string name="device_debug_install_details">Package: %1$s\nVersion code: %2$d\nAPK SHA-256: %3$s\nSigning certificates:\n%4$s\n\nOnly use this for apps you have permission to test. Installation requires separate approval and does not reuse device-session approval. This opens the system installer, where you must still confirm installation. It does not uninstall the app or clear app data. Verify the package, version, file hash, and signers. Opening the installer does not mean installation succeeded.</string>
+    <string name="device_debug_error">Device debugging did not complete (error code: %1$s). Check the test app authorization, service connection, and system messages. Do not assume the operation succeeded until you verify the actual result.</string>
+    <string name="device_debug_host_review">A test operation will run on this phone. Verify the test app, operation, and required permissions, and allow it only if safe. This authorization does not replace system confirmation.</string>
+</resources>

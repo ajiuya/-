@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.tool
 
 import com.aicode.feature.agent.domain.analysis.ProjectTool
 import com.aicode.feature.apkanalysis.domain.ApkTool
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,11 +14,13 @@ internal val engineeringReads = setOf("gitStatus", "gitDiff", "androidEnv", "tes
 
 internal val engineeringReadIds = engineeringReads.map { it.lowercase() }.toSet()
 internal val engineeringWriteIds = engineeringWrites.map { it.lowercase() }.toSet()
+internal val deviceToolsById = DeviceToolsCatalog.names.associateBy { it.lowercase() }
 
 private val groups = linkedMapOf(
     "git" to setOf("gitStatus", "gitDiff"),
     "android" to setOf("androidEnv", "composeTree", "roomSchema", "resourceTrace", "androidCrash"),
     "apk" to ApkTool.ids,
+    "device" to DeviceToolsCatalog.names,
     "edit" to engineeringWrites,
     "test" to setOf("testSelector", "runTests", "verifyChanges", "testReport", "buildDiagnostics", "gradleInsight"),
     "code" to (ProjectTool.ids - setOf("resourceTrace", "androidCrash", "testReport", "buildDiagnostics", "gradleInsight") + "symbolIndex"),
@@ -30,6 +33,10 @@ private val hints = mapOf(
     "apk" to Regex(
         """(?i)(?<![a-z0-9_])(?:apks?|xapk|aab|smali|dex|android\s+app\s+bundle|perfetto|pftrace|""" +
             """chrome\s+trace|tombstone|art\s+thread\s+dump|(?:android|dumpsys)\s+meminfo)(?![a-z0-9_])|安装包分析|反编译""",
+    ),
+    "device" to Regex(
+        """(?i)真机|(?:设备|手机)(?:界面|截图|调试)|控件层级|(?<![a-z0-9_])(?:android\s+ui\s+tests?|""" +
+            """(?:real|physical)\s+(?:android\s+)?device|device\s+(?:screenshot|ui\s+tree))(?![a-z0-9_])""",
     ),
     "edit" to Regex("(?i)\\brename\\b|重命名|批量修改|跨文件替换|结构化编辑"),
     "test" to Regex("(?i)\\b(?:junit|gradle|gradlew)\\b|单测|运行测试|测试报告|编译错误|构建失败"),

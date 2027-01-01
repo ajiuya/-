@@ -27,6 +27,20 @@ internal fun toolActionPlaceholderRes(toolName: String?): Int = when (val name =
     "memory" -> R.string.chat_tool_action_manage_memory
     "chathistory" -> R.string.chat_tool_action_read_history
     "browser" -> R.string.chat_tool_action_operate_browser
+    "devicesession" -> R.string.chat_tool_action_device_session
+    "deviceinfo" -> R.string.chat_tool_action_device_info
+    "deviceapps" -> R.string.chat_tool_action_device_apps
+    "devicescreenshot" -> R.string.chat_tool_action_device_screenshot
+    "deviceuitree" -> R.string.chat_tool_action_device_ui_tree
+    "deviceaction" -> R.string.chat_tool_action_device_action
+    "devicewait" -> R.string.chat_tool_action_device_wait
+    "deviceinstall" -> R.string.chat_tool_action_device_install
+    "devicelaunch" -> R.string.chat_tool_action_device_launch
+    "devicelogcat" -> R.string.chat_tool_action_device_logcat
+    "devicecrashtrace" -> R.string.chat_tool_action_device_crash_trace
+    "deviceperformance" -> R.string.chat_tool_action_device_performance
+    "deviceuitest" -> R.string.chat_tool_action_device_ui_test
+    "devicevisualdiff" -> R.string.chat_tool_action_device_visual_diff
     "askuserquestion" -> R.string.chat_tool_action_ask_user
     "submitplan" -> R.string.chat_tool_action_submit_plan
     "loadskill" -> R.string.chat_tool_action_load_skill

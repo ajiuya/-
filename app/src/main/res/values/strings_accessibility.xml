@@ -2,6 +2,6 @@
 <resources>
     <string name="settings_accessibility_service">无障碍服务</string>
     <string name="settings_accessibility_service_hint">在系统无障碍设置中选择“%1$s”，即可开启或关闭服务。</string>
-    <string name="accessibility_service_description">工作台会在「软件权限」中显示此服务的启用状态。你可以随时在系统设置中关闭它。</string>
+    <string name="accessibility_service_description">仅用于你明确授权并绑定的目标应用界面测试。默认不读取或采集界面；测试期间可读取目标应用前台界面与窗口截图，并执行点击、节点滚动、输入和返回。界面文字与截图可能发送给你选择的 AI 服务商。锁屏、敏感界面或无法确认范围时拒绝采集与操作。你可以结束测试会话，或随时在系统设置中关闭服务。</string>
     <string name="accessibility_settings_unavailable">无法打开系统无障碍设置。请在系统设置中搜索“无障碍”。</string>
 </resources>

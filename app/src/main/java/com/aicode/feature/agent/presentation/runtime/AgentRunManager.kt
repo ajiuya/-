@@ -4156,6 +4156,7 @@ class AgentRunManager internal constructor(
             when (tool.name) {
                 "gitStatus", "gitDiff" -> native && workspace?.canGit == true
                 in engineeringReads, in engineeringWrites, "runTests" -> native
+                in com.aicode.feature.devicedebug.domain.DeviceToolsCatalog.names -> native
                 else -> true
             }
         }

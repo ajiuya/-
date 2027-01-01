@@ -85,6 +85,9 @@ import com.aicode.feature.agent.domain.provider.reasoningPlanFor
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
 import com.aicode.feature.agent.domain.provider.wireSummary
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
+import com.aicode.feature.devicedebug.domain.DeviceUserRejected
+import com.aicode.feature.devicedebug.domain.deviceArgumentsForDisplay
 import com.aicode.feature.workspace.domain.ExecutionSourceChangedException
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
@@ -1314,8 +1317,8 @@ class StatefulAgentWorkflow @Inject constructor(
             val mutation = tool?.let { pluginHooks.beforeTool(currentContext, effect.toolCall, JsonObject(executionArgs)) }
             val finalArguments = JsonObject(mutation?.arguments?.toMap() ?: executionArgs)
             val effectiveCall = effect.toolCall.copy(arguments = finalArguments)
-            val argsPreview = finalArguments.toString()
-            val actionTitle = ToolPresentation.titleOf(effect.toolCall)
+            val argsPreview = JsonObject(deviceArgumentsForDisplay(effect.toolCall.name, finalArguments)).toString()
+            val actionTitle = toolActionTitle(effect.toolCall)
             hookToolCalls++
             val checkResult = try {
                 when {
@@ -1375,10 +1378,10 @@ class StatefulAgentWorkflow @Inject constructor(
                             effect.errorCode
                         ).toTransportString(),
                         isError = true,
-                        argsPreview = JsonObject(toolRegistry.forInvocation(toolCall.name, currentTools)?.let {
+                        argsPreview = JsonObject(deviceArgumentsForDisplay(toolCall.name, toolRegistry.forInvocation(toolCall.name, currentTools)?.let {
                             ToolPresentation.executionArguments(it, toolCall.arguments)
-                        } ?: toolCall.arguments).toString(),
-                        actionTitle = ToolPresentation.titleOf(state.batchToolCalls.firstOrNull { it.id == toolCall.id } ?: toolCall),
+                        } ?: toolCall.arguments)).toString(),
+                        actionTitle = toolActionTitle(state.batchToolCalls.firstOrNull { it.id == toolCall.id } ?: toolCall),
                         persisted = persisted
                     )
                 )
@@ -1469,7 +1472,38 @@ class StatefulAgentWorkflow @Inject constructor(
         delegations: Map<String, PluginToolDelegation>,
         toolTimer: ToolCallTimer,
         onEvent: suspend (AgentEvent) -> Unit
-    ): ToolBatchExecution = try {
+    ): ToolBatchExecution {
+        val startedCalls = ConcurrentHashMap<String, ToolCallTimer.Started>()
+        val completedResults = ConcurrentHashMap<String, ToolRunResult>()
+        val pendingEvents = ConcurrentHashMap<String, AgentEvent.ToolCallFinished>()
+        val emittedEvents = ConcurrentHashMap.newKeySet<String>()
+        suspend fun abort(error: String, code: String, finishAll: Boolean = false): ToolBatchExecution.Aborted {
+            toolCalls.filter { finishAll || startedCalls.containsKey(it.id) }.forEach { call ->
+                val previous = pendingEvents[call.id]
+                if (call.id in emittedEvents) {
+                    previous?.persisted?.await()
+                    return@forEach
+                }
+                val result = completedResults[call.id] ?: ToolRunResult(
+                    ToolResult.Error(appContext.getString(R.string.settings_token_stats_status_cancelled), "TOOL_CANCELLED").toTransportString(),
+                    true, timing = startedCalls[call.id]?.let(toolTimer::finish)
+                )
+                val persisted = previous?.persisted ?: kotlinx.coroutines.CompletableDeferred<Unit>()
+                val event = previous ?: AgentEvent.ToolCallFinished(
+                    call.id, call.name, result.raw, result.isError,
+                    argsPreview = JsonObject(deviceArgumentsForDisplay(call.name, toolRegistry.forInvocation(call.name, tools)?.let {
+                        ToolPresentation.executionArguments(it, call.arguments)
+                    } ?: call.arguments)).toString(),
+                    attachments = result.attachments, persisted = persisted,
+                    actionTitle = toolActionTitle(originalCalls.firstOrNull { it.id == call.id } ?: call),
+                    startedAtMs = result.timing?.startedAtMs, durationMs = result.timing?.durationMs
+                )
+                onEvent(event)
+                persisted.await()
+            }
+            return ToolBatchExecution.Aborted(error, code)
+        }
+        return try {
         val results = coroutineScope {
             val pathLocks = ConcurrentHashMap<String, Mutex>()
             val notificationSelection = Mutex()
@@ -1497,6 +1531,7 @@ class StatefulAgentWorkflow @Inject constructor(
                                 }
                             }
                             val started = toolTimer.start()
+                            startedCalls[toolCall.id] = started
                             onEvent(AgentEvent.ToolExecutionStarted(toolCall.id, started.startedAtMs, started.startedElapsedMs))
                             val executionContext = executionContexts.getValue(toolCall.id)
                             pluginHooks.observe(PluginHookEvents.AGENT_TOOL_STARTED, executionContext, buildJsonObject {
@@ -1526,13 +1561,21 @@ class StatefulAgentWorkflow @Inject constructor(
                                 else -> runToolSync(tool, toolCall, executionContext)
                             }
                             execution.checkCurrent()
-                            result.copy(timing = toolTimer.finish(started))
+                            result.copy(timing = toolTimer.finish(started)).also { completedResults[toolCall.id] = it }
                         }
                     }
                     // Release the path lock before persisting; another same-path call may now execute.
                     val path = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull
-                    val result = if (path.isNullOrBlank()) run()
+                    val result = try {
+                        if (path.isNullOrBlank()) run()
                         else pathLocks.computeIfAbsent(path) { Mutex() }.withLock { run() }
+                    } catch (rejected: DeviceUserRejected) {
+                        completedResults[toolCall.id] = ToolRunResult(
+                            ToolResult.Error(appContext.getString(R.string.settings_permission_denied), USER_REJECTED_CODE).toTransportString(),
+                            true, timing = startedCalls[toolCall.id]?.let(toolTimer::finish)
+                        )
+                        throw rejected
+                    }
                     val (committedResult, notificationSeqs) = notificationSelection.withLock {
                         val sessionId = context.sessionId ?: return@withLock result to emptyList<Long>()
                         if (toolCall.name == SubmitPlanTool.NAME && result.isError) return@withLock result to emptyList<Long>()
@@ -1551,18 +1594,22 @@ class StatefulAgentWorkflow @Inject constructor(
                         reservedNotifications.addAll(seqs)
                         result.copy(raw = injected) to seqs
                     }
+                    completedResults[toolCall.id] = committedResult
                     val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    onEvent(AgentEvent.ToolCallFinished(
+                    val event = AgentEvent.ToolCallFinished(
                         toolCall.id, toolCall.name, committedResult.raw, result.isError,
-                        argsPreview = JsonObject(toolRegistry.forInvocation(toolCall.name, tools)?.let {
+                        argsPreview = JsonObject(deviceArgumentsForDisplay(toolCall.name, toolRegistry.forInvocation(toolCall.name, tools)?.let {
                             ToolPresentation.executionArguments(it, toolCall.arguments)
-                        } ?: toolCall.arguments).toString(),
+                        } ?: toolCall.arguments)).toString(),
                         attachments = result.attachments, persisted = persisted,
-                        actionTitle = ToolPresentation.titleOf(originalCalls.firstOrNull { it.id == toolCall.id } ?: toolCall),
+                        actionTitle = toolActionTitle(originalCalls.firstOrNull { it.id == toolCall.id } ?: toolCall),
                         startedAtMs = result.timing?.startedAtMs,
                         durationMs = result.timing?.durationMs,
                         notificationSeqs = notificationSeqs
-                    ))
+                    )
+                    pendingEvents[toolCall.id] = event
+                    onEvent(event)
+                    emittedEvents.add(toolCall.id)
                     persisted.await()
                     pluginHooks.observe(PluginHookEvents.AGENT_TOOL_FINISHED, context, buildJsonObject {
                         put("callId", toolCall.id); put("toolName", toolCall.name); put("status", if (result.isError) "error" else "success")
@@ -1573,10 +1620,13 @@ class StatefulAgentWorkflow @Inject constructor(
             }.awaitAll()
         }
         ToolBatchExecution.Finished(results)
-    } catch (_: LocalRuntimeAuthorizationRequired) {
-        ToolBatchExecution.Aborted(appContext.getString(R.string.local_runtime_authorization_required), "LOCAL_RUNTIME_AUTHORIZATION_REQUIRED")
-    } catch (_: ExecutionSourceChangedException) {
-        ToolBatchExecution.Aborted(appContext.getString(R.string.tool_execution_source_changed), "EXECUTION_SOURCE_CHANGED")
+        } catch (_: DeviceUserRejected) {
+            abort(appContext.getString(R.string.settings_permission_denied), USER_REJECTED_CODE, finishAll = true)
+        } catch (_: LocalRuntimeAuthorizationRequired) {
+            abort(appContext.getString(R.string.local_runtime_authorization_required), "LOCAL_RUNTIME_AUTHORIZATION_REQUIRED")
+        } catch (_: ExecutionSourceChangedException) {
+            abort(appContext.getString(R.string.tool_execution_source_changed), "EXECUTION_SOURCE_CHANGED")
+        }
     }
 
     /**
@@ -1693,9 +1743,15 @@ class StatefulAgentWorkflow @Inject constructor(
                 }
                 is AIStreamChunk.ToolCallArgumentsDelta -> {
                     speed.appendToolArguments(chunk.id, chunk.totalAsciiChars, chunk.totalOtherChars, SystemClock.elapsedRealtime())
-                    val previous = argumentPreviews.put(chunk.id, chunk)
-                    if (previous?.name != chunk.name || previous.accumulated != chunk.accumulated) {
-                        emit(AgentEvent.ToolCallArgumentsPreview(chunk.id, chunk.name, chunk.accumulated))
+                    val display = if (chunk.name in DeviceToolsCatalog.names) {
+                        val arguments = runCatching { Json.parseToJsonElement(chunk.accumulated) as? JsonObject }.getOrNull()
+                        if (arguments == null) "{}" else JsonObject(deviceArgumentsForDisplay(
+                            chunk.name, arguments - AgentTool.TOOL_TITLE_PARAM
+                        )).toString()
+                    } else chunk.accumulated
+                    val previous = argumentPreviews.put(chunk.id, chunk.copy(accumulated = display))
+                    if (previous?.name != chunk.name || previous.accumulated != display) {
+                        emit(AgentEvent.ToolCallArgumentsPreview(chunk.id, chunk.name, display))
                     }
                 }
                 is AIStreamChunk.ToolCallDeclared -> {
@@ -1779,6 +1835,11 @@ class StatefulAgentWorkflow @Inject constructor(
             throw e
         } catch (e: LocalRuntimeAuthorizationRequired) {
             throw e
+        } catch (e: DeviceUserRejected) {
+            context.recoveryRunId?.let { runId ->
+                withContext(NonCancellable) { recoveryRepository.recordDeviceToolRejection(runId, toolCall.id) }
+            }
+            throw e
         } catch (e: Exception) {
             ToolRunResult(ToolResult.Error("工具执行失败: ${e.message}", "TOOL_EXECUTION_FAILED").toTransportString(), true)
         }
@@ -1813,7 +1874,11 @@ class StatefulAgentWorkflow @Inject constructor(
                 else fileAttachments.ifEmpty { previewAttachments }
             val incomplete = (call.name == "runTests" || call.name in engineeringWrites || call.name == "loadTools") &&
                 (result !is ToolResult.Success || processed !is ToolResult.Success)
-            ToolRunResult(text, processed is ToolResult.Error || incomplete, cards, images)
+            val deviceTestFailed = call.name == "deviceUiTest" && listOf(result, transformed).any { value ->
+                val passed = ((value as? ToolResult.Success)?.data as? JsonObject)?.get("passed") as? JsonPrimitive
+                passed?.isString != false || passed?.booleanOrNull != true
+            }
+            ToolRunResult(text, processed is ToolResult.Error || incomplete || deviceTestFailed, cards, images)
         }
     }
 
@@ -1984,6 +2049,11 @@ class StatefulAgentWorkflow @Inject constructor(
             throw e
         } catch (e: LocalRuntimeAuthorizationRequired) {
             throw e
+        } catch (e: DeviceUserRejected) {
+            context.recoveryRunId?.let { runId ->
+                withContext(NonCancellable) { recoveryRepository.recordDeviceToolRejection(runId, toolCall.id) }
+            }
+            throw e
         } catch (e: Exception) {
             ToolRunResult(ToolResult.Error("工具执行失败: ${e.message}", "TOOL_EXECUTION_FAILED").toTransportString(), true)
         }
@@ -2088,6 +2158,9 @@ class StatefulAgentWorkflow @Inject constructor(
         }
         return success.copy(data = JsonObject(strippedData))
     }
+
+    private fun toolActionTitle(call: ToolCall): String? =
+        if (call.name in DeviceToolsCatalog.names) null else ToolPresentation.titleOf(call)
 
     private fun freezePermissionEvaluation(eval: ToolPermissionPolicyEngine.EvalResult) = eval.copy(
         hostSystemTargets = java.util.Collections.unmodifiableSet(LinkedHashSet(eval.hostSystemTargets)),

@@ -1,7 +1,11 @@
 package com.aicode.core.util
 
+import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -55,17 +59,50 @@ object ApkInstaller {
      * 必带 `FLAG_ACTIVITY_NEW_TASK`：调用方可能是 ViewModel 的 ApplicationContext，
      * 而非 Activity 的 Context 起 Activity 会直接抛异常（安装器本身是独立任务，加该标志无副作用）。
      */
-    fun install(context: Context, apk: File): Result {
+    fun install(
+        context: Context,
+        apk: File,
+        systemInstallerOnly: Boolean = false,
+        beforeDispatch: () -> Unit = {},
+    ): Result {
         if (!apk.isFile) return Result.NO_HANDLER
         if (!canInstall(context)) return Result.NEED_PERMISSION
         val uri = runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
         }.getOrNull() ?: return Result.NO_HANDLER
+        val intent = if (systemInstallerOnly) {
+            systemInstallIntent(context.packageManager, uri) ?: return Result.NO_HANDLER
+        } else {
+            installIntent(uri)
+        }
+        beforeDispatch()
         return runCatching {
-            context.startActivity(installIntent(uri))
+            context.startActivity(intent)
             Result.STARTED
         }.getOrDefault(Result.NO_HANDLER)
     }
+
+    internal fun systemInstallIntent(packageManager: PackageManager, uri: Uri): Intent? = runCatching {
+        val intent = installIntent(uri)
+        val handlers = packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY)
+        val component = handlers.firstNotNullOfOrNull { handler ->
+            runCatching candidate@{
+                val candidate = handler.activityInfo ?: return@candidate null
+                if (candidate.packageName.isNullOrBlank() || candidate.name.isNullOrBlank()) return@candidate null
+                val name = ComponentName(candidate.packageName, candidate.name)
+                val activity = packageManager.getActivityInfo(name, 0)
+                val application = activity.applicationInfo ?: return@candidate null
+                if (activity.packageName != name.packageName || activity.name != name.className ||
+                    application.packageName != name.packageName || !activity.enabled || !activity.exported || !application.enabled ||
+                    application.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0 ||
+                    packageManager.checkPermission(Manifest.permission.INSTALL_PACKAGES, name.packageName) != PackageManager.PERMISSION_GRANTED) {
+                    return@candidate null
+                }
+                name
+            }.getOrNull()
+        } ?: return@runCatching null
+        intent.setComponent(component)
+    }.getOrNull()
 
     internal fun installIntent(uri: Uri): Intent = Intent(Intent.ACTION_VIEW)
         .setDataAndType(uri, APK_MIME_TYPE)

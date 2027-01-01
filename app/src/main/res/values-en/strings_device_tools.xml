@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_tool_action_device_session">Manage device test session</string>
+    <string name="chat_tool_action_device_info">Read device information</string>
+    <string name="chat_tool_action_device_apps">Check app status</string>
+    <string name="chat_tool_action_device_screenshot">Capture app window</string>
+    <string name="chat_tool_action_device_ui_tree">Read UI hierarchy</string>
+    <string name="chat_tool_action_device_action">Interact with app UI</string>
+    <string name="chat_tool_action_device_wait">Wait for UI state</string>
+    <string name="chat_tool_action_device_install">Manage app installation</string>
+    <string name="chat_tool_action_device_launch">Launch test app</string>
+    <string name="chat_tool_action_device_logcat">Read app logs</string>
+    <string name="chat_tool_action_device_crash_trace">Analyze app crashes</string>
+    <string name="chat_tool_action_device_performance">Collect performance metrics</string>
+    <string name="chat_tool_action_device_ui_test">Run device UI test</string>
+    <string name="chat_tool_action_device_visual_diff">Compare app screenshots</string>
+
+    <string name="chat_status_device_session">Managing device test session</string>
+    <string name="chat_status_device_info">Reading information about this phone</string>
+    <string name="chat_status_device_apps">Checking app status on this phone</string>
+    <string name="chat_status_device_screenshot">Capturing test app window</string>
+    <string name="chat_status_device_ui_tree">Reading app UI hierarchy</string>
+    <string name="chat_status_device_action">Interacting with test app UI</string>
+    <string name="chat_status_device_wait">Waiting for the expected UI state</string>
+    <string name="chat_status_device_install">Handling test app installation</string>
+    <string name="chat_status_device_launch">Launching test app</string>
+    <string name="chat_status_device_logcat">Reading test app logs</string>
+    <string name="chat_status_device_crash_trace">Analyzing app crashes</string>
+    <string name="chat_status_device_performance">Collecting app performance metrics</string>
+    <string name="chat_status_device_ui_test">Running UI test on this phone</string>
+    <string name="chat_status_device_visual_diff">Comparing app screenshots</string>
+</resources>

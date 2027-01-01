@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_debug_title">真机调试 Agent</string>
+    <string name="device_debug_connection_title">界面读取与控制</string>
+    <string name="device_debug_service_hint">复用上方的无障碍服务；实际连接不等于已授权，仅操作明确授权绑定的目标应用，可选择本会话许可。</string>
+    <string name="device_debug_connected">已连接</string>
+    <string name="device_debug_disconnected">未连接</string>
+    <string name="device_debug_target_title">绑定的测试应用</string>
+    <string name="device_debug_target_none">未授权（尚未绑定测试应用）</string>
+    <string name="device_debug_stop">停止调试并撤销授权</string>
+    <string name="device_debug_stop_hint">立即停止真机调试并撤销本次测试应用授权，不关闭系统无障碍服务。</string>
+    <string name="device_debug_approval_title">授权测试应用真机调试</string>
+    <string name="device_debug_approval_details">包名：%1$s\n版本号（versionCode）：%2$d\n签名证书：\n%3$s\n\n仅授权调试您有权测试的应用。Agent 可读取和操作此测试应用；界面内容、输入和日志可能发送给您所选的 AI 服务商。不保证脱敏能够识别全部私人数据，请勿在测试应用中输入真实凭据或其他敏感信息。Debug 和正式版均可授权。选择“本会话始终允许”仅在当前聊天中复用同一目标与来源的有效授权，不授权其他应用；停止并撤销、身份或连接变化、重启后失效。请核对包名、版本和签名后再授权；可在软件权限页随时停止并撤销。</string>
+    <string name="device_debug_install_title">确认安装测试应用</string>
+    <string name="device_debug_install_details">包名：%1$s\n版本号（versionCode）：%2$d\nAPK SHA-256：%3$s\n签名证书列表：\n%4$s\n\n此操作仅用于您有权测试的应用，必须单独确认，不沿用真机调试会话许可。将拉起系统安装器，仍需您在系统界面确认安装。不会卸载应用或清除应用数据。请核对包名、版本、文件校验值和签名；打开安装器不代表安装成功。</string>
+    <string name="device_debug_error">真机调试未完成（错误码：%1$s）。请核对测试应用授权、服务连接及系统提示；在确认实际结果前，请勿假定操作成功。</string>
+    <string name="device_debug_host_review">即将在手机系统上执行测试操作。请核对测试应用、操作内容及所需权限，仅在确认安全后允许；此授权不代替系统确认。</string>
+</resources>

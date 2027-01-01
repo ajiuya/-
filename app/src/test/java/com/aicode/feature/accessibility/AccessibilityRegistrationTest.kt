@@ -28,18 +28,28 @@ class AccessibilityRegistrationTest {
         assertEquals("@string/app_name", service.attr("label"))
     }
 
-    @Test fun declaredConfigurationRequestsNoEventsOrDeviceControl() {
+    @Test fun declaredConfigurationOnlyRequestsScopedUiTestCapabilities() {
         val metadata = service.elements("meta-data").single { it.attr("name") == "android.accessibilityservice" }
         val resourcePath = metadata.attr("resource").removePrefix("@")
         val config = parse(File(main, "res/$resourcePath.xml"))
         assertEquals("accessibility-service", config.tagName)
         assertEquals("feedbackGeneric", config.attr("accessibilityFeedbackType"))
-        assertFalse(config.hasAttributeNS(androidNamespace, "accessibilityEventTypes"))
-        assertFalse(config.hasAttributeNS(androidNamespace, "accessibilityFlags"))
+        assertEquals(setOf(
+            "typeWindowStateChanged", "typeWindowsChanged", "typeWindowContentChanged", "typeViewTextChanged",
+            "typeViewScrolled", "typeViewClicked", "typeViewSelected", "typeViewFocused", "typeViewTextSelectionChanged",
+        ), config.attr("accessibilityEventTypes").split('|').toSet())
+        assertEquals(setOf("flagReportViewIds", "flagRetrieveInteractiveWindows", "flagIncludeNotImportantViews"),
+            config.attr("accessibilityFlags").split('|').toSet())
+        assertEquals("0", config.attr("notificationTimeout"))
+        assertEquals("true", config.attr("canRetrieveWindowContent"))
+        assertEquals("true", config.attr("canTakeScreenshot"))
+        assertEquals("false", config.attr("canPerformGestures"))
         for (index in 0 until config.attributes.length) {
             val attr = config.attributes.item(index)
             if (attr.namespaceURI == androidNamespace && attr.localName.startsWith("can")) {
-                assertEquals(attr.localName, "false", attr.nodeValue)
+                assertEquals(attr.localName, if (attr.localName in setOf("canRetrieveWindowContent", "canTakeScreenshot")) {
+                    "true"
+                } else "false", attr.nodeValue)
             }
         }
         val description = config.attr("description")
@@ -48,7 +58,28 @@ class AccessibilityRegistrationTest {
             val strings = parse(File(main, "res/$locale/strings_accessibility.xml"))
             val text = strings.elements("string").single { it.getAttribute("name") == description.removePrefix("@string/") }
             assertTrue("Empty system description in $locale", text.textContent.isNotBlank())
+            assertTrue("AI disclosure missing in $locale", text.textContent.contains("AI"))
+            assertTrue("Default no-collection disclosure missing in $locale", text.textContent.contains(
+                if (locale == "values") "默认不读取或采集" else "No UI is read or collected by default"
+            ))
         }
+    }
+
+    @Test fun oneExistingServiceOnlyInvalidatesEventsAndNeverActivatesCollection() {
+        assertEquals(1, manifest.elements("service").count { candidate ->
+            candidate.elements("action").any { it.attr("name") == "android.accessibilityservice.AccessibilityService" }
+        })
+        val source = File(main, "java/com/aicode/feature/accessibility/AjiuAccessibilityService.kt").readText()
+        assertTrue(source.contains("@AndroidEntryPoint"))
+        assertTrue(source.contains("uiBridge.attach(this)"))
+        assertTrue(source.contains("uiBridge.interrupt(this)"))
+        assertTrue(source.contains("uiBridge.detach(this)"))
+        assertFalse(source.contains(".activate("))
+        assertFalse(source.contains("rootInActiveWindow"))
+        assertFalse(source.contains(".windows"))
+        val callback = source.substringAfter("override fun onAccessibilityEvent(").substringBefore("override fun onInterrupt(")
+        assertTrue(callback.contains("uiBridge.invalidate(this)"))
+        assertFalse(Regex("event\\s*\\.").containsMatchIn(callback))
     }
 
     private fun parse(file: File): Element = DocumentBuilderFactory.newInstance().apply {
