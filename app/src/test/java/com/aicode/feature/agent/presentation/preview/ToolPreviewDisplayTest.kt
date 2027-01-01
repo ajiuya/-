@@ -13,6 +13,8 @@ import com.aicode.feature.agent.presentation.component.toolActionPlaceholderRes
 import com.aicode.feature.agent.presentation.component.toolRunningLabelRes
 import com.aicode.feature.apkanalysis.domain.ApkQuery
 import com.aicode.feature.apkanalysis.domain.ApkTool
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
+import com.aicode.feature.devicedebug.domain.deviceParameters
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -131,6 +133,20 @@ class ToolPreviewDisplayTest {
         "task" to Case("""{"action":"create","agent":"Reviewer","description":"Review files","prompt":"Inspect public files"}""", "Inspect public files"),
         "messageParent" to Case("""{"message":"Tests completed"}""", "Tests completed"),
         "browser" to Case("""{"action":"navigate","url":"https://example.test","tabId":"tab-1"}""", "example.test"),
+        "deviceSession" to Case("""{"action":"bind","packageName":"demo.test"}""", "demo.test"),
+        "deviceInfo" to Case("{}", ""),
+        "deviceApps" to Case("""{"packageName":"demo.test"}""", "demo.test"),
+        "deviceScreenshot" to Case("{}", ""),
+        "deviceUiTree" to Case("{}", ""),
+        "deviceAction" to Case("""{"observationId":"obs-1","nodeId":"node-2","action":"setText","text":"private-input"}""", "node-2"),
+        "deviceWait" to Case("""{"resourceId":"demo.test:id/save","condition":"enabled","timeoutMs":1500}""", "demo.test:id/save"),
+        "deviceInstall" to Case("""{"action":"prepare","path":"~/workspace/debug.apk"}""", "debug.apk"),
+        "deviceLaunch" to Case("{}", ""),
+        "deviceLogcat" to Case("""{"limit":100}""", "limit: 100"),
+        "deviceCrashTrace" to Case("{}", ""),
+        "devicePerformance" to Case("{}", ""),
+        "deviceUiTest" to Case("""{"steps":[{"action":"observe"},{"action":"setText","resourceId":"demo.test:id/query","text":"private-input"}]}""", "steps: 2"),
+        "deviceVisualDiff" to Case("""{"beforeId":"img-a","afterId":"img-b","channelThreshold":15}""", "img-b"),
         "virtualDisplay" to Case("""{"action":"tap","observation_id":"obs-1","node_id":"button-2","x":15,"y":30}""", "button-2"),
         "ffmpeg" to Case("""{"action":"clip","input":"/work/in.mp4","output":"/work/out.mp4","startTime":"00:01:00","duration":"20"}""", "00:01:00"),
         "scheduleTask" to Case("""{"action":"create","label":"Daily report","prompt":"Summarize work","hour":9,"minute":30,"enabled":true}""", "Daily report"),
@@ -139,19 +155,75 @@ class ToolPreviewDisplayTest {
         ToolPreviewTarget("id", name, args, content, stage)
 
     @Test fun allProfilesRenderKnownFieldsBeforeOutputAndActualResultsAfterward() {
-        assertEquals(111, cases.size)
+        assertEquals(125, cases.size)
         assertEquals(cases.keys, toolPreviewProfiles.keys)
         assertEquals(ApkTool.ids, cases.keys.filter { it.startsWith("apk") }.toSet())
         for (name in ApkTool.ids) assertEquals(name, "files", toolPreviewProfileOf(name).family)
         cases.forEach { (name, case) ->
             val waiting = buildToolPreviewDisplay(target(name, case.args))
-            assertTrue("$name: ${waiting.copyText}", waiting.copyText.contains(case.visible))
+            if (case.visible.isEmpty()) {
+                assertTrue(name, toolPreviewProfileOf(name).fields.isEmpty())
+                assertEquals(name, "", waiting.copyText)
+                assertEquals(name, "{}", waiting.taskArgs)
+            } else assertTrue("$name: ${waiting.copyText}", waiting.copyText.contains(case.visible))
             assertEquals("", waiting.result)
             val finished = buildToolPreviewDisplay(target(name, case.args,
                 """{"status":"success","data":{"output":"first\n  indented\nlast"}}""", ToolPreviewStage.COMPLETED))
             assertEquals("$name", "first\n  indented\nlast", finished.result)
             assertEquals(finished.result, finished.body)
             assertEquals(ToolPreviewDiff(), finished.diff)
+        }
+    }
+
+    @Test fun deviceProfilesHaveOnlyDeclaredPublicFieldsAndSpecificLabels() {
+        assertEquals(DeviceToolsCatalog.names, cases.keys.filter { it.startsWith("device") }.toSet())
+        for (name in DeviceToolsCatalog.names) {
+            val profile = toolPreviewProfileOf(name)
+            assertEquals(name, "device", profile.family)
+            assertEquals(name, deviceParameters(name).keys - "text", profile.fields)
+            assertEquals(name, ToolPreviewKind.TEXT, target(name).kind)
+            assertNotEquals(name, R.string.chat_tool_action_generic, toolActionPlaceholderRes(name))
+            assertNotEquals(name, R.string.chat_status_calling_tool, toolRunningLabelRes(name))
+            assertEquals(name, toolActionPlaceholderRes(name), toolActionPlaceholderRes(name.uppercase()))
+            assertEquals(name, toolRunningLabelRes(name), toolRunningLabelRes(name.uppercase()))
+        }
+    }
+
+    @Test fun deviceInputsAreNotPreviewedOrCopiedButActualResultsRemainVisible() {
+        for (name in listOf("deviceAction", "deviceUiTest")) {
+            val raw = cases.getValue(name).args
+            val input = """{"tool_title":"private-input","description":"private-input",${raw.drop(1)}"""
+            for (stage in ToolPreviewStage.entries) {
+                val failed = stage == ToolPreviewStage.FAILED
+                val output = if (failed) """{"status":"error","message":"cancelled"}"""
+                    else """{"status":"success","data":{"output":"real result"}}"""
+                val tool = target(name, input, output, stage).copy(actionTitle = "private-input")
+                assertNull(safePreviewActionTitle(tool))
+                val display = buildToolPreviewDisplay(tool)
+                val detail = toolDetailBodyOf(display, "not executed", "hidden", "empty")
+                val copy = toolPreviewCopyText(display.command, detail, display.actionSummary)
+                for (text in listOf(display.parameterText, display.taskArgs, display.body, display.copyText, detail, copy)) {
+                    assertFalse("$name: $stage", text.contains("private-input"))
+                    assertFalse("$name: $stage", text.contains("demo.test:id/query"))
+                }
+                if (name == "deviceUiTest") assertEquals("""{"steps":2}""", display.taskArgs)
+                else assertEquals("setText", display.actionSummary)
+                if (stage == ToolPreviewStage.PREPARING) assertEquals("", display.result)
+                else {
+                    val expected = if (failed) "cancelled" else "real result"
+                    assertEquals(expected, display.result)
+                    assertTrue(display.copyText.contains(expected))
+                    assertTrue(copy.contains(expected))
+                }
+            }
+            val partial = target(name, raw.substringBefore("private-input") + "private-input", stage = ToolPreviewStage.PREPARING)
+            assertFalse(safePreviewArgs(partial).toString().contains("private-input"))
+            assertFalse(buildToolPreviewDisplay(partial).copyText.contains("private-input"))
+        }
+        val projected = target("deviceUiTest", """{"steps":2}""")
+        assertEquals("steps: 2", buildToolPreviewDisplay(projected).copyText)
+        for (malformed in listOf("""{"steps":"private-input"}""", """{"steps":{"text":"private-input"}}""")) {
+            assertEquals("{}", buildToolPreviewDisplay(target("DEVICEUITEST", malformed)).taskArgs)
         }
     }
 
@@ -382,7 +454,7 @@ class ToolPreviewDisplayTest {
     }
 
     @Test fun persistedImagesAndBrowserScreenshotPathsStayWithTheirOwnCall() {
-        for (name in listOf("viewImage", "generateImage", "virtualDisplay", "task")) {
+        for (name in listOf("viewImage", "generateImage", "virtualDisplay", "task", "deviceScreenshot", "deviceVisualDiff", "deviceUiTest")) {
             val msg = AgentUIMessage(name, MessageRole.TOOL, "result", toolName = name, toolArgs = "{}",
                 attachments = listOf(AgentAttachment("a.png", "/work/a.png", "/private/cache/a.png", "image/png", 4, true)))
             assertEquals("/private/cache/a.png", buildToolPreviewTargets(listOf(msg), emptyList(), emptyList()).single().imagePath)

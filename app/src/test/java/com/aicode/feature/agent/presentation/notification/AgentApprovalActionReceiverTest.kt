@@ -68,6 +68,25 @@ class AgentApprovalActionReceiverTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun deviceSessionApprovalMustStillBeReviewedInsideTheApp() = runTest {
+        val request = request("device", grant = null).copy(
+            toolName = "deviceSession", reviewInApp = true, allowDeviceSession = true,
+        )
+        assertTrue(request.canAllowSession)
+        assertNull(request.sessionGrant)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(request) }
+        for (choice in listOf(PermissionChoice.ONCE, PermissionChoice.ALWAYS_SESSION)) {
+            send(request.id, choice.name)
+            runCurrent()
+            assertFalse(pending.isCompleted)
+            assertSame(request, permissions.pendingById(request.id))
+        }
+        send(request.id, PermissionChoice.REJECT.name)
+        assertEquals(PermissionChoice.REJECT, pending.await())
+        assertNull(permissions.pendingById(request.id))
+    }
+
     @Test fun staleNotificationCannotAuthorizeReplacementRequest() = runTest {
         val original = request("old")
         val pending = async(start = CoroutineStart.UNDISPATCHED) { permissions.awaitApproval(original) }

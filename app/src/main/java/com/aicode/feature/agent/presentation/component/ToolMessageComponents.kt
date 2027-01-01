@@ -93,6 +93,7 @@ import compose.icons.feathericons.Globe
 import compose.icons.feathericons.HelpCircle
 import compose.icons.feathericons.Image
 import compose.icons.feathericons.Search
+import compose.icons.feathericons.Smartphone
 import compose.icons.feathericons.Terminal
 import compose.icons.feathericons.Tool
 import kotlin.math.ceil
@@ -114,6 +115,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.aicode.R
 import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.deviceToolsById
 import com.aicode.feature.agent.domain.tool.engineeringReadIds
 import com.aicode.feature.agent.domain.tool.engineeringWriteIds
 import com.aicode.feature.apkanalysis.domain.ApkTool
@@ -521,7 +523,10 @@ internal fun ToolStatusIcon(running: Boolean, isError: Boolean, toolName: String
 private fun toolIcon(toolName: String?): ImageVector = when (toolName?.lowercase()) {
     "editfile", "writefile", "generateimage", in engineeringWriteIds -> FeatherIcons.Edit3
     "readfile", "list", "sendfile", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds -> FeatherIcons.FileText
-    "viewimage" -> FeatherIcons.Image
+    "viewimage", "devicescreenshot", "devicevisualdiff" -> FeatherIcons.Image
+    "devicelogcat", "devicecrashtrace" -> FeatherIcons.FileText
+    "deviceperformance" -> FeatherIcons.Cpu
+    in deviceToolsById.keys -> FeatherIcons.Smartphone
     "search", "websearch", "webfetch", "chathistory" -> FeatherIcons.Search
     "browser" -> FeatherIcons.Globe
     "bash", "terminal", "root", "shizuku", "runtests" -> FeatherIcons.Terminal
@@ -549,6 +554,20 @@ internal fun toolRunningLabelRes(toolName: String?): Int = when (toolName?.lower
     "viewimage" -> R.string.chat_status_viewing_image
     "search", "websearch", "webfetch" -> R.string.chat_status_searching_web
     "browser" -> R.string.chat_status_browsing_web
+    "devicesession" -> R.string.chat_status_device_session
+    "deviceinfo" -> R.string.chat_status_device_info
+    "deviceapps" -> R.string.chat_status_device_apps
+    "devicescreenshot" -> R.string.chat_status_device_screenshot
+    "deviceuitree" -> R.string.chat_status_device_ui_tree
+    "deviceaction" -> R.string.chat_status_device_action
+    "devicewait" -> R.string.chat_status_device_wait
+    "deviceinstall" -> R.string.chat_status_device_install
+    "devicelaunch" -> R.string.chat_status_device_launch
+    "devicelogcat" -> R.string.chat_status_device_logcat
+    "devicecrashtrace" -> R.string.chat_status_device_crash_trace
+    "deviceperformance" -> R.string.chat_status_device_performance
+    "deviceuitest" -> R.string.chat_status_device_ui_test
+    "devicevisualdiff" -> R.string.chat_status_device_visual_diff
     "bash", "terminal", "root", "shizuku", "runtests" -> R.string.chat_status_running_command
     "askuserquestion" -> R.string.chat_status_asking_user
     "submitplan" -> R.string.plan_approval_waiting

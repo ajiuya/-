@@ -86,11 +86,14 @@ data class PendingToolPermission(
     /** 发起该授权请求的会话 id。多会话并行时用于在 UI 上区分弹窗归属、点亮侧边栏等待授权指示。 */
     val sessionId: String = "",
     /** CHROOT approval must be reviewed inside the app, not from a notification action. */
-    val reviewInApp: Boolean = false
+    val reviewInApp: Boolean = false,
+    val allowDeviceSession: Boolean = false
 ) {
     val canAllowSession: Boolean
         get() {
-            val grant = sessionGrant?.takeIf { it.isNotBlank() && sessionId.isNotBlank() } ?: return false
+            if (sessionId.isBlank()) return false
+            if (allowDeviceSession && toolName == "deviceSession") return true
+            val grant = sessionGrant?.takeIf { it.isNotBlank() } ?: return false
             val prefix = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX
             return if (grant.startsWith(prefix)) grant.removePrefix(prefix).isNotBlank() else !reviewInApp
         }

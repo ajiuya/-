@@ -44,6 +44,7 @@ import com.aicode.core.theme.Spacing
 import com.aicode.feature.accessibility.isAjiuAccessibilityServiceEnabled
 import com.aicode.feature.accessibility.openAccessibilitySettings
 import com.aicode.feature.agent.domain.shizuku.ShizukuState
+import com.aicode.feature.devicedebug.presentation.DeviceDebugSettings
 import com.aicode.feature.settings.domain.model.MobileBuildSettings
 import com.aicode.feature.terminal.domain.KeepaliveLeaseRegistry
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
@@ -85,7 +86,11 @@ internal fun AppPermissionsSection(
     mobileBuildOptionsSaveOwnerId: String = "",
     onSetMobileBuildEnabled: (Boolean) -> Unit = {},
     onSaveMobileBuildOptions: (MobileBuildSettings) -> Unit = {},
-    onClearMobileBuildError: () -> Unit = {}
+    onClearMobileBuildError: () -> Unit = {},
+    connectedDeviceService: Boolean = false,
+    activeDevicePackage: String? = null,
+    onRefreshDeviceService: () -> Unit = {},
+    onStopDeviceTest: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -103,6 +108,7 @@ internal fun AppPermissionsSection(
         batteryExempt = isIgnoringBatteryOptimizations(context)
         accessibilityEnabled = isAjiuAccessibilityServiceEnabled(context)
         onRefreshShizuku()
+        onRefreshDeviceService()
         onPauseOrDispose { }
     }
 
@@ -236,6 +242,11 @@ internal fun AppPermissionsSection(
                 trailing = { AppSwitch(checked = accessibilityEnabled, onCheckedChange = null) }
             )
         }
+        DeviceDebugSettings(
+            connected = connectedDeviceService,
+            packageName = activeDevicePackage,
+            onStop = onStopDeviceTest
+        )
         MobileBuildSettingsGroup(
             settings = mobileBuildSettings,
             saving = mobileBuildSaving,

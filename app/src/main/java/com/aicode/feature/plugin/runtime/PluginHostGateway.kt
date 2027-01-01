@@ -17,6 +17,7 @@ import com.aicode.feature.agent.domain.tool.ToolRegistry
 import com.aicode.feature.agent.domain.tool.ToolResult
 import com.aicode.feature.agent.domain.tool.history.ChatHistoryTool
 import com.aicode.feature.agent.domain.tool.toTransportString
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import com.aicode.feature.plugin.domain.PluginCapture
 import com.aicode.feature.plugin.domain.PluginManager
 import com.aicode.feature.plugin.domain.PluginCapability
@@ -280,7 +281,7 @@ class PluginHostGateway @Inject constructor(
         PluginInvocationContext(capture, null, "", null, plugins.dataDirectory(capture.id),
             merge(plugins.snapshot.map { Unit }, capabilities.grants.map { Unit },
                 settings.activeProfileSelectionRevisions.map { Unit }, settings.profileConfigurationRevisions.map { Unit }),
-            { name -> name !in setOf("Bash", "terminal", "Root", "Shizuku", "readFile", "writeFile", "editFile", "list", "search") },
+            { name -> name !in DeviceToolsCatalog.names && name !in setOf("Bash", "terminal", "Root", "Shizuku", "readFile", "writeFile", "editFile", "list", "search") },
             launch?.let { InvocationSourceIdentity(identity, it.sourceFingerprint) } ?: identity, background = true,
             persistentIdentity = "plugin-background:${capture.id}:${capture.installRevision}",
             allowIdleCallbacks = auto, backgroundAuthority = authority,
@@ -566,7 +567,7 @@ class PluginHostGateway @Inject constructor(
         it.isString && it.content.length in 1..limit && '\u0000' !in it.content
     }?.content ?: invalid()
 
-    private fun bridgeToolAllowed(name: String): Boolean = !name.startsWith("plugin__") && name !in setOf(
+    private fun bridgeToolAllowed(name: String): Boolean = !name.startsWith("plugin__") && name !in DeviceToolsCatalog.names && name !in setOf(
         "Root", "Shizuku", "submitPlan", "askUserQuestion", "goalStatus", "todo", "task", "messageParent", "terminal", ChatHistoryTool.NAME)
 
     private fun unsupportedHost(): Nothing = throw PluginHostException("METHOD_NOT_SUPPORTED", "This host API is not supported")

@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.deviceToolsById
 import com.aicode.feature.agent.domain.tool.engineeringReadIds
 import com.aicode.feature.agent.domain.tool.engineeringWriteIds
 import com.aicode.feature.agent.presentation.AgentUIMessage
@@ -86,7 +87,8 @@ internal data class ToolPreviewTarget(
         "bash", "terminal", "root", "shizuku", "runtests" -> ToolPreviewKind.COMMAND
         "writefile", "editfile" -> ToolPreviewKind.FILE
         "browser" -> if (wantsBrowserFrames(arguments) || producesBrowserScreenshot(arguments)) ToolPreviewKind.BROWSER else ToolPreviewKind.GENERAL
-        "readfile", "list", "search", "webfetch", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds, in engineeringWriteIds -> ToolPreviewKind.TEXT
+        "readfile", "list", "search", "webfetch", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds,
+        in engineeringReadIds, in engineeringWriteIds, in deviceToolsById -> ToolPreviewKind.TEXT
         else -> ToolPreviewKind.GENERAL
     }
     val active: Boolean get() = stage == ToolPreviewStage.RUNNING || stage == ToolPreviewStage.PREPARING

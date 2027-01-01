@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.tool
 
 import com.aicode.feature.agent.domain.analysis.ProjectTool
 import com.aicode.feature.apkanalysis.domain.ApkTool
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -19,7 +20,8 @@ class ToolSelectionTest {
         override suspend fun execute(args: Map<String, JsonElement>) = ToolResult.Success(JsonPrimitive(true))
     }
     private val basic = listOf("readFile", "editFile", "Bash", "mcp__demo__query", "plugin__demo__read")
-    private val all = listOf(LoadToolsTool()) + (basic + ProjectTool.ids + ApkTool.ids + engineeringReads + engineeringWrites + "runTests").map(::Stub)
+    private val all = listOf(LoadToolsTool()) + (basic + ProjectTool.ids + ApkTool.ids + engineeringReads + engineeringWrites +
+        "runTests" + DeviceToolsCatalog.names).map(::Stub)
     private val registry = ToolRegistry().apply { all.forEach { register(it.name, it) } }
     private fun args(vararg names: String) = mapOf("groups" to JsonArray(names.map(::JsonPrimitive)))
     private fun ToolSelection.names() = offered.map { it.name }
@@ -98,6 +100,37 @@ class ToolSelectionTest {
         }
     }
 
+    @Test fun deviceHintsAndNamesAreIndependentOfStaticAnalysis() {
+        val expected = ToolSelection(all, "hello").apply { activate(args("device")) }.names()
+        assertEquals(DeviceToolsCatalog.names, expected.toSet() - basic - "loadTools")
+        for (request in listOf("真机调试", "检查设备界面", "读取控件层级", "设备截图", "手机截图", "运行 Android UI test",
+            "physical Android device", "device screenshot") + DeviceToolsCatalog.names) {
+            assertEquals(request, expected, ToolSelection(all, request).names())
+        }
+        for (request in listOf("APK 静态分析", "反编译 demo.apk", "分析 crash.log", "Android SDK", "Compose UI", "test report")) {
+            assertTrue(request, ToolSelection(all, request).names().none { it in DeviceToolsCatalog.names })
+        }
+    }
+
+    @Test fun loadingDeviceOnlyAffectsTheNextRequestAndNeverAddsUnlistedTools() = runBlocking {
+        val limited = all.filter { it.name in setOf("loadTools", "readFile", "deviceInfo") }
+        val selection = ToolSelection(limited, "hello")
+        val batch = selection.offered
+        val load = registry.forInvocation("loadTools", batch)!!
+        assertTrue(load.description.contains("device=deviceInfo"))
+        assertFalse(load.description.contains("deviceAction"))
+        assertTrue(load.execute(args("device")) is ToolResult.Success)
+        assertNull(registry.forInvocation("deviceInfo", selection.offered))
+        selection.activate(args("device"))
+        assertNull(registry.forInvocation("deviceInfo", batch))
+        assertNotNull(registry.forInvocation("deviceInfo", selection.offered))
+        assertNull(registry.forInvocation("deviceAction", selection.offered))
+        assertEquals(selection.names(), selection.forContinuation(registry).names())
+        val unavailable = ToolSelection(all.filterNot { it.name in DeviceToolsCatalog.names }, "真机调试")
+        assertFalse(unavailable.offered.first().description.contains("device="))
+        assertTrue(unavailable.offered.first().execute(args("device")) is ToolResult.Error)
+    }
+
     @Test fun sourceQueriesRemainIndependentOfApkStudyTools() {
         for (request in listOf("用composeTree读取源码", "roomSchema 查看表", "Compose tree in Home.kt", "Room migrations", "检查 ANR 日志")) {
             val offered = ToolSelection(all, request).names()
@@ -125,7 +158,7 @@ class ToolSelectionTest {
         val selection = ToolSelection(all, "查看 Git 差异")
         assertTrue("gitDiff" in selection.names())
         assertFalse("apkInfo" in selection.names())
-        selection.activate(args("code", "apk", "android", "test", "edit"))
+        selection.activate(args("code", "apk", "android", "test", "edit", "device"))
         assertEquals(all.map { it.name }, selection.names())
         val explicit = ToolSelection(all, "用 roomSchema 看下数据库")
         assertTrue("roomSchema" in explicit.names())

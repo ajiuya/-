@@ -198,6 +198,43 @@ class ToolPermissionManagerTest {
     }
 
     @Test
+    fun deviceBindingCanReturnAnAlwaysChoiceWithoutSavingAGenericGrant() = runTest {
+        val request = request("device-binding", "session").copy(
+            toolName = "deviceSession", reviewInApp = true, allowDeviceSession = true,
+        )
+        assertTrue(request.canAllowSession)
+        assertNull(request.sessionGrant)
+        val pending = async { manager.awaitApproval(request) }
+        runCurrent()
+        manager.resolve(request.id, PermissionChoice.ALWAYS_SESSION)
+        assertEquals(PermissionChoice.ALWAYS_SESSION, pending.await())
+        assertNull(manager.pendingRequest.value)
+        assertTrue(manager.awaitingSessionIds.value.isEmpty())
+        coVerify(exactly = 0) { grants.allow(any(), any()) }
+    }
+
+    @Test
+    fun deviceBindingStillRequiresAnExplicitCapabilityAndNonBlankSession() = runTest {
+        rejectAfterInvalidSessionChoice(request("device-default", "session").copy(
+            toolName = "deviceSession", reviewInApp = true,
+        ))
+        for ((index, session) in listOf("", "  ").withIndex()) {
+            rejectAfterInvalidSessionChoice(request("device-blank-$index", session).copy(
+                toolName = "deviceSession", reviewInApp = true, allowDeviceSession = true,
+            ))
+        }
+    }
+
+    @Test
+    fun deviceBindingCapabilityCannotEnableSessionApprovalForOtherTools() = runTest {
+        for (tool in listOf("deviceInstall", "Shizuku", "Root", "Bash", "submitPlan")) {
+            rejectAfterInvalidSessionChoice(request("device-capability-$tool", "session").copy(
+                toolName = tool, reviewInApp = true, allowDeviceSession = true,
+            ))
+        }
+    }
+
+    @Test
     fun hostWriteSessionRegression_alwaysChoiceWaitsForWorkflowValidationBeforeSavingWideGrant() = runTest {
         for ((index, tool) in listOf("Root", "Bash").withIndex()) {
             val grant = ToolPermissionManager.HOST_WRITE_GRANT_PREFIX + "$tool-source-epoch"

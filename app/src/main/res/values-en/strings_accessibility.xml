@@ -2,6 +2,6 @@
 <resources>
     <string name="settings_accessibility_service">Accessibility service</string>
     <string name="settings_accessibility_service_hint">Select %1$s in the system accessibility settings to turn the service on or off.</string>
-    <string name="accessibility_service_description">The workbench shows the status of this service under App permissions. You can turn it off at any time in system settings.</string>
+    <string name="accessibility_service_description">Only for UI testing of a target app that you explicitly authorize and bind. No UI is read or collected by default. During a test, the service can read the foreground target UI, capture its window, and perform clicks, node scrolling, text entry, and Back. UI text and screenshots may be sent to your chosen AI provider. Collection and actions are refused on locked or sensitive screens or when scope cannot be verified. End the test session or turn off the service in system settings at any time.</string>
     <string name="accessibility_settings_unavailable">Could not open accessibility settings. Search for accessibility in your system settings.</string>
 </resources>

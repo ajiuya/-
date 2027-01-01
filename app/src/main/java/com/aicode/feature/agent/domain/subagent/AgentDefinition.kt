@@ -1,11 +1,13 @@
 package com.aicode.feature.agent.domain.subagent
 
 import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.deviceToolsById
 import com.aicode.feature.agent.domain.tool.engineeringReads
 import com.aicode.feature.agent.domain.tool.engineeringWrites
 import com.aicode.feature.agent.domain.tool.engineering.commandTools
 import com.aicode.feature.agent.domain.plugin.PluginDefinitionOrigin
 import com.aicode.feature.apkanalysis.domain.ApkTool
+import com.aicode.feature.devicedebug.domain.DeviceToolsCatalog
 
 /** 子代理定义的来源作用域。 */
 enum class AgentDefinitionScope { GLOBAL, PROJECT, PLUGIN }
@@ -90,7 +92,16 @@ data class AgentDefinition(
     /** 该定义是否允许 [toolName]：[filterToolNames] 与 [capabilitySummary] 共用同一判定，不维护第二套配置。 */
     fun allowsTool(toolName: String): Boolean =
         !isDenied(toolName) && (allowedTools.isEmpty() || allowedTools.any { matches(it, toolName) }) &&
-            !(toolName in commandTools && isDenied("Bash")) && !(toolName in engineeringWrites && isDenied("editFile"))
+            !(toolName in commandTools && isDenied("Bash")) && !(toolName in engineeringWrites && isDenied("editFile")) &&
+            allowsDeviceTool(toolName)
+
+    private fun allowsDeviceTool(toolName: String): Boolean {
+        val name = deviceToolsById[toolName.lowercase()] ?: return true
+        if (name in DeviceToolsCatalog.hostCommands && isDenied("Shizuku")) return false
+        if (name in DEVICE_READS && isDenied("readFile")) return false
+        if (name in DeviceToolsCatalog.controls && (isDenied("editFile") || isDenied("writeFile"))) return false
+        return true
+    }
 
     /** [toolName] 是否被黑名单（含通配）命中。 */
     private fun isDenied(toolName: String): Boolean =
@@ -129,9 +140,10 @@ data class AgentDefinition(
          * browser 归入写组：浏览器自动化会修改页面状态。
          * MCP 动态工具（`mcp__*`）性质未知，不归组——定义绑定 MCP 时以描述文本为准。
          */
-        private val READ_TOOLS = setOf("readFile", "list", "search", "viewImage") + ApkTool.ids + ProjectTool.ids + engineeringReads
-        private val WRITE_TOOLS = setOf("writeFile", "editFile", "generateImage", "browser") + engineeringWrites
-        private val EXEC_TOOLS = setOf("Bash", "terminal", "Shizuku", "runTests")
+        private val DEVICE_READS = DeviceToolsCatalog.reads + "deviceInstall"
+        private val READ_TOOLS = setOf("readFile", "list", "search", "viewImage") + ApkTool.ids + ProjectTool.ids + engineeringReads + DEVICE_READS
+        private val WRITE_TOOLS = setOf("writeFile", "editFile", "generateImage", "browser") + engineeringWrites + DeviceToolsCatalog.controls
+        private val EXEC_TOOLS = setOf("Bash", "terminal", "Shizuku", "runTests") + DeviceToolsCatalog.hostCommands
     }
 }
 

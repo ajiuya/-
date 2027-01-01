@@ -123,6 +123,72 @@ class ShizukuManagerTest {
     }
 
     @Test
+    fun stableIdentityRefreshesKeepTheSameGeneration() {
+        val manager = ShizukuManager(context)
+        val identity = requireNotNull(manager.identity.value)
+        val generation = manager.identityGeneration
+        assertTrue(generation > 0)
+        repeat(3) {
+            manager.refreshState()
+            assertEquals(identity, manager.identity.value)
+            assertEquals(generation, manager.identityGeneration)
+        }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
+    fun identityGenerationRecordsAnUnavailableRoundTripWithoutAConsumer() {
+        binderAlive = false
+        val manager = ShizukuManager(context)
+        val unavailable = manager.identityGeneration
+        assertNull(manager.identity.value)
+        repeat(3) {
+            manager.refreshState()
+            assertEquals(unavailable, manager.identityGeneration)
+        }
+        binderAlive = true
+        binderReceivedListener.captured.onBinderReceived()
+        assertEquals(2000, manager.identity.value?.uid)
+        val connected = manager.identityGeneration
+        assertTrue(connected > unavailable)
+        binderAlive = false
+        binderDeadListener.captured.onBinderDead()
+        assertNull(manager.identity.value)
+        val disconnected = manager.identityGeneration
+        assertTrue(disconnected > connected)
+        repeat(3) {
+            manager.refreshState()
+            assertNull(manager.identity.value)
+            assertEquals(disconnected, manager.identityGeneration)
+        }
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+        verify(exactly = 0) { Shizuku.requestPermission(any()) }
+    }
+
+    @Test
+    fun uidAndPermissionChangesAdvanceIdentityGeneration() {
+        val manager = ShizukuManager(context)
+        val shell = manager.identityGeneration
+        uid = 0
+        manager.refreshState()
+        val root = manager.identityGeneration
+        assertTrue(root > shell)
+        assertEquals(0, manager.identity.value?.uid)
+        granted = false
+        permissionResultListener.captured.onRequestPermissionResult(1001, PackageManager.PERMISSION_DENIED)
+        val denied = manager.identityGeneration
+        assertTrue(denied > root)
+        assertNull(manager.identity.value)
+        manager.refreshState()
+        assertEquals(denied, manager.identityGeneration)
+        granted = true
+        permissionResultListener.captured.onRequestPermissionResult(1001, PackageManager.PERMISSION_GRANTED)
+        assertTrue(manager.identityGeneration > denied)
+        assertEquals(0, manager.identity.value?.uid)
+        verify(exactly = 0) { Shizuku.bindUserService(any(), any()) }
+    }
+
+    @Test
     fun unknownUidFailsClosedEvenIfPermissionWasGranted() {
         uidUnknown = true
         val manager = ShizukuManager(context)
