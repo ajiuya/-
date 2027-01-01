@@ -20,11 +20,11 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -88,25 +88,89 @@ class ApkAsyncTraceTest {
         assertTrue(async(bytes, "section" to "coroutines").rows().isEmpty())
     }
 
-    @Test fun oversizedIndexedDexCannotConsumeTheDecodableCallbackBudget() {
+    @Test fun largeIndexedDexAndLaterSmallDexShareTheCallbackBudget() {
         val code = listOf(allocate(task, 0), init(task, 0),
             ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0, post), end)
         val many = dex(cls(main, *Array(512) { method(main, "post$it", 2, code, listOf(handler)) }))
-        val large = many.copyOf(MAX_DEX_BYTES.toInt() + 4)
-        ByteBuffer.wrap(large).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(32, large.size)
-            putInt(104, large.size - getInt(108))
-        }
+        val large = ValueTraceDex.large(many)
         val later = dex(cls("Lsample/Later;", method("Lsample/Later;", "dispatch", 2, code, listOf(handler))))
         fun sample(first: ByteArray) = apk("classes.dex" to first, "classes2.dex" to later, "classes3.dex" to targets)
         val result = async(sample(large))
         assertEquals("3", result.value("dexScanned"))
         assertEquals("false", result.value("complete"))
-        assertTrue(result.getValue("gaps").toString().contains("trace_dex_limit"))
-        assertEquals("sample.Task", result.rows().single().callback().value("className"))
-        val filtered = async(sample(many), "query" to "sample.Later")
+        assertEquals("2", result.value("dexDecoded"))
+        assertEquals("512", result.value("decodedMethods"))
+        assertTrue(result.getValue("gaps").toString().contains("async_method_limit"))
+        assertFalse(result.getValue("gaps").toString().contains("trace_dex_limit"))
+        assertEquals(listOf("sample.Screen", "sample.Later"), result.rows().take(2).map { it.value("className") })
+        assertTrue(result.rows().all { it.callback().value("className") == "sample.Task" && it.value("unresolved") == "false" })
+        assertEquals("classes3.dex", result.rows().first().callback().value("dex"))
+        val small = sample(many)
+        val filtered = async(small, "query" to "sample.Later")
         assertEquals("true", filtered.value("budgetReached"))
         assertEquals("sample.Later", filtered.rows().single().value("className"))
+        assertEquals("512", filtered.value("nextCandidate"))
+        val cursor = arrayOf("startCandidate" to filtered.getValue("nextCandidate"),
+            "expectedSha256" to filtered.getValue("sha256"), "expectedSetSha256" to filtered.getValue("setSha256"))
+        val rest = async(small, "query" to "sample.Later", *cursor)
+        assertEquals("1", rest.value("decodedMethods"))
+        assertEquals("3", rest.value("candidateCacheHits"))
+        assertEquals("null", rest.value("nextCandidate"))
+        assertTrue(rest.rows().isEmpty())
+        assertThrows(ApkSourceChanged::class.java) { async(small, "query" to "sample.Task", *cursor) }
+        ApkIndexCache.clear(cache.root)
+        assertEquals("0", async(small, "query" to "sample.Later", *cursor).value("candidateCacheHits"))
+    }
+
+    @Test fun usesOnlyVerifiedAliasesAndKeepsResidualRegistersSeparateFromTheOriginalSignature() {
+        val code = dex(cls(main, method(main, "a", 2, listOf(
+            allocate(task, 0), init(task, 0),
+            ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0, post), end,
+        ), listOf(handler))))
+        val marker = DexCodeFixture.dexCode(insns = intArrayOf(14), extraStrings = listOf("""~~R8{"pg-map-id":"async"}""")).bytes
+        val bytes = apk("classes.dex" to code, "classes2.dex" to targets, "classes3.dex" to marker)
+        val mapping = """demo.Owner -> sample.Screen:
+            |    void dispatch(android.os.Handler,int) -> a
+            |      # {"id":"com.android.tools.r8.residualsignature","signature":"(Landroid/os/Handler;)V"}
+        """.trimMargin()
+        fun result(symbols: String, query: String = "demo.Owner") = requireNotNull(ApkQuery.parse(ApkTool.ASYNC_TRACE, buildJsonObject {
+            put("path", "~/workspace/sample.apk")
+            put("mappingPath", "~/workspace/sample.map")
+            put("query", query)
+        })).inspect(cache.root, { bytes.inputStream() }, {}, openMapping = { symbols.byteInputStream() }) { null }
+        val unverified = result(mapping)
+        assertTrue(unverified.rows().isEmpty())
+        assertEquals("false", unverified.value("complete"))
+        assertTrue(unverified.getValue("gaps").toString().contains("unverified_build"))
+        assertFalse("originalClass" in result(mapping, "sample.Screen").rows().single())
+        val symbols = "# pg_map_id: async\n$mapping"
+        val first = result(symbols)
+        val row = first.rows().single()
+        assertEquals("id_match", first.value("mappingMatch"))
+        assertEquals("($handler)V", row.value("descriptor"))
+        assertEquals("(${handler}I)V", row.value("originalDescriptor"))
+        assertEquals("dispatch", row.value("originalMember"))
+        assertEquals("0", row.value("register"))
+        val warm = result(symbols)
+        assertEquals("0", warm.value("candidateCacheHits"))
+        assertEquals(first.rows(), warm.rows())
+        ApkIndexCache.clear(cache.root)
+        assertEquals(first.rows(), result(symbols).rows())
+    }
+
+    @Test fun mappedBranchAlternativesDoNotInventOneLinearCallbackOrIncludeDeadCalls() {
+        val other = "Lsample/Alt;"
+        val call = ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 1, 0, 0, 0, 0, post)
+        val code = dex(cls(main, method(main, "dispatch", 3, listOf(
+            ImmutableInstruction21t(Opcode.IF_EQZ, 2, 8), allocate(task, 0), init(task, 0),
+            ImmutableInstruction10t(Opcode.GOTO, 6), allocate(other, 0), init(other, 0), call, end, call, end,
+        ), listOf(handler, "I"))), cls(other, method(other, "run", 1, listOf(end), static = false), interfaces = listOf(runnable)))
+        val result = async(apk("classes.dex" to ValueTraceDex.large(code), "classes2.dex" to targets))
+        assertEquals("1", result.value("decodedMethods"))
+        assertEquals("1", result.value("dexDecoded"))
+        assertEquals(2, result.rows().size)
+        assertEquals(setOf("sample.Task", "sample.Alt"), result.rows().map { it.callback().value("className") }.toSet())
+        assertTrue(result.rows().all { it.value("ambiguous") == "true" && it.value("address") == "13" })
     }
 
     @Test fun linksDefaultCoroutineAndFlowCollectorViaPrototypeAndUpstreamMoveResult() {

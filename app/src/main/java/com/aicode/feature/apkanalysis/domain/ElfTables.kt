@@ -51,6 +51,29 @@ internal class ElfTables(
         return ElfSection(u32(at), type, start, size, data.getInt(at + if (wide) 40 else 24), word(at + if (wide) 56 else 36))
     }
 
+    internal fun uncompressedDebugSection(id: Int): ByteBuffer? {
+        val item = section(id)
+        if (item.type != 1 || item.size == 0L) throw InvalidApk()
+        val flagsAt = sectionStart + id * sectionStride + 8
+        val flags = if (wide) data.getLong(flagsAt) else u32(flagsAt)
+        if (flags and 0x800L != 0L) return null
+        val end = item.offset + item.size.toInt()
+        fun overlaps(start: Int, size: Long) = size > 0 && start < end && item.offset < start + size
+        if (item.offset < (if (wide) 64 else 52) || overlaps(sectionStart, header.sectionHeaders.toLong() * sectionStride) ||
+            overlaps(offset(if (wide) 32 else 28, 0), header.programHeaders.toLong() * u16(if (wide) 54 else 42))) throw InvalidApk()
+        repeat(header.sectionHeaders) { index ->
+            if (index % 128 == 0) checkpoint()
+            if (index != id) {
+                val other = section(index)
+                if (other.type != 8 && overlaps(other.offset, other.size)) throw InvalidApk()
+            }
+        }
+        val view = data.duplicate()
+        view.position(item.offset)
+        view.limit(end)
+        return view.slice().order(data.order())
+    }
+
     internal fun text(pool: ElfSection, index: Long): String {
         if (pool.type != 3 || index !in 0 until pool.size) throw InvalidApk()
         val start = pool.offset + index.toInt()

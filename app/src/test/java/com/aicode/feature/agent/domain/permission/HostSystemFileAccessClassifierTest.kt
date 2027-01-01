@@ -350,7 +350,9 @@ class HostSystemFileAccessClassifierTest {
             ), Namespace.HOST)
             val targets = mutableSetOf("READ:/system/demo.apk")
             if (tool in setOf("apkDiff", "apkMethodDiff", "apkSizeDiff", "apkRegressionTrace")) targets.add("READ:/system/old.apk")
-            if (tool in setOf("apkCrashTrace", "apkSourceLink")) targets.add("READ:/system/mapping.txt")
+            if (tool in setOf("apkCrashTrace", "apkSourceLink", "apkKotlin", "apkComposeTree", "apkAsyncTrace")) {
+                targets.add("READ:/system/mapping.txt")
+            }
             if (tool in setOf("apkSplit", "apkSplitView")) targets.add("READ:/system/other.apk")
             if (tool in setOf("apkAnrTrace", "apkThreadGraph", "apkMemoryProfile", "apkPerformanceTrace")) targets.add("READ:/system/report.txt")
             if (tool == "apkSourceLink") targets.add("READ:/system/App.kt")

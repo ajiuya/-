@@ -2,6 +2,7 @@ package com.aicode.feature.apkanalysis.domain
 
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import java.util.BitSet
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -162,22 +163,61 @@ private class Registration(
     val operand: ValueOperand, val upstream: ValueOperand?,
 )
 
+private fun R8Aliases.asyncTarget(key: MethodKey): AsyncSpec? {
+    val typed = types(key)
+    val owner = typed.owner
+    return if (owner.startsWith("kotlinx.coroutines.") || owner == continuation.type ||
+        owner.startsWith("androidx.lifecycle.") || owner == "retrofit2.Call" || owner == "okhttp3.Call") {
+        method(key).asyncSpec()
+    } else typed.asyncSpec()
+}
+
+// Only immutable method bitsets survive a query. The full input set is hashed again before every lookup.
+internal object AsyncCandidateCache {
+    class Selection(val preferred: BitSet, val others: BitSet, val calls: Int, val names: Int) {
+        val created = System.nanoTime()
+    }
+
+    private val entries = object : LinkedHashMap<String, Selection>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Selection>?) = size > 64
+    }
+
+    @Synchronized fun get(key: String): Selection? {
+        val cached = entries[key] ?: return null
+        if (System.nanoTime() - cached.created in 0L..1_800_000_000_000L) return cached
+        entries.remove(key)
+        return null
+    }
+
+    @Synchronized fun put(key: String, value: Selection) { entries[key] = value }
+    @Synchronized fun clear() = entries.clear()
+}
+
 internal fun ApkStudy.asyncTrace() {
-    val preferred = mutableListOf<ValueLocation>()
-    val others = mutableListOf<ValueLocation>()
+    val preferred = linkedMapOf<DexAnalysisIndex, BitSet>()
+    val others = linkedMapOf<DexAnalysisIndex, BitSet>()
     val query = request.query
-    val dexSizes = archive.dex.associate { it.file.path to it.file.bytes }
     var names = 48_000_000
     var calls = 2_000_000
     for (part in parts) {
         checkpoint()
         if (!part.callsComplete || !part.classesComplete) page.skip(part.dex, "partial_references")
         page.dynamicCalls += part.dynamicCalls
-        // Large DEX shards are indexable but cannot supply method bodies to ValueDecoder.
-        if (dexSizes.getValue(part.dex) > MAX_DEX_BYTES) {
-            page.skip(part.dex, "trace_dex_limit")
+        // Mapped shards share an alias lookup budget that cannot be replayed from a bitset.
+        val key = setHash?.takeIf { request.mappingPath == null && page.reusable }?.let { "$it:${request.startDex}:${part.dex}" }
+        val cached = key?.let(AsyncCandidateCache::get)
+        if (cached != null && calls >= cached.calls && names >= cached.names) {
+            calls -= cached.calls
+            names -= cached.names
+            if (!cached.preferred.isEmpty) preferred[part] = cached.preferred
+            if (!cached.others.isEmpty) others[part] = cached.others
+            page.candidateCacheHits++
             continue
         }
+        val beforeCalls = calls
+        val beforeNames = names
+        val preferredIds = BitSet(part.count)
+        val otherIds = BitSet(part.count)
         val candidates = arrayOfNulls<Boolean>(part.count)
         val selected = BooleanArray(part.count)
         part.sites(strings = false) { id, _, opcode, target, _ ->
@@ -185,37 +225,81 @@ internal fun ApkStudy.asyncTrace() {
             val match = candidates[target] ?: run {
                 val key = part.method(target)
                 names -= key.owner.length + key.name.length + key.descriptor.length
-                (key.asyncSpec()?.accepts(request.section) == true).also { candidates[target] = it }
+                (aliases.asyncTarget(key)?.accepts(request.section) == true).also { candidates[target] = it }
             }
             if (!match) return@sites
             selected[id] = true
-            if (preferred.size == ASYNC_MAX_METHODS || query.isEmpty() && others.size == ASYNC_MAX_METHODS) {
-                page.skip(part.dex, "async_method_limit")
-                return@sites
+            val prioritized = if (query.isEmpty()) false else {
+                val caller = part.method(id)
+                names -= caller.owner.length + caller.name.length + caller.descriptor.length
+                caller.owner.contains(query, true) || caller.name.contains(query, true) || aliases.owner(caller.owner).contains(query, true)
             }
-            val caller = part.method(id)
-            names -= caller.owner.length + caller.name.length + caller.descriptor.length
-            val prioritized = query.isNotEmpty() && (caller.owner.contains(query, true) || caller.name.contains(query, true))
-            if (preferred.size + others.size == ASYNC_MAX_METHODS) {
-                if (!prioritized) {
-                    page.skip(part.dex, "async_method_limit")
-                    return@sites
-                }
-                page.skip(others.removeAt(others.lastIndex).dex, "async_method_limit")
-            }
-            val location = ValueLocation(part.dex, id, caller)
-            if (prioritized) preferred.add(location) else others.add(location)
+            if (prioritized) preferredIds.set(id) else otherIds.set(id)
         }
         if (names < 0 || calls < 0) {
             page.skip(part.dex, "async_scan_limit")
-            break
+            val shard = archive.dex.indexOfFirst { it.file.path == part.dex }
+            if (shard > request.startDex) {
+                page.nextDex = shard
+                break
+            }
+            page.nextDex = (shard + 1).takeIf { it < archive.dex.size }
+        }
+        if (!preferredIds.isEmpty) preferred[part] = preferredIds
+        if (!otherIds.isEmpty) others[part] = otherIds
+        if (names < 0 || calls < 0) break
+        if (key != null && page.reusable) {
+            checkpoint()
+            AsyncCandidateCache.put(key, AsyncCandidateCache.Selection(preferredIds, otherIds, beforeCalls - calls, beforeNames - names))
+        }
+    }
+    // Interleave DEX shards so that a dense first shard cannot starve later callers.
+    val wanted = mutableListOf<ValueLocation>()
+    var position = 0
+    for (group in listOf(preferred, others)) {
+        val active = group.mapValuesTo(linkedMapOf()) { it.value.nextSetBit(0) }
+        while (active.isNotEmpty() && page.nextCandidate == null) {
+            checkpoint()
+            val iterator = active.entries.iterator()
+            while (iterator.hasNext()) {
+                val cursor = iterator.next()
+                val part = cursor.key
+                val id = cursor.value
+                if (position >= request.startCandidate) {
+                    if (wanted.size == ASYNC_MAX_METHODS) {
+                        page.nextCandidate = position
+                        page.skip(part.dex, "async_method_limit")
+                        break
+                    }
+                    wanted.add(ValueLocation(part.dex, id, part.method(id)))
+                }
+                position++
+                val next = group.getValue(part).nextSetBit(id + 1)
+                if (next < 0) iterator.remove() else cursor.setValue(next)
+            }
+        }
+    }
+    if (wanted.isEmpty()) {
+        if (request.startCandidate > 0) throw InvalidDexPosition()
+        page.unrecognized(if (request.section == "coroutines") "coroutine_abi_unavailable" else "async_contract_unavailable")
+        return
+    }
+    val order = wanted.withIndex().associate { it.value to it.index }
+    var boundary = wanted.size
+    fun defer(location: ValueLocation) {
+        // Advance past a first candidate that exceeds even a fresh budget; keep its explicit gap.
+        val next = order.getValue(location).coerceAtLeast(1)
+        if (next < boundary) {
+            boundary = next
+            page.nextCandidate = request.startCandidate + next
         }
     }
     val sites = mutableListOf<Registration>()
-    ValueDecoder(this).decode(preferred + others) { body ->
+    ValueDecoder(this).decode(wanted, ::defer) { body ->
+        if (order.getValue(body.location) >= boundary) return@decode
         for (call in body.calls) {
             checkpoint()
-            val spec = call.target.asyncSpec() ?: continue
+            val spec = aliases.asyncTarget(call.target) ?: continue
             if (!spec.accepts(request.section)) continue
             val index = if (spec.parameter == LAST_PARAMETER) call.arguments.lastIndex else spec.parameter
             fun value(slot: Int) = if (slot == RECEIVER) call.receiver else call.arguments.getOrNull(slot)
@@ -226,11 +310,13 @@ internal fun ApkStudy.asyncTrace() {
             }
             if (sites.size >= ASYNC_MAX_SITES) {
                 page.skip(body.location.dex, "async_site_limit")
+                defer(body.location)
                 break
             }
             sites.add(Registration(body.location, call, spec, index, operand, spec.upstream?.let(::value)))
         }
     }
+    sites.removeAll { order.getValue(it.caller) >= boundary }
     val callbacks = CallbackIndex(this)
     callbacks.collect(sites)
     for (site in sites) {
@@ -288,13 +374,16 @@ private class CallbackIndex(private val study: ApkStudy) {
         for (part in study.parts) {
             study.checkpoint()
             part.methods(hashes) { id, key, flags ->
-                if (flags == -1 || key.owner !in types || (key.name to key.descriptor) !in contracts ||
-                    AccessFlags.STATIC.isSet(flags) || AccessFlags.PRIVATE.isSet(flags) || part.codeOffset(id) <= 0) return@methods
+                if (flags == -1 || key.owner !in types || AccessFlags.STATIC.isSet(flags) ||
+                    AccessFlags.PRIVATE.isSet(flags) || part.codeOffset(id) <= 0) return@methods
+                val original = study.aliases.method(key)
+                if ((original.name to original.descriptor) !in contracts) return@methods
+                val contractKey = original.copy(owner = key.owner)
                 if (methods.size >= 8192) {
                     page.skip(part.dex, "callback_method_limit")
                     return@methods
                 }
-                if (methods.put(key, ValueLocation(part.dex, id, key)) != null) {
+                if (methods.put(contractKey, ValueLocation(part.dex, id, key)) != null) {
                     duplicates.add(key.owner)
                     page.ambiguous = true
                     page.skip(part.dex, "ambiguous_callback_method")
@@ -320,45 +409,50 @@ private class CallbackIndex(private val study: ApkStudy) {
                 queue.add(parent)
             }
         }
-        val suspendBase = seen.any { it in suspendBases }
+        val names = seen.mapTo(hashSetOf(), study.aliases::owner)
+        val suspendBase = names.any { it in suspendBases }
         if (contract == continuation && suspendBase || (contract == function2 || contract == function3) &&
-            contract.type in seen && suspendBase) {
+            contract.type in names && suspendBase) {
             methods[MethodKey(type, "invokeSuspend", SUSPEND_SIGNATURE)]?.let { return it }
         }
-        if (contract.type !in seen && !(contract == runnable && "java.lang.Thread" in seen)) return null
+        if (contract.type !in names && !(contract == runnable && "java.lang.Thread" in names)) return null
         return methods[MethodKey(type, contract.method, contract.descriptor)]
     }
 
     fun emit(site: Registration) {
         val query = study.request.query
         fun String.hit() = contains(query, ignoreCase = true)
-        fun MethodKey.hit() = owner.hit() || name.hit() || descriptor.hit()
+        fun MethodKey.nameHit() = owner.hit() || name.hit()
+        fun MethodKey.hit() = nameHit() || descriptor.hit()
         val contract = site.spec.contract
         val call = site.call
         val operand = site.operand
-        val match = query.isEmpty() || site.spec.kind.hit() || site.caller.key.owner.hit() || site.caller.key.name.hit() ||
-            call.target.hit() || contract.type.hit() || contract.method.hit()
+        val match = query.isEmpty() || site.spec.kind.hit() || site.caller.key.nameHit() || call.target.hit() ||
+            contract.type.hit() || contract.method.hit() || study.aliases.method(site.caller.key).nameHit() ||
+            study.aliases.method(call.target).hit()
         val types = operand.sources.mapNotNull { it.type }.distinct()
         val matches = types.mapNotNull { type -> target(type, contract) }.distinct()
         val unresolved = matches.size != types.size || operand.unknown || operand.sources.any { it.type == null }
         if (unresolved) page.skip(site.caller.dex, "unresolved_callback")
         fun row(callback: ValueLocation?) {
-            if (!match && (if (callback != null) !callback.key.hit() else types.none { it.hit() })) return
+            if (!match && (if (callback != null) !callback.key.hit() && !study.aliases.method(callback.key).hit()
+                    else types.none { it.hit() || study.aliases.owner(it).hit() })) return
             page.add {
                 valueLocation(site.caller)
+                mappedMethod(site.caller.key, study.aliases)
                 put("kind", site.spec.kind)
                 put("candidate", true)
                 put("addressUnit", "code_unit")
                 put("address", call.address)
                 put("opcode", call.opcode.toString())
-                put("callee", buildJsonObject { methodFields(call.target) })
+                put("callee", buildJsonObject { methodFields(call.target); mappedMethod(call.target, study.aliases) })
                 put("contract", contract.type)
                 put("callbackOperand", if (site.index == RECEIVER) "receiver" else "argument")
                 if (site.index >= 0) put("parameterIndex", site.index)
                 valueEvidence(operand, includeTypes = true)
                 if (site.upstream != null) put("upstream", buildJsonObject { valueEvidence(site.upstream) })
                 if (callback != null) {
-                    put("callback", buildJsonObject { valueLocation(callback) })
+                    put("callback", buildJsonObject { valueLocation(callback); mappedMethod(callback.key, study.aliases) })
                     val allocation = operand.sources.any { it.type == callback.key.owner && it.opcode == Opcode.NEW_INSTANCE }
                     put("evidence", if (allocation) "invoke_allocation_and_callback_contract" else "invoke_declared_type_and_callback_contract")
                 } else put("evidence", "invoke_and_callback_prototype")

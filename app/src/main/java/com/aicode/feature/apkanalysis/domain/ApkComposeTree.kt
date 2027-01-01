@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 private const val COMPOSER_TYPE = "Landroidx/compose/runtime/Composer;"
+private const val COMPOSER_IMPL = "Landroidx/compose/runtime/ComposerImpl;"
 private const val COMPOSABLE = "Landroidx/compose/runtime/Composable;"
 private const val COMPOSABLE_LAMBDA = "Landroidx/compose/runtime/internal/ComposableLambda;"
 private const val LAMBDA_FACTORIES = "Landroidx/compose/runtime/internal/ComposableLambdaKt;"
@@ -107,10 +108,11 @@ private fun String.functionArity(): Int? {
     return substring(FUNCTION_TYPE.length, lastIndex).toIntOrNull()?.takeIf { it in 0..22 }
 }
 
-private fun MethodKey.composerAbi(): Boolean {
-    if (name.startsWith('<') || COMPOSER_TYPE !in descriptor || owner == "androidx.compose.runtime.internal.ComposableLambdaKt") return false
+private fun MethodKey.composerAbi(mappedImpl: Boolean = false): Boolean {
+    val type = if (mappedImpl) COMPOSER_IMPL else COMPOSER_TYPE
+    if (name.startsWith('<') || type !in descriptor || owner == "androidx.compose.runtime.internal.ComposableLambdaKt") return false
     val params = descriptor.uiParameters()
-    val index = params.lastIndexOf(COMPOSER_TYPE)
+    val index = params.lastIndexOf(type)
     return index >= 0 && index < params.lastIndex && (index + 1..params.lastIndex).all { params[it] == "I" }
 }
 
@@ -125,16 +127,19 @@ private fun MethodKey.contentHost(): Boolean = when (owner) {
     else -> false
 }
 
-private fun UiArguments.unwrapLambda(at: Int): UiOrigin? {
+private fun UiArguments.unwrapLambda(at: Int, aliases: R8Aliases): UiOrigin? {
     val call = graph.instructions[at] as? ReferenceInstruction ?: return null
     if (call.opcode != Opcode.INVOKE_STATIC && call.opcode != Opcode.INVOKE_STATIC_RANGE) return null
-    val factory = call.reference as? MethodReference ?: return null
-    if (factory.definingClass != LAMBDA_FACTORIES || factory.returnType != COMPOSABLE_LAMBDA) return null
+    val reference = call.reference as? MethodReference ?: return null
+    if (aliases.descriptor(reference.definingClass) != LAMBDA_FACTORIES ||
+        aliases.descriptor(reference.returnType) != COMPOSABLE_LAMBDA) return null
+    val factory = aliases.method(MethodKey(methodDescriptorToName(reference.definingClass) ?: return null,
+        reference.name, reference.descriptor()))
     val objectType = "Ljava/lang/Object;"
     val slot = when (factory.name) {
-        "rememberComposableLambda" -> if (factory.descriptor() == "(IZ$objectType${COMPOSER_TYPE}I)$COMPOSABLE_LAMBDA") 2 else return null
-        "composableLambdaInstance" -> if (factory.descriptor() == "(IZ$objectType)$COMPOSABLE_LAMBDA") 2 else return null
-        "composableLambda" -> if (factory.descriptor() == "(${COMPOSER_TYPE}IZ$objectType)$COMPOSABLE_LAMBDA") 3 else return null
+        "rememberComposableLambda" -> if (factory.descriptor == "(IZ$objectType${COMPOSER_TYPE}I)$COMPOSABLE_LAMBDA") 2 else return null
+        "composableLambdaInstance" -> if (factory.descriptor == "(IZ$objectType)$COMPOSABLE_LAMBDA") 2 else return null
+        "composableLambda" -> if (factory.descriptor == "(${COMPOSER_TYPE}IZ$objectType)$COMPOSABLE_LAMBDA") 3 else return null
         else -> return null
     }
     return origin(at, slot)
@@ -144,6 +149,17 @@ private class Composition(private val study: ApkStudy) {
     private val page = study.page
     private val request = study.request
     private val checkpoint = study.checkpoint
+    private val aliases = study.aliases
+    private val owners = request.className?.let(aliases::compiledNames)
+
+    private fun abiEvidence(key: MethodKey, typed: MethodKey): String? {
+        if (typed.composerAbi()) return "composer_and_changed_mask"
+        if (typed.descriptor == key.descriptor || !typed.composerAbi(mappedImpl = true)) return null
+        val composer = key.descriptor.uiParameters().lastOrNull { it != "I" } ?: return null
+        return if (composer != COMPOSER_IMPL && aliases.descriptor(composer) == COMPOSER_IMPL)
+            "mapped_composer_impl_mask_candidate" else null
+    }
+
     private val nodes = linkedMapOf<MethodKey, ComposeNode>()
     private val duplicates = hashSetOf<MethodKey>()
     private val lambdas = hashMapOf<String, MutableList<MethodKey>>()
@@ -173,18 +189,27 @@ private class Composition(private val study: ApkStudy) {
         if (!part.callsComplete) page.skip(part.dex, "partial_invokes")
         page.dynamicCalls += part.dynamicCalls
         val lambdaClasses = hashSetOf<String>()
+        val functionInterfaces = hashMapOf<String, String?>()
         part.relations { owner, parent, iface ->
-            if (!iface && parent == "kotlin.jvm.internal.Lambda" || iface && parent.startsWith("kotlin.jvm.functions.Function") &&
-                parent.dexDescriptor().functionArity() != null) lambdaClasses.add(owner)
+            val type = aliases.owner(parent)
+            if (!iface && type == "kotlin.jvm.internal.Lambda") lambdaClasses.add(owner)
+            if (iface && type.startsWith("kotlin.jvm.functions.Function") && type.dexDescriptor().functionArity() != null) {
+                lambdaClasses.add(owner)
+                if (study.mapping != null) functionInterfaces[owner] = if (owner in functionInterfaces) null else parent
+            }
         }
         part.methods { id, key, flags ->
             if (key.name.startsWith('<') || flags and 0x40 != 0) return@methods
-            val lambda = key.name == "invoke" && key.owner in lambdaClasses && flags and 8 == 0
-            val abi = key.composerAbi()
-            if (!abi && !lambda) return@methods
+            val typed = aliases.types(key)
+            val abi = abiEvidence(key, typed)
+            val lambda = key.owner in lambdaClasses && flags and 8 == 0 && (key.name == "invoke" ||
+                abi != null && aliases.method(key).name == "invoke" || functionInterfaces[key.owner]?.let { parent ->
+                    aliases.method(key.copy(owner = parent)).name == "invoke"
+                } == true)
+            if (abi == null && !lambda) return@methods
             val reason = when {
-                abi && lambda -> "function_class_and_composer_mask"
-                abi -> "composer_and_changed_mask"
+                lambda && abi == "composer_and_changed_mask" -> "function_class_and_composer_mask"
+                abi != null -> abi
                 else -> "function_class_invoke"
             }
             define(key, part.dex, id, if (lambda) "lambda" else "component", reason)
@@ -199,12 +224,12 @@ private class Composition(private val study: ApkStudy) {
                     if (method.accessFlags and 0x40 != 0) continue
                     val annotations = method.annotations
                     if (annotations.size > 128) throw ApkLimitExceeded()
-                    if (annotations.none { it.type == COMPOSABLE }) continue
+                    if (annotations.none { aliases.descriptor(it.type) == COMPOSABLE }) continue
                     val key = method.codeKey(methodDescriptorToName(cls.type) ?: throw InvalidApk())
                     if (key.name.startsWith('<')) continue
                     val existing = nodes[key]
                     define(key, part.dex, method.methodIndex, existing?.kind ?: "component",
-                        if (key.composerAbi()) "composable_annotation_and_composer_mask" else "composable_annotation")
+                        if (aliases.types(key).composerAbi()) "composable_annotation_and_composer_mask" else "composable_annotation")
                 }
             }
         }
@@ -228,10 +253,15 @@ private class Composition(private val study: ApkStudy) {
                 if (!known[target]) {
                     known[target] = true
                     val key = part.method(target)
-                    hosts[target] = key.contentHost()
-                    functions[target] = key.name == "invoke" && key.owner.startsWith("kotlin.jvm.functions.Function") &&
-                        key.owner.dexDescriptor().functionArity() != null
-                    if (hosts[target] || functions[target] || key in nodes || key.composerAbi()) {
+                    val typed = aliases.types(key)
+                    hosts[target] = when (typed.owner) {
+                        "androidx.activity.compose.ComponentActivityKt", "androidx.compose.ui.platform.ComposeView",
+                        "androidx.compose.runtime.Composition" -> aliases.method(key).contentHost()
+                        else -> false
+                    }
+                    functions[target] = typed.owner.startsWith("kotlin.jvm.functions.Function") &&
+                        typed.owner.dexDescriptor().functionArity() != null && aliases.method(key).name == "invoke"
+                    if (hosts[target] || functions[target] || key in nodes || abiEvidence(key, typed) != null) {
                         if (key.uiSymbol()) targets[target] = key else page.skip(part.dex, "unsupported_compose_symbol")
                     }
                 }
@@ -248,7 +278,8 @@ private class Composition(private val study: ApkStudy) {
                     val evidence = if (hosts[target]) "declared_set_content" else "declared_invoke"
                     add(ComposeEdge(caller, call, callee, evidence))
                 }
-                if (functions[target] || FUNCTION_TYPE in callee.descriptor || COMPOSABLE_LAMBDA in callee.descriptor) {
+                val signature = aliases.descriptor(callee.descriptor)
+                if (functions[target] || FUNCTION_TYPE in signature || COMPOSABLE_LAMBDA in signature) {
                     if (--budget.sites < 0) { page.budgetReached = true; return@sites }
                     byCaller.getOrPut(id) { mutableListOf() }.add(call)
                 }
@@ -256,8 +287,8 @@ private class Composition(private val study: ApkStudy) {
             study.uiArguments(part, byCaller, budget) { call, flow ->
                 if (argumentChecks <= 0 || remaining < 0) { page.budgetReached = true; return@uiArguments }
                 val caller = callers[call.caller] ?: return@uiArguments
-                val target = call.target
-                if (target.name == "invoke" && !call.static && target.owner.dexDescriptor().functionArity() != null) {
+                val target = aliases.types(call.target)
+                if (!call.static && target.owner.dexDescriptor().functionArity() != null && aliases.method(call.target).name == "invoke") {
                     bind(caller, call, flow, -1, target.owner.dexDescriptor())
                 } else for ((index, type) in target.descriptor.uiParameters().withIndex()) {
                     if (--argumentChecks < 0) { page.budgetReached = true; break }
@@ -282,7 +313,7 @@ private class Composition(private val study: ApkStudy) {
         fun unresolved() = page.skip(caller.dex, "unresolved_lambda_dispatch")
         val argument = flow.origin(call.address, slot) ?: return unresolved()
         val wrapper = argument.producer
-        val origin = if (wrapper == null) argument else flow.unwrapLambda(wrapper) ?: return unresolved()
+        val origin = if (wrapper == null) argument else flow.unwrapLambda(wrapper, aliases) ?: return unresolved()
         val raw = when (origin.instruction.opcode) {
             Opcode.NEW_INSTANCE -> (origin.reference as? TypeReference)?.type
             Opcode.SGET_OBJECT -> (origin.reference as? FieldReference)?.type
@@ -306,12 +337,17 @@ private class Composition(private val study: ApkStudy) {
     }
 
     fun output() {
+        if (nodes.values.none { it.evidence != "function_class_invoke" }) {
+            page.unrecognized("compose_abi_unavailable")
+            return
+        }
         val selected = linkedSetOf<MethodKey>()
         fun select(hosts: Boolean) {
             for ((key, node) in nodes) {
                 if (hosts != (node.kind == "host") || node.evidence == "function_class_invoke" || key in duplicates) continue
-                if (request.className != null && key.owner != request.className) continue
-                if (!key.owner.contains(request.query, true) && !key.name.contains(request.query, true)) continue
+                if (owners != null && key.owner !in owners) continue
+                if (!key.owner.contains(request.query, true) && !key.name.contains(request.query, true) &&
+                    !aliases.owner(key.owner).contains(request.query, true) && !aliases.method(key).name.contains(request.query, true)) continue
                 selected.add(key)
             }
         }
@@ -344,6 +380,7 @@ private class Composition(private val study: ApkStudy) {
                 put("dex", node.dex)
                 put("methodIndex", node.id)
                 methodFields(root)
+                mappedMethod(root, aliases)
             }
             var frontier = listOf(root)
             for (level in 1..request.depth) {
@@ -361,13 +398,13 @@ private class Composition(private val study: ApkStudy) {
                         put("rootMethodIndex", node.id)
                         put("dex", edge.from.dex)
                         put("methodIndex", edge.from.id)
-                        put("caller", buildJsonObject { methodFields(key) })
+                        put("caller", buildJsonObject { methodFields(key); mappedMethod(key, aliases) })
                         put("address", edge.site.address)
                         put("opcode", dexOpcode(edge.site.opcode, "040")?.mnemonic)
-                        put("callee", buildJsonObject { methodFields(edge.to) })
+                        put("callee", buildJsonObject { methodFields(edge.to); mappedMethod(edge.to, aliases) })
                         put("evidence", edge.evidence)
-                        put("targetKind", target?.kind ?: if (edge.to.contentHost()) "content_api" else "component_candidate")
-                        put("targetEvidence", target?.evidence ?: if (edge.to.composerAbi()) "composer_and_changed_mask" else "signature_only")
+                        put("targetKind", target?.kind ?: if (edge.evidence == "declared_set_content") "content_api" else "component_candidate")
+                        put("targetEvidence", target?.evidence ?: abiEvidence(edge.to, aliases.types(edge.to)) ?: "signature_only")
                         put("targetDex", target?.dex)
                         put("targetMethodIndex", target?.id)
                         put("seen", seen)

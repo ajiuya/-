@@ -61,8 +61,8 @@ class ApkTools @Inject internal constructor(
             ApkTool.KOTLIN -> "Inspect Kotlin metadata and compiled method clues. Inferred signatures are not original source."
             ApkTool.COMPOSE_TREE -> "Trace static Compose component calls in DEX, not a rendered layout."
             ApkTool.NAVIGATION -> "Associate declared navigation graphs and static routing calls with destinations."
-            ApkTool.SOURCE_LINK -> "Match an APK class or method to declarations in specified workspace sources, optionally with the matching R8 mapping."
-            ApkTool.NATIVE_CRASH -> "Symbolize redacted relative PC frames using the matching packaged library and symbol ELF. Check ABI and build ID evidence."
+            ApkTool.SOURCE_LINK -> "Match a compiled owner to source declarations, or use compiled with a single source file and its declaration line to find DEX definitions."
+            ApkTool.NATIVE_CRASH -> "Symbolize redacted relative PC frames using the matching library and symbol ELF. Check ABI, build ID and lineStatus for any source line evidence."
             ApkTool.ROOM_SCHEMA -> "Infer Room tables and migrations from generated DEX evidence, not a live database."
             ApkTool.STARTUP -> "Trace initialization from manifest entry points and flag potentially costly calls, not measured latency."
             ApkTool.API_COMPAT -> "Compare Android call signatures against an SDK level. Use apiPath for platform data. Runtime version guards may apply."
@@ -83,7 +83,7 @@ class ApkTools @Inject internal constructor(
             ApkTool.INFO -> "Read APK metadata, binary manifest, declared permissions, components and certificate fingerprints. Signer metadata does not verify signatures."
             ApkTool.RESOURCES -> "List APK files by size, look up resource IDs and names, or inspect native library ABIs and ELF headers."
             ApkTool.DEX -> "Inspect APK DEX headers, classes, members and method signatures. For instructions, copy dex, methodIndex and sha256 from a defined method."
-            ApkTool.DECOMPILE -> "Read approximate Java using single-class JADX. Use related for cross-DEX type and Kotlin clues, or paired for Java and Smali of one method. Listing lines are not source lines. Check incomplete and warnings."
+            ApkTool.DECOMPILE -> "Read approximate Java for one target with bounded direct type context. Check jadxContext for omissions. Use related for cross-DEX type and Kotlin clues, or paired for Java and Smali of one method. Listing lines are not source lines. Check incomplete and warnings."
             ApkTool.DATA_FLOW -> "Trace register definitions and uses within a single defined method. Check unresolved writes, merged branches and coverage before drawing conclusions."
             ApkTool.UI_TRACE -> "Relate a UI label, resource name or ID to layouts, controls and code references. Integer and listener matches are candidates, not proof of runtime clicks."
             ApkTool.CRASH_TRACE -> "Locate redacted Java or Kotlin stack frames in the APK. Optionally supply the corresponding R8 mapping. Overloads and inlining can yield multiple candidates."
@@ -114,7 +114,7 @@ class ApkTools @Inject internal constructor(
         override val parameters = buildMap {
             put("path", ToolParameter("path", ParameterType.STRING, when (kind) {
                 ApkTool.BUNDLE -> "Android App Bundle (.aab) under ~/workspace/, at most 256 MiB."
-                ApkTool.RETRACE -> "Corresponding .txt, .map or .mapping under ~/workspace/, up to 64 MiB."
+                ApkTool.RETRACE -> "Corresponding .txt, .map or .mapping under ~/workspace/, up to 256 MiB."
                 ApkTool.SPLIT -> "APKS, XAPK or first APK under ~/workspace/. Up to 32 APKs and 256 MiB total."
                 else -> "APK under ~/workspace/ in the active local or SSH workspace, up to 256 MiB."
             }))
@@ -131,19 +131,20 @@ class ApkTools @Inject internal constructor(
             }, kind.search))
             kind.studyFields?.let { fields ->
                 for (field in fields) {
-                    if (field != "query" && field != "basePath" && field != "expectedBaseSha256") {
+                    if (field != "query" && field != "startDex" && field != "basePath" && field != "expectedBaseSha256") {
                         put(field, studyParameter(kind, field))
                     }
                 }
                 put("expectedSetSha256", ToolParameter("expectedSetSha256", ParameterType.STRING,
-                    "Copy setSha256 with expectedSha256 for any offset > 0. Keep the same workspace, inputs and filters.", false))
+                    "Copy setSha256 with expectedSha256 for paging or resuming. Keep the same workspace, inputs and filters.", false))
             }
             if (kind.search) put("alsoQuery", ToolParameter("alsoQuery", ParameterType.ARRAY,
                 "Up to 3 additional literal terms. Match any term using the same snapshot and page.", false))
             if (kind == ApkTool.STRINGS) put("context", ToolParameter("context", ParameterType.INTEGER,
                 "0..4 nearby instructions per side. Positive values with all also find resource ID integer candidates.", false))
             if (kind.resumable) put("startDex", ToolParameter("startDex", ParameterType.INTEGER,
-                "After finishing pages in a batch, copy nextDex with expectedSha256 and reset offset. Omit when dex is set.", false))
+                if (kind.semanticBatch) "After pages and candidate batches, copy nextDex. Keep fingerprints, reset offset and omit startCandidate."
+                else "After finishing pages in a batch, copy nextDex with expectedSha256 and reset offset. Omit when dex is set.", false))
             if (kind.usesDex) put("dex", ToolParameter("dex", ParameterType.STRING, when (kind) {
                 ApkTool.DEX -> "DEX entry, e.g. classes2.dex. Required for instructions, optional for classes, members and methods."
                 ApkTool.RESOURCE_REF -> "Limit the code search to one DEX, e.g. classes.dex. Omit for xml."
@@ -211,7 +212,7 @@ class ApkTools @Inject internal constructor(
             }
             if (kind == ApkTool.CRASH_TRACE) {
                 put("stackTrace", ToolParameter("stackTrace", ParameterType.STRING, "Redacted JVM stack frames only, up to 128 frames and 16384 characters. Omit messages and secrets."))
-                put("mappingPath", ToolParameter("mappingPath", ParameterType.STRING, "Optional matching .txt, .map or .mapping under ~/workspace/, up to 64 MiB.", false))
+                put("mappingPath", ToolParameter("mappingPath", ParameterType.STRING, "Optional matching .txt, .map or .mapping under ~/workspace/, up to 256 MiB.", false))
                 put("expectedMappingSha256", ToolParameter("expectedMappingSha256", ParameterType.STRING, "Copy mappingSha256 whenever mappingPath and expectedSha256 are both set.", false))
             }
             if (kind == ApkTool.VERIFY) {
@@ -311,7 +312,12 @@ class ApkTools @Inject internal constructor(
         fun optional(description: String, type: ParameterType = ParameterType.STRING) = ToolParameter(key, type, description, false)
         fun text(description: String, required: Boolean = true) = ToolParameter(key, ParameterType.STRING, description, required)
         return when (key) {
-            "className" -> text("Exact dotted class name.", kind == ApkTool.SOURCE_LINK || kind == ApkTool.VALUE_TRACE)
+            "className" -> text(if (kind == ApkTool.SOURCE_LINK) "Required compiled class name for source; omit for compiled."
+                else "Exact dotted class name.", kind == ApkTool.VALUE_TRACE)
+            "sourceLine" -> optional("For compiled: required 1-based declaration name line in the only source file.", ParameterType.INTEGER)
+            "sourceColumn" -> optional("For compiled: optional 1-based declaration name column.", ParameterType.INTEGER)
+            "dexLimit" -> optional("Analyze 1..128 DEX entries per batch. Preserve this filter until all batches finish.", ParameterType.INTEGER)
+            "startCandidate" -> optional("Copy nextCandidate after all pages, keep startDex and fingerprints, reset offset. Before advancing nextDex, omit startCandidate.", ParameterType.INTEGER)
             "memberName" -> text("Exact method name.", kind == ApkTool.VALUE_TRACE)
             "descriptor" -> optional("DEX prototype such as (I)V. Only with memberName.")
             "depth" -> optional("Depth 1..4, default 2.", ParameterType.INTEGER)
@@ -324,7 +330,8 @@ class ApkTools @Inject internal constructor(
             "sdk" -> optional("Android API level.", ParameterType.INTEGER)
             "sourcePaths" -> ToolParameter(key, ParameterType.ARRAY, "1..16 explicit .kt or .java paths under ~/workspace/, up to 1 MiB each.")
             "splitPaths" -> ToolParameter(key, ParameterType.ARRAY, "1..31 other .apk files under ~/workspace/; at most 256 MiB including the base.")
-            "mappingPath" -> optional("Matching R8 .txt, .map or .mapping under ~/workspace/, up to 64 MiB.")
+            "mappingPath" -> optional("Matching R8 .txt, .map or .mapping under ~/workspace/, up to 256 MiB. " +
+                if (kind.semanticBatch) "Aliases require mappingMatch=id_match. Use the DEX descriptor for arguments." else "Check mappingMatch.")
             "expectedMappingSha256" -> optional("Copy mappingSha256 when both mappingPath and expectedSha256 are set.")
             "apiPath" -> optional("SDK data/api-versions.xml copied under ~/workspace/, up to 12 MiB. Omit for built-in subset.")
             "entry" -> text("Exact lib/<abi>/<name>.so entry in the APK.")

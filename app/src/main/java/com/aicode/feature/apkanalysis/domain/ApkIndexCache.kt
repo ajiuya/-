@@ -47,6 +47,7 @@ internal class ApkIndexCache(
         fun clear(cacheDir: File, checkpoint: () -> Unit = {}): Long = ApkAnalysisProgress.whileIdle {
             checkpoint()
             synchronized(digests) { digests.clear() }
+            AsyncCandidateCache.clear()
             var freed = 0L
             for (file in indexFiles(File(cacheDir, DIRECTORY_NAME), strict = true)) {
                 checkpoint()
@@ -76,9 +77,13 @@ internal class ApkIndexCache(
         }
     }
 
-    private fun load(file: File, key: ByteArray, dex: String): DexAnalysisIndex? {
-        if (file.length() !in (HASH_BYTES + 32L)..(DEX_INDEX_LIMIT + HASH_BYTES).toLong()) return null
-        val data = file.inputStream().use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.channel.size()) }
+    private fun load(file: File, key: ByteArray, limit: Int): ByteBuffer? {
+        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) return null
+        val data = file.inputStream().use {
+            val size = it.channel.size()
+            if (size !in (HASH_BYTES + 32L)..(limit + HASH_BYTES).toLong()) return null
+            it.channel.map(FileChannel.MapMode.READ_ONLY, 0, size)
+        }
         val end = data.limit() - HASH_BYTES
         val saved = ByteArray(HASH_BYTES)
         data.position(end)
@@ -95,7 +100,7 @@ internal class ApkIndexCache(
         }
         if (!digest.digest().contentEquals(saved)) return null
         data.rewind()
-        return DexAnalysisIndex(dex, data, checkpoint)
+        return data
     }
 
     fun read(entry: ApkDex, zip: ZipFile): DexAnalysisIndex {
@@ -114,17 +119,38 @@ internal class ApkIndexCache(
             digest.digest().digestHex().also { synchronized(digests) { digests[identity] = it } }
         }
         val key = MessageDigest.getInstance("SHA-256").digest("4:$source:$content".toByteArray())
+        return index(key, DEX_INDEX_LIMIT, { data, _ -> DexAnalysisIndex(dex, data, checkpoint) }, prepare = {
+            val buffer = input
+            // Unused pool entries need bounds checks only. The index limits text when a referenced literal is decoded.
+            validateDexStrings(buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN), requireNotNull(entry.header), buffer.limit(), checkpoint)
+        }) { output -> writeDexIndex(input, output, checkpoint) }
+    }
+
+    fun <T : Any> mapping(
+        limit: Int, decode: (ByteBuffer, Boolean) -> T, write: (DataOutputStream) -> Unit,
+    ): T {
+        val key = MessageDigest.getInstance("SHA-256").digest("r8:1:${source.length}:$source:$hash".toByteArray())
+        trim()
+        try {
+            return index(key, limit, decode, write = write)
+        } finally {
+            trim()
+        }
+    }
+
+    private fun <T : Any> index(
+        key: ByteArray, limit: Int, decode: (ByteBuffer, Boolean) -> T,
+        prepare: () -> Unit = {}, write: (DataOutputStream) -> Unit,
+    ): T {
         val file = File(directory, key.digestHex() + ".idx")
         if (Files.isSymbolicLink(directory.toPath()) || Files.isSymbolicLink(file.toPath())) throw ApkCacheFailure(IOException())
-        val cached = try { load(file, key, dex) } catch (_: IOException) { null }
+        val cached = try { load(file, key, limit)?.let { decode(it, true) } } catch (_: IOException) { null }
         if (cached != null) {
             file.setLastModified(System.currentTimeMillis())
             reused++
             return cached
         }
-        val buffer = input
-        // Unused pool entries need bounds checks only. The index limits text when a referenced literal is decoded.
-        validateDexStrings(buffer.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN), requireNotNull(entry.header), buffer.limit(), checkpoint)
+        prepare()
         try {
             if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException()
             val temp = File.createTempFile("building-", ".tmp", directory)
@@ -133,13 +159,13 @@ internal class ApkIndexCache(
                 digest.update(key)
                 val stream = DigestOutputStream(temp.outputStream(), digest)
                 DataOutputStream(stream.buffered(64 * 1024)).use { output ->
-                    writeDexIndex(buffer, output, checkpoint)
+                    write(output)
                     output.flush()
                     stream.on(false)
                     output.write(digest.digest())
                 }
                 checkpoint()
-                val index = load(temp, key, dex) ?: throw IOException()
+                val index = decode(load(temp, key, limit) ?: throw IOException(), false)
                 checkpoint()
                 Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 return index
@@ -150,6 +176,10 @@ internal class ApkIndexCache(
             throw bad
         } catch (limit: ApkLimitExceeded) {
             throw limit
+        } catch (bad: ApkDecodeFailed) {
+            throw bad
+        } catch (changed: ApkSourceChanged) {
+            throw changed
         } catch (failure: IOException) {
             throw ApkCacheFailure(failure)
         }
@@ -159,7 +189,7 @@ internal class ApkIndexCache(
 internal fun ApkReport.indexDex(file: File, source: String, page: AnalysisPage, checkpoint: () -> Unit): List<DexAnalysisIndex> {
     val cache = ApkIndexCache(requireNotNull(file.parentFile), source, sha256, checkpoint)
     val parts = mutableListOf<DexAnalysisIndex>()
-    var remaining = DEX_SCAN_BYTES
+    var remaining = if (page.request.tool.semanticBatch) page.request.semanticScanBytes else DEX_SCAN_BYTES
     var indexBytes = 0L
     cache.trim()
     try {
@@ -169,6 +199,10 @@ internal fun ApkReport.indexDex(file: File, source: String, page: AnalysisPage, 
             if (start > 0 && start >= archive.dex.size) throw InvalidDexPosition()
             for ((position, entry) in archive.dex.withIndex()) {
                 if (position < start) continue
+                if (position - start >= (page.request.dexLimit ?: Int.MAX_VALUE)) {
+                    page.nextDex = position
+                    break
+                }
                 checkpoint()
                 val size = entry.file.bytes
                 if (size > remaining && size <= DEX_BATCH_BYTES || indexBytes >= CACHE_BYTES) {
@@ -201,7 +235,7 @@ internal fun ApkReport.indexDex(file: File, source: String, page: AnalysisPage, 
                 page.dexScanned++
             }
         }
-        page.indexHits = cache.reused
+        page.indexHits = minOf(cache.reused, parts.size)
         return parts
     } finally {
         ApkAnalysisProgress.finishDex()

@@ -30,8 +30,11 @@ internal fun ApkStudy.readUiDex(part: DexAnalysisIndex, read: (DexBackedDexFile)
     try {
         val bytes = ZipFile(file).use { it.readAnalysisDex(entry, checkpoint) }
         read(DexBackedDexFile(null, bytes))
+        page.decodedDex(part.dex)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (changed: ApkSourceChanged) {
+        throw changed
     } catch (_: ApkLimitExceeded) {
         page.skip(part.dex, "dex_detail_limit")
     } catch (_: IOException) {
@@ -276,8 +279,11 @@ private class KmDecoder(private val budget: MetadataBudget, private val header: 
     val count get() = if (header.kind == 3) 1 else root.list(if (header.kind == 1) 9 else 3).size
     var partial = false
 
-    fun functions(owner: String): List<KmFunction> {
-        if (header.kind == 1 && names.resolve(root.int(3)).replace('/', '.') != owner.replace('$', '.')) throw ApkDecodeFailed()
+    fun functions(owner: String, originalOwner: String): List<KmFunction> {
+        if (header.kind == 1) {
+            val declared = names.resolve(root.int(3)).replace('/', '.')
+            if (declared != owner.replace('$', '.') && declared != originalOwner.replace('$', '.')) throw ApkDecodeFailed()
+        }
         if (header.kind == 3) return listOf(function(root))
         return root.list(if (header.kind == 1) 9 else 3).mapNotNull { bytes ->
             try { function(KmMessage(bytes, budget)) } catch (_: ApkDecodeFailed) { partial = true; null }
@@ -323,8 +329,11 @@ private fun String.kotlinType(): String = when {
     else -> removeSuffix(";").substringAfterLast('/', removePrefix("L").removeSuffix(";"))
 }
 
-private fun MethodKey.suspendAbi(): Boolean = descriptor.endsWith("$CONTINUATION)$OBJECT_TYPE") &&
-    descriptor.uiParameters().lastOrNull() == CONTINUATION
+private fun MethodKey.suspendAbi(aliases: R8Aliases): Boolean {
+    if (!descriptor.endsWith(";)$OBJECT_TYPE")) return false
+    val last = descriptor.uiParameters().lastOrNull() ?: return false
+    return aliases.descriptor(last) == CONTINUATION
+}
 
 private fun MethodKey.approximate(suspending: Boolean): String {
     val args = descriptor.uiParameters().dropLast(if (suspending) 1 else 0)
@@ -332,31 +341,88 @@ private fun MethodKey.approximate(suspending: Boolean): String {
     return (if (suspending) "suspend " else "") + "fun $name" + args.joinToString(", ", "(", "): $result") { it.kotlinType() }
 }
 
+private fun ApkStudy.kotlinDeclarations(
+    part: DexAnalysisIndex, owner: String, methods: List<Int>, continuations: BooleanArray, functions: List<KmFunction>,
+): Map<Int, KmFunction> {
+    if (functions.isEmpty() || methods.isEmpty()) return emptyMap()
+    val exact = hashMapOf<MethodKey, KmFunction?>()
+    val descriptors = hashSetOf<String>()
+    for ((i, fn) in functions.withIndex()) {
+        if (i % 64 == 0) checkpoint()
+        val descriptor = fn.descriptor()?.takeIf { it.length <= MAX_METHOD_SIGNATURE_LENGTH } ?: continue
+        descriptors.add(descriptor)
+        val key = MethodKey(owner, fn.jvm, descriptor)
+        if (key in exact) {
+            page.ambiguous = true
+            exact[key] = null
+        } else exact[key] = fn
+    }
+    fun declaration(key: MethodKey): MethodKey? {
+        val raw = if (key.owner == owner) key else key.copy(owner = owner)
+        if (mapping == null || raw in exact) return raw
+        val typed = aliases.types(key)
+        if (typed.descriptor !in descriptors && raw.descriptor !in descriptors) return null
+        if (typed in exact) return typed
+        val mapped = aliases.method(key)
+        return if (mapped in exact) mapped else raw.copy(name = mapped.name)
+    }
+    val claimed = hashMapOf<MethodKey, Int>()
+    val matches = hashMapOf<Int, KmFunction>()
+    for ((i, id) in methods.withIndex()) {
+        if (i % 128 == 0) checkpoint()
+        val key = declaration(part.method(id)) ?: continue
+        val fn = exact[key] ?: continue
+        if (fn.suspending && !continuations[id]) continue
+        val previous = claimed.put(key, id)
+        if (previous == null) matches[id] = fn else {
+            page.ambiguous = true
+            matches.remove(previous)
+        }
+    }
+    return matches
+}
+
 internal fun ApkStudy.kotlinView() {
     val budget = MetadataBudget(checkpoint)
-    val owner = request.className
-    val filter = owner?.let { setOf(it.hashCode()) }
+    val owners = request.className?.let { owner ->
+        aliases.compiledNames(owner).filterTo(hashSetOf()) { it == owner || aliases.owner(it) == owner }
+    }
+    val filter = owners?.mapTo(hashSetOf()) { it.hashCode() }
+    val wantFunctions = request.section != "metadata"
+    val query = request.query
+    var recognized = false
     for (part in parts) {
         checkpoint()
         val ids = hashMapOf<String, MutableList<Int>>()
-        val seen = BooleanArray(part.count)
-        if (request.section != "metadata") part.methods(filter) { id, key, flags ->
-            if (flags == -1 || owner != null && owner != key.owner || key.name.startsWith('<') || flags and 0x1040 != 0) return@methods
-            if (!key.uiSymbol()) { page.skip(part.dex, "unsupported_method_symbol"); return@methods }
-            ids.getOrPut(key.owner) { mutableListOf() }.add(id)
+        val continuations = BooleanArray(part.count)
+        if (wantFunctions || !recognized) part.methods(filter) { id, key, flags ->
+            if (!wantFunctions && recognized || flags == -1 || owners != null && key.owner !in owners ||
+                key.name.startsWith('<') || flags and 0x1040 != 0) return@methods
+            if (!key.uiSymbol()) {
+                if (wantFunctions) page.skip(part.dex, "unsupported_method_symbol")
+                return@methods
+            }
+            if (key.suspendAbi(aliases)) {
+                recognized = true
+                continuations[id] = true
+            }
+            if (wantFunctions) ids.getOrPut(key.owner) { mutableListOf() }.add(id)
         }
         fun emit(id: Int, key: MethodKey, fn: KmFunction?, evidence: String, stateMachine: Boolean = false) {
-            seen[id] = true
-            val abi = key.suspendAbi()
+            val abi = continuations[id]
+            continuations[id] = false
             val suspending = fn?.suspending ?: abi
-            val signature = fn?.signature() ?: key.approximate(suspending)
-            if (!key.owner.contains(request.query, true) && !key.name.contains(request.query, true) &&
-                !signature.contains(request.query, true) && !evidence.contains(request.query, true)) return
+            val original by lazy(LazyThreadSafetyMode.NONE) { aliases.method(key) }
+            val signature by lazy(LazyThreadSafetyMode.NONE) { fn?.signature() ?: original.approximate(suspending) }
+            if (!key.owner.contains(query, true) && !key.name.contains(query, true) && !evidence.contains(query, true) &&
+                !aliases.owner(key.owner).contains(query, true) && !signature.contains(query, true) &&
+                !original.name.contains(query, true)) return
             page.add {
                 put("kind", if (stateMachine) "state_machine" else "function")
                 put("dex", part.dex)
                 put("methodIndex", id)
                 methodFields(key)
+                mappedMethod(key, aliases)
                 put("evidence", evidence)
                 put("signature", signature)
                 put("approximate", true)
@@ -374,18 +440,20 @@ internal fun ApkStudy.kotlinView() {
                 if (position % 64 == 0) checkpoint()
                 if (budget.fields < 0 || budget.chars < 0 || budget.methods < 0) throw ApkLimitExceeded()
                 val name = methodDescriptorToName(cls.type) ?: continue
-                if (owner != null && name != owner || !name.uiClassName()) continue
+                if (owners != null && name !in owners || !name.uiClassName()) continue
                 if (cls.annotations.size > 128) throw ApkLimitExceeded()
                 var metadata: Annotation? = null
                 var debug = false
                 for (annotation in cls.annotations) {
-                    when (annotation.type) {
+                    when (aliases.descriptor(annotation.type)) {
                         "Lkotlin/Metadata;" -> if (metadata != null) throw InvalidApk() else metadata = annotation
                         "Lkotlin/coroutines/jvm/internal/DebugMetadata;" -> debug = true
                     }
                 }
-                val machine = debug || cls.superclass?.let { it in continuationBases } == true
+                val machine = debug || cls.superclass?.let { aliases.descriptor(it) in continuationBases } == true
                 if (metadata == null && !machine) continue
+                recognized = true
+                val originalName = aliases.owner(name)
                 var header: KotlinHeader? = null
                 var declared = 0
                 var functions = emptyList<KmFunction>()
@@ -400,7 +468,7 @@ internal fun ApkStudy.kotlinView() {
                         else -> {
                             val decoder = KmDecoder(budget, header)
                             declared = decoder.count
-                            functions = decoder.functions(name)
+                            functions = decoder.functions(name, originalName)
                             if (decoder.partial) "unsupported_function_metadata" else "function_table"
                         }
                     }
@@ -409,11 +477,12 @@ internal fun ApkStudy.kotlinView() {
                     status.endsWith("limit")) page.skip(part.dex, status)
                 val data = header
                 val kind = data?.kind?.let { metadataKinds.getOrNull(it) } ?: "unknown"
-                if (request.section != "functions" && (name.contains(request.query, true) || kind.contains(request.query, true) ||
-                    functions.any { it.source.contains(request.query, true) || it.jvm.contains(request.query, true) })) page.add {
+                if (request.section != "functions" && (name.contains(query, true) || originalName.contains(query, true) ||
+                    kind.contains(query, true) || functions.any { it.source.contains(query, true) || it.jvm.contains(query, true) })) page.add {
                     put("kind", "metadata")
                     put("dex", part.dex)
                     put("className", name)
+                    if (originalName != name) put("originalClass", originalName)
                     put("evidence", if (metadata != null) "kotlin.Metadata" else if (debug) "DebugMetadata" else "continuation_base")
                     put("decodeStatus", status)
                     put("debugMetadata", debug)
@@ -428,40 +497,31 @@ internal fun ApkStudy.kotlinView() {
                         put("decodedFunctions", functions.size)
                     }
                 }
-                if (request.section == "metadata") continue
-                val exact = hashMapOf<MethodKey, KmFunction>()
-                val duplicates = hashSetOf<MethodKey>()
-                for ((i, fn) in functions.withIndex()) {
-                    if (i % 64 == 0) checkpoint()
-                    val descriptor = fn.descriptor()?.takeIf { it.length <= MAX_METHOD_SIGNATURE_LENGTH } ?: continue
-                    val key = MethodKey(name, fn.jvm, descriptor)
-                    if (exact.put(key, fn) != null) duplicates.add(key)
-                }
-                if (duplicates.isNotEmpty()) page.ambiguous = true
-                var matched = 0
-                for (id in ids[name].orEmpty()) {
-                    if (--budget.methods < 0) throw ApkLimitExceeded()
-                    if (budget.methods % 128 == 0) checkpoint()
+                if (!wantFunctions) continue
+                val methods = ids[name].orEmpty()
+                budget.methods -= methods.size
+                if (budget.methods < 0) throw ApkLimitExceeded()
+                val matches = kotlinDeclarations(part, originalName, methods, continuations, functions)
+                for ((i, id) in methods.withIndex()) {
+                    if (i % 128 == 0) checkpoint()
                     val key = part.method(id)
-                    val fn = exact[key]?.takeUnless { key in duplicates || it.suspending && !key.suspendAbi() }
+                    val fn = matches[id]
                     when {
-                        fn != null -> {
-                            matched++
-                            emit(id, key, fn, if (fn.explicit != null) "metadata_jvm_signature" else "metadata_erased_types")
-                        }
-                        machine && key.name == "invokeSuspend" && key.descriptor == "($OBJECT_TYPE)$OBJECT_TYPE" ->
+                        fn != null -> emit(id, key, fn, if (fn.explicit != null) "metadata_jvm_signature" else "metadata_erased_types")
+                        machine && key.descriptor == "($OBJECT_TYPE)$OBJECT_TYPE" && aliases.method(key).name == "invokeSuspend" ->
                             emit(id, key, null, if (debug) "debug_metadata_invoke_suspend" else "continuation_base_invoke_suspend", true)
-                        key.suspendAbi() -> emit(id, key, null, "continuation_object_abi")
+                        continuations[id] -> emit(id, key, null, "continuation_object_abi")
                         metadata != null && status != "function_table" -> emit(id, key, null, "metadata_class_dex_signature_only")
                     }
                 }
-                if (matched < functions.size) page.skip(part.dex, "unmatched_metadata_functions")
+                if (matches.size < functions.size) page.skip(part.dex, "unmatched_metadata_functions")
             }
         }
-        if (request.section != "metadata") part.methods(filter) { id, key, flags ->
-            if (flags != -1 && !seen[id] && (owner == null || owner == key.owner) && flags and 0x1040 == 0 &&
-                key.suspendAbi() && key.uiSymbol()) emit(id, key, null, "continuation_object_abi")
+        if (wantFunctions) for (id in continuations.indices) {
+            if (id % 256 == 0) checkpoint()
+            if (continuations[id]) emit(id, part.method(id), null, "continuation_object_abi")
         }
         if (budget.fields < 0 || budget.chars < 0 || budget.methods < 0) { page.budgetReached = true; return }
     }
+    if (!recognized) page.unrecognized("kotlin_abi_unavailable")
 }

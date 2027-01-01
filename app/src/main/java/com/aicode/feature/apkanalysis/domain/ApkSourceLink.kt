@@ -4,6 +4,7 @@ import com.aicode.feature.agent.domain.analysis.AnalysisLimit
 import com.aicode.feature.agent.domain.analysis.SourceStructure
 import com.aicode.feature.agent.domain.analysis.parseSource
 import java.nio.charset.CharacterCodingException
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.put
 
 private val sourceTypes = setOf("class", "interface", "object", "enum", "record")
@@ -22,9 +23,48 @@ private val kotlinPrimitives = mapOf("Int" to "int", "Boolean" to "boolean", "By
 private data class LinkDefinition(val dex: String, val id: Int?, val descriptor: String?)
 private data class LinkName(val owner: String, val member: String?, val parameters: List<String>)
 private data class LinkTarget(val definition: LinkDefinition, val name: LinkName)
-private data class SourceHit(
-    val target: LinkTarget, val path: String, val kind: String, val line: Int, val column: Int, val evidence: String,
-)
+private data class SourceHit(val target: LinkTarget, val declaration: LinkDeclaration)
+
+internal class LinkDeclaration(
+    val path: String, val owner: String, val member: String?, val kind: String, val line: Int, val column: Int,
+    val types: List<String?>?, val suspending: Boolean, val topLevel: Boolean, private val javaResult: String?,
+) {
+    fun matches(descriptor: String): Boolean {
+        if (javaResult != null && javaResult != methodDescriptorToName(descriptor.substringAfter(')'))) return false
+        return matches(descriptor.dexParameterNames(), descriptor)
+    }
+
+    fun matches(parameters: List<String>, descriptor: String?): Boolean {
+        if (suspending && (parameters.lastOrNull() != "kotlin.coroutines.Continuation" ||
+                descriptor?.endsWith(")Ljava/lang/Object;") != true)) return false
+        val arity = parameters.size - if (suspending) 1 else 0
+        return types == null || types.size == arity && types.indices.all { n ->
+            val type = types[n]
+            when {
+                type == null -> true
+                '.' in type -> type == parameters[n].replace('$', '.')
+                else -> type == parameters[n].substringAfterLast('.').substringAfterLast('$')
+            }
+        }
+    }
+}
+
+internal fun JsonObjectBuilder.sourceFields(declaration: LinkDeclaration) {
+    put("sourceClass", declaration.owner)
+    put("sourceMember", declaration.member)
+    put("sourcePath", declaration.path)
+    put("line", declaration.line)
+    put("column", declaration.column)
+    put("kind", declaration.kind)
+    put("evidence", when {
+        declaration.member == null -> "package_and_type_declaration"
+        declaration.suspending -> "kotlin_suspend_continuation_abi"
+        declaration.topLevel -> "package_file_facade_and_function"
+        declaration.types == null -> "package_owner_and_method"
+        declaration.types.any { it == null } -> "package_owner_method_and_arity"
+        else -> "package_owner_method_and_parameter_types"
+    })
+}
 
 private fun ApkStudy.linkDefinitions(frame: RetraceFrame): List<LinkDefinition> {
     val result = mutableListOf<LinkDefinition>()
@@ -75,7 +115,7 @@ private fun RetraceOriginal.linkName(): LinkName? {
 }
 
 private fun ApkStudy.linkTargets(frame: RetraceFrame, definitions: List<LinkDefinition>): List<LinkTarget> {
-    val mapping = request.mappingPath?.let { request.readRetraceMapping(extras.getValue(it), listOf(frame), checkpoint) }
+    val mapping = request.mappingPath?.let { request.readRetraceMapping(extras.getValue(it), listOf(frame), checkpoint, this.mapping) }
     if (mapping != null && mapping.skipped > 0) page.skip("mapping", "partial_mapping")
     val originals = mapping?.matches?.get(frame).orEmpty().mapNotNull { it.linkName() }.distinct()
     if (originals.size > 1) page.ambiguous = true
@@ -117,7 +157,7 @@ private fun SourceStructure.packagePrefix(): String {
     }
 }
 
-private fun SourceStructure.parameterType(start: Int, end: Int, kotlin: Boolean): String? {
+private fun SourceStructure.parameterType(start: Int, end: Int, kotlin: Boolean, compiled: Boolean): String? {
     val names = if (kotlin) {
         val colon = (start until end).firstOrNull { word(it) == ":" } ?: return null
         (colon + 1) until end
@@ -126,15 +166,30 @@ private fun SourceStructure.parameterType(start: Int, end: Int, kotlin: Boolean)
         start until last
     }
     val type = names.firstOrNull { tokens[it].identifier && word(it) != "final" } ?: return null
-    if (names.any { word(it) in unsupportedTypeTokens } || word(type - 1) == "@") return null
+    val nullable = compiled && kotlin && word(names.last) == "?"
+    if (names.any { word(it) in unsupportedTypeTokens && !(nullable && it == names.last) } || word(type - 1) == "@") return null
     var last = type
     while (last + 2 in names && word(last + 1) == "." && tokens[last + 2].identifier) last += 2
     val name = tokens[last].name
-    if (name.length == 1 || name == "Array" || word(last + 1) == "." || word(start) == "vararg") return null
+    if (word(last + 1) == "." || word(start) == "vararg") return null
+    if (compiled && last > type && tokens[type].name.firstOrNull()?.isLowerCase() == true) {
+        val qualified = (type..last).joinToString("") { tokens[it].name }
+        if (!kotlin || !qualified.startsWith("kotlin.")) return qualified
+    }
+    if (name.length == 1 || name == "Array") return null
+    if (kotlin && compiled) {
+        if (name == "Any") return "java.lang.Object"
+        if (name.endsWith("Array")) kotlinPrimitives[name.removeSuffix("Array")]?.let { return "$it[]" }
+        if (nullable && name in kotlinPrimitives) return when (name) {
+            "Int" -> "java.lang.Integer"
+            "Char" -> "java.lang.Character"
+            else -> "java.lang.$name"
+        }
+    }
     return if (kotlin) kotlinPrimitives[name] ?: name else name
 }
 
-private fun SourceStructure.parameterTypes(index: Int, kotlin: Boolean): List<String?>? {
+private fun SourceStructure.parameterTypes(index: Int, kotlin: Boolean, compiled: Boolean): List<String?>? {
     if (word(index + 1) != "(" || kotlin && word(index - 1) == ".") return null
     val types = mutableListOf<String?>()
     var depth = 0
@@ -144,7 +199,7 @@ private fun SourceStructure.parameterTypes(index: Int, kotlin: Boolean): List<St
         val token = word(i)
         when {
             depth == 0 && (token == "," || token == ")") -> {
-                if (i > start) types.add(parameterType(start, if (defaultAt < 0) i else defaultAt, kotlin))
+                if (i > start) types.add(parameterType(start, if (defaultAt < 0) i else defaultAt, kotlin, compiled))
                 if (token == ")") return types
                 start = i + 1
                 defaultAt = -1
@@ -157,7 +212,76 @@ private fun SourceStructure.parameterTypes(index: Int, kotlin: Boolean): List<St
     return null
 }
 
+private fun ApkStudy.visitDeclarations(
+    path: String, wanted: (String, String?) -> Boolean, accept: (LinkDeclaration) -> Unit,
+) {
+    checkpoint()
+    val kotlin = path.endsWith(".kt", true)
+    val selected = request.section == "compiled"
+    val source = try {
+        val text = extras.getValue(path).readBytes().decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
+        if (selected && !kotlin && "\\u" in text) return page.skip(path, "java_unicode_escape")
+        parseSource(path.lowercase(), text.replace("\r\n", "\n").replace('\r', '\n'), checkpoint)
+    } catch (_: CharacterCodingException) {
+        return page.skip(path, "invalid_utf8")
+    } catch (_: AnalysisLimit) {
+        return page.skip(path, "source_limit")
+    }
+    if (!source.complete) return page.skip(path, "incomplete_source")
+    val prefix = source.packagePrefix()
+    val facade = path.substringAfterLast('/').substringBeforeLast('.').replaceFirstChar { it.uppercaseChar() } + "Kt"
+    var cursor = 0
+    var braces = 0
+    source.visit(checkpoint) { i, token, declaration, scopes ->
+        if (declaration == null || !declaration.callable && declaration.kind !in sourceTypes) return@visit
+        if (selected) {
+            if (token.line != request.sourceLine || request.sourceColumn != null && token.column != request.sourceColumn) return@visit
+            while (cursor < i) when (source.word(cursor++)) {
+                "{" -> braces++
+                "}" -> braces--
+            }
+            if (braces != scopes.size) return@visit
+        }
+        if (scopes.any { it.kind !in sourceTypes }) return@visit
+        val isType = declaration.kind in sourceTypes
+        val topLevel = !isType && scopes.isEmpty()
+        if (topLevel && !kotlin) return@visit
+        val parent = declaration.owner?.replace('.', '$')
+        val owner = prefix + when {
+            isType -> if (parent == null) token.name else "$parent\$${token.name}"
+            topLevel -> facade
+            else -> parent ?: return@visit
+        }
+        val member = when {
+            isType -> null
+            declaration.kind == "constructor" -> "<init>"
+            else -> token.name
+        }
+        if (!wanted(owner, member)) return@visit
+        val types = if (isType) emptyList() else source.parameterTypes(i, kotlin, selected)
+        val suspending = kotlin && declaration.kind == "function" && source.suspendFunction(declaration.start)
+        val result = if (selected && !kotlin && declaration.kind == "method") {
+            source.word(i - 1).takeIf { it == "void" || it in kotlinPrimitives.values }
+        } else null
+        accept(LinkDeclaration(path, owner, member, declaration.kind, token.line, token.column, types, suspending, topLevel, result))
+    }
+}
+
 internal fun ApkStudy.sourceLink() {
+    if (request.section == "compiled") {
+        val path = request.sourcePaths.single()
+        val declarations = mutableListOf<LinkDeclaration>()
+        visitDeclarations(path, { owner, member ->
+            val supported = owner.uiClassName() && (member == null || member == "<init>" || member.uiIdentifier())
+            if (!supported) page.skip(path, "unsupported_symbol")
+            if (declarations.size >= 64) page.skip(path, "source_candidates_limit")
+            supported && declarations.size < 64
+        }) { declaration ->
+            if (declaration.types == null) page.skip(path, "unsupported_parameters") else declarations.add(declaration)
+        }
+        if (declarations.isEmpty()) return page.skip(path, "declaration_not_found")
+        return compiledLink(declarations)
+    }
     val frame = request.retraceFrames().single()
     val definitions = linkDefinitions(frame)
     if (definitions.isEmpty()) return
@@ -166,69 +290,14 @@ internal fun ApkStudy.sourceLink() {
     val hits = mutableListOf<SourceHit>()
     var comparisons = 40_000
     for (path in request.sourcePaths) {
-        checkpoint()
-        val source = try {
-            val text = extras.getValue(path).readBytes().decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
-            parseSource(path.lowercase(), text.replace("\r\n", "\n").replace('\r', '\n'), checkpoint)
-        } catch (_: CharacterCodingException) {
-            page.skip(path, "invalid_utf8")
-            continue
-        } catch (_: AnalysisLimit) {
-            page.skip(path, "source_limit")
-            continue
-        }
-        if (!source.complete) {
-            page.skip(path, "incomplete_source")
-            continue
-        }
-        val kotlin = path.endsWith(".kt", true)
-        val prefix = source.packagePrefix()
-        val facade = path.substringAfterLast('/').substringBeforeLast('.').replaceFirstChar { it.uppercaseChar() } + "Kt"
-        source.visit(checkpoint) { i, token, declaration, scopes ->
-            if (declaration == null || comparisons <= 0) return@visit
-            val isType = declaration.kind in sourceTypes
-            if (frame.member == null && !isType || frame.member != null && !declaration.callable) return@visit
-            if (scopes.any { it.kind !in sourceTypes }) return@visit
-            val topLevel = !isType && scopes.isEmpty()
-            if (topLevel && !kotlin) return@visit
-            val parent = declaration.owner?.replace('.', '$')
-            val owner = when {
-                isType -> if (parent == null) token.name else "$parent\$${token.name}"
-                topLevel -> facade
-                else -> parent ?: return@visit
-            }
-            val member = when {
-                isType -> null
-                declaration.kind == "constructor" -> "<init>"
-                else -> token.name
-            }
-            val matches = targets[prefix + owner to member] ?: return@visit
-            val types = if (isType) emptyList() else source.parameterTypes(i, kotlin)
-            val suspending = kotlin && declaration.kind == "function" && source.suspendFunction(declaration.start)
-            for (target in matches) {
+        visitDeclarations(path, { owner, member -> comparisons > 0 && (owner to member) in targets }) { declaration ->
+            for (target in targets.getValue(declaration.owner to declaration.member)) {
                 if (--comparisons <= 0 || hits.size >= 2048) {
                     comparisons = 0
                     page.skip(path, "source_candidates_limit")
-                    return@visit
+                    return@visitDeclarations
                 }
-                val parameters = target.name.parameters
-                // Only suspend declarations have an implicit trailing continuation; ordinary methods can accept one explicitly.
-                if (suspending && (parameters.lastOrNull() != "kotlin.coroutines.Continuation" ||
-                        target.definition.descriptor?.endsWith(")Ljava/lang/Object;") != true)) continue
-                val arity = parameters.size - if (suspending) 1 else 0
-                if (types != null && (types.size != arity || types.indices.any { n ->
-                        val type = types[n]
-                        type != null && type != parameters[n].substringAfterLast('.').substringAfterLast('$')
-                    })) continue
-                val evidence = when {
-                    isType -> "package_and_type_declaration"
-                    suspending -> "kotlin_suspend_continuation_abi"
-                    topLevel -> "package_file_facade_and_function"
-                    types == null -> "package_owner_and_method"
-                    types.any { it == null } -> "package_owner_method_and_arity"
-                    else -> "package_owner_method_and_parameter_types"
-                }
-                hits.add(SourceHit(target, path, declaration.kind, token.line, token.column, evidence))
+                if (declaration.matches(target.name.parameters, target.definition.descriptor)) hits.add(SourceHit(target, declaration))
             }
         }
         if (comparisons <= 0) break
@@ -237,21 +306,15 @@ internal fun ApkStudy.sourceLink() {
     if (hits.size > 1) page.ambiguous = true
     for (hit in hits) {
         checkpoint()
-        val (definition, name) = hit.target
+        val definition = hit.target.definition
         page.add {
             put("className", frame.owner)
             put("memberName", frame.member)
             put("descriptor", definition.descriptor)
             put("dex", definition.dex)
             put("methodIndex", definition.id)
-            put("mappingMatch", if (request.mappingPath == null) "not_supplied" else "user_supplied_unverified")
-            put("sourceClass", name.owner)
-            put("sourceMember", name.member)
-            put("sourcePath", hit.path)
-            put("line", hit.line)
-            put("column", hit.column)
-            put("kind", hit.kind)
-            put("evidence", hit.evidence)
+            put("mappingMatch", mappingStatus)
+            sourceFields(hit.declaration)
             put("candidates", hits.size)
         }
     }

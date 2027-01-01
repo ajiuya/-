@@ -21,8 +21,26 @@ internal class AnalysisPage(val request: ApkQuery) {
     var ambiguous = false
     var pathLength: Int? = null
     var nextDex: Int? = null
+    var nextCandidate: Int? = null
+    var candidateCacheHits = 0
+    val reusable get() = skipped.isEmpty() && !budgetReached && !ambiguous && dynamicCalls == 0
+    private val decoded = mutableMapOf<String, java.util.BitSet>()
+    private var unrecognized: String? = null
     var instructionsScanned = 0L
     val resourceIds = hashSetOf<Int>()
+
+    fun decodedDex(dex: String) {
+        decoded.getOrPut(dex) { java.util.BitSet() }
+    }
+
+    fun decodedMethod(dex: String, index: Int) {
+        decoded.getOrPut(dex) { java.util.BitSet() }.set(index)
+    }
+
+    fun unrecognized(reason: String) {
+        unrecognized = reason
+        skip("semantics", reason)
+    }
 
     fun skip(entry: String, reason: String) {
         skipped.add(entry)
@@ -46,8 +64,29 @@ internal class AnalysisPage(val request: ApkQuery) {
         if (dexTotal > 0) put("coveragePercent", dexScanned * 100 / dexTotal)
         if (request.tool.resumable) {
             put("startDex", request.startDex)
-            put("nextDex", nextDex.takeIf { page.nextOffset == null })
+            put("nextDex", nextDex.takeIf { page.nextOffset == null && nextCandidate == null })
             if (request.startDex > 0 || nextDex != null) put("scope", "dex_batch")
+        }
+        if (request.tool == ApkTool.ASYNC_TRACE) {
+            put("candidateCacheHits", candidateCacheHits)
+            put("startCandidate", request.startCandidate)
+            put("nextCandidate", nextCandidate.takeIf { page.nextOffset == null })
+        }
+        if (request.tool.semanticBatch || request.tool == ApkTool.VALUE_TRACE) {
+            put("coverageScope", "dex_index_only")
+            put("dexDecoded", decoded.size)
+            unrecognized?.let { put("unrecognizedReason", it) }
+            if (request.tool.semanticBatch) put("dexBatchBytes", request.semanticScanBytes)
+            if (request.tool == ApkTool.ASYNC_TRACE || request.tool == ApkTool.VALUE_TRACE) {
+                put("decodedMethods", decoded.values.sumOf { it.cardinality() })
+            }
+            put("semanticStatus", when {
+                unrecognized != null -> "unrecognized"
+                skipped.isNotEmpty() || ambiguous || budgetReached || dynamicCalls != 0 ||
+                    nextDex != null || nextCandidate != null || request.startDex > 0 || request.startCandidate > 0 -> "partial"
+                page.matched == 0 -> "no_matches"
+                else -> "candidates"
+            })
         }
         if (request.tool == ApkTool.XREF) {
             put("instructionsScanned", instructionsScanned)
@@ -97,7 +136,9 @@ internal class AnalysisPage(val request: ApkQuery) {
             }
             else -> Unit
         }
-        put("complete", page.nextOffset == null && skipped.isEmpty() && !budgetReached && !ambiguous && dynamicCalls == 0)
+        put("complete", page.nextOffset == null && nextDex == null && nextCandidate == null && skipped.isEmpty() &&
+            !(request.tool.semanticBatch && (request.startDex > 0 || request.startCandidate > 0)) &&
+            !budgetReached && !ambiguous && dynamicCalls == 0)
     }
 }
 

@@ -201,7 +201,28 @@ internal class DexMethodTable private constructor(
 
     data class DefinitionIndex(val complete: Boolean, val accessFlags: LongArray, val codeOffsets: IntArray)
 
-    fun collectDefinitions(withCode: Boolean = false, definedFields: BooleanArray? = null): DefinitionIndex {
+    data class MethodPosition(val classOffset: Int, val start: Int, val previous: Int, val codeOffset: Int)
+
+    fun methodPositions(ids: Set<Int>, chargeMembers: (Int) -> Unit): Map<Int, MethodPosition> {
+        val owners = ids.mapTo(hashSetOf()) { id ->
+            val at = tableOffset(id.toLong(), header.methods, 8, methodsOffset) ?: throw InvalidApk()
+            u16(at).toLong()
+        }
+        val positions = mutableMapOf<Int, MethodPosition>()
+        val result = readDefinitions(true, null, owners, chargeMembers) { id, cls, start, previous, code ->
+            if (id in ids) positions[id] = MethodPosition(cls, start, previous, code)
+        }
+        if (!result.complete) throw InvalidApk()
+        return positions
+    }
+
+    fun collectDefinitions(withCode: Boolean = false, definedFields: BooleanArray? = null): DefinitionIndex =
+        readDefinitions(withCode, definedFields)
+
+    private fun readDefinitions(
+        withCode: Boolean, definedFields: BooleanArray?, owners: Set<Long>? = null,
+        chargeMembers: ((Int) -> Unit)? = null, position: ((Int, Int, Int, Int, Int) -> Unit)? = null,
+    ): DefinitionIndex {
         val definitions = LongArray(header.methods) { -1L }
         val codeOffsets = IntArray(if (withCode) header.methods else 0) { -1 }
         val seenClassTypes = HashSet<Long>()
@@ -209,7 +230,7 @@ internal class DexMethodTable private constructor(
         var visitedClassDataMembers = 0L
         var definitionsComplete = true
 
-        fun parseClassData(classTypeIndex: Long, classDataOffset: Long): Boolean {
+        fun parseClassData(classDefOffset: Int, classTypeIndex: Long, classDataOffset: Long): Boolean {
             if (classDataOffset < dataStart || classDataOffset >= dataEnd || classDataOffset > Int.MAX_VALUE) return false
             var cursor = classDataOffset.toInt()
 
@@ -230,6 +251,7 @@ internal class DexMethodTable private constructor(
             val entries = staticFields + instanceFields + directMethods + virtualMethods
             if (entries > MAX_CLASS_DATA_MEMBERS_TOTAL - visitedClassDataMembers) return false
             visitedClassDataMembers += entries
+            chargeMembers?.invoke(entries.toInt())
 
             fun skipFields(count: Long): Boolean {
                 var previous = 0L
@@ -255,6 +277,7 @@ internal class DexMethodTable private constructor(
                 var previous = 0L
                 repeat(count.toInt()) { index ->
                     if (index % 256 == 0) checkpoint()
+                    val start = cursor
                     val diff = readUleb() ?: return false
                     val flags = readUleb() ?: return false
                     val codeOffset = readUleb() ?: return false
@@ -271,6 +294,7 @@ internal class DexMethodTable private constructor(
                         val bodyless = flags and 0x500L != 0L // native or abstract
                         if (bodyless != (codeOffset == 0L)) return false
                         codeOffsets[methodIndex] = codeOffset.toInt()
+                        position?.invoke(methodIndex, classDefOffset, start, (previous - diff).toInt(), codeOffset.toInt())
                     }
                     definitions[methodIndex] = flags
                 }
@@ -291,6 +315,7 @@ internal class DexMethodTable private constructor(
                 continue
             }
             val classTypeIndex = uint(classDefOffset)
+            if (owners != null && classTypeIndex !in owners) continue
             val classDataOffset = uint(classDefOffset + 24)
             if (classTypeIndex !in 0 until header.types.toLong() || !seenClassTypes.add(classTypeIndex)) {
                 definitionsComplete = false
@@ -300,7 +325,7 @@ internal class DexMethodTable private constructor(
                 definitionsComplete = false
                 continue
             }
-            if (classDataOffset != 0L && !parseClassData(classTypeIndex, classDataOffset)) {
+            if (classDataOffset != 0L && !parseClassData(classDefOffset, classTypeIndex, classDataOffset)) {
                 definitionsComplete = false
             }
         }

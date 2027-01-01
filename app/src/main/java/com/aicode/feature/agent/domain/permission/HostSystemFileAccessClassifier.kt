@@ -175,7 +175,7 @@ object HostSystemFileAccessClassifier {
                 record(args["path"], Access.READ)
                 val tool = ApkTool.entries.first { it.id == toolName }
                 if (tool.comparesPackages) record(args["basePath"], Access.READ)
-                if (tool == ApkTool.CRASH_TRACE || tool == ApkTool.SOURCE_LINK) record(args["mappingPath"], Access.READ)
+                if (tool == ApkTool.CRASH_TRACE || tool.studyFields?.contains("mappingPath") == true) record(args["mappingPath"], Access.READ)
                 if (tool == ApkTool.SPLIT || tool == ApkTool.SPLIT_VIEW) (args["splitPaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
                 if (tool == ApkTool.SOURCE_LINK) (args["sourcePaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
                 for (key in listOf("logPath", "symbolsPath", "apiPath")) {

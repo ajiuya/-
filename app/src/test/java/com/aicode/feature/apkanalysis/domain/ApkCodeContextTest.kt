@@ -10,6 +10,8 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableArrayEncodedValue
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableIntEncodedValue
 import com.android.tools.smali.dexlib2.immutable.value.ImmutableNullEncodedValue
@@ -178,6 +180,9 @@ class ApkCodeContextTest {
         val hash = related.getValue("sha256")
         val pair = read(data, "paired", method = index, hash = hash)
         assertEquals("method_only", pair.text("alignment"))
+        val context = pair.getValue("jadxContext").jsonObject
+        assertEquals("target_only", context.text("mode"))
+        assertEquals(JsonPrimitive(false), context["degraded"])
         assertEquals(index, pair["methodIndex"])
         assertEquals(listOf("java", "smali"), pair.rows().map { it.text("language") })
         assertTrue(pair.rows().all { "line" !in it && it.text("descriptor") == "()V" && it.text("startChar") == "0" })
@@ -197,6 +202,135 @@ class ApkCodeContextTest {
             }
         }
         assertTrue(cache.root.listFiles().orEmpty().none { it.name.startsWith("apk-jadx-") || it.isFile })
+    }
+
+    @Test fun javaAndPairedLoadOnlyDirectClassesAndRenderOnlyTheRequestedOwnerAndOverload() {
+        val helper = "Ldemo/Helper;"
+        val ancestor = "Ldemo/Ancestor;"
+        val unrelated = "Lother/Owner;"
+        val invoke = ImmutableInstruction35c(Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0,
+            ImmutableMethodReference(helper, "accept", emptyList(), "V"))
+        val body = ImmutableMethodImplementation(2, listOf(invoke, ImmutableInstruction10x(Opcode.RETURN_VOID)), emptyList(), emptyList())
+        val visit = ImmutableMethod(owner, "visit", listOf(ImmutableMethodParameter("[$item", emptySet(), null)),
+            "V", 1, emptySet(), emptySet(), body)
+        val data = apk(
+            dex(cls(ancestor), cls(base, ancestor, methods = listOf(method(base, "parentOnly"))), cls(contract),
+                cls(unrelated, methods = listOf(method(unrelated, "unrelated")))),
+            dex(cls(owner, base, listOf(contract), listOf(visit, method(owner, "visit", "I"))), cls(item),
+                cls(helper, methods = listOf(method(helper, "accept", flags = 9), method(helper, "helperOnly")))))
+        val related = read(data, dex = "classes2.dex")
+        assertFalse("jadxContext" in related)
+        val id = related.rows("method").single { it.text("descriptor") == "([$item)V" }.getValue("methodIndex")
+        val java = read(data, "java", "classes2.dex")
+        val paired = read(data, "paired", "classes2.dex", method = id, hash = related["sha256"])
+        for (result in listOf(java, paired)) {
+            val context = result.getValue("jadxContext").jsonObject
+            assertEquals("direct", context.text("mode"))
+            assertEquals(JsonPrimitive(5), context["loadedClasses"])
+            assertEquals(JsonPrimitive(2), context["sameDex"])
+            assertEquals(JsonPrimitive(2), context["crossDex"])
+            assertEquals(JsonPrimitive(false), context["degraded"])
+            assertTrue(result.rows().any { "visit(" in it.text("text") })
+            assertFalse(result.rows().any { row -> listOf("parentOnly", "helperOnly", "unrelated", "Ancestor").any { it in row.text("text") } })
+        }
+        assertEquals(listOf("java", "smali"), paired.rows().map { it.text("language") })
+        assertTrue(paired.rows().all { it.text("descriptor") == "([$item)V" && "visit(int" !in it.text("text") })
+        assertThrows(CancellationException::class.java) {
+            read(data, "java", "classes2.dex") {
+                if (cache.root.listFiles().orEmpty().any { it.name.startsWith("apk-jadx-") }) throw CancellationException()
+            }
+        }
+        assertTrue(cache.root.listFiles().orEmpty().none { it.name.startsWith("apk-jadx-") || it.isFile })
+    }
+
+    @Test fun contextFailureRetriesOnlyTheTargetAndDropsAdditionalInputs() {
+        val data = apk(dex(cls(owner, base), cls(base)), dex(cls("Ldemo/Other;")))
+        val request = requireNotNull(ApkQuery.parse(ApkTool.DECOMPILE, mapOf(
+            "path" to JsonPrimitive("~/workspace/demo.apk"), "dex" to JsonPrimitive("classes.dex"),
+            "className" to JsonPrimitive("demo.Owner"))))
+        withApkSnapshot(cache.root, { data.inputStream() }, {}) { file, hash ->
+            val archive = inspectApkArchive(file, indexClasses = false, selectedDex = request.dex)
+            val report = ApkReport(hash, file.length(), archive, null)
+            report.withCodeTarget(file, request, {}) { target ->
+                val context = JadxContext(target) {}
+                val attempts = mutableListOf<Set<String>>()
+                val output = context.load(file, archive) { parts, check ->
+                    check()
+                    attempts.add(parts.flatMap { it.classes.values }.toSet())
+                    if (attempts.size == 1) throw ApkDecodeFailed()
+                    "selected"
+                }
+                assertEquals("selected", output)
+                assertEquals(listOf(setOf(owner, base), setOf(owner)), attempts)
+                assertEquals("target_only", context.status().text("mode"))
+                assertTrue(JsonPrimitive("jadx_context_failed") in context.status().getValue("reasons").jsonArray)
+            }
+        }
+    }
+
+    @Test fun duplicateOrMissingContextDoesNotReplaceTheTargetOrOtherUniqueDefinitions() {
+        val data = apk(
+            dex(cls(base), cls(owner, methods = listOf(method(owner, "wrongOwner")))),
+            dex(cls(base), cls(owner, base, listOf(contract), listOf(method(owner, "chosen", item))), cls(item)),
+            ByteArray(112))
+        val java = read(data, "java", "classes2.dex")
+        val context = java.getValue("jadxContext").jsonObject
+        assertEquals(JsonPrimitive(2), context["loadedClasses"])
+        assertEquals(JsonPrimitive(1), context["sameDex"])
+        assertEquals(JsonPrimitive(0), context["crossDex"])
+        assertEquals(JsonPrimitive(1), context["missingTypes"])
+        assertEquals(JsonPrimitive(true), context["ambiguousDefinitions"])
+        assertEquals(JsonPrimitive(true), context["degraded"])
+        assertEquals(JsonPrimitive(true), java["incomplete"])
+        val reasons = context.getValue("reasons").jsonArray
+        assertTrue(reasons.containsAll(listOf("invalid_dex", "duplicate_definition", "missing_definition").map(::JsonPrimitive)))
+        assertTrue(java.rows().any { "chosen(" in it.text("text") })
+        assertFalse("wrongOwner" in java.toString())
+    }
+
+    @Test fun crossDexParentsPrecedeReferencesAndLocalReferencesWinTies() {
+        val types = List(8) { "Ldemo/Local$it;" }
+        val methods = listOf(method(owner, "early", item)) + types.mapIndexed { i, type -> method(owner, "use$i", type) }
+        val local = dex(cls(owner, base, listOf(contract), methods), *types.map { cls(it) }.toTypedArray())
+        val data = apk(local, dex(cls(item)), dex(cls(base), cls(contract)))
+        val java = read(data, "java")
+        val context = java.getValue("jadxContext").jsonObject
+        assertEquals(JsonPrimitive(8), context["loadedClasses"])
+        assertEquals(JsonPrimitive(5), context["sameDex"])
+        assertEquals(JsonPrimitive(2), context["crossDex"])
+        assertEquals(JsonPrimitive(true), context["budgetReached"])
+        assertTrue(JsonPrimitive("class_limit") in context.getValue("reasons").jsonArray)
+        assertTrue(java.rows().any { "class Owner" in it.text("text") })
+    }
+
+    @Test fun oversizedDexIsSkippedBeforeDecodingAndLaterDefinitionsRemainAvailable() {
+        val data = apk(dex(cls(owner, base, methods = listOf(method(owner, "chosen")))),
+            ByteArray(MAX_DEX_BYTES.toInt() + 1), dex(cls(base)))
+        val java = read(data, "java")
+        val context = java.getValue("jadxContext").jsonObject
+        assertEquals(JsonPrimitive(2), context["dexScanned"])
+        assertEquals(JsonPrimitive(1), context["crossDex"])
+        assertEquals(JsonPrimitive(true), context["budgetReached"])
+        assertEquals(listOf(JsonPrimitive("byte_limit")), context.getValue("reasons").jsonArray.toList())
+        assertTrue(java.rows().any { "chosen(" in it.text("text") })
+    }
+
+    @Test fun excessiveSiblingMethodsAndInstructionsLeaveASingleClassResult() {
+        val many = List(1025) { method(base, "native$it", flags = 0x109) }
+        val code = List(MAX_CODE_METHOD_UNITS) { ImmutableInstruction10x(Opcode.NOP) } + ImmutableInstruction10x(Opcode.RETURN_VOID)
+        val huge = ImmutableMethod(item, "huge", emptyList(), "V", 1, emptySet(), emptySet(),
+            ImmutableMethodImplementation(1, code, emptyList(), emptyList()))
+        val data = apk(dex(cls(owner, base, methods = listOf(method(owner, "chosen", item))),
+            cls(base, methods = many), cls(item, methods = listOf(huge))))
+        val java = read(data, "java")
+        val context = java.getValue("jadxContext").jsonObject
+        assertEquals("target_only", context.text("mode"))
+        assertEquals(JsonPrimitive(1), context["loadedClasses"])
+        assertEquals(JsonPrimitive(true), context["budgetReached"])
+        val reasons = context.getValue("reasons").jsonArray
+        assertTrue(JsonPrimitive("method_limit") in reasons)
+        assertTrue(JsonPrimitive("instruction_limit") in reasons)
+        assertTrue(java.rows().any { "chosen(" in it.text("text") })
     }
 
     @Test fun duplicateParentsAndInvalidDexAreNotReportedAsUniqueOrComplete() {

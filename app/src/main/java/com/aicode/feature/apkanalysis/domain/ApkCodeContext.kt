@@ -2,13 +2,23 @@ package com.aicode.feature.apkanalysis.domain
 
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedField
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedMethod
 import com.android.tools.smali.dexlib2.iface.Annotation
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.iface.value.ArrayEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.IntEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.NullEncodedValue
 import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue
+import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CancellationException
+import java.util.zip.ZipFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,6 +42,243 @@ internal fun DexBackedMethod.codeKey(owner: String): MethodKey {
     return key
 }
 
+private const val MAX_JADX_CLASSES = 8
+private const val MAX_JADX_DEX = 4
+private const val MAX_JADX_REFERENCES = 64
+private const val MAX_JADX_FIELDS = 1024
+private const val CROSS_DEX_NANOS = 1_500_000_000L
+private const val DISCOVERY_NANOS = 2_000_000_000L
+private const val CONTEXT_LOAD_NANOS = 10_000_000_000L
+private const val TOTAL_JADX_NANOS = 30_000_000_000L
+
+internal class JadxPart(val path: String, val bytes: ByteArray) {
+    val classes = linkedMapOf<Int, String>()
+}
+
+private enum class JadxRelation { SUPERCLASS, INTERFACE, REFERENCE }
+private class JadxDefinition(val part: JadxPart, val dex: DexBackedDexFile, val index: Int)
+private class JadxContextLimit(val reason: String) : Exception()
+
+private fun DexBackedClassDef.declaredFields(): Sequence<DexBackedField> = sequence {
+    yieldAll(getStaticFields(false))
+    yieldAll(getInstanceFields(false))
+}
+
+internal class JadxContext(private val target: CodeTarget, private val checkpoint: () -> Unit) {
+    private val started = System.nanoTime()
+    private val owner = target.cls.type
+    private val parts = linkedMapOf<String, JadxPart>()
+    private val reasons = linkedSetOf<String>()
+    private var dexScanned = 1
+    private var missingTypes = 0
+    private var methodsLeft = minOf(1024, MAX_CODE_METHODS - target.methods)
+    private var unitsLeft = minOf(MAX_CODE_METHOD_UNITS, MAX_CODE_UNITS - target.units)
+    private var fieldsLeft = MAX_JADX_FIELDS
+    val degraded get() = reasons.isNotEmpty()
+    private val loadedClasses get() = parts.values.sumOf { it.classes.size }
+
+    fun status() = buildJsonObject {
+        val local = parts.getValue(target.path).classes.size
+        put("mode", if (loadedClasses > 1) "direct" else "target_only")
+        put("loadedClasses", loadedClasses)
+        put("sameDex", local - 1)
+        put("crossDex", loadedClasses - local)
+        put("dexScanned", dexScanned)
+        put("missingTypes", missingTypes)
+        put("ambiguousDefinitions", "duplicate_definition" in reasons)
+        put("budgetReached", reasons.any { it.endsWith("_limit") })
+        put("degraded", degraded)
+        put("reasons", JsonArray(reasons.map(::JsonPrimitive)))
+    }
+
+    private fun checkTime(limit: Long = DISCOVERY_NANOS) {
+        checkpoint()
+        if (System.nanoTime() - started > limit) throw JadxContextLimit("time_limit")
+    }
+
+    private fun <T : Any> optional(failure: String, block: () -> T): T? {
+        val reason = try {
+            return block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (limit: JadxContextLimit) {
+            limit.reason
+        } catch (_: ApkLimitExceeded) {
+            "${failure}_limit"
+        } catch (_: IOException) {
+            failure
+        } catch (_: RuntimeException) {
+            failure
+        } catch (_: StackOverflowError) {
+            "nesting_limit"
+        } catch (_: LinkageError) {
+            failure
+        }
+        reasons.add(reason)
+        return null
+    }
+
+    private fun directTypes(types: MutableMap<String, JadxRelation>) {
+        fun add(descriptor: String, relation: JadxRelation = JadxRelation.REFERENCE) {
+            if (descriptor.length > 769) throw JadxContextLimit("reference_limit")
+            val type = descriptor.trimStart('[')
+            if (!type.startsWith('L') || type == owner || type == "Ljava/lang/Object;") return
+            if (type in types) return
+            if (type.length > 514 || methodDescriptorToName(type) == null) throw InvalidApk()
+            if (types.size >= MAX_JADX_REFERENCES) throw JadxContextLimit("reference_limit")
+            types[type] = relation
+        }
+        target.cls.superclass?.let { add(it, JadxRelation.SUPERCLASS) }
+        for ((i, iface) in target.cls.interfaces.withIndex()) {
+            checkTime()
+            if (i >= MAX_JADX_REFERENCES) throw JadxContextLimit("reference_limit")
+            add(iface, JadxRelation.INTERFACE)
+        }
+        var instructions = 0
+        val methods = target.selected?.let { sequenceOf(it) } ?: target.cls.declaredMethods()
+        for (method in methods) {
+            checkTime()
+            add(method.returnType)
+            for (param in method.parameterTypes) add(param)
+            val code = method.implementation ?: continue
+            for (instruction in code.instructions) {
+                if (instructions % 128 == 0) checkTime()
+                if (++instructions > MAX_CODE_METHOD_UNITS) throw JadxContextLimit("reference_scan_limit")
+                if (instruction !is ReferenceInstruction) continue
+                when (val ref = instruction.reference) {
+                    is TypeReference -> add(ref.type)
+                    is MethodReference -> add(ref.definingClass)
+                    is FieldReference -> { add(ref.definingClass); add(ref.type) }
+                }
+            }
+        }
+        if (target.selected == null) for ((i, field) in target.cls.declaredFields().withIndex()) {
+            checkTime()
+            if (i >= MAX_JADX_FIELDS) throw JadxContextLimit("field_limit")
+            add(field.type)
+        }
+    }
+
+    private fun otherDex(zip: ZipFile, file: ApkFile): JadxPart {
+        val entry = zip.getEntry(file.path) ?: throw InvalidApk()
+        if (entry.size != file.bytes || file.bytes < 112) throw InvalidApk()
+        val prefix = ByteArray(112)
+        DataInputStream(zip.getInputStream(entry)).use { it.readFully(prefix) }
+        val header = parseDexHeader(prefix, file.bytes) ?: throw InvalidApk()
+        if (header.classes > MAX_CODE_DEX_CLASSES) throw JadxContextLimit("dex_class_limit")
+        return JadxPart(file.path, zip.readAnalysisDex(ApkDex(file, header)) { checkTime(CROSS_DEX_NANOS) })
+    }
+
+    private fun select(file: File, archive: ApkArchive) {
+        val types = linkedMapOf<String, JadxRelation>()
+        optional("invalid_reference") { directTypes(types) }
+        val definitions = mutableMapOf<String, JadxDefinition?>()
+        fun scan(part: JadxPart, dex: DexBackedDexFile, limit: Long) {
+            val matches = mutableMapOf<String, JadxDefinition?>()
+            for (i in dex.classSection.indices) {
+                if (i % 128 == 0) checkTime(limit)
+                val type = dex.classTypeAt(i) ?: continue
+                if (type == owner && part.path != target.path) reasons.add("duplicate_definition")
+                if (type !in types) continue
+                if (type in matches || type in definitions) {
+                    definitions[type] = null
+                    matches[type] = null
+                    reasons.add("duplicate_definition")
+                } else matches[type] = JadxDefinition(part, dex, i)
+            }
+            definitions.putAll(matches)
+        }
+        if (types.isNotEmpty()) scan(parts.getValue(target.path), target.cls.dexFile, DISCOVERY_NANOS)
+        var remaining = minOf(DEX_BATCH_BYTES, 2 * MAX_DEX_BYTES) - target.bytes.size
+        var attempts = 1
+        ZipFile(file).use { zip ->
+            for ((i, item) in archive.files.withIndex()) {
+                if (i % 256 == 0) checkTime()
+                if (item.path == target.path || !dexPath.matches(item.path)) continue
+                if (attempts >= MAX_JADX_DEX) { reasons.add("dex_limit"); break }
+                if (item.bytes !in 0L..minOf(MAX_DEX_BYTES, remaining)) {
+                    reasons.add("byte_limit")
+                    continue
+                }
+                attempts++
+                remaining -= item.bytes
+                optional("invalid_dex") {
+                    checkTime(CROSS_DEX_NANOS)
+                    val part = otherDex(zip, item)
+                    scan(part, DexBackedDexFile(null, part.bytes), CROSS_DEX_NANOS)
+                    dexScanned++
+                }
+                if ("time_limit" in reasons) break
+            }
+        }
+        missingTypes = types.keys.count { it !in definitions }
+        if (missingTypes > 0) reasons.add("missing_definition")
+        val ordered = types.keys.sortedWith(compareBy({ types.getValue(it) }, { definitions[it]?.part?.path != target.path }))
+        for (type in ordered) {
+            val definition = definitions[type] ?: continue
+            checkTime()
+            if (loadedClasses >= MAX_JADX_CLASSES) { reasons.add("class_limit"); break }
+            optional("invalid_class") { include(definition) }
+        }
+    }
+
+    private fun include(definition: JadxDefinition) {
+        val cls = definition.dex.classSection[definition.index]
+        if (cls.interfaces.size > MAX_JADX_FIELDS) throw JadxContextLimit("interface_limit")
+        val type = cls.type
+        var fields = 0
+        for (field in cls.declaredFields()) {
+            checkTime()
+            if (++fields > fieldsLeft) throw JadxContextLimit("field_limit")
+            if (field.dexFile.fieldSection[field.fieldIndex].definingClass != type) throw InvalidApk()
+        }
+        var methods = 0
+        var units = 0
+        for (method in cls.declaredMethods()) {
+            checkTime()
+            if (++methods > methodsLeft) throw JadxContextLimit("method_limit")
+            if (method.dexFile.methodSection[method.methodIndex].definingClass != type) throw InvalidApk()
+            val size = method.implementation?.instructionsSize ?: 0
+            if (size < 0) throw InvalidApk()
+            if (size > MAX_CODE_METHOD_UNITS || size > unitsLeft - units) throw JadxContextLimit("instruction_limit")
+            units += size
+        }
+        methodsLeft -= methods
+        unitsLeft -= units
+        fieldsLeft -= fields
+        val part = definition.part
+        part.classes[definition.index] = type
+        parts[part.path] = part
+    }
+
+    fun <T : Any> load(file: File, archive: ApkArchive, render: (Collection<JadxPart>, () -> Unit) -> T): T {
+        fun targetOnly() {
+            parts.clear()
+            val part = JadxPart(target.path, target.bytes)
+            part.classes[target.index] = owner
+            parts[target.path] = part
+        }
+        targetOnly()
+        optional("invalid_context") { select(file, archive) }
+        checkpoint()
+        if (loadedClasses > 1) {
+            val listing = optional("jadx_context_failed") { render(parts.values) { checkTime(CONTEXT_LOAD_NANOS) } }
+            checkpoint()
+            if (listing != null) {
+                if (System.nanoTime() - started > CONTEXT_LOAD_NANOS) reasons.add("time_limit")
+                return listing
+            }
+            targetOnly()
+        }
+        val listing = render(parts.values) {
+            checkpoint()
+            if (System.nanoTime() - started > TOTAL_JADX_NANOS) throw ApkLimitExceeded()
+        }
+        if (System.nanoTime() - started > TOTAL_JADX_NANOS) reasons.add("time_limit")
+        return listing
+    }
+}
+
 internal fun ApkReport.codeContext(
     file: File, request: ApkQuery, source: String, checkpoint: () -> Unit,
 ): JsonObject {
@@ -40,7 +287,7 @@ internal fun ApkReport.codeContext(
     require(request.section == "related")
     val page = AnalysisPage(request)
     val context = RelatedCode(page, checkpoint)
-    withCodeTarget(file, request, checkpoint) { _, cls, selected -> context.readTarget(cls, selected) }
+    withCodeTarget(file, request, checkpoint) { context.readTarget(it.cls, it.selected) }
     checkpoint()
     context.resolve(indexDex(file, source, page, checkpoint))
     checkpoint()

@@ -154,6 +154,7 @@ class ApkToolPreviewTest {
             "apkAnrTrace" to "logPath", "apkThreadGraph" to "logPath", "apkMemoryProfile" to "logPath",
             "apkPerformanceTrace" to "logPath", "apkNativeCrash" to "symbolsPath", "apkApiCompat" to "apiPath",
             "apkSourceLink" to "mappingPath", "apkSourceLink" to "sourcePaths", "apkSplitView" to "splitPaths",
+            "apkKotlin" to "mappingPath", "apkComposeTree" to "mappingPath", "apkAsyncTrace" to "mappingPath",
             "apkRegressionTrace" to "basePath",
         )
         for ((name, key) in cases) {

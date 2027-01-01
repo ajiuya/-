@@ -40,11 +40,33 @@ internal class DexCodeItem(
     fun word(index: Int) = data.getShort(start + index * 2).toInt() and 0xffff
 }
 
+internal fun readMethodSleb(bytes: ByteBuffer, start: Int, end: Int): Pair<Long, Int>? {
+    if (start < 0 || start >= end || end > bytes.limit()) return null
+    var cursor = start
+    var value = 0L
+    repeat(5) { index ->
+        if (cursor >= end) return null
+        val byte = bytes[cursor++].toInt() and 0xff
+        val shift = index * 7
+        value = value or ((byte and 0x7f).toLong() shl shift)
+        if (byte and 0x80 == 0) {
+            if (index == 4 && byte and 0x78 != 0 && byte and 0x78 != 0x78) return null
+            if (byte and 0x40 != 0) value = value or (-1L shl (shift + 7))
+            return value to cursor
+        }
+    }
+    return null
+}
+
 internal fun DexMethodTable.codeItem(
     offset: Int, checkpoint: () -> Unit, chargeHandlers: (Int) -> Boolean = { true },
+): DexCodeItem? = codeItem(offset, checkpoint, dataEnd.toInt(), chargeHandlers)
+
+internal fun DexMethodTable.codeItem(
+    offset: Int, checkpoint: () -> Unit, end: Int, chargeHandlers: (Int) -> Boolean,
 ): DexCodeItem? {
     // The entire data section fits within the 48 MiB limit verified by DexMethodTable.open.
-    val end = dataEnd.toInt()
+    if (end < dataStart || end > dataEnd) return null
     fun u16(at: Int) = bytes.getShort(at).toInt() and 0xffff
     if (offset % 4 != 0 || offset < dataStart || offset > end - 16) return null
     val registers = u16(offset)
@@ -55,7 +77,7 @@ internal fun DexMethodTable.codeItem(
     val units = bytes.getInt(offset + 12)
     val start = offset + 16
     if (units !in 0..(end - start) / 2 || ins > registers) return null
-    if (debug != 0 && (debug < dataStart || debug >= end)) return null
+    if (debug != 0 && (debug < dataStart || debug >= dataEnd)) return null
     val body = DexCodeItem(bytes, start, units, registers, ins, outs, tries, debug != 0)
     if (tries == 0) return body
 
@@ -72,21 +94,6 @@ internal fun DexMethodTable.codeItem(
         cursor = next
         return value
     }
-    fun sleb(): Long? {
-        var value = 0L
-        repeat(5) { index ->
-            if (cursor >= end) return null
-            val byte = bytes[cursor++].toInt() and 0xff
-            val shift = index * 7
-            value = value or ((byte and 0x7f).toLong() shl shift)
-            if (byte and 0x80 == 0) {
-                if (index == 4 && byte and 0x78 != 0 && byte and 0x78 != 0x78) return null
-                if (byte and 0x40 != 0) value = value or (-1L shl (shift + 7))
-                return value
-            }
-        }
-        return null
-    }
     val count = uleb() ?: return null
     if (count !in 1L..METHOD_CODE_MAX_HANDLERS.toLong() || !chargeHandlers(count.toInt() + tries)) return null
     val handlerStarts = HashSet<Int>()
@@ -94,7 +101,8 @@ internal fun DexMethodTable.codeItem(
     repeat(count.toInt()) { i ->
         if (i % 256 == 0) checkpoint()
         handlerStarts.add(cursor - listStart)
-        val size = sleb() ?: return null
+        val (size, next) = readMethodSleb(bytes, cursor, end) ?: return null
+        cursor = next
         val pairs = kotlin.math.abs(size)
         if (pairs > remaining || !chargeHandlers(pairs.toInt())) return null
         remaining -= pairs.toInt()

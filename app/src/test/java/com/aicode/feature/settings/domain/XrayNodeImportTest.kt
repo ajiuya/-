@@ -139,6 +139,24 @@ class XrayNodeImportTest {
     }
 
     @Test
+    fun tlsWebSocketWithUnderscoreSniReloadsAndDeduplicatesEncodedAliases() = runTest {
+        val link = "vless://$uuid@node.example.test:443?path=%2Fsocket%2Fus&security=tls&encryption=none" +
+            "&host=cdn-us1.example.test&fp=safari&type=ws&sni=cdn_us1.example.test"
+        val label = "%F0%9F%87%BA%F0%9F%87%B8%E6%B5%8B%E8%AF%95"
+        val first = "$link#${label}02%7CCTCU%7C0.1x"
+        val second = "$link#${label}01%7CCTCU%7C0.1x"
+        val manager = openManager()
+        manager.add("$first\n\n$second")
+        val imported = settled(manager, imported = 1, skipped = 1)
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8测试02|CTCU|0.1x", imported.nodes.single().name)
+
+        val restored = openManager()
+        assertSameNodes(imported, settled(restored))
+        restored.add("$second\n$first")
+        assertSameNodes(imported, settled(restored, imported = 0, skipped = 2))
+    }
+
+    @Test
     fun expandedTransportsAndShadowsocksSurviveReloadAndDeduplicateByOutbound() = runTest {
         val manager = openManager()
         val login = "aes-128-gcm:$password"

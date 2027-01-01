@@ -103,7 +103,8 @@ class ApkToolsTest {
         for (tool in tools.values) {
             val options = required.getValue(tool.name)
             assertEquals(setOf(ToolCapability.READ_WORKSPACE), tool.capabilities)
-            assertEquals(listOf("tool_title", "path") + options.keys, tool.toModelJsonSchema()["required"])
+            val requiredFields = if (tool.name == "apkSourceLink") listOf("sourcePaths") else options.keys
+            assertEquals(listOf("tool_title", "path") + requiredFields, tool.toModelJsonSchema()["required"])
             assertEquals(tool.name in setOf("apkDex", "apkSmali", "apkControlFlow", "apkDataFlow", "apkDecompile"), "methodIndex" in tool.parameters)
             val input = when (tool.name) {
                 "apkRetrace" -> mapOf("path" to JsonPrimitive("~/workspace/mapping.txt"), "className" to JsonPrimitive("a"))
@@ -154,6 +155,17 @@ class ApkToolsTest {
             assertEquals(ParameterType.STRING, tools.getValue("apkCrashTrace").parameters.getValue(key).type)
         }
         assertEquals(ParameterType.STRING, tools.getValue("apkUiTrace").parameters.getValue("resourceId").type)
+        for (name in listOf("apkKotlin", "apkAsyncTrace", "apkComposeTree")) {
+            val fields = tools.getValue(name).parameters
+            for (key in listOf("mappingPath", "expectedMappingSha256", "expectedSetSha256")) {
+                assertEquals(ParameterType.STRING, fields.getValue(key).type)
+            }
+            for (key in listOf("startDex", "dexLimit")) assertEquals(ParameterType.INTEGER, fields.getValue(key).type)
+            assertEquals(name == "apkAsyncTrace", "startCandidate" in fields)
+        }
+        val link = tools.getValue("apkSourceLink").parameters
+        assertEquals(listOf("source", "compiled"), link.getValue("section").enum)
+        for (key in listOf("sourceLine", "sourceColumn")) assertEquals(ParameterType.INTEGER, link.getValue(key).type)
         assertEquals(tools.getValue("apkDiff").parameters.keys, tools.getValue("apkSizeDiff").parameters.keys)
         assertEquals(setOf("path", "section", "expectedSha256"), tools.getValue("apkReport").parameters.keys)
     }

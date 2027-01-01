@@ -246,6 +246,66 @@ class XrayShareLinkTest {
     }
 
     @Test
+    fun vlessTlsWebSocketPreservesUnderscoreSniAndEncodedLabel() {
+        val node = XrayNode.parse("vless://$id@$address:443?path=%2Fsocket%2Fus&security=tls&encryption=none" +
+            "&host=cdn-us1.example.test&fp=safari&type=ws&sni=cdn_us1.example.test" +
+            "#%F0%9F%87%BA%F0%9F%87%B8%E6%B5%8B%E8%AF%95%2002%7CCTCU%7C0.1x")
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8测试 02|CTCU|0.1x", node.displayName)
+        val outbound = node.outbound()
+        val settings = outbound.getValue("settings").jsonObject
+        assertEquals(JsonPrimitive(address), settings["address"])
+        assertEquals(JsonPrimitive(443), settings["port"])
+        assertEquals(JsonPrimitive(id), settings["id"])
+        assertEquals(JsonPrimitive("none"), settings["encryption"])
+        val stream = outbound.getValue("streamSettings").jsonObject
+        assertEquals(JsonPrimitive("ws"), stream["network"])
+        assertEquals(JsonPrimitive("tls"), stream["security"])
+        assertEquals(buildJsonObject {
+            put("serverName", "cdn_us1.example.test")
+            put("fingerprint", "safari")
+        }, stream["tlsSettings"])
+        assertEquals(buildJsonObject {
+            put("host", "cdn-us1.example.test")
+            put("path", "/socket/us")
+        }, stream["wsSettings"])
+    }
+
+    @Test
+    fun tlsSniAllowsUnderscoresAcrossProtocolsWithoutChangingCertificateFlags() {
+        for (serverName in listOf("cdn_us1.example.test", "_edge.example.test", "edge_.example.test")) {
+            val links = listOf(
+                "vless://$id@$address:443?security=tls&sni=$serverName",
+                trojan.replace(sni, serverName),
+                vmessLink { put("tls", "tls"); put("sni", serverName) }
+            )
+            for (link in links) {
+                val stream = XrayNode.parse(link).outbound().getValue("streamSettings").jsonObject
+                assertEquals(JsonPrimitive("tls"), stream["security"])
+                assertEquals(JsonPrimitive(serverName), stream.getValue("tlsSettings").jsonObject["serverName"])
+                assertNull(stream.getValue("tlsSettings").jsonObject["allowInsecure"])
+            }
+        }
+    }
+
+    @Test
+    fun underscoreTlsSniStillRejectsMalformedNamesUnsafeFlagsAndInvalidEndpoints() {
+        val link = "vless://$id@$address:443?type=ws&security=tls&sni=cdn_us1.example.test"
+        for (serverName in listOf(
+            "cdn_us1..test", "-cdn_us1.test", "cdn_us1-.test", "*.example.test", "cdn_us1.test%3A443",
+            "cdn_us1%40example.test", "cdn_us1.test%2Fextra", "cdn_us1%20.test", "cdn_us1%00.test",
+            "cdn_us1%0D%0AX.test", "cdn_us1%E2%80%AE.test", "a".repeat(63) + "_.test",
+            List(4) { "a".repeat(62) }.joinToString(".") + "_.test"
+        )) assertRejected(link.replace("cdn_us1.example.test", serverName))
+        for (flag in listOf("allowInsecure=1", "insecure=true")) {
+            assertRejected("$link&$flag", XrayNode.UnsupportedSecurity::class.java)
+        }
+        assertRejected("$link&serverName=other.example.test")
+        assertRejected(link.replace(address, "node_name.example.test"))
+        assertRejected("$link&host=cdn_us1.example.test")
+        assertRejected("vless://$id@$address:443?security=reality&pbk=${"A".repeat(43)}&sni=cdn_us1.example.test")
+    }
+
+    @Test
     fun realityAllowsRawWithoutVisionAndGrpcWithServiceAndAuthority() {
         val key = "A".repeat(43)
         val link = "vless://$id@$address:443?security=reality&publicKey=$key&shortId=1122&sni=$sni&fp=chrome"

@@ -1,7 +1,6 @@
 package com.aicode.feature.apkanalysis.domain
 
 import java.io.File
-import java.nio.charset.StandardCharsets
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -38,7 +37,7 @@ private fun String.isTraceIdentifier() = isNotEmpty() && all { it.isLetterOrDigi
 private fun String.isTraceClass() = length <= 512 && split('.').all { it.isTraceIdentifier() }
 private fun String.isTraceMember() = length <= 512 && (isTraceIdentifier() || this == "<init>" || this == "<clinit>")
 
-private fun RetraceFrame.original(owner: String, mapping: String): RetraceOriginal? {
+internal fun RetraceFrame.original(owner: String, mapping: String): RetraceOriginal? {
     val range = lineRange.find(mapping)
     val start = range?.groupValues?.get(1)?.toIntOrNull()
     val end = range?.groupValues?.get(2)?.toIntOrNull()
@@ -69,12 +68,14 @@ internal fun ApkQuery.retraceFrames(): List<RetraceFrame> {
 }
 
 internal fun ApkQuery.readRetraceMapping(
-    file: File, frames: List<RetraceFrame>, checkpoint: () -> Unit,
+    file: File, frames: List<RetraceFrame>, checkpoint: () -> Unit, index: R8MappingIndex? = null,
 ): RetraceMapping {
+    if (frames.size > 128) throw ApkLimitExceeded()
+    val blocks = index ?: R8MappingIndex.open(file, "", "", checkpoint)
     val wanted = frames.distinct().groupBy { it.owner }
     val matches = mutableMapOf<RetraceFrame, MutableList<RetraceOriginal>>()
     var remaining = 2_000_000
-    var skipped = 0
+    var skipped = blocks.skipped
     fun record(frame: RetraceFrame, original: RetraceOriginal) {
         if (tool == ApkTool.CRASH_TRACE && (!original.owner.isTraceClass() || original.member?.isTraceMember() != true ||
                 original.signature?.endsWith(')') != true)) {
@@ -86,68 +87,31 @@ internal fun ApkQuery.readRetraceMapping(
         if (list.size >= 256 || remaining < 0) throw ApkLimitExceeded()
         list.add(original)
     }
-    var owner: String? = null
-    var selected = emptyList<RetraceFrame>()
-    var classes = 0
-    var mapId: String? = null
-    fun parseLine(raw: String) {
-        val line = raw.trimEnd().removePrefix("\uFEFF")
-        if (line.isEmpty()) return
-        if (line.trimStart().startsWith('#')) {
-            if (line.startsWith("# pg_map_id:")) mapId = line.substringAfter(':').trim().take(128)
-            return
+    for ((compiled, selected) in wanted) {
+        checkpoint()
+        skipped += blocks.skippedMembers(compiled)
+        for (frame in selected) if (frame.member == null) {
+            for (owner in blocks.originals(compiled)) record(frame, RetraceOriginal(owner, null, null))
         }
-        val arrow = line.lastIndexOf(" -> ")
-        if (!line.first().isWhitespace()) {
-            selected = emptyList()
-            owner = null
-            if (arrow < 1 || !line.endsWith(':')) { skipped++; return }
-            val obfuscated = line.substring(arrow + 4).dropLast(1)
-            val original = line.substring(0, arrow)
-            if (obfuscated.isBlank() || original.any(Char::isWhitespace) || original.length > 1024) { skipped++; return }
-            classes++
-            owner = original
-            selected = wanted[obfuscated].orEmpty()
-            for (frame in selected) if (frame.member == null) record(frame, RetraceOriginal(original, null, null))
-        } else if (selected.isNotEmpty()) {
-            if (arrow < 1) { skipped++; return }
-            val name = line.substring(arrow + 4)
-            val signature = line.substring(0, arrow).trimStart()
-            if (section == "stack" && '(' !in signature) return
-            for (frame in selected) if (frame.member == name) {
-                frame.original(requireNotNull(owner), signature)?.let { record(frame, it) }
-            }
+        val byName = selected.filter { it.member != null }.groupBy { it.member }
+        if (byName.isEmpty()) continue
+        blocks.visitMembers(compiled) { owner, signature, name ->
+            val candidates = byName[name] ?: return@visitMembers
+            if (section == "stack" && '(' !in signature) return@visitMembers
+            for (frame in candidates) frame.original(owner, signature)?.let { record(frame, it) }
         }
     }
-    file.inputStream().reader(StandardCharsets.UTF_8).use { input ->
-        val buffer = CharArray(16 * 1024)
-        val line = StringBuilder()
-        while (true) {
-            checkpoint()
-            val size = input.read(buffer)
-            if (size < 0) break
-            for (i in 0 until size) {
-                if (buffer[i] == '\n') {
-                    parseLine(line.toString())
-                    line.setLength(0)
-                } else {
-                    if (line.length >= 8192) throw ApkLimitExceeded()
-                    line.append(buffer[i])
-                }
-            }
-        }
-        if (line.isNotEmpty()) parseLine(line.toString())
-    }
-    if (classes == 0) throw ApkDecodeFailed()
-    return RetraceMapping(matches, mapId, skipped)
+    return RetraceMapping(matches, blocks.mapId, skipped)
 }
 
-internal fun ApkQuery.retrace(file: File, hash: String, checkpoint: () -> Unit): JsonObject {
+internal fun ApkQuery.retrace(file: File, hash: String, source: String = "", checkpoint: () -> Unit): JsonObject {
     val frames = retraceFrames()
-    val mapping = readRetraceMapping(file, frames, checkpoint)
+    val blocks = R8MappingIndex.open(file, hash, source, checkpoint)
+    val mapping = readRetraceMapping(file, frames, checkpoint, blocks)
     val matches = mapping.matches
     val page = ApkPage(this)
     for ((index, frame) in frames.withIndex()) {
+        checkpoint()
         val candidates = matches[frame].orEmpty()
         for (candidate in candidates.ifEmpty { listOf(null) }) {
             page.add { buildJsonObject {
@@ -166,6 +130,7 @@ internal fun ApkQuery.retrace(file: File, hash: String, checkpoint: () -> Unit):
         put("sha256", hash)
         put("section", section)
         put("mappingId", mapping.mapId)
+        put("mappingIndexHit", blocks.reused)
         put("mappingMatch", "user_supplied_unverified")
         put("unresolved", frames.count { it !in matches })
         put("ambiguousOrInlined", frames.count { matches[it].orEmpty().size > 1 })

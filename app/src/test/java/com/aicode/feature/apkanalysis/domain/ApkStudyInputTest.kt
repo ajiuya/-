@@ -62,6 +62,60 @@ class ApkStudyInputTest {
         }
     }
 
+    @Test fun semanticBatchesRequireAllInputHashesAndRetainTheOriginalScope() {
+        val map = "~/workspace/app.map"
+        val apk = TracingFixture.apk("classes.dex" to DexCodeFixture.dexCode(insns = intArrayOf(14)).bytes,
+            "classes2.dex" to DexCodeFixture.dexCode(owner = "Lcom/example/Other;", insns = intArrayOf(14)).bytes)
+        val args = path + mapOf("mappingPath" to JsonPrimitive(map), "dexLimit" to JsonPrimitive(1))
+        fun inspect(fields: Map<String, JsonElement>, contents: String = "sample.Home -> com.example.Owner:\n"): JsonObject {
+            val query = requireNotNull(ApkQuery.parse(ApkTool.KOTLIN, fields))
+            return query.inspect(cache.root, { apk.inputStream() }, {}, indexSource = "sample", openMapping = { contents.byteInputStream() }) { null }
+        }
+        val first = inspect(args)
+        assertEquals(JsonPrimitive(1), first["nextDex"])
+        assertEquals(JsonPrimitive(false), first["complete"])
+        assertEquals(JsonPrimitive("user_supplied_unverified"), first["mappingMatch"])
+        val next = args + mapOf("startDex" to first.getValue("nextDex"), "expectedSha256" to first.getValue("sha256"),
+            "expectedMappingSha256" to first.getValue("mappingSha256"), "expectedSetSha256" to first.getValue("setSha256"))
+        for (key in listOf("expectedSetSha256", "expectedMappingSha256", "expectedSha256")) {
+            assertNull(ApkQuery.parse(ApkTool.KOTLIN, next - key))
+        }
+        val last = inspect(next)
+        assertEquals(first["setSha256"], last["setSha256"])
+        assertEquals(JsonPrimitive(1), last["startDex"])
+        assertEquals(JsonPrimitive(1), last["dexScanned"])
+        assertEquals(JsonPrimitive(50), last["coveragePercent"])
+        assertThrows(ApkSourceChanged::class.java) { inspect(next, "sample.Home -> com.example.Other:\n") }
+        assertThrows(ApkSourceChanged::class.java) { inspect(next + ("dexLimit" to JsonPrimitive(2))) }
+        assertThrows(ApkSourceChanged::class.java) { inspect(next + ("query" to JsonPrimitive("changed"))) }
+        assertNull(ApkQuery.parse(ApkTool.COMPOSE_TREE, args + ("startCandidate" to JsonPrimitive(1))))
+        assertNull(ApkQuery.parse(ApkTool.ASYNC_TRACE, path + ("startCandidate" to JsonPrimitive(1))))
+        assertNull(ApkQuery.parse(ApkTool.ASYNC_TRACE, path + ("dexLimit" to JsonPrimitive(0))))
+        assertNull(ApkQuery.parse(ApkTool.ROOM_SCHEMA, args))
+        assertTrue(cache.root.listFiles()!!.all { it.name == "apk-index" })
+    }
+
+    @Test fun requiresATopLevelBuildIdAndCompleteMarkerScan() {
+        val args = path + ("mappingPath" to JsonPrimitive("~/workspace/build.map"))
+        val request = requireNotNull(ApkQuery.parse(ApkTool.ASYNC_TRACE, args))
+        fun inspect(marker: String, extra: ByteArray? = null): JsonObject {
+            val dex = DexCodeFixture.dexCode(insns = intArrayOf(14), extraStrings = listOf(marker)).bytes
+            val apk = if (extra == null) TracingFixture.apk("classes.dex" to dex)
+                else TracingFixture.apk("classes.dex" to dex, "classes2.dex" to extra)
+            return request.inspect(cache.root, { apk.inputStream() }, {}, openMapping = {
+                "# pg_map_id: current\ndemo.Screen -> com.example.Owner:\n".byteInputStream()
+            }) { null }
+        }
+        val valid = """~~R8{"pg-map-id":"current"}"""
+        assertEquals(JsonPrimitive("id_match"), inspect(valid)["mappingMatch"])
+        for (page in listOf(inspect(valid, ByteArray(112)), inspect("""~~R8{"inner":{"pg-map-id":"current"}}"""),
+            inspect("""~~R8{"pg-map-id":"old","pg-map-id":"current"}"""))) {
+            assertEquals(JsonPrimitive("user_supplied_unverified"), page["mappingMatch"])
+            assertEquals(JsonPrimitive(false), page["complete"])
+            assertTrue(page.getValue("gaps").toString().contains("unverified_build"))
+        }
+    }
+
     @Test fun auxiliaryLimitAndCancellationReleaseAllSnapshots() {
         val request = requireNotNull(ApkQuery.parse(ApkTool.SOURCE_LINK, options))
         assertThrows(ApkLimitExceeded::class.java) { read(options, files + (source to ByteArray(1_048_577))) }

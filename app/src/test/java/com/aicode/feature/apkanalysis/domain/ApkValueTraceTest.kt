@@ -12,10 +12,12 @@ import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
+import com.android.tools.smali.dexlib2.immutable.ImmutableExceptionHandler
 import com.android.tools.smali.dexlib2.immutable.ImmutableField
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
+import com.android.tools.smali.dexlib2.immutable.ImmutableTryBlock
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10t
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11n
@@ -23,13 +25,17 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction12x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction23x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
+import com.android.tools.smali.dexlib2.immutable.value.ImmutableStringEncodedValue
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,14 +49,21 @@ import org.junit.rules.TemporaryFolder
 internal object ValueTraceDex {
     fun method(
         owner: String, name: String, registers: Int, instructions: List<Instruction>,
-        args: List<String> = emptyList(), result: String = "V", static: Boolean = true,
+        args: List<String> = emptyList(), result: String = "V", static: Boolean = true, tries: List<ImmutableTryBlock> = emptyList(),
     ) = ImmutableMethod(owner, name, args.map { ImmutableMethodParameter(it, emptySet(), null) }, result,
-        if (static) 9 else 1, emptySet(), emptySet(), ImmutableMethodImplementation(registers, instructions, emptyList(), emptyList()))
+        if (static) 9 else 1, emptySet(), emptySet(), ImmutableMethodImplementation(registers, instructions, tries, emptyList()))
 
     fun cls(
         owner: String, vararg methods: ImmutableMethod, parent: String = "Ljava/lang/Object;",
         interfaces: List<String> = emptyList(), fields: List<ImmutableField> = emptyList(),
     ) = ImmutableClassDef(owner, 1, parent, interfaces, null, emptyList(), fields, methods.toList())
+
+    fun large(bytes: ByteArray) = bytes.copyOf(MAX_DEX_BYTES.toInt() + 4).also { padded ->
+        ByteBuffer.wrap(padded).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(32, padded.size)
+            putInt(104, padded.size - getInt(108))
+        }
+    }
 
     fun dex(vararg classes: ImmutableClassDef): ByteArray {
         val store = MemoryDataStore()
@@ -122,6 +135,85 @@ class ApkValueTraceTest {
         assertEquals("0", nested.value("parameterRegister"))
         assertEquals("0", nested.value("register"))
         assertEquals("3", nested.source().value("register"))
+    }
+
+    @Test fun readsOnlySelectedBodiesDespiteAnOversizedUnrelatedStringAndAnUnrelatedLargeFrame() {
+        val text = ImmutableStringEncodedValue("hidden-oversized-" + "X".repeat(1_277_441))
+        val stub = cls("Lsample/Unused;", method("Lsample/Unused;", "tooBig", 2048, listOf(end)),
+            fields = listOf(ImmutableField("Lsample/Unused;", "text", "Ljava/lang/String;", 25, text, emptySet(), emptySet())))
+        val root = method(main, "root", 5, listOf(
+            ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 2, 3, relay), end,
+        ), listOf(worker, "J"))
+        val sample = apk("classes.dex" to ValueTraceDex.large(dex(cls(main, root), stub)), "classes2.dex" to otherDex)
+        val result = trace(sample, "arguments")
+        val argument = result.rows().single { it.value("kind") == "argument" }
+        assertEquals("2", result.value("dexDecoded"))
+        assertEquals("2", result.value("decodedMethods"))
+        assertEquals("false", result.value("budgetReached"))
+        assertEquals("3", argument.value("parameterRegister"))
+        assertEquals("2", argument.value("width"))
+        assertEquals("1", argument.source().value("parameterIndex"))
+        assertFalse(result.toString().contains("hidden-oversized-"))
+        assertTrue(cache.root.listFiles().orEmpty().none { it.name.startsWith("apk-entry-") })
+    }
+
+    @Test fun mappedExceptionEdgesUseThePreThrowFrameAndOmitUnreachableInvokesBeyondPreview() {
+        val consume = ImmutableMethodReference(main, "consume", listOf("I"), "V")
+        val call = ImmutableInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, consume)
+        val pad = List(DEX_PREVIEW_UNITS) { ImmutableInstruction10x(Opcode.NOP) }
+        val code = pad + listOf(ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+            ImmutableInstruction23x(Opcode.DIV_INT, 0, 0, 2), end, ImmutableInstruction11x(Opcode.MOVE_EXCEPTION, 1),
+            call, end, call, end)
+        val handler = ImmutableExceptionHandler("Ljava/lang/ArithmeticException;", pad.size + 4)
+        val root = method(main, "root", 3, code, listOf("I"), tries = listOf(ImmutableTryBlock(pad.size + 1, 2, listOf(handler))))
+        val sample = apk("classes.dex" to ValueTraceDex.large(dex(cls(main, root, method(main, "consume", 1, listOf(end), listOf("I"))))))
+        val page = trace(sample, "arguments")
+        val row = page.rows().single()
+        assertEquals("1", page.value("dexDecoded"))
+        assertEquals("2", page.value("decodedMethods"))
+        assertEquals((pad.size + 5).toString(), row.value("address"))
+        assertEquals(pad.size.toString(), row.source().value("address"))
+        assertEquals("false", row.value("unknown"))
+    }
+
+    @Test fun mismatchingOffsetsAndMalformedCodeCannotBecomeDecodedEvidence() {
+        val table = requireNotNull(DexMethodTable.open(ByteBuffer.wrap(primary.copyOf()), DexMethodBudget()) {})
+        val id = (0 until table.header.methods).single { table.identity(it)?.name == "root" }
+        val position = table.methodPositions(setOf(id)) {}.getValue(id)
+        val location = ValueLocation("classes.dex", id, MethodKey("sample.Home", "root", "(Lsample/Worker;J)J"))
+        val reader = DexTraceReader(table) {}
+        val bad = assertThrows(FlowStop::class.java) {
+            reader.read(location, position, position.codeOffset + 4, { true }) {}
+        }
+        assertEquals("mismatched_code_offset", bad.reason)
+        table.bytes.putInt(position.codeOffset + 12, Int.MAX_VALUE)
+        val page = trace(apk("classes.dex" to ValueTraceDex.large(table.bytes.array())), "arguments")
+        assertEquals("0", page.value("decodedMethods"))
+        assertEquals("0", page.value("dexDecoded"))
+        assertEquals("false", page.value("complete"))
+        assertTrue(page.getValue("gaps").toString().contains("invalid_code"))
+        assertTrue(page.rows().isEmpty())
+    }
+
+    @Test fun mappedReadPropagatesCancellationAndDeduplicatesExplicitTargets() {
+        val query = requireNotNull(ApkQuery.parse(ApkTool.VALUE_TRACE, mapOf("path" to JsonPrimitive("~/workspace/demo.apk"),
+            "className" to JsonPrimitive("sample.Home"), "memberName" to JsonPrimitive("root"))))
+        val sample = cache.newFile().apply { writeBytes(apk("classes.dex" to ValueTraceDex.large(primary))) }
+        val stop = CancellationException("cancel mapped entry")
+        var remaining = Int.MAX_VALUE
+        val study = ApkStudy(query, sample, "mapped-cancellation", sample.path, emptyMap()) { if (--remaining == 0) throw stop }
+        val part = study.parts.single()
+        val id = (0 until part.count).single { part.method(it).name == "root" }
+        val root = ValueLocation(part.dex, id, part.method(id))
+        remaining = 10
+        assertSame(stop, assertThrows(CancellationException::class.java) { ValueDecoder(study).decode(listOf(root)) {} })
+        assertTrue(cache.root.listFiles().orEmpty().none { it.name.startsWith("apk-entry-") })
+        remaining = Int.MAX_VALUE
+        val decoder = ValueDecoder(study)
+        val accepted = mutableListOf<ValueLocation>()
+        repeat(2) { decoder.decode(listOf(root, root)) { body -> accepted.add(body.location) } }
+        assertEquals(listOf(root), accepted)
+        assertEquals("1", study.page.result(study.hash).value("decodedMethods"))
     }
 
     @Test fun followsReturnSourcesThroughMoveResultAndDoesNotCrossOverloads() {

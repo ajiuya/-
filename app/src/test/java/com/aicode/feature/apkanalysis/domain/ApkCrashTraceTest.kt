@@ -193,6 +193,31 @@ class ApkCrashTraceTest {
         assertEquals(JsonNull, interior["address"])
     }
 
+    @Test fun boundsSharedPcTablesByTheLongestReferencingBodyButReturnsOnlyLocalAddresses() {
+        val source = with(ValueTraceDex) {
+            fun body(name: String, size: Int) = method("La;", name, 1, List(size - 1) { ImmutableInstruction10x(Opcode.NOP) } +
+                ImmutableInstruction10x(Opcode.RETURN_VOID))
+            dex(cls("La;", body("b", 2), body("c", 5)))
+        }
+        val offsets = requireNotNull(DexMethodTable.open(ByteBuffer.wrap(source), DexMethodBudget()) {})
+            .collectDefinitions(withCode = true).codeOffsets.filter { it > 0 }
+        assertEquals(2, offsets.size)
+        fun shared(length: Int): ByteArray {
+            val program = byteArrayOf(1, 0, 14) + ByteArray(length - 1) { 30 } + 0.toByte()
+            val bytes = source.copyOf((source.size + program.size + 3) and -4)
+            val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            data.putInt(32, bytes.size)
+            data.putInt(104, bytes.size - data.getInt(108))
+            for (offset in offsets) data.putInt(offset + 8, source.size)
+            program.copyInto(bytes, source.size)
+            return apk(bytes)
+        }
+        val local = trace(shared(5), "at a.b(SourceFile:2)\nat a.b(SourceFile:4)").items()
+        assertEquals(JsonPrimitive(1), local.first()["address"])
+        assertEquals(JsonPrimitive("line_not_found"), local.last()["lineStatus"])
+        assertEquals(JsonPrimitive("invalid_line_table"), trace(shared(6), "at a.b(SourceFile:2)").items().single()["lineStatus"])
+    }
+
     @Test fun rejectsIncompleteOrNonCanonicalPcSequencesEvenAfterMatchingAStart() {
         for (debug in listOf(
             byteArrayOf(1, 1, 0, 14, 30, 30, 0),

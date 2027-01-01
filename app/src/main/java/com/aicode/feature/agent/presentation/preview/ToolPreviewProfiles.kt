@@ -9,6 +9,7 @@ private fun profile(family: String, vararg fields: String) = ToolPreviewProfile(
 private val apkStudyPreviewFields = setOf(
     "query", "className", "memberName", "descriptor", "depth", "entry", "resourceId",
     "locale", "density", "sdk", "night", "orientation", "smallestWidthDp",
+    "sourceLine", "sourceColumn", "dexLimit", "startDex", "startCandidate",
 )
 
 internal val toolPreviewProfiles: Map<String, ToolPreviewProfile> = linkedMapOf(

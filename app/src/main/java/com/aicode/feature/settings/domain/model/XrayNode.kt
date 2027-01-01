@@ -47,6 +47,7 @@ internal class XrayNode private constructor(
         )
         private val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         private val dnsLabel = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+        private val tlsDnsLabel = Regex("[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?")
         private val optionName = Regex("[a-zA-Z][a-zA-Z0-9_-]*")
         private val shortIdPattern = Regex("(?:[0-9a-fA-F]{2}){0,8}")
         private val path = Regex("/[a-zA-Z0-9._~/-]*")
@@ -353,7 +354,7 @@ internal class XrayNode private constructor(
 
         private fun tlsSettings(fields: Map<String, String>, address: String, serverHost: String) = buildJsonObject {
             val sni = fields["sni"].orEmpty().ifEmpty { serverHost }
-            require(sni == address || isDnsName(sni) || isIpv4(sni))
+            require(sni == address || isDnsName(sni, tlsDnsLabel) || isIpv4(sni))
             put("serverName", sni)
             fields["fp"]?.takeIf { it.isNotEmpty() }?.lowercase()?.let {
                 if (it !in fingerprints) throw UnsupportedSecurity()
@@ -406,9 +407,11 @@ internal class XrayNode private constructor(
             return decoded
         }
 
-        private fun isDnsName(name: String): Boolean =
+        private fun isDnsName(name: String): Boolean = isDnsName(name, dnsLabel)
+
+        private fun isDnsName(name: String, label: Regex): Boolean =
             name.length in 1..253 && name.substringAfterLast('.').any { it.isLetter() } &&
-                name.split('.').all { dnsLabel.matches(it) }
+                name.split('.').all { label.matches(it) }
 
         private fun isIpv4(address: String): Boolean {
             val parts = address.split('.')

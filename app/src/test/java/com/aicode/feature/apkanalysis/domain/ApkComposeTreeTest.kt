@@ -26,7 +26,9 @@ import com.aicode.feature.apkanalysis.domain.TracingFixture.apk
 import com.aicode.feature.apkanalysis.domain.TracingFixture.inspect
 import com.aicode.feature.apkanalysis.domain.TracingFixture.rows
 import com.aicode.feature.apkanalysis.domain.TracingFixture.value
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -55,7 +57,8 @@ class ApkComposeTreeTest {
 
     private fun cls(owner: String, vararg methods: ImmutableMethod) = ImmutableClassDef(owner, 1,
         if (owner == callback) "Lkotlin/jvm/internal/Lambda;" else "Ljava/lang/Object;",
-        if (owner == callback) listOf(function) else emptyList(), null, emptyList(), emptyList(), methods.toList())
+        if (owner == callback) listOf(function) else emptyList(), """~~R8{"pg-map-id":"compose-fixture"}""",
+        emptyList(), emptyList(), methods.toList())
 
     private fun dex(vararg classes: ImmutableClassDef): ByteArray {
         val store = MemoryDataStore()
@@ -88,6 +91,131 @@ class ApkComposeTreeTest {
 
     private fun tree(data: ByteArray, depth: Int, vararg args: Pair<String, Any>) =
         inspect(cache.root, ApkTool.COMPOSE_TREE, data, "className" to "sample.Host", "depth" to depth, *args)
+
+    private fun mapped(data: ByteArray, mapping: String, owner: String? = null, query: String? = null) =
+        requireNotNull(ApkQuery.parse(ApkTool.COMPOSE_TREE, buildJsonObject {
+            put("path", "~/workspace/sample.apk")
+            put("mappingPath", "~/workspace/mapping.txt")
+            put("depth", 3)
+            if (owner != null) put("className", owner)
+            if (query != null) put("query", query)
+        })).inspect(cache.root, { data.inputStream() }, {}, openMapping = {
+            "# pg_map_id: compose-fixture\n$mapping".byteInputStream()
+        }) { null }
+
+    @Test fun restoresHostFactoryAndLambdaAcrossDexWithoutChangingCallSites() {
+        val mapping = """demo.Entry -> a.h:
+            |    void mount(androidx.compose.ui.platform.ComposeView) -> z
+            |androidx.compose.ui.platform.ComposeView -> a.v:
+            |    void setContent(kotlin.jvm.functions.Function2) -> y
+            |kotlin.jvm.functions.Function2 -> a.f:
+            |androidx.compose.runtime.internal.ComposableLambdaKt -> a.g:
+            |    androidx.compose.runtime.internal.ComposableLambda composableLambdaInstance(int,boolean,java.lang.Object) -> m
+            |androidx.compose.runtime.internal.ComposableLambda -> a.t:
+            |androidx.compose.runtime.Composer -> a.c:
+            |androidx.compose.runtime.Composable -> a.n:
+            |demo.Block -> a.l:
+            |    void invoke(androidx.compose.runtime.Composer,int) -> q
+            |demo.Panel -> a.b:
+            |    void Screen(androidx.compose.runtime.Composer,int) -> u
+            |    void Other(int) -> u
+            |    void Badge() -> b
+        """.trimMargin()
+        val entry = method("La/h;", "z", listOf("La/v;"), listOf(
+            ImmutableInstruction12x(Opcode.MOVE_OBJECT, 0, 3),
+            ImmutableInstruction21c(Opcode.SGET_OBJECT, 1, ImmutableFieldReference("La/l;", "s", "La/l;")),
+            ImmutableInstruction11n(Opcode.CONST_4, 2, 1),
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 3, 2, 2, 1, 0, 0,
+                ImmutableMethodReference("La/g;", "m", listOf("I", "Z", "Ljava/lang/Object;"), "La/t;")),
+            ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1),
+            ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 0, 2,
+                ImmutableMethodReference("La/v;", "y", listOf("La/f;"), "V")),
+        ))
+        val args = listOf("La/c;", "I")
+        val lambda = method("La/l;", "q", args, listOf(ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 2, 3, 0, 0, 0,
+            ImmutableMethodReference("La/b;", "u", args, "V"))), flags = 1)
+        val block = ImmutableClassDef("La/l;", 1, "Ljava/lang/Object;", listOf("La/f;"), null, emptyList(), emptyList(), listOf(lambda))
+        val screen = method("La/b;", "u", args, listOf(ImmutableInstruction35c(Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0,
+            ImmutableMethodReference("La/b;", "b", emptyList(), "V"))))
+        val badge = ImmutableMethod("La/b;", "b", emptyList(), "V", 9, setOf(ImmutableAnnotation(0, "La/n;", emptyList())),
+            emptySet(), ImmutableMethodImplementation(0, listOf(ImmutableInstruction10x(Opcode.RETURN_VOID)), emptyList(), emptyList()))
+        val bytes = apk("classes.dex" to dex(cls("La/h;", entry)), "classes2.dex" to dex(block, cls("La/b;", screen, badge)))
+        val result = mapped(bytes, mapping, "demo.Entry", "MOUNT")
+        assertEquals(result.toString(), "true", result.value("complete"))
+        assertEquals("id_match", result.value("mappingMatch"))
+        assertEquals("candidates", result.value("semanticStatus"))
+        assertEquals("2", result.value("dexDecoded"))
+        val rows = result.rows()
+        assertEquals(rows, mapped(bytes, mapping, "a.h", "z").rows())
+        val root = rows.first()
+        assertEquals("set_content_signature", root.value("evidence"))
+        assertEquals("a.h", root.value("className"))
+        assertEquals("z", root.value("memberName"))
+        assertEquals("(La/v;)V", root.value("descriptor"))
+        assertEquals("demo.Entry", root.value("originalClass"))
+        assertEquals("mount", root.value("originalMember"))
+        val hostCall = rows.single { it.value("evidence") == "declared_set_content" }
+        assertEquals("setContent", hostCall.getValue("callee").jsonObject.value("originalMember"))
+        val argument = rows.single { it.value("kind") == "lambda_argument" }
+        assertEquals("composable_lambda_factory_argument", argument.value("evidence"))
+        assertEquals("function_class_and_composer_mask", argument.value("targetEvidence"))
+        assertEquals("classes2.dex", argument.value("targetDex"))
+        assertEquals(root.value("methodIndex"), argument.value("methodIndex"))
+        assertEquals("8", argument.value("address"))
+        assertEquals("4", argument.value("factoryAddress"))
+        assertEquals("1", argument.value("originAddress"))
+        assertEquals("a.v", argument.value("invokeClass"))
+        assertEquals("y", argument.value("invokeName"))
+        val call = rows.single { it.value("depth") == "2" }
+        assertEquals(argument.value("targetMethodIndex"), call.value("methodIndex"))
+        assertEquals("invoke", call.getValue("caller").jsonObject.value("originalMember"))
+        val target = call.getValue("callee").jsonObject
+        assertEquals("a.b", target.value("className"))
+        assertEquals("u", target.value("memberName"))
+        assertEquals("(La/c;I)V", target.value("descriptor"))
+        assertEquals("Screen", target.value("originalMember"))
+        assertEquals("(${composer}I)V", target.value("originalDescriptor"))
+        assertEquals("composable_annotation", rows.single { it.value("depth") == "3" }.value("targetEvidence"))
+    }
+
+    @Test fun recognizesMappedComposerImplWithTrailingMasksButNotOtherSignaturesOrAnAbsentQuery() {
+        val mapping = """androidx.compose.runtime.ComposerImpl -> r.t:
+            |demo.Panel -> a.b:
+            |    void Render(androidx.compose.runtime.Composer,int,int) -> x
+            |      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lr/t;II)V"}
+        """.trimMargin()
+        val content = method("La/b;", "x", listOf("Lr/t;", "I", "I"), listOf(
+            ImmutableInstruction35c(Opcode.INVOKE_STATIC, 2, 1, 2, 0, 0, 0,
+                ImmutableMethodReference("La/w;", "p", listOf("Lr/t;", "I"), "V"))))
+        val bytes = apk("classes.dex" to dex(cls("La/b;", content,
+            method("La/b;", "withoutMask", listOf("Lr/t;"), emptyList()),
+            method("La/b;", "wrongTail", listOf("Lr/t;", "I", "Z"), emptyList()))))
+        val rows = mapped(bytes, mapping, query = "demo.Panel").rows()
+        assertEquals(2, rows.size)
+        assertEquals("mapped_composer_impl_mask_candidate", rows.first().value("evidence"))
+        assertEquals("(Lr/t;II)V", rows.first().value("descriptor"))
+        assertEquals("(${composer}II)V", rows.first().value("originalDescriptor"))
+        assertEquals("Render", rows.first().value("originalMember"))
+        assertEquals("component_candidate", rows.last().value("targetKind"))
+        assertEquals("mapped_composer_impl_mask_candidate", rows.last().value("targetEvidence"))
+        val missing = mapped(bytes, mapping, query = "unrelated")
+        assertTrue(missing.rows().isEmpty())
+        assertEquals("no_matches", missing.value("semanticStatus"))
+        assertEquals("true", missing.value("complete"))
+    }
+
+    @Test fun reportsMissingAbiForPlainInvokeAndUnmappedComposerImplEvenIfAnotherParameterMaps() {
+        val ordinary = method(callback, "invoke", listOf("Ljava/lang/Object;", "Ljava/lang/Object;"), emptyList(), flags = 1)
+        val unrelated = method(body, "helper", listOf("La/x;", "Landroidx/compose/runtime/ComposerImpl;", "I"), emptyList())
+        val bytes = apk("classes.dex" to dex(cls(callback, ordinary), cls(body, unrelated)))
+        for (result in listOf(inspect(cache.root, ApkTool.COMPOSE_TREE, bytes), mapped(bytes, "demo.Other -> a.x:\n"))) {
+            assertTrue(result.rows().isEmpty())
+            assertEquals("unrecognized", result.value("semanticStatus"))
+            assertEquals("compose_abi_unavailable", result.value("unrecognizedReason"))
+            assertEquals("false", result.value("complete"))
+            assertTrue(result.getValue("gaps").toString().contains("semantics: compose_abi_unavailable"))
+        }
+    }
 
     @Test fun traversesActualCallsThroughSingletonIntoAnotherDexAndStopsAtDepthAndCycles() {
         val bytes = sample()

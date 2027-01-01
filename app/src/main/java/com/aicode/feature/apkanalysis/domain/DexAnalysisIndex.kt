@@ -300,6 +300,16 @@ internal class DexAnalysisIndex(val dex: String, private val data: ByteBuffer, p
 
     fun codeOffset(id: Int) = data.getInt(data.getInt(offsets + id * 4) + 8)
 
+    fun codeOffsets(visit: (Int) -> Unit) {
+        for (id in 0 until count) {
+            if (id % 256 == 0) checkpoint()
+            val at = data.getInt(offsets + id * 4)
+            if (at < 0 || data.getInt(at + 4) == -1) continue
+            val code = data.getInt(at + 8)
+            if (code > 0) visit(code)
+        }
+    }
+
     fun sites(strings: Boolean, visit: (caller: Int, address: Int, opcode: Int, target: Int, text: String?) -> Unit) {
         scan(strings) { caller, address, opcode, target, text ->
             if (strings || opcode >= 0x6e) visit(caller, address, opcode, target, text)

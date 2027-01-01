@@ -145,11 +145,14 @@ internal fun validateDexStrings(dex: ByteBuffer, header: DexHeader, maxLength: I
 }
 
 // The snapshot lives in private cache. Map larger entries read-only to keep them off the Java heap.
-internal fun ZipFile.entryBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit): ByteBuffer {
+internal fun ZipFile.entryBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit): ByteBuffer =
+    entryBuffer(file, cache, checkpoint, MAX_DEX_BYTES)
+
+internal fun ZipFile.entryBuffer(file: ApkFile, cache: File, checkpoint: () -> Unit, heapLimit: Long): ByteBuffer {
     if (file.bytes !in 1L..DEX_BATCH_BYTES) throw InvalidApk()
     val entry = getEntry(file.path) ?: throw InvalidApk()
     return getInputStream(entry).use { input ->
-        if (file.bytes <= MAX_DEX_BYTES) {
+        if (file.bytes <= minOf(heapLimit, MAX_DEX_BYTES)) {
             val bytes = input.readExactly(file.bytes.toInt(), checkpoint)
             if (input.read() != -1) throw InvalidApk()
             return@use ByteBuffer.wrap(bytes)

@@ -54,7 +54,7 @@ class ToolPreviewDisplayTest {
         "apkAssetPreview" to Case("""{"path":"~/workspace/app.apk","entry":"assets/banner.png","section":"structure"}""", "banner.png"),
         "apkReport" to Case("""{"path":"~/workspace/app.apk","section":"html"}""", "html"),
         "apkValueTrace" to Case("""{"path":"~/workspace/app.apk","section":"arguments","className":"demo.App","memberName":"run","descriptor":"(I)V","depth":3}""", "descriptor: (I)V"),
-        "apkAsyncTrace" to Case("""{"path":"~/workspace/app.apk","section":"coroutines","query":"refresh"}""", "coroutines"),
+        "apkAsyncTrace" to Case("""{"path":"~/workspace/app.apk","section":"coroutines","query":"refresh","startDex":2,"dexLimit":1,"startCandidate":436,"expectedSha256":"$apkHash","expectedSetSha256":"$apkHash","mappingPath":"~/workspace/hidden.map","expectedMappingSha256":"$apkHash"}""", "coroutines"),
         "apkKotlin" to Case("""{"path":"~/workspace/app.apk","section":"metadata","className":"demo.Home"}""", "demo.Home"),
         "apkComposeTree" to Case("""{"path":"~/workspace/app.apk","section":"tree","query":"HomeScreen","depth":2}""", "depth: 2"),
         "apkNavigation" to Case("""{"path":"~/workspace/app.apk","section":"code","query":"settings"}""", "settings"),

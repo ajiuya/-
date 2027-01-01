@@ -25,8 +25,25 @@ private class TraceMethod(val dex: String, val index: Int, val descriptor: Strin
     fun addresses(line: Int?) = if (line == null) emptyList() else code.positions[line].orEmpty()
 }
 
+private fun DexMethodTable.debugExtents(part: DexAnalysisIndex, budget: TraceBudget, checkpoint: () -> Unit): Map<Int, Int> {
+    val longest = hashMapOf<Int, Int>()
+    part.codeOffsets { offset ->
+        if (--budget.debugOps < 0) throw ApkLimitExceeded()
+        val code = codeItem(offset, checkpoint) { count ->
+            budget.handlers -= count
+            if (budget.handlers < 0) throw ApkLimitExceeded()
+            true
+        } ?: return@codeOffsets
+        if (!code.hasDebugInfo || code.size !in 1..524_288) return@codeOffsets
+        val id = bytes.getInt(offset + 8)
+        if ((longest[id] ?: 0) < code.size) longest[id] = code.size
+    }
+    return longest
+}
+
 private fun DexMethodTable.linePositions(
     offset: Int, body: DexCodeItem, wanted: Set<Int>, budget: TraceBudget, checkpoint: () -> Unit,
+    extents: Lazy<Map<Int, Int>>,
 ): Map<Int, List<Int>>? {
     val starts = BitSet(body.size)
     var pc = 0
@@ -40,7 +57,8 @@ private fun DexMethodTable.linePositions(
         pc += width
     }
     val end = dataEnd.toInt()
-    var cursor = bytes.getInt(offset + 8)
+    val debugOffset = bytes.getInt(offset + 8)
+    var cursor = debugOffset
     fun byte(): Int {
         if (cursor >= end) throw InvalidApk()
         return bytes[cursor++].toInt() and 255
@@ -76,7 +94,7 @@ private fun DexMethodTable.linePositions(
         if (budget.debugOps < 0) throw ApkLimitExceeded()
         val op = byte()
         if (op == 0) {
-            if (requiresPcSequence && address != body.size - 1) throw InvalidApk()
+            if (requiresPcSequence && address < body.size - 1) throw InvalidApk()
             return matches.takeIf { emitted }
         }
         if (op != (if (emitted) 30 else 14)) {
@@ -99,7 +117,13 @@ private fun DexMethodTable.linePositions(
                 val adjusted = op - 10
                 address += adjusted / 15
                 line += adjusted % 15 - 4
-                if (address >= body.size || line !in 0L..Int.MAX_VALUE.toLong()) throw InvalidApk()
+                if (line !in 0L..Int.MAX_VALUE.toLong()) throw InvalidApk()
+                // R8 shares a sequential PC table across methods. Ignore its tail only if a longer body uses this exact table.
+                if (address >= body.size) {
+                    if (!pcSequence || address >= (extents.value[debugOffset] ?: 0)) throw InvalidApk()
+                    requiresPcSequence = true
+                    continue
+                }
                 emitted = true
                 if (!starts[address]) {
                     if (!pcSequence) throw InvalidApk()
@@ -118,7 +142,7 @@ private fun DexMethodTable.linePositions(
 }
 
 private fun DexMethodTable.traceCode(
-    offset: Int, wanted: Set<Int>, budget: TraceBudget, checkpoint: () -> Unit,
+    offset: Int, wanted: Set<Int>, budget: TraceBudget, checkpoint: () -> Unit, extents: Lazy<Map<Int, Int>>,
 ): TraceCode {
     val body = codeItem(offset, checkpoint) {
         budget.handlers -= it
@@ -135,7 +159,7 @@ private fun DexMethodTable.traceCode(
     if (wanted.isEmpty()) return TraceCode("missing_frame_line", digest)
     if (!body.hasDebugInfo) return TraceCode("missing_line_table", digest)
     val positions = try {
-        linePositions(offset, body, wanted, budget, checkpoint)
+        linePositions(offset, body, wanted, budget, checkpoint, extents)
     } catch (_: InvalidApk) {
         return TraceCode("invalid_line_table", digest)
     } catch (_: ApkLimitExceeded) {
@@ -162,6 +186,7 @@ private fun ApkReport.traceMethods(
                 val buffer = zip.entryBuffer(entry.file, requireNotNull(file.parentFile), checkpoint)
                 DexMethodTable.open(buffer, DexMethodBudget(), checkpoint) ?: throw InvalidApk()
             }
+            val extents = lazy(LazyThreadSafetyMode.NONE) { table.debugExtents(part, budget, checkpoint) }
             part.methods(owners) { index, method, flags ->
                 if (flags == -1) return@methods
                 val key = method.owner to method.name
@@ -174,7 +199,7 @@ private fun ApkReport.traceMethods(
                 checkpoint()
                 val offset = part.codeOffset(index)
                 val code = try {
-                    if (offset == 0) TraceCode("no_code") else table.traceCode(offset, lines, budget, checkpoint)
+                    if (offset == 0) TraceCode("no_code") else table.traceCode(offset, lines, budget, checkpoint, extents)
                 } catch (_: InvalidApk) {
                     TraceCode("invalid_code")
                 } catch (_: ApkLimitExceeded) {
@@ -195,7 +220,13 @@ internal fun ApkReport.crashTrace(
     val frames = request.retraceFrames()
     val page = AnalysisPage(request)
     val definitions = traceMethods(file, source, page, frames, checkpoint)
-    val retraced = mapping?.let { request.readRetraceMapping(it, frames.filter { frame -> frame.key in definitions }, checkpoint) }
+    val index = mapping?.let { R8MappingIndex.open(it, requireNotNull(mappingHash), source, checkpoint) }
+    val match = mappingMatch(file, index, checkpoint)
+    if (match == "user_supplied_unverified") page.skip("mapping", "unverified_build")
+    val retraced = if (match == "id_mismatch") {
+        page.skip("mapping", "mapping_id_mismatch")
+        null
+    } else mapping?.let { request.readRetraceMapping(it, frames.filter { frame -> frame.key in definitions }, checkpoint, index) }
     var unresolved = 0
     var ambiguous = 0
     var unlocated = 0
@@ -260,7 +291,8 @@ internal fun ApkReport.crashTrace(
     return buildJsonObject {
         for ((key, value) in page.result(sha256)) put(key, value)
         put("mappingSha256", mappingHash)
-        put("mappingMatch", if (mapping == null) "not_supplied" else "user_supplied_unverified")
+        put("mappingMatch", match)
+        if (index != null) put("mappingIndexHit", index.reused)
         if (retraced != null) {
             put("mappingSkipped", retraced.skipped)
             put("mappingUnresolved", unmapped)

@@ -1,13 +1,12 @@
 package com.aicode.feature.apkanalysis.domain
 
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
-import java.nio.ByteBuffer
+import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.zip.ZipFile
 import kotlinx.serialization.json.JsonArray
@@ -80,80 +79,122 @@ internal class ValueDecoder(private val study: ApkStudy) {
     private var work = 500_000
     private var classes = 240_000
     private var members = 400_000
-    private var methods = TRACE_METHODS
     private var handlers = 80_000
+    private val metadata = DexMethodBudget(charsRemaining = 2_000_000)
+    private var heapBytes = Runtime.getRuntime().run {
+        ((maxMemory() - totalMemory() + freeMemory()) / 12).coerceIn(0L, MAX_DEX_BYTES)
+    }
+    private val mapped = mutableMapOf<String, DexTraceReader>()
+    private val seen = hashSetOf<Pair<String, Int>>()
 
-    fun decode(wanted: Collection<ValueLocation>, accept: (ValueBody) -> Unit) {
-        if (wanted.isEmpty()) return
-        val batches = wanted.groupBy { it.dex }
+    private fun open(zip: ZipFile, name: String, part: DexAnalysisIndex): DexTraceReader {
+        mapped[name]?.let { return it }
+        val entry = study.archive.dex.singleOrNull { it.file.path == name } ?: throw InvalidApk()
+        if (entry.file.bytes !in 1L..minOf(bytes, DEX_BATCH_BYTES)) throw FlowStop("trace_dex_limit")
+        bytes -= entry.file.bytes
+        val data = zip.entryBuffer(entry.file, requireNotNull(study.file.parentFile), checkpoint, heapBytes)
+        if (data.hasArray()) heapBytes -= entry.file.bytes
+        val table = DexMethodTable.open(data, metadata, checkpoint) ?: throw InvalidApk()
+        if (table.header != entry.header || table.header.methods != part.count) throw InvalidApk()
+        val reader = DexTraceReader(table, checkpoint)
+        mapped[name] = reader
+        return reader
+    }
+
+    fun decode(
+        wanted: Collection<ValueLocation>, deferred: ((ValueLocation) -> Unit)? = null, accept: (ValueBody) -> Unit,
+    ) {
+        val selected = ArrayList<ValueLocation>()
+        for (location in wanted) {
+            checkpoint()
+            val id = location.dex to location.index
+            if (id in seen) continue
+            if (seen.size >= TRACE_METHODS) {
+                page.skip(location.dex, "trace_method_limit")
+                deferred?.invoke(location)
+                break
+            }
+            seen.add(id)
+            selected.add(location)
+        }
+        if (selected.isEmpty()) return
+        val batches = selected.groupBy { it.dex }
+        val parts = study.parts.associateBy { it.dex }
+        val positions = mutableMapOf<String, Map<Int, DexMethodTable.MethodPosition>>()
         ZipFile(study.file).use { zip ->
-            for (entry in study.archive.dex) {
-                val name = entry.file.path
-                val targets = batches[name] ?: continue
+            // Prepare each shard once, but spend the shared budget in continuation order.
+            for (location in selected) {
                 checkpoint()
-                if (entry.file.bytes > MAX_DEX_BYTES || entry.file.bytes > bytes) {
-                    page.skip(name, "trace_dex_limit")
-                    continue
+                val name = location.dex
+                val part = parts[name] ?: throw InvalidApk()
+                if (records < 0 || work < 0 || characters < 0) {
+                    page.skip(name, "trace_work_limit")
+                    deferred?.invoke(location)
+                    break
                 }
-                bytes -= entry.file.bytes
-                guard(name) {
-                    val input = zip.readAnalysisDex(entry, checkpoint)
-                    val table = DexMethodTable.open(ByteBuffer.wrap(input), DexMethodBudget(), checkpoint) ?: throw InvalidApk()
-                    val part = study.parts.first { it.dex == name }
-                    val selected = targets.associateBy { it.index }.toMutableMap()
-                    val owners = targets.mapTo(hashSetOf()) { it.key.owner.dexDescriptor() }
-                    for (cls in DexBackedDexFile(null, input).classes) {
-                        if (selected.isEmpty()) break
-                        checkpoint()
-                        if (--classes < 0) throw FlowStop("trace_class_limit")
-                        val type = cls.type
-                        if (type.length > 514) throw InvalidApk()
-                        if (type !in owners) continue
-                        for (method in cls.methods) {
-                            checkpoint()
-                            if (--members < 0) throw FlowStop("trace_member_limit")
-                            val location = selected.remove(method.methodIndex) ?: continue
-                            if (--methods < 0 || units < 0 || records < 0 || work < 0 || characters < 0) throw FlowStop("trace_work_limit")
-                            guard(name) {
-                                if (location.key.descriptor.length > TRACE_MAX_SIGNATURE) throw FlowStop("trace_signature_limit")
-                                if (method.codeKey(location.key.owner) != location.key) throw InvalidApk()
-                                val body = method.implementation ?: throw FlowStop("missing_code")
-                                val code = table.codeItem(part.codeOffset(location.index), checkpoint) { handlers -= it; handlers >= 0 }
-                                    ?: throw FlowStop(if (handlers < 0) "trace_handler_limit" else "invalid_code")
-                                if (code.size != body.instructionsSize) throw InvalidApk()
-                                units -= code.size
-                                if (units < 0) throw FlowStop("trace_code_limit")
-                                val graph = buildFlow(body, checkpoint) { throw FlowStop("unknown_opcode", it) }
-                                val flow = RegisterFlow(graph, checkpoint)
-                                flow.resolve()
-                                for (issue in flow.issues) page.skip(name, issue)
-                                if ("unknown_parameters" in flow.issues) throw InvalidApk()
-                                accept(summarize(location, graph, flow))
-                            }
-                        }
+                val methods = positions.getOrPut(name) {
+                    guard(name, location, deferred) {
+                        val reader = open(zip, name, part)
+                        classes -= reader.table.header.classes
+                        if (classes < 0) throw FlowStop("trace_class_limit")
+                        reader.table.methodPositions(batches.getValue(name).mapTo(hashSetOf()) { it.index }) { count ->
+                            members -= count
+                            if (members < 0) throw FlowStop("trace_member_limit")
+                        }.also { if (it.isEmpty()) page.skip(name, "missing_definition") }
+                    }.orEmpty()
+                }
+                if (methods.isEmpty()) continue
+                val body = guard(name, location, deferred) {
+                    val position = methods[location.index] ?: throw FlowStop("missing_definition")
+                    if (location.key.descriptor.length > TRACE_MAX_SIGNATURE) throw FlowStop("trace_signature_limit")
+                    val code = mapped.getValue(name).read(location, position, part.codeOffset(location.index), ::chargeHandlers) { size ->
+                        if (size > units) throw FlowStop("trace_code_limit")
+                        units -= size
                     }
-                    if (selected.isNotEmpty()) page.skip(name, "missing_definition")
-                }
+                    val graph = buildFlow(code, checkpoint) { throw FlowStop("unknown_opcode", it) }
+                    val flow = RegisterFlow(graph, checkpoint)
+                    flow.resolve()
+                    for (issue in flow.issues) page.skip(name, issue)
+                    if ("unknown_parameters" in flow.issues) throw FlowStop("unknown_parameters")
+                    summarize(location, graph, flow)
+                } ?: continue
+                page.decodedMethod(name, location.index)
+                accept(body)
             }
         }
     }
 
-    private inline fun guard(dex: String, read: () -> Unit) {
+    private fun chargeHandlers(count: Int): Boolean {
+        if (count > handlers) throw FlowStop("trace_handler_limit")
+        handlers -= count
+        return true
+    }
+
+    private inline fun <T> guard(
+        dex: String, location: ValueLocation, noinline deferred: ((ValueLocation) -> Unit)?, read: () -> T,
+    ): T? {
         try {
-            read()
+            return read()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (stop: FlowStop) {
+            when (stop.reason) {
+                "trace_record_limit", "trace_work_limit", "trace_code_limit", "trace_handler_limit", "trace_dex_limit",
+                "trace_class_limit", "trace_member_limit", "trace_string_limit" -> deferred?.invoke(location)
+            }
             page.skip(dex, stop.reason)
         } catch (_: ApkLimitExceeded) {
             page.skip(dex, "trace_decode_limit")
         } catch (_: InvalidApk) {
             page.skip(dex, "invalid_trace_code")
+        } catch (_: IOException) {
+            page.skip(dex, "trace_read_error")
         } catch (_: RuntimeException) {
             page.skip(dex, "invalid_trace_code")
         } catch (_: StackOverflowError) {
             page.skip(dex, "invalid_trace_code")
         }
+        return null
     }
 
     private fun record(chars: Int = 0) {

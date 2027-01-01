@@ -173,7 +173,7 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 
 ### 对照代码和界面
 
-对照同一方法时，Agent 从 `apkDex` 的 `methods` 结果中复制 `dex` 和 `methodIndex`，把定义项的 `ownerClass` 传给 `className`，把 APK 的 `sha256` 传给 `expectedSha256`。`apkDecompile` 的 `paired` 视图和控制流、数据流查询都需要这四项。`related` 可以跨 DEX 查类型关联，但 JADX 仍只载入所选类。Kotlin 线索不等于还原了 Kotlin 源码，Java 与 Smali 的列表行号也不是源码行号。
+对照同一方法时，Agent 从 `apkDex` 的 `methods` 结果中复制 `dex` 和 `methodIndex`，把定义项的 `ownerClass` 传给 `className`，把 APK 的 `sha256` 传给 `expectedSha256`。`apkDecompile` 的 `paired` 视图和控制流、数据流查询都需要这四项。`related` 可以跨 DEX 查类型关联。Java 和对照视图会尝试为目标加载少量直接关联的类型；仅展示所选类或方法。遇到重复定义、缺失类型或达到限制时，检查 `jadxContext` 中的降级原因。Kotlin 线索不等于还原了 Kotlin 源码，Java 与 Smali 的列表行号也不是源码行号。
 
 例如「在这个方法里，寄存器 v2 在哪里被赋值、又在哪里被读取？」`apkDataFlow` 可用非负整数 `register`（v2 传 2）和 `address` 筛选。地址从 0 开始，以 16 位代码单元计。分支合并或无法识别的写入会影响判断，静态候选不能确定运行时的值。
 
@@ -189,7 +189,7 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 
 ### 定位崩溃和比较版本
 
-只想还原名称和行号时，可让 `apkRetrace` 读取对应构建的 `mapping.txt`。要定位包里的方法，可以问「在 `~/workspace/demo.apk` 中查这些脱敏栈帧，保留所有候选」。`apkCrashTrace` 的 `path` 指 APK，`stackTrace` 必填，只提供脱敏的 Java/Kotlin 栈帧（最多 128 帧、16384 字符）。**不要粘贴完整崩溃日志，先去掉异常消息、凭据和私人路径。** 可选 `mappingPath` 指向同一工作区内的 `.txt`、`.map` 或 `.mapping`（最多 64 MiB）。先确认映射的构建版本，错误的映射也可能产生看起来合理的名字。内联和重载可能带来多个候选，未匹配也不能排除相关方法。
+只想还原名称和行号时，可让 `apkRetrace` 读取对应构建的 `mapping.txt`。要定位包里的方法，可以问「在 `~/workspace/demo.apk` 中查这些脱敏栈帧，保留所有候选」。`apkCrashTrace` 的 `path` 指 APK，`stackTrace` 必填，只提供脱敏的 Java/Kotlin 栈帧（最多 128 帧、16384 字符）。**不要粘贴完整崩溃日志，先去掉异常消息、凭据和私人路径。** 可选 `mappingPath` 指向同一工作区内的 `.txt`、`.map` 或 `.mapping`（最多 256 MiB）。大文件会按类建立可复用的定位索引。APK 和映射都有可用的 R8 标识时会进行比对；标识冲突时不套用，无法核实时须自行确认构建版本。标识相同也不证明文件可信。内联和重载可能带来多个候选，未匹配也不能排除相关方法。
 
 比较体积时，指定旧包 `basePath` 和新包 `path`，例如「新包大了多少？列出增幅最大的原生库」。`apkSizeDiff` 的非摘要分区可以用 `query` 筛选。要区分压缩前后大小和归档额外开销，不能把文件大小差当作安装后的空间变化。
 
@@ -210,7 +210,7 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 | `apkKotlin` | Kotlin 编译元数据、函数及挂起等线索，并非原始源码 |
 | `apkComposeTree` | 根据已编译的 Compose 调用查看可能的组件层级，不是屏幕实际布局 |
 | `apkNavigation` | 对照导航 XML 和代码中的路由与目标线索 |
-| `apkSourceLink` | 指定 `className` 和 `sourcePaths`（1–16 个工作区内的 `.kt` 或 `.java`，每个至多 1 MiB），可加方法名、签名与对应的 `mappingPath` |
+| `apkSourceLink` | 默认 `source` 从编译类名和可选方法签名查 `sourcePaths` 中的源码（1–16 个 `.kt` 或 `.java`，单个至多 1 MiB）。`compiled` 从单个源码文件的声明名行号 `sourceLine` 和可选列号 `sourceColumn` 反查 DEX 定义，行列从 1 起。两者均可附同构建映射 |
 | `apkRoomSchema` | 从 Room 生成代码查表结构和迁移线索，不访问用户数据库 |
 | `apkStartup` | 启动入口、初始化调用和潜在耗时点，不能替代性能测量 |
 | `apkLifecycle` | 组件与生命周期回调候选 |
@@ -218,6 +218,10 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 | `apkModuleMap` | 包和模块关联线索，不等同于实际 Gradle 项目结构 |
 
 例如「从 `demo.Home` 看 Compose 调用树，最多看三层，哪些异步回调可能影响这个页面？」调用树、启动分析和值追踪的深度 `depth` 默认 2，可选 1–4。动态分派、反射、混淆和内联都可能造成缺项。不能从静态结果推断运行顺序。
+
+例如「对照这个正式包和它的 `mapping.txt`，从 `Home.kt` 第 42 行的函数名定位到编译后的方法，再查看可能的异步调用」。源码反查只认声明而不是调用位置。跨类内联、被裁剪的声明和编译器合并可能无法还原。
+
+`apkKotlin`、`apkComposeTree` 和 `apkAsyncTrace` 也可附同一构建的 `mappingPath`，附件合计至多 256 MiB。三者只在 R8 标识匹配时用原名识别和筛选；标识冲突时请更换映射，无法核实时仅按包内实际名称分析并标为不完整。优化可能改变参数个数或顺序，定位参数应看包内实际签名，而不是还原的原始签名。索引扫描比例即使达到 100%，也不代表所有方法都已解码或识别。请同时看已解码分片、方法数和缺失原因；无法识别不能当作不存在。异步和值追踪可在预算内按目标读取 16–48 MiB 分片中的方法体，其他详细视图仍有独立限制。
 
 ### 对照已有的性能与故障记录
 
@@ -232,7 +236,7 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 | `apkNativeCrash` | APK 中的 `entry`（例如 `lib/arm64-v8a/libdemo.so`）、同构建的 `symbolsPath` 符号 ELF 和已脱敏的相对 PC 栈帧，按 ABI、Build ID 和函数范围定位 |
 | `apkRegressionTrace` | 旧 APK `basePath`、新 APK `path` 和脱敏 Java/Kotlin 栈帧，对比栈上方法的签名和实现变化 |
 
-`logPath` 文本至多 4 MiB，Perfetto 二进制至多 32 MiB。可查看未压缩 TrackEvent 的时间片、瞬时事件和计数事件线索，不支持压缩数据包或系统 ftrace。原生帧只按模块相对 PC 定位函数及偏移，不还原 DWARF 源码行。符号文件须是 ELF（`.so`、`.elf`、`.sym`、`.dbg` 或 `.debug`），至多 64 MiB，不是同后缀的任意文本。`stackTrace` 只给栈帧，最多 128 行、16384 字符。**先移除原始异常消息、认证信息和私人路径**。事件格式、符号缺失或两个构建不对应都可能导致无法匹配；方法发生变化并不证明它引起了崩溃。
+`logPath` 文本至多 4 MiB，Perfetto 二进制至多 32 MiB。可查看未压缩 TrackEvent 的时间片、瞬时事件和计数事件线索，不支持压缩数据包或系统 ftrace。原生帧按模块相对 PC 定位函数及偏移；同构建符号含受支持的未压缩 DWARF 2–5 行表时，还可返回文件名和行号候选。行表缺失、压缩或无法解析时请查看 `lineStatus`，不要把函数偏移当成源码行。符号文件须是 ELF（`.so`、`.elf`、`.sym`、`.dbg` 或 `.debug`），至多 64 MiB，不是同后缀的任意文本。`stackTrace` 只给栈帧，最多 128 行、16384 字符。**先移除原始异常消息、认证信息和私人路径**。事件格式、符号缺失或两个构建不对应都可能导致无法匹配；方法发生变化并不证明它引起了崩溃。
 
 ### 检查资源、兼容性与交付文件
 
@@ -256,9 +260,10 @@ CHROOT 支持普通文件及不含符号链接的目录上传和跨后端传输�
 
 - 分页查询每页 `limit` 为 1–20 条。保留筛选条件，把 `nextOffset` 原样传给 `offset`，即使是空页也要检查后续。`apkReport` 仅返回首页，不传分页参数或输出路径。
 - 跨 DEX 查询时，先看完本批所有页，再把返回的 `nextDex` 传给 `startDex`，将 `offset` 归零。`apkUiTrace`、`apkComponentGraph`、`apkDependencyGraph`、`apkCrashTrace` 支持这样续批，但 `xml`、`manifest`、`native` 分区不接受 `startDex`。
-- 翻页、续批或指定 `methodIndex` 时，将 `sha256` 传给 `expectedSha256`。对比两个包时同时传 `expectedBaseSha256`（旧包的 `baseSha256`）；崩溃定位附映射时同时传 `expectedMappingSha256`（映射的 `mappingSha256`）。任一文件变化都要从头查。
+- Kotlin、Compose 和异步分析也可以按批查询，`dexLimit` 可指定每批 1–128 个 DEX。先翻完本页组；异步结果若有 `nextCandidate`，保持所在批次，传给 `startCandidate` 并将 `offset` 归零。候选查完后，再把 `nextDex` 传给 `startDex`，同时清除 `startCandidate`、重置 `offset`。沿用原来的筛选条件和输入指纹，包括 `expectedSetSha256`；分批结果只描述本批，跨批关系可能缺失。停止后不会自动继续。
+- 翻页、续批或指定 `methodIndex` 时，将 `sha256` 传给 `expectedSha256`。对比两个包时同时传 `expectedBaseSha256`（旧包的 `baseSha256`）；附映射时同时传 `expectedMappingSha256`（映射的 `mappingSha256`）。任一文件变化都要从头查。
 
-首次查询会按需建立包含名称、字符串常量与引用位置的 DEX 索引，同一来源的不同版本可以复用内容一致的 DEX 分片。查询结果会显示分片命中和本批扫描比例，达到批次上限后可继续查询剩余 DEX。索引只存放在应用私有缓存，按工作区和来源隔离。索引查询时会清理超过 30 分钟未使用的记录，并将索引缓存控制在 128 MiB 以内。
+首次查询会按需建立包含名称、字符串常量与引用位置的 DEX 索引，同一来源的不同版本可以复用内容一致的 DEX 分片。大映射按类块定位，后续读取仍会重新核对文件指纹。未附映射时，相同输入、来源和筛选条件的异步分析可在内存中短期复用已扫描分片的候选方法编号。查询结果会显示分片命中和本批扫描比例，达到批次上限后可继续查询剩余 DEX。索引只存放在应用私有缓存，按工作区和来源隔离。索引查询时会清理超过 30 分钟未使用的记录，并将索引缓存控制在 128 MiB 以内。
 
 在「设置 → 存储空间」查看 APK 索引缓存的占用和分析进度。文件预检期间也会显示分析状态，返回前台时会重新统计空闲的索引缓存。要中断分析，请回到发起查询的会话停止任务。确认清理 APK 索引缓存会移除本机所有工作区的分析索引，不会删除原 APK 或其他缓存。分析或清理正在进行时，请等操作结束后再试。下次查询会按需重建索引。
 
