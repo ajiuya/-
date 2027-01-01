@@ -35,6 +35,7 @@ internal object ChrootSnapshot {
     const val MAX_ENTRIES = 1_048_576
     const val MAX_CONTENT = 32L * 1024 * 1024 * 1024
     private const val MAX_STREAM = MAX_CONTENT + 256L * 1024 * 1024
+    // The archive signature identifies the on-disk format, not the app that owns the destination.
     private val header = "MOLI-CHROOT/1/arm64-v8a\n".toByteArray(Charsets.US_ASCII)
 
     fun homeHeader(uid: Int, packageName: String, home: ChrootFileIdentity): ByteArray {

@@ -375,6 +375,15 @@ dependencies {
     implementation("com.squareup.retrofit2:converter-gson:2.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    implementation("com.android.tools.build:apksig:8.9.3")
+    implementation("io.github.skylot:jadx-core:1.5.6")
+    implementation("io.github.skylot:jadx-dex-input:1.5.6") {
+        exclude(group = "com.google.guava", module = "guava")
+    }
+    implementation("com.google.guava:guava:33.6.0-android")
+    implementation("com.android.tools.smali:smali-baksmali:3.0.9")
+    implementation("com.android.tools.smali:smali-dexlib2:3.0.9")
+
     // HTML 解析与清洗 (用于 WebFetchTool)
     implementation("org.jsoup:jsoup:1.18.1")
 

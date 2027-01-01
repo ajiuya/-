@@ -143,6 +143,9 @@ class AnthropicWorkflowOutputLimitTest {
             appContext = mockk {
                 every { getString(any()) } returns "Deferred until plan approval"
                 every { getString(R.string.agent_output_budget_insufficient) } returns BUDGET_ERROR
+                every { getString(R.string.agent_llm_call_failed, any<String>()) } answers {
+                    "LLM call failed: ${secondArg<Array<*>>().single()}"
+                }
             },
             rootCommandManager = mockk(),
             shizukuManager = mockk(),

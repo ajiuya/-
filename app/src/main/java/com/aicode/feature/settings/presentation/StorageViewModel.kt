@@ -3,6 +3,7 @@ package com.aicode.feature.settings.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.R
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
 import com.aicode.feature.settings.domain.model.CleanupKind
 import com.aicode.feature.settings.domain.model.DeviceSpace
 import com.aicode.feature.settings.domain.model.StorageCategory
@@ -98,17 +99,34 @@ class StorageViewModel @Inject constructor(
         }
     }
 
+    internal suspend fun refreshApkIndex() {
+        val entry = scanner.apkIndexEntry()
+        _state.update { it.copy(entries = it.entries + (entry.category to entry)) }
+    }
+
+    fun cleanApkIndex() {
+        if ((_state.value.entries[StorageCategory.ApkIndex]?.bytes ?: 0L) <= 0L) return
+        runCleanup { scanner.cleanApkIndex() }
+    }
+
     fun clean(kinds: List<CleanupKind>) {
-        if (_state.value.cleaning || kinds.isEmpty()) return
+        if (kinds.isEmpty()) return
         val targets = kinds.distinct()
+        runCleanup { targets.sumOf { scanner.clean(it) } }
+    }
+
+    private fun runCleanup(operation: suspend () -> Long) {
+        if (_state.value.cleaning) return
         _state.update { it.copy(cleaning = true, freedBytes = null, error = null) }
         viewModelScope.launch {
             try {
-                val freed = targets.sumOf { scanner.clean(it) }
+                val freed = operation()
                 _state.update { it.copy(freedBytes = freed) }
                 refresh(clearMessage = false)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: ApkAnalysisProgress.Busy) {
+                _state.update { it.copy(error = R.string.apk_cache_busy) }
             } catch (_: Exception) {
                 _state.update { it.copy(error = R.string.storage_cleanup_failed) }
             } finally {

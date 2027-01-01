@@ -12,6 +12,9 @@ import com.aicode.feature.agent.domain.root.RootAccessState
 import com.aicode.feature.agent.domain.root.RootCommandManager
 import com.aicode.feature.agent.domain.shizuku.ShizukuIdentity
 import com.aicode.feature.agent.domain.shizuku.ShizukuManager
+import com.aicode.feature.agent.domain.tool.engineering.commandTools
+import com.aicode.feature.agent.domain.tool.engineering.engineeringCommand
+import com.aicode.feature.agent.domain.tool.engineeringWrites
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
@@ -28,6 +31,7 @@ import kotlinx.serialization.json.booleanOrNull
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.regex.PatternSyntaxException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -154,16 +158,32 @@ class ToolPermissionPolicyEngine @Inject constructor(
         effectiveRules: List<PermissionRule>,
         captureSource: suspend () -> CapturedPermissionSource
     ): EvalResult {
-        val rules = effectiveRules.filter { it.toolName == toolName && it.decision == PermissionDecision.DENY }
+        val derivedCommand = if (toolName in commandTools) try {
+            engineeringCommand(toolName, args)
+        } catch (_: IllegalArgumentException) {
+            return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_engineering_args))
+        } else null
+        val rules = effectiveRules.filter {
+            it.decision == PermissionDecision.DENY && (it.toolName == toolName ||
+                derivedCommand != null && it.toolName == "Bash" || toolName in engineeringWrites && it.toolName == "editFile")
+        }
         if (rules.any { it.pattern == PermissionRule.WHOLE_TOOL }) {
             return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_permission_rule_denied))
         }
         val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase()
-        val bashOrTerminal = toolName == "Bash" || (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
+        val bashOrTerminal = derivedCommand != null || toolName == "Bash" || (toolName == TERMINAL_TOOL && action in setOf("start", "send"))
         val shellTool = bashOrTerminal || toolName == SHIZUKU_TOOL || toolName == ROOT_TOOL
         val commandKey = if (toolName == TERMINAL_TOOL && action == "send") "input" else "command"
-        val command = if (shellTool) (args[commandKey] as? JsonPrimitive)?.takeIf { it.isString }?.content else null
-        val executableSegments = command?.let(ShellCommandParser::executableSegments).orEmpty()
+        val command = derivedCommand ?: if (shellTool) (args[commandKey] as? JsonPrimitive)?.takeIf { it.isString }?.content else null
+        val segments = command?.let(ShellCommandParser::executableSegments).orEmpty()
+        val executableSegments = segments + when (toolName) {
+            "gitDiff", "gitStatus" -> segments.map { tokens ->
+                listOf("git") + tokens.dropWhile { it != "diff" && it != "status" }
+            }
+            "runTests" -> segments.map { listOf("gradlew") + it.drop(1) }
+            "androidEnv" -> listOf(listOf("java", "-version"), listOf("javac", "-version"))
+            else -> emptyList()
+        }
         val denied = rules.firstOrNull { rule ->
             executableSegments.any { ShellCommandParser.matches(rule.pattern, it) }
         }
@@ -192,10 +212,17 @@ class ToolPermissionPolicyEngine @Inject constructor(
         if (source.namespace == PermissionNamespace.HOST || source.namespace == PermissionNamespace.CHROOT_GUEST) {
             val namespace = if (source.namespace == PermissionNamespace.HOST) HostSystemFileAccessClassifier.Namespace.HOST
                 else HostSystemFileAccessClassifier.Namespace.CHROOT_GUEST
-            val assessment = if (toolName == TERMINAL_TOOL && action in setOf("send", "key"))
-                HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
-            else if (command != null) HostSystemFileAccessClassifier.assessCommand(command, namespace)
-            else HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+            val assessment = try {
+                if (command != null && !(toolName == TERMINAL_TOOL && action in setOf("send", "key"))) {
+                    HostSystemFileAccessClassifier.assessCommand(command, namespace)
+                } else {
+                    HostSystemFileAccessClassifier.assessFileTool(toolName, args, namespace)
+                }
+            } catch (_: PatternSyntaxException) {
+                sourceCapture.checkCurrent()
+                return EvalResult(Verdict.DENY, denyReason = appContext.getString(R.string.tool_command_classification_failed),
+                    permissionSource = source)
+            }
             val targets = immutable(assessment.targets)
             // Host proof contains only review evidence. Preserve ordinary guest uncertainty in
             // a separate diagnostic snapshot so it cannot be mistaken for approval authority.

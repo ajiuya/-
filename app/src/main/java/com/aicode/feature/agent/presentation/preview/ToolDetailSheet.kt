@@ -204,7 +204,7 @@ internal fun ToolDetailSheet(
     }
     val bitmap = rememberToolPreviewBitmap(target, browserManager, cache, enabled = true,
         resolveLocalImage = resolveLocalImage, readFileBytes = readFileBytes, maxEdge = TOOL_DETAIL_MAX_EDGE_PX,
-        safety = safety, samplingPaused = !updateContent)
+        safety = safety, samplingPaused = !updateContent, workDispatcher = workDispatcher)
     val showImageResult = isImageTool && bitmap != null && stage == ToolPreviewStage.COMPLETED && display != null && !display.bodyHidden
     val notExecuted = stringResource(R.string.tool_preview_not_executed)
     val sensitiveBody = stringResource(R.string.tool_preview_sensitive)
@@ -290,7 +290,7 @@ internal fun ToolDetailSheet(
                     LazyColumn(Modifier.fillMaxWidth()
                         .then(if (isTask) Modifier else Modifier.clip(RoundedCornerShape(Radius.md)).background(ToolPreviewPalette.terminalBackground)),
                         state = scrollState) {
-                        if (bitmap != null) item(key = "image") {
+                        if (bitmap != null && !target.isApkAssetPreview) item(key = "image") {
                             Box(Modifier.fillMaxWidth().fillParentMaxHeight()
                                 .clip(RoundedCornerShape(Radius.mdLarge)).background(ToolPreviewPalette.terminalBackground)) {
                                 Image(bitmap.asImageBitmap(), imageTitle,
@@ -325,7 +325,13 @@ internal fun ToolDetailSheet(
                         } else if (isTask) item(key = "task") {
                             TaskOperationContent(taskPresentation, display.taskArgs, display.taskResult, stage == ToolPreviewStage.RUNNING)
                         } else {
-                            item(key = "top") { Spacer(Modifier.height(ToolPreviewMetrics.terminalVerticalPadding)) }
+                            item(key = "top") {
+                                if (bitmap != null && target.isApkAssetPreview) {
+                                    Image(bitmap.asImageBitmap(), imageTitle,
+                                        Modifier.fillMaxWidth().fillParentMaxHeight(0.4f).padding(Spacing.md), contentScale = ContentScale.Fit)
+                                }
+                                Spacer(Modifier.height(ToolPreviewMetrics.terminalVerticalPadding))
+                            }
                             display.actionSummary?.let { action -> item(key = "action") {
                                 Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.md, vertical = Spacing.xs)) {
                                     Text("${stringResource(R.string.tool_preview_action_label)}: ", color = ToolPreviewPalette.placeholder,
@@ -344,7 +350,7 @@ internal fun ToolDetailSheet(
                             if (display.bodyHidden) item(key = "sensitive") {
                                 TerminalTextBlock(ToolDetailTextBlock(AnnotatedString(sensitiveBody)), ToolPreviewPalette.placeholder)
                             }
-                            if (showImageResult) {
+                            if (showImageResult || display.apkReport.isNotEmpty()) {
                                 if (display.body.isNotBlank()) {
                                     item(key = "image_result_toggle") {
                                         TextButton(onClick = { imageResultExpanded = !imageResultExpanded }) {
@@ -354,6 +360,9 @@ internal fun ToolDetailSheet(
                                     if (imageResultExpanded) items(display.terminalBody.size, key = { "image_raw:$it" }) { index ->
                                         TerminalTextBlock(display.terminalBody[index], ToolPreviewPalette.terminalOutput)
                                     }
+                                }
+                                items(display.apkReport.size, key = { "apk_report:$it" }) { index ->
+                                    ApkReportContent(display.apkReport[index])
                                 }
                             } else {
                                 if (stage != ToolPreviewStage.PREPARING && !display.bodyHidden && display.body.isBlank() && display.command.isEmpty()) item(key = "no_output") {
@@ -400,6 +409,25 @@ private fun DetailHeader(target: ToolPreviewTarget, presentation: ToolPreviewPre
     }
     if (copyFailed) Text(stringResource(R.string.tool_preview_copy_failed), Modifier.padding(horizontal = Spacing.md),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+private fun ApkReportContent(block: ApkReportBlock) {
+    val inset = Modifier.fillMaxWidth().padding(horizontal = Spacing.md, vertical = Spacing.xs)
+    if (block.fields.isEmpty()) {
+        Text(block.text, inset, color = if (block.heading) ToolPreviewPalette.terminalOutput else ToolPreviewPalette.terminalCommand,
+            style = if (block.heading) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodySmall)
+    } else {
+        Column(inset.clip(RoundedCornerShape(Radius.sm)).background(ToolPreviewPalette.thumbnailBackground).padding(Spacing.sm)) {
+            for ((label, value) in block.fields) {
+                Row(Modifier.fillMaxWidth().padding(vertical = Spacing.xs)) {
+                    Text(label, Modifier.weight(1f).padding(end = Spacing.sm), color = ToolPreviewPalette.thumbnailStatus,
+                        style = MaterialTheme.typography.labelMedium)
+                    Text(value, Modifier.weight(2f), color = ToolPreviewPalette.terminalCommand, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
 }
 
 @Composable

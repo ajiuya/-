@@ -1,6 +1,12 @@
 package com.aicode.feature.agent.domain.tool.editor
 
 import android.content.Context
+import com.aicode.R
+import com.aicode.feature.agent.domain.analysis.AnalysisLimit
+import com.aicode.feature.agent.domain.analysis.FILE_LIMIT
+import com.aicode.feature.agent.domain.analysis.parseSource
+import com.aicode.feature.agent.domain.analysis.sourceLanguage
+import com.aicode.feature.agent.domain.analysis.workspaceFile
 import com.aicode.feature.agent.domain.model.AgentContext
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.FileVersionRegistry
@@ -18,7 +24,13 @@ import com.aicode.feature.agent.domain.tool.staleFileMessage
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LineDiff
 import com.aicode.feature.workspace.domain.FileAccessProvider
+import com.aicode.feature.workspace.domain.WorkspaceExecutionContext
+import com.aicode.feature.workspace.domain.WorkspacePathMapper
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.workspace.domain.sha256Fingerprint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -27,10 +39,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
 
 private const val TAG = "EditFileTool"
+private val scopeKeys = setOf("functionName", "functionLine", "expectedSha256", "editScope")
 
 /**
  * 基于「精确字符串匹配」的文件编辑工具，取代旧的按行号 insert/replace/delete 三件套。
@@ -101,8 +115,47 @@ class EditFileTool @Inject constructor(
                 "单处修改也用只含一个元素的数组。每个元素：{old_string, new_string, replace_all?}。",
             required = true,
             itemsSchema = editItemSchema
-        )
+        ),
+        "functionName" to ToolParameter("functionName", ParameterType.STRING, "Optional Kotlin/Java block scope. Copy all three editScope fields from codeContext after readFile. Only the selected body is searched.", false),
+        "functionLine" to ToolParameter("functionLine", ParameterType.INTEGER, "1-based line of the declaration name, required with functionName.", false),
+        "expectedSha256" to ToolParameter("expectedSha256", ParameterType.STRING, "File hash from codeContext.editScope, required with functionName.", false),
     )
+
+    private data class FunctionScope(val name: String, val line: Int, val fingerprint: String, val execution: WorkspaceExecutionContext)
+
+    private fun scopeError() = ToolResult.Error(
+        appContext?.getString(R.string.tool_function_scope_invalid) ?: "Check the function scope and read the current file again.",
+        "INVALID_FUNCTION_SCOPE",
+    )
+
+    private fun scoped(args: Map<String, JsonElement>) = args.keys.any { it in scopeKeys } ||
+        (args["edits"] as? JsonArray)?.any { item -> item is JsonObject && item.keys.any { it in scopeKeys } } == true
+
+    private fun contained(path: String): Boolean {
+        val home = WorkspacePathMapper.CONTAINER_ROOT
+        val root = fileAccess.resolvePath(home).trimEnd('/')
+        return fileAccess.resolvePath(path) == root + path.removePrefix(home)
+    }
+
+    private suspend fun functionScope(path: String, args: Map<String, JsonElement>): FunctionScope? {
+        if (!workspaceFile(path) || sourceLanguage(path) == null || "editScope" in args) return null
+        val execution = currentCoroutineContext()[WorkspaceExecutionContext] ?: return null
+        val ref = execution.workspaceRef ?: return null
+        if (ref.backendKind == WorkspaceRef.BackendKind.PLUGIN) return null
+        execution.checkCurrent()
+        val name = (args["functionName"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        val line = (args["functionLine"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull ?: return null
+        val hash = (args["expectedSha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        if (name.isBlank() || name.length > 160 || name.any(Char::isISOControl) || line < 1 || !hash.matches(Regex("[a-fA-F0-9]{64}"))) return null
+        val edits = args["edits"] as? JsonArray ?: return null
+        if (edits.isEmpty() || edits.size > 128 || edits.any { edit ->
+            edit !is JsonObject || edit.keys.any { it != "old_string" && it != "new_string" && it != "replace_all" } ||
+                (edit["old_string"] as? JsonPrimitive)?.isString != true || (edit["new_string"] as? JsonPrimitive)?.isString != true ||
+                "replace_all" in edit && (edit["replace_all"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == null
+        }) return null
+        if (!contained(path)) return null
+        return FunctionScope(name, line, "sha256:${hash.lowercase()}", execution)
+    }
 
     /** 解析后的单个编辑。 */
     private data class Edit(val oldString: String, val newString: String, val replaceAll: Boolean)
@@ -137,7 +190,19 @@ class EditFileTool @Inject constructor(
     ): ToolResult {
         val path = args["path"]?.jsonPrimitive?.contentOrNull
             ?: return ToolResult.Error("缺少必需参数：path", "MISSING_PATH")
-        return withEditGuards(path, context.sessionId, context.requireFreshFileRead) { performEdit(path, args) }
+        if (!scoped(args)) return withEditGuards(path, context.sessionId, context.requireFreshFileRead) { performEdit(path, args) }
+        val scope = try {
+            functionScope(path, args) ?: return scopeError()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return scopeError()
+        }
+        if (context.sessionId.isNullOrBlank()) return scopeError()
+        if (!context.requireFreshFileRead && !versions.wasReadSinceRecovery(context.sessionId, fileAccess.toDisplayPath(path))) {
+            return ToolResult.Error(appContext?.getString(R.string.tool_function_read_required) ?: "Read the file first.", "FUNCTION_READ_REQUIRED")
+        }
+        return withEditGuards(path, context.sessionId, true) { performEdit(path, args, scope) }
     }
 
     /**
@@ -148,6 +213,7 @@ class EditFileTool @Inject constructor(
      * 此路径直接执行；需要并发安全的调用方必须走 [executeWithContext]。
      */
     override suspend fun execute(args: Map<String, JsonElement>): ToolResult {
+        if (scoped(args)) return scopeError()
         val path = args["path"]?.jsonPrimitive?.contentOrNull
             ?: return ToolResult.Error("缺少必需参数：path", "MISSING_PATH")
         return performEdit(path, args)
@@ -218,7 +284,7 @@ class EditFileTool @Inject constructor(
     }
 
     /** 真正的编辑逻辑：不涉及锁与版本，纯粹按 [args] 完成一次「读-改-写」。 */
-    private suspend fun performEdit(path: String, args: Map<String, JsonElement>): ToolResult {
+    private suspend fun performEdit(path: String, args: Map<String, JsonElement>, scope: FunctionScope? = null): ToolResult {
         return try {
             val edits = parseEdits(args)
                 ?: return ToolResult.Error("缺少必需参数：edits", "MISSING_EDITS")
@@ -240,13 +306,36 @@ class EditFileTool @Inject constructor(
             }
 
             // 先在内存里顺序应用所有编辑；任一失败立刻返回、绝不写盘（全有或全无）。
-            var content = fileAccess.readFile(path)
+            val job = currentCoroutineContext()
+            val checkpoint = { job.ensureActive() }
+            val original = if (scope != null) {
+                scope.execution.checkCurrent()
+                if (!contained(path)) return scopeError()
+                val bytes = fileAccess.readBytes(path, FILE_LIMIT)
+                if (sha256Fingerprint(bytes) != scope.fingerprint) return ToolResult.Error(staleFileMessage(path), STALE_FILE_CODE)
+                bytes.decodeToString(throwOnInvalidSequence = true)
+            } else fileAccess.readFile(path)
+            val body = if (scope == null) null else parseSource(path, original, checkpoint).uniqueBlock(scope.name, scope.line)
+                ?: return scopeError()
+            val lineOffset = if (body == null) 0 else original.substring(0, body.first).count { it == '\n' }
+            var content = if (body == null) original else original.substring(body)
             val hunks = ArrayList<Hunk>(edits.size)
             var totalReplacements = 0
 
+            var diffBudget = 4_000_000L
+            var textBudget = FILE_LIMIT
             edits.forEachIndexed { i, e ->
+                if (scope != null) {
+                    checkpoint()
+                    textBudget -= e.oldString.length + e.newString.length
+                    if (textBudget < 0) throw AnalysisLimit()
+                    val oldRows = e.oldString.count { it == '\n' } + 2L
+                    val newRows = e.newString.count { it == '\n' } + 2L
+                    diffBudget -= oldRows * newRows
+                    if (diffBudget < 0 || oldRows + newRows > 32_768) throw AnalysisLimit()
+                }
                 // readFile 按行返回 LF，匹配时只兼容换行差异，避免改写文件的其它区域。
-                val matches = findLineEndingTolerant(content, e.oldString.replace("\r\n", "\n"))
+                val matches = findLineEndingTolerant(content, e.oldString.replace("\r\n", "\n"), if (scope == null) null else checkpoint)
                 val occurrences = matches.size
                 if (occurrences == 0) {
                     FileLogger.w(TAG, "edit_file 第 ${i + 1} 个编辑未匹配: $path")
@@ -265,14 +354,14 @@ class EditFileTool @Inject constructor(
 
                 // 变更在「应用本编辑前」内容中的起始行号（1 基）。因为内容已包含此前所有编辑的结果，
                 // 这个行号已经反映了前序编辑造成的行漂移，对自上而下的常规编辑顺序是准确的。
-                val startLine = content.substring(0, matches.first().first).count { it == '\n' } + 1
+                val startLine = lineOffset + content.substring(0, matches.first().first).count { it == '\n' } + 1
 
                 val diff = LineDiff.toUnified(e.oldString, e.newString)
                 val added = diff.lines().count { it.startsWith("+") }
                 val removed = diff.lines().count { it.startsWith("-") }
                 hunks.add(Hunk(startLine = startLine, added = added, removed = removed, diff = diff))
 
-                val fileLineEnding = firstLineEnding(content) ?: "\n"
+                val fileLineEnding = firstLineEnding(content) ?: firstLineEnding(original) ?: "\n"
                 val normalizedNew = e.newString.replace("\r\n", "\n")
                 val sb = StringBuilder(content.length)
                 var cursor = 0
@@ -280,14 +369,27 @@ class EditFileTool @Inject constructor(
                     sb.append(content, cursor, start)
                     // 替换文本的换行沿用匹配区域首个换行的格式，匹配区域无换行时沿用文件格式。
                     val lineEnding = firstLineEnding(content, start, endExclusive) ?: fileLineEnding
+                    if (scope != null && sb.length + normalizedNew.length > FILE_LIMIT) throw AnalysisLimit()
                     sb.append(normalizedNew.replace("\n", lineEnding))
                     cursor = endExclusive
                 }
                 sb.append(content, cursor, content.length)
+                if (scope != null && sb.length > FILE_LIMIT) throw AnalysisLimit()
                 content = sb.toString()
                 totalReplacements += if (e.replaceAll) occurrences else 1
             }
 
+            if (scope != null && body != null) {
+                val replacementEnd = body.first + content.length
+                content = original.replaceRange(body, content)
+                if (content.encodeToByteArray(throwOnInvalidSequence = true).size > FILE_LIMIT) throw AnalysisLimit()
+                if ('\u0000' in content) return scopeError()
+                val verified = parseSource(path, content, checkpoint).uniqueBlock(scope.name, scope.line)
+                if (verified != (body.first until replacementEnd) || !contained(path)) return scopeError()
+                if (fileAccess.fingerprint(path) != scope.fingerprint) return ToolResult.Error(staleFileMessage(path), STALE_FILE_CODE)
+                scope.execution.checkCurrent()
+                checkpoint()
+            }
             fileAccess.writeFile(path, content, overwrite = true)
 
             val addedTotal = hunks.sumOf { it.added }
@@ -314,7 +416,14 @@ class EditFileTool @Inject constructor(
                     "hunks" to hunksJson
                 ))
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: AnalysisLimit) {
+            ToolResult.Error(appContext?.getString(R.string.tool_analysis_limit) ?: "Narrow the function edit.", "ANALYSIS_LIMIT")
         } catch (e: Exception) {
+            if (scope != null) return ToolResult.Error(
+                appContext?.getString(R.string.tool_function_edit_failed) ?: "Check the file before retrying the edit.", "EDIT_ERROR",
+            )
             FileLogger.e(TAG, "edit_file 异常", e)
             ToolResult.Error(e.message ?: "编辑文件失败", "EDIT_ERROR")
         }
@@ -344,17 +453,22 @@ class EditFileTool @Inject constructor(
      * 模型整段替换上千行会抛 StackOverflowError——它是 Error，catch(Exception) 拦不住，
      * 会穿透协程作用域直接崩进程。逐字符迭代扫描没有栈深问题。
      */
-    private fun findLineEndingTolerant(content: String, pattern: String): List<Pair<Int, Int>> {
+    private fun findLineEndingTolerant(content: String, pattern: String, checkpoint: (() -> Unit)?): List<Pair<Int, Int>> {
         val matches = ArrayList<Pair<Int, Int>>()
         val n = content.length
         val m = pattern.length
         // 每个模式字符至少消耗一个内容字符，起点超过 n-m 不可能完整匹配。
         if (m == 0 || m > n) return matches
         var i = 0
+        var comparisons = 0
         outer@ while (i <= n - m) {
             var ci = i
             var pj = 0
             while (pj < m) {
+                if (checkpoint != null && ++comparisons % 8192 == 0) {
+                    checkpoint()
+                    if (comparisons > 16_000_000 || matches.size > 65_536) throw AnalysisLimit()
+                }
                 val pc = pattern[pj]
                 if (pc == '\n') {
                     if (ci + 1 < n && content[ci] == '\r' && content[ci + 1] == '\n') {

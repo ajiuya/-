@@ -39,6 +39,10 @@ import com.aicode.feature.agent.domain.container.SshHostKeyStore
 import com.aicode.feature.agent.domain.container.SshLoginKeyStore
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.agent.domain.tool.LoadToolsTool
+import com.aicode.feature.agent.domain.tool.engineering.EngineeringTools
+import com.aicode.feature.agent.domain.tool.explorer.ProjectAnalysisTools
+import com.aicode.feature.agent.domain.tool.file.ApkTools
 import com.aicode.feature.agent.domain.tool.file.ReadFileTool
 import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.tool.file.GenerateImageTool
@@ -97,6 +101,7 @@ import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.notification.DefaultAgentEventInjector
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.tool.history.ChatHistoryTool
 import com.aicode.feature.agent.domain.tool.mcp.ManageMcpTool
 import com.aicode.feature.agent.domain.tool.memory.MemoryTool
 import com.aicode.feature.agent.domain.tool.goal.GoalStatusTool
@@ -357,6 +362,9 @@ object AgentModule {
     @Singleton
     fun provideToolRegistry(
         readFileTool: ReadFileTool,
+        apkTools: ApkTools,
+        projectAnalysisTools: ProjectAnalysisTools,
+        engineeringTools: EngineeringTools,
         sendFileTool: SendFileTool,
         viewImageTool: ViewImageTool,
         writeFileTool: WriteFileTool,
@@ -377,12 +385,17 @@ object AgentModule {
         goalStatusTool: GoalStatusTool,
         todoTool: TodoTool,
         memoryTool: MemoryTool,
+        chatHistoryTool: ChatHistoryTool,
         taskTool: TaskTool,
         messageParentTool: MessageParentTool,
         browserTool: BrowserTool
     ): ToolRegistry {
         return ToolRegistry().apply {
             register("readFile", readFileTool)
+            register("loadTools", LoadToolsTool())
+            engineeringTools.tools.forEach { register(it.name, it) }
+            apkTools.tools.forEach { register(it.name, it) }
+            projectAnalysisTools.tools.forEach { register(it.name, it) }
             register("sendFile", sendFileTool)
             register("viewImage", viewImageTool)
             register("writeFile", writeFileTool)
@@ -403,6 +416,7 @@ object AgentModule {
             register("goalStatus", goalStatusTool)
             register("todo", todoTool)
             register("memory", memoryTool)
+            register(ChatHistoryTool.NAME, chatHistoryTool)
             register("task", taskTool)
             register("messageParent", messageParentTool)
             register("browser", browserTool)

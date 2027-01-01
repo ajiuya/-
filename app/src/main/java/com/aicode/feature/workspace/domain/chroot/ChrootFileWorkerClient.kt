@@ -8,11 +8,12 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ProtocolException
+import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal class ChrootFileOperationException(
     val errno: Int,
@@ -39,14 +40,21 @@ internal data class ChrootFileStat(
     val inode: Long
 )
 
+internal class ChrootFileTransportException(val timedOut: Boolean, cause: IOException? = null) :
+    IOException(if (timedOut) "Chroot file request timed out" else "Chroot file transport closed", cause)
+
 internal class ChrootFileWorkerClient(
-    private val input: InputStream,
+    input: InputStream,
     private val output: OutputStream,
     private val checkCurrent: () -> Unit,
-    private val closeTransport: () -> Unit
+    private val closeTransport: () -> Unit,
+    private val requestTimeoutMs: Long = 30_000L,
 ) : AutoCloseable {
-    private val closed = AtomicBoolean()
+    private enum class CloseReason { CLOSED, TIMEOUT }
+    private val closed = AtomicReference<CloseReason?>()
     private val lane = Any()
+    private val response = DataInputStream(input)
+    private val header = ByteBuffer.allocate(HEADER_BYTES)
     private var nextRequestId = 1
 
     fun stat(path: String, followFinal: Boolean = true): ChrootFileStat = request(1, path, {
@@ -193,60 +201,80 @@ internal class ChrootFileWorkerClient(
         targetPath: String? = null,
         decode: DataInputStream.() -> T
     ): T = synchronized(lane) {
-        if (closed.get()) throw IOException("Chroot file transport closed")
+        closed.get()?.let { throw ChrootFileTransportException(it == CloseReason.TIMEOUT) }
         checkCurrent()
-        val buffer = ByteArrayOutputStream()
-        DataOutputStream(buffer).use { it.encode() }
-        val body = buffer.toByteArray()
-        if (body.size > MAX_FRAME) throw IOException("Chroot file request is oversized")
         val requestId = nextRequestId
+        val buffer = ByteArrayOutputStream()
+        DataOutputStream(buffer).apply {
+            writeInt(MAGIC)
+            writeShort(1)
+            writeShort(opcode)
+            writeInt(requestId)
+            writeInt(0)
+            encode()
+        }
+        val size = buffer.size() - HEADER_BYTES
+        if (size > MAX_FRAME) throw IOException("Chroot file request is oversized")
+        val frame = buffer.toByteArray()
+        ByteBuffer.wrap(frame).putInt(HEADER_BYTES - Int.SIZE_BYTES, size)
         nextRequestId = if (requestId == Int.MAX_VALUE) 1 else requestId + 1
-        val timeout = deadlines.schedule({ close() }, 30, TimeUnit.SECONDS)
+        val completion = Any()
+        var pending = true
+        fun finishResponse(): Unit = synchronized(completion) {
+            pending = false
+            closed.get()?.let { throw ChrootFileTransportException(it == CloseReason.TIMEOUT) }
+        }
+        val timeout = deadlines.schedule({
+            val expired = synchronized(completion) { pending && closed.compareAndSet(null, CloseReason.TIMEOUT) }
+            if (expired) closeTransport()
+        }, requestTimeoutMs, TimeUnit.MILLISECONDS)
         try {
-            DataOutputStream(output).apply {
-                writeInt(MAGIC)
-                writeShort(1)
-                writeShort(opcode)
-                writeInt(requestId)
-                writeInt(body.size)
-                write(body)
-                flush()
-            }
-            val response = DataInputStream(input)
-            val magic = response.readInt()
-            val version = response.readUnsignedShort()
-            val responseOpcode = response.readUnsignedShort()
-            val responseId = response.readInt()
-            val size = response.readInt()
-            if (magic != MAGIC || version != 1 || responseOpcode != (opcode or 0x8000) ||
-                responseId != requestId || size !in 4..MAX_FRAME) {
-                throw ProtocolException("Invalid chroot file response header")
-            }
-            val payload = ByteArray(size).also(response::readFully)
+            val payload = exchange(frame, opcode, requestId)
             checkCurrent()
             val result = DataInputStream(ByteArrayInputStream(payload))
             val errno = result.readInt()
             if (errno !in 0..4095) throw ProtocolException("Invalid chroot file errno")
             if (errno != 0) {
                 if (result.available() != 0) throw ProtocolException("Unexpected chroot file error body")
+                finishResponse()
                 throw ChrootFileOperationException(errno, path, OPERATIONS[opcode], targetPath)
             }
             val value = result.decode()
             if (result.available() != 0) throw ProtocolException("Trailing chroot file response bytes")
             checkCurrent()
+            finishResponse()
             value
         } catch (failure: ChrootFileOperationException) {
             throw failure
         } catch (failure: Throwable) {
-            close()
+            runCatching { close() }.exceptionOrNull()?.let { if (it !== failure) failure.addSuppressed(it) }
             throw failure
         } finally {
+            synchronized(completion) { pending = false }
             timeout.cancel(false)
         }
     }
 
+    private fun exchange(frame: ByteArray, opcode: Int, requestId: Int): ByteArray = try {
+        // Each write becomes a runtime STDIN frame. Keep the protocol header and body together.
+        output.write(frame)
+        output.flush()
+        response.readFully(header.array())
+        val size = header.getInt(12)
+        if (header.getInt(0) != MAGIC || header.getShort(4).toInt() != 1 ||
+            (header.getShort(6).toInt() and 0xffff) != (opcode or 0x8000) ||
+            header.getInt(8) != requestId || size !in 4..MAX_FRAME) {
+            throw ProtocolException("Invalid chroot file response header")
+        }
+        ByteArray(size).also(response::readFully)
+    } catch (failure: ProtocolException) {
+        throw failure
+    } catch (failure: IOException) {
+        throw ChrootFileTransportException(closed.get() == CloseReason.TIMEOUT, failure)
+    }
+
     override fun close() {
-        if (closed.compareAndSet(false, true)) closeTransport()
+        if (closed.compareAndSet(null, CloseReason.CLOSED)) closeTransport()
     }
 
     private fun DataOutputStream.string(value: String) {
@@ -285,11 +313,12 @@ internal class ChrootFileWorkerClient(
         private val OPERATIONS = listOf("", "stat", "list", "resolve", "open-read", "read", "close",
             "begin-write", "write", "commit-write", "abort", "mkdirs", "delete", "rename")
         private const val MAGIC = 0x414a4657
+        private const val HEADER_BYTES = 16
         private const val MAX_FRAME = 1024 * 1024
         private const val MAX_CHUNK = 64 * 1024
         private const val MAX_WRITE_BYTES = 512L * 1024 * 1024
-        private val deadlines = Executors.newSingleThreadScheduledExecutor { task ->
+        private val deadlines = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "chroot-file-deadline").apply { isDaemon = true }
-        }
+        }.apply { removeOnCancelPolicy = true }
     }
 }

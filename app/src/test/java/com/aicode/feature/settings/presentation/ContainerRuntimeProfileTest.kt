@@ -1,5 +1,6 @@
 package com.aicode.feature.settings.presentation
 
+import android.content.Intent
 import com.aicode.R
 import com.aicode.feature.agent.domain.container.ChrootHostDirectory
 import com.aicode.feature.agent.domain.container.ChrootInstance
@@ -7,6 +8,7 @@ import com.aicode.feature.agent.domain.container.ContainerProfile
 import com.aicode.feature.agent.domain.container.ContainerImageEntry
 import com.aicode.feature.agent.domain.container.LocalContainerRuntime
 import com.aicode.feature.agent.domain.container.RootfsSource
+import com.aicode.feature.agent.domain.container.chroot.ChrootHostDirectories
 import com.aicode.feature.agent.domain.container.runtime.LocalRuntimeState
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.DownloadedImageRecord
@@ -19,6 +21,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -113,6 +116,110 @@ class ContainerRuntimeProfileTest {
         draft.start(readOnly = false)
         draft.accept(requireNotNull(draft.pending), ro.copy(readOnly = false), 10_123)
         assertEquals(listOf(ro.copy(readOnly = false)), draft.directories)
+    }
+
+    @Test
+    fun explicitUpgradeAtCapacityKeepsOrderAndPersistsOnlyTheReselectedFolderOnSave() {
+        val folders = (1..8).map { directory("Folder$it", it.toLong()) }
+        val draft = ChrootHostDirectoryDraft(folders)
+        val original = folders[3]
+        val writable = original.copy(readOnly = false)
+        draft.start(false)
+        assertNull(draft.pending)
+        draft.setWritable(original, true)
+        val request = requireNotNull(draft.pending)
+        assertEquals(original, request.original)
+        assertFalse(request.readOnly)
+        draft.setWritable(folders.first(), true)
+        draft.remove(original)
+        assertEquals(request, draft.pending)
+        assertEquals(folders, draft.directories)
+        assertTrue(draft.freezeForSave(draft.directories).selected.isEmpty())
+        draft.accept(request, writable, 10_123)
+        assertNull(draft.error)
+        assertNull(draft.pending)
+        assertEquals(folders.toMutableList().apply { set(3, writable) }, draft.directories)
+        val review = draft.freezeForSave(draft.directories)
+        assertEquals(folders - original, review.existing)
+        assertEquals(listOf(writable), review.selected)
+        val persisted = mutableListOf<ChrootHostDirectory>()
+        assertEquals(R.string.container_chroot_summary_stale, review.persistIfCurrent({ false }, {}, { persisted += it }))
+        assertTrue(persisted.isEmpty())
+        assertNull(review.persistIfCurrent({ true }, {}, { persisted += it }))
+        assertEquals(listOf(writable), persisted)
+        draft.setWritable(writable, false)
+        assertNull(draft.pending)
+        assertEquals(folders, draft.directories)
+        assertEquals(listOf(original), draft.freezeForSave(draft.directories).selected)
+        assertEquals(listOf(writable), review.selected)
+    }
+
+    @Test
+    fun downgradingAnExistingFolderNeedsNoNewGrantAndANewFolderOnlyKeepsReadAccess() {
+        val existing = directory("Reports", 60, readOnly = false)
+        val added = directory("Notes", 61, readOnly = false)
+        val draft = ChrootHostDirectoryDraft(listOf(existing))
+        draft.start(false)
+        draft.accept(requireNotNull(draft.pending), added, 10_123)
+        draft.setWritable(existing, false)
+        draft.setWritable(added, false)
+        assertNull(draft.pending)
+        val review = draft.freezeForSave(draft.directories)
+        assertEquals(listOf(existing.copy(readOnly = true)), review.existing)
+        assertEquals(listOf(added.copy(readOnly = true)), review.selected)
+        assertTrue(draft.freezeForSave(listOf(existing, added)).selected.isEmpty())
+        draft.setWritable(existing, true)
+        assertNull(draft.pending)
+    }
+
+    @Test
+    fun cancelledStaleAndMismatchedUpgradeResultsCannotReplaceTheOriginalEvenAtTheSamePath() {
+        val original = directory("Documents/Notes", 61)
+        val writable = original.copy(readOnly = false)
+        val draft = ChrootHostDirectoryDraft(listOf(original))
+        draft.setWritable(original, true)
+        val cancelled = requireNotNull(draft.pending)
+        draft.finish(cancelled, R.string.container_chroot_host_pick_cancelled)
+        assertEquals(R.string.container_chroot_host_pick_cancelled, draft.error)
+        for (wrong in listOf(writable.copy(treeUri = writable.treeUri.replace("%2F", "%2f")),
+            writable.copy(sourcePath = "/storage/emulated/0/Other"), writable.copy(device = 10),
+            writable.copy(inode = 62), directory("Other", 73, readOnly = false))) {
+            draft.setWritable(original, true)
+            val current = requireNotNull(draft.pending)
+            draft.accept(cancelled, writable, 10_123)
+            assertEquals(current, draft.pending)
+            draft.accept(current, wrong, 10_123)
+            assertEquals(R.string.container_chroot_host_wrong_folder, draft.error)
+            assertEquals(original, draft.errorDirectory)
+            assertEquals(listOf(original), draft.directories)
+            assertTrue(draft.freezeForSave(draft.directories).selected.isEmpty())
+        }
+    }
+
+    @Test
+    fun writeUpgradeRequiresFreshReadWriteAndPersistableGrantsAndSurfacesAccessFailures() {
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val persistable = Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        assertEquals(read or persistable, ChrootHostDirectories.pickerFlags(true))
+        assertEquals(read or write or persistable, ChrootHostDirectories.pickerFlags(false))
+        ChrootHostDirectories.checkPickerFlags(true, read or persistable)
+        ChrootHostDirectories.checkPickerFlags(false, read or write or persistable)
+        for (flags in listOf(read or write, read or persistable, write or persistable)) {
+            assertThrows(ChrootHostDirectories.MissingGrant::class.java) { ChrootHostDirectories.checkPickerFlags(false, flags) }
+        }
+        val original = directory("Notes", 61)
+        val draft = ChrootHostDirectoryDraft(listOf(original))
+        for ((cause, reason) in listOf(ChrootHostDirectories.MissingGrant() to R.string.container_chroot_host_grant_missing,
+            SecurityException() to R.string.container_chroot_host_access_denied,
+            ChrootHostDirectories.ReadOnlyVolume() to R.string.container_chroot_host_volume_read_only)) {
+            draft.setWritable(original, true)
+            draft.fail(requireNotNull(draft.pending), cause)
+            assertEquals(reason, draft.error)
+            assertNull(draft.pending)
+            assertEquals(listOf(original), draft.directories)
+            assertTrue(draft.freezeForSave(draft.directories).selected.isEmpty())
+        }
     }
 
     @Test

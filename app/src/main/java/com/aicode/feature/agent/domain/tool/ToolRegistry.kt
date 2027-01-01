@@ -48,7 +48,6 @@ class ToolRegistry {
 
 internal fun ToolRegistry.forInvocation(name: String, offered: List<AgentTool>): AgentTool? {
     val registered = getTool(name) ?: return null
-    // Reinstalling with the same name does not authorize a model call offered by the old installation.
-    if (name.startsWith("plugin__") && offered.none { it === registered }) return null
-    return registered
+    val tool = offered.firstOrNull { it.name == name } ?: return null
+    return tool.takeIf { it === registered || it is LoadToolsTool && it.origin === registered }
 }

@@ -280,7 +280,7 @@ internal fun ChrootSettingsDialogs(
                     }))
                     if (transfer) {
                         TextButton(enabled = current, onClick = {
-                            if (restoring) open.launch(arrayOf("*/*")) else create.launch("moli-$profileId.mchroot")
+                            if (restoring) open.launch(arrayOf("*/*")) else create.launch("ajiu-$profileId.mchroot")
                         }) { Text(stringResource(if (uri == null) R.string.chroot_choose_document else R.string.chroot_document_ready)) }
                         val keys = KeyboardOptions(keyboardType = KeyboardType.Password)
                         AppTextField(value = password, onValueChange = { password = it }, label = stringResource(R.string.chroot_password),

@@ -29,6 +29,8 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import io.mockk.verify
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -201,6 +203,29 @@ class HostFileWritePermissionPolicyTest {
             }
         }
         coVerify(exactly = 0) { fixture.grants.isAllowed(any(), any()) }
+    }
+
+    @Test fun classifierSyntaxFailureDeniesOnlyTheAffectedCallAndGrantsNothing() = runTest {
+        val fixture = Fixture()
+        val execution = fixture.execution()
+        val command = "awk '\$5==\"/root\" {print}' /proc/self/mountinfo"
+        mockkObject(HostSystemFileAccessClassifier)
+        try {
+            every { HostSystemFileAccessClassifier.assessCommand(command, any()) } throws
+                java.util.regex.PatternSyntaxException("syntax", "sensitive input", 60)
+            val denied = fixture.engine.evaluate("terminal", commandArgs(command, "terminal"), SESSION, execution)
+            assertEquals(Verdict.DENY, denied.verdict)
+            assertEquals("resource:${R.string.tool_command_classification_failed}", denied.denyReason)
+            assertEquals(PermissionNamespace.CHROOT_GUEST, denied.permissionSource?.namespace)
+            assertFalse(denied.channelUnavailable)
+            assertNull(denied.sessionGrant)
+            val next = fixture.engine.evaluate("Bash", commandArgs("cat /proc/self/mountinfo"), SESSION, execution)
+            assertEquals(Verdict.ALLOW, next.verdict)
+            assertEquals(setOf("READ:/proc/self/mountinfo"), next.hostSystemTargets)
+        } finally {
+            unmockkObject(HostSystemFileAccessClassifier)
+        }
+        coVerify(exactly = 0) { fixture.grants.allow(any(), any()) }
     }
 
     @Test fun readWritePolicyRegression_chrootHostInterfaceReadsAllowWithoutRootLookup() = runTest {

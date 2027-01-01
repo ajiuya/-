@@ -74,8 +74,18 @@ class ChrootSnapshotTest {
         assertTrue(inspect(6, 1).removalReceipt)
         assertThrows(IOException::class.java) { inspect(32) }
         assertThrows(IOException::class.java) { inspect(2, 0) }
-        assertThrows(IllegalArgumentException::class.java) { ChrootSnapshot.homeHeader(0, "com.moli", ChrootFileIdentity(1, 2)) }
-        assertThrows(IOException::class.java) { ChrootSnapshot.homeHeader(10123, "foreign", ChrootFileIdentity(1, 2)) }
+    }
+
+    @Test fun homeHeaderBindsEachAjiuVariantToItsNativeSlot() {
+        val home = ChrootFileIdentity(1, 2)
+        listOf("com.moli", "com.moli.debug", "com.moli.beta").forEachIndexed { slot, name ->
+            val header = ChrootSnapshot.homeHeader(10123, name, home)
+            assertEquals(slot, ByteBuffer.wrap(header).getInt(8))
+        }
+        assertThrows(IllegalArgumentException::class.java) { ChrootSnapshot.homeHeader(0, "com.moli", home) }
+        listOf("foreign", "com.ajiu", "com.ajiu.debug", "com.ajiu.beta", "com.moli.other").forEach { name ->
+            assertThrows(IOException::class.java) { ChrootSnapshot.homeHeader(10123, name, home) }
+        }
     }
 
     @Test fun resourceFramesRespectDirectionMissingValuesAgeAndSingleCoreUnits() {

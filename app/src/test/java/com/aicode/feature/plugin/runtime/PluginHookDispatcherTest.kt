@@ -120,6 +120,8 @@ class PluginHookDispatcherTest {
             f.install(listOf(PluginHookEvents.AGENT_TOOL_AFTER to PluginHookModes.TRANSFORM))
             val image = com.aicode.feature.agent.domain.model.AgentImage("image/png", "AA==")
             val original = ToolResult.Success(JsonPrimitive("old"), listOf(image))
+            assertSame(original, f.dispatcher.afterTool(agent, ToolCall("history", "chatHistory", emptyMap()), original))
+            assertTrue(f.factory.processes.isEmpty())
             val after = async { f.dispatcher.afterTool(agent, ToolCall("call", "readFile", emptyMap()), original) }
             val process = withTimeout(5000) { f.factory.started.receive() }
             val message = process.message()
@@ -137,7 +139,7 @@ class PluginHookDispatcherTest {
         val f = Fixture()
         try {
             f.install(listOf(PluginHookEvents.AGENT_TOOL_BEFORE to PluginHookModes.TRANSFORM))
-            for (tool in listOf("Root", "submitPlan", "askUserQuestion")) {
+            for (tool in listOf("Root", "submitPlan", "askUserQuestion", "chatHistory")) {
                 val result = f.dispatcher.beforeTool(agent, ToolCall("call", tool, emptyMap()), empty)
                 assertEquals(empty, result.arguments)
                 assertNull(result.delegation)

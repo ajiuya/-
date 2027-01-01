@@ -147,6 +147,7 @@ class CheckpointManager @Inject constructor(
      *
      * | 快照类型 | 判定 | 行为 |
      * | --- | --- | --- |
+     * | 任意 | 本会话写入冲突或结果未确认 | 跳过，待重新读取确认文件内容 |
      * | MODIFY | 当前指纹 == 本会话记录的指纹（或本会话无记录） | 照常写回快照内容 |
      * | MODIFY | 当前指纹 ≠ 本会话记录的指纹 | 存在本会话未见过的改动，**跳过并记入 [CheckpointRestoreResult.skipped]** |
      * | MODIFY | 文件已被删除 | 恢复到快照内容 |
@@ -190,24 +191,19 @@ class CheckpointManager @Inject constructor(
                     // 可靠判据是**本会话最后看到的版本**（[FileVersionRegistry]）：本会话每次写入、
                     // 以及每次 readFile，都会刷新它。因此「磁盘当前指纹 != 本会话记录指纹」恰好
                     // 等价于「存在本会话没见过的新改动」，那才是必须保留、只跳过的情况。
-                    val currentFp = runCatching { fileAccess.fingerprint(snapshot.filePath) }
-                        .onFailure { FileLogger.w(TAG, "无法计算当前指纹，按未知版本放行: $displayPath", it) }
-                        .getOrNull()
-                    val knownFp = versions.get(sessionId, displayPath)
-                    if (currentFp != null && knownFp != null && currentFp != knownFp) {
-                        FileLogger.w(TAG, "还原跳过（存在本会话未见过的改动）: $displayPath")
+                    val restored = fileLock.withLock(displayPath) {
+                        if (versions.hasUnresolvedWrite(sessionId, displayPath)) return@withLock false
+                        val knownFp = versions.get(sessionId, displayPath)
+                        val currentFp = fileAccess.fingerprint(snapshot.filePath)
+                        if (currentFp != null && knownFp != null && currentFp != knownFp) return@withLock false
+                        fileAccess.writeFile(snapshot.filePath, snapshotFile.readText(), overwrite = true)
+                        fileAccess.fingerprint(snapshot.filePath)?.let { versions.recordExternal(displayPath, it) }
+                        true
+                    }
+                    if (!restored) {
                         skipped += displayPath
                         continue
                     }
-
-                    val snapshotContent = snapshotFile.readText()
-                    // 文件在快照后被删除时 currentFp == null，同样按快照恢复。
-                    fileLock.withLock(displayPath) {
-                        fileAccess.writeFile(snapshot.filePath, snapshotContent, overwrite = true)
-                    }
-                    // 回滚是一次「外部写入」：所有会话手上的版本都过期了
-                    fileAccess.fingerprint(snapshot.filePath)
-                        ?.let { versions.recordExternal(displayPath, it) }
                     restoredFileCount++
                     FileLogger.i(TAG, "还原覆盖: cp=${cp.id} path=$displayPath")
                 } else if (snapshot.changeType == "CREATE") {
@@ -216,13 +212,15 @@ class CheckpointManager @Inject constructor(
                     // 已知局限：CREATE 快照的 [CheckpointFileSnapshotEntity.fingerprint] 必然是 null
                     // （拍摄时文件还不存在），所以**无法**判断快照之后是否有人往这个文件里写过东西，
                     // 这里一律删除。要覆盖该场景需要在文件首次写入后补记一次指纹，属后续工作。
-                    if (fileAccess.exists(snapshot.filePath)) {
-                        fileLock.withLock(displayPath) {
+                    fileLock.withLock(displayPath) {
+                        if (versions.hasUnresolvedWrite(sessionId, displayPath)) {
+                            skipped += displayPath
+                        } else if (fileAccess.exists(snapshot.filePath)) {
                             fileAccess.delete(snapshot.filePath)
+                            versions.forget(sessionId, displayPath)
+                            restoredFileCount++
+                            FileLogger.i(TAG, "还原删除: cp=${cp.id} path=$displayPath")
                         }
-                        versions.forget(sessionId, displayPath)
-                        restoredFileCount++
-                        FileLogger.i(TAG, "还原删除: cp=${cp.id} path=$displayPath")
                     }
                 }
             }

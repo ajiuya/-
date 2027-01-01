@@ -213,11 +213,12 @@ internal fun rememberToolPreviewPresentation(
             (if (enabled) frames else frames.take(1)).collect { value = it }
         }
         val actionTitle = remember(safety, target.actionTitle) { safePreviewActionTitle(target, safety) }
+        val visibleFrame = frame?.takeIf { it.presentation.display?.apkReport.isNullOrEmpty() || it.input.target == target }
         ToolPreviewPresentation(
-            display = frame?.presentation?.display,
+            display = visibleFrame?.presentation?.display,
             actionTitle = actionTitle,
             actionResource = safety.taskActionResource,
-            sourceTarget = frame?.input?.target,
+            sourceTarget = visibleFrame?.input?.target,
         )
     }
 }

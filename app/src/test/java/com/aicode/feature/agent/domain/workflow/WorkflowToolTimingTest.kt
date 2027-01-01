@@ -2156,6 +2156,32 @@ class WorkflowToolTimingTest {
         }
     }
 
+    @Test fun classificationDenialDoesNotInterruptTheIndependentCallInTheSameBatch() = runBlocking<Unit> {
+        withTimeout(10_000) {
+            val denied = GatedTool("terminal")
+            val allowed = GatedTool("readFile")
+            register(denied, allowed)
+            coEvery { policy.evaluate(denied.name, any(), any(), any()) } returns
+                ToolPermissionPolicyEngine.EvalResult(ToolPermissionPolicyEngine.Verdict.DENY, "Command classification failed")
+            allowed.release.complete(Unit)
+            responses(AIResponse("", listOf(ToolCall("command", denied.name, emptyMap()),
+                ToolCall("document", allowed.name, emptyMap()))), AIResponse("done"))
+            val events = mutableListOf<AgentEvent>()
+            collect(listOf(denied, allowed), events)
+            assertFalse(denied.entered.isCompleted)
+            assertEquals(1, allowed.executionContexts.size)
+            val results = events.filterIsInstance<AgentEvent.ToolCallFinished>()
+            assertEquals(2, results.size)
+            val rejected = results.single { it.id == "command" }
+            assertNull(rejected.startedAtMs)
+            assertTrue(rejected.result.contains("SYSTEM_DENIED"))
+            assertTrue(results.single { it.id == "document" }.result.contains(allowed.name))
+            assertEquals(2, modelRequests.size)
+            assertTrue(events.none { it is AgentEvent.Failed })
+            assertTrue(events.last() is AgentEvent.Completed)
+        }
+    }
+
     @Test fun policyRevocationAfterApprovalIsCheckedAgainImmediatelyBeforeExecution() = runBlocking<Unit> {
         withTimeout(10_000) {
             val tool = GatedTool("Bash")

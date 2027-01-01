@@ -1,6 +1,15 @@
 package com.aicode.feature.settings.domain.service
 
+import android.content.Context
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
+import com.aicode.feature.settings.domain.model.CleanupKind
+import com.aicode.feature.settings.domain.model.StorageCategory
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -59,6 +68,38 @@ class StorageUsageScannerTest {
     fun singleFileReturnsItsLength() {
         val file = write(temp.root, "single.bin", 321)
         assertEquals(321L, StorageUsageScanner.dirSize(file))
+    }
+
+    @Test
+    fun indexAndOrdinaryCachesAreDisjointAndBothRespectTheAnalysisGate() = runBlocking {
+        val cache = temp.newFolder("cache")
+        val code = temp.newFolder("code")
+        val context = mockk<Context>()
+        every { context.cacheDir } returns cache
+        every { context.codeCacheDir } returns code
+        val scanner = StorageUsageScanner(context, mockk(), mockk(), mockk(), mockk(), mockk())
+        val index = write(File(cache, "apk-index"), "f".repeat(64) + ".idx", 100)
+        val snapshot = write(cache, "apk-analysis-456.apk", 20)
+        val ordinary = write(code, "payload", 10)
+        val nested = File(cache, "other").apply { mkdirs() }
+        Files.createSymbolicLink(File(nested, "alias").toPath(), index.parentFile.toPath())
+
+        assertEquals(StorageCategory.ApkIndex, scanner.apkIndexEntry().category)
+        assertEquals(100L, scanner.apkIndexEntry().bytes)
+        assertEquals(30L, scanner.cacheEntry { false }.bytes)
+        ApkAnalysisProgress.gate.withLock {
+            assertTrue(runCatching { scanner.cleanApkIndex() }.exceptionOrNull() is ApkAnalysisProgress.Busy)
+            assertTrue(runCatching { scanner.clean(CleanupKind.Caches) }.exceptionOrNull() is ApkAnalysisProgress.Busy)
+        }
+        assertTrue(snapshot.exists() && index.exists() && ordinary.exists())
+        assertEquals(100L, scanner.cleanApkIndex())
+        assertFalse(index.exists())
+        assertTrue(snapshot.exists() && ordinary.exists())
+        assertEquals(0L, scanner.apkIndexEntry().bytes)
+        index.writeText("rebuilt")
+        assertEquals(30L, scanner.clean(CleanupKind.Caches))
+        assertEquals("rebuilt", index.readText())
+        assertFalse(snapshot.exists() || ordinary.exists())
     }
 
     @Test

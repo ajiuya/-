@@ -113,6 +113,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.aicode.R
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.agent.domain.tool.engineeringReadIds
+import com.aicode.feature.agent.domain.tool.engineeringWriteIds
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import com.aicode.core.ui.AppMotion
 
 internal val DiffAddBg: Color
@@ -515,12 +519,12 @@ internal fun ToolStatusIcon(running: Boolean, isError: Boolean, toolName: String
 
 /** 工具名字形映射：键与 [com.aicode.feature.agent.domain.tool.ToolRegistry] 注册名一致（比对时忽略大小写）。 */
 private fun toolIcon(toolName: String?): ImageVector = when (toolName?.lowercase()) {
-    "editfile", "writefile", "generateimage" -> FeatherIcons.Edit3
-    "readfile", "list", "sendfile" -> FeatherIcons.FileText
+    "editfile", "writefile", "generateimage", in engineeringWriteIds -> FeatherIcons.Edit3
+    "readfile", "list", "sendfile", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds -> FeatherIcons.FileText
     "viewimage" -> FeatherIcons.Image
-    "search", "websearch", "webfetch" -> FeatherIcons.Search
+    "search", "websearch", "webfetch", "chathistory" -> FeatherIcons.Search
     "browser" -> FeatherIcons.Globe
-    "bash", "terminal", "root", "shizuku" -> FeatherIcons.Terminal
+    "bash", "terminal", "root", "shizuku", "runtests" -> FeatherIcons.Terminal
     "askuserquestion" -> FeatherIcons.HelpCircle
     "submitplan" -> FeatherIcons.FileText
     "todo" -> FeatherIcons.Check
@@ -540,18 +544,19 @@ private fun toolIcon(toolName: String?): ImageVector = when (toolName?.lowercase
  */
 @StringRes
 internal fun toolRunningLabelRes(toolName: String?): Int = when (toolName?.lowercase()) {
-    "editfile", "writefile" -> R.string.chat_status_editing_file
-    "readfile", "list", "sendfile" -> R.string.chat_status_reading_file
+    "editfile", "writefile", in engineeringWriteIds -> R.string.chat_status_editing_file
+    "readfile", "list", "sendfile", in ApkTool.lowercaseIds, in ProjectTool.lowercaseIds, in engineeringReadIds -> R.string.chat_status_reading_file
     "viewimage" -> R.string.chat_status_viewing_image
     "search", "websearch", "webfetch" -> R.string.chat_status_searching_web
     "browser" -> R.string.chat_status_browsing_web
-    "bash", "terminal", "root", "shizuku" -> R.string.chat_status_running_command
+    "bash", "terminal", "root", "shizuku", "runtests" -> R.string.chat_status_running_command
     "askuserquestion" -> R.string.chat_status_asking_user
     "submitplan" -> R.string.plan_approval_waiting
     "generateimage" -> R.string.chat_status_generating_image
     "todo" -> R.string.chat_status_updating_todo
     "task" -> R.string.chat_status_starting_subagent
     "memory" -> R.string.chat_status_reading_memory
+    "chathistory" -> R.string.chat_status_reading_history
     else -> R.string.chat_status_calling_tool
 }
 

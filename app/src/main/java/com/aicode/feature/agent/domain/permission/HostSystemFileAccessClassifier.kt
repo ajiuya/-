@@ -1,8 +1,11 @@
 package com.aicode.feature.agent.domain.permission
 
+import com.aicode.feature.agent.domain.analysis.ProjectTool
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import java.util.Collections
 
 /**
@@ -156,7 +159,29 @@ object HostSystemFileAccessClassifier {
             evidence.record(path, access, null, false, typed = true)
         }
         when (toolName) {
-            "readFile" -> record(args["path"], Access.READ)
+            "readFile", "androidEnv", "gitDiff", "symbolIndex", "roomSchema", "composeTree", in ProjectTool.ids -> record(args["path"], Access.READ)
+            "verifyChanges", "testSelector" -> {
+                record(args["path"], Access.READ)
+                record(args["buildLog"], Access.READ)
+                record(args["testReport"], Access.READ)
+                (args["paths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+            }
+            "structuredEdit", "renameSymbol", "batchEdit" -> {
+                val mode = if (args["apply"] == JsonPrimitive(true)) Access.WRITE else Access.READ
+                if (toolName == "batchEdit") (args["edits"] as? JsonArray)?.forEach { record((it as? JsonObject)?.get("path"), mode) }
+                else record(args["path"], mode)
+            }
+            in ApkTool.ids -> {
+                record(args["path"], Access.READ)
+                val tool = ApkTool.entries.first { it.id == toolName }
+                if (tool.comparesPackages) record(args["basePath"], Access.READ)
+                if (tool == ApkTool.CRASH_TRACE || tool.studyFields?.contains("mappingPath") == true) record(args["mappingPath"], Access.READ)
+                if (tool == ApkTool.SPLIT || tool == ApkTool.SPLIT_VIEW) (args["splitPaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+                if (tool == ApkTool.SOURCE_LINK) (args["sourcePaths"] as? JsonArray)?.forEach { record(it, Access.READ) }
+                for (key in listOf("logPath", "symbolsPath", "apiPath")) {
+                    if (tool.studyFields?.contains(key) == true) record(args[key], Access.READ)
+                }
+            }
             "writeFile", "editFile" -> record(args["path"], Access.WRITE)
             "sendFile", "viewImage" -> {
                 val key = if (toolName == "sendFile") "paths" else "images"
@@ -448,7 +473,7 @@ object HostSystemFileAccessClassifier {
             if (args.size != 2) return false
             val script = args[0]
             return script == "{print}" || script.matches(
-                Regex("""\s*\$[0-9]+\s*==\s*(['"])[A-Za-z0-9_./-]*\1\s*\{\s*print\s*}\s*""")
+                Regex("""\s*\$[0-9]+\s*==\s*(['"])[A-Za-z0-9_./-]*\1\s*\{\s*print\s*\}\s*""")
             )
         }
 

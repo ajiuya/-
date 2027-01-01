@@ -19,7 +19,11 @@ import java.io.IOException
 internal object ChrootHostDirectories {
     fun validateList(directories: List<ChrootHostDirectory>, uid: Int) = ChrootHostMountPolicy.validateList(directories, uid)
 
-    fun select(context: Context, uri: Uri, readOnly: Boolean): ChrootHostDirectory {
+    class MissingGrant : IOException("CHROOT phone folder picker did not grant the requested access")
+    class ReadOnlyVolume : IOException("CHROOT phone folder is on a read-only volume")
+
+    fun select(context: Context, uri: Uri, readOnly: Boolean, resultFlags: Int): ChrootHostDirectory {
+        checkPickerFlags(readOnly, resultFlags)
         val source = resolve(context, uri)
         checkPickerAccess(context, uri, readOnly)
         val identity = inspect(source, readOnly)
@@ -29,9 +33,16 @@ internal object ChrootHostDirectories {
     private fun flags(readOnly: Boolean): Int = Intent.FLAG_GRANT_READ_URI_PERMISSION or
         (if (readOnly) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 
+    fun pickerFlags(readOnly: Boolean) = flags(readOnly) or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+
+    fun checkPickerFlags(readOnly: Boolean, resultFlags: Int) {
+        val required = pickerFlags(readOnly)
+        if ((resultFlags and required) != required) throw MissingGrant()
+    }
+
     private fun checkPickerAccess(context: Context, uri: Uri, readOnly: Boolean) {
         if (context.checkUriPermission(uri, Process.myPid(), Process.myUid(), flags(readOnly)) != PackageManager.PERMISSION_GRANTED) {
-            throw IOException("CHROOT phone folder picker did not grant the requested access")
+            throw MissingGrant()
         }
     }
 
@@ -94,20 +105,25 @@ internal object ChrootHostDirectories {
             component = component.parentFile
         }
         val before = Os.lstat(path)
+        if (!OsConstants.S_ISDIR(before.st_mode)) throw IOException("CHROOT requires a directory")
         val access = OsConstants.R_OK or OsConstants.X_OK or (if (readOnly) 0 else OsConstants.W_OK)
-        if (!OsConstants.S_ISDIR(before.st_mode) || !Os.access(path, access)) throw IOException("CHROOT cannot access the selected folder")
+        if (!Os.access(path, access)) {
+            if (!readOnly && (Os.statvfs(path).f_flag and OsConstants.ST_RDONLY.toLong()) != 0L) throw ReadOnlyVolume()
+            throw IOException("CHROOT cannot access the selected folder")
+        }
         val fd = Os.open(path, OsConstants.O_NONBLOCK or OsConstants.O_RDONLY or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
         try {
             val stat = Os.fstat(fd)
-            if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_dev != before.st_dev || stat.st_ino != before.st_ino || stat.st_mode != before.st_mode ||
-                !readOnly && (Os.fstatvfs(fd).f_flag and OsConstants.ST_RDONLY.toLong()) != 0L) {
+            if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_dev != before.st_dev || stat.st_ino != before.st_ino || stat.st_mode != before.st_mode) {
                 throw IOException("CHROOT phone folder identity or access changed")
             }
+            if (!readOnly && (Os.fstatvfs(fd).f_flag and OsConstants.ST_RDONLY.toLong()) != 0L) throw ReadOnlyVolume()
             ChrootFileIdentity(stat.st_dev, stat.st_ino)
         } finally {
             Os.close(fd)
         }
     } catch (e: ErrnoException) {
+        if (!readOnly && e.errno == OsConstants.EROFS) throw ReadOnlyVolume()
         throw IOException("CHROOT cannot open the selected phone folder as the app; check storage access or reselect it", e)
     }
 

@@ -344,6 +344,8 @@ class PlayerServerTest {
         })
         val fixture = PlayerServerFixture(temporary.root, access)
         fixture.server().createSession(PlayerRequest()).use { session ->
+            val sessionClosed = CountDownLatch(1)
+            session.onClosed { sessionClosed.countDown() }
             val uri = URI(session.url)
             Socket(uri.host, uri.port).use { socket ->
                 socket.soTimeout = 3000
@@ -351,6 +353,7 @@ class PlayerServerTest {
                 assertTrue(entered.await(2, TimeUnit.SECONDS))
                 fixture.current.value = fixture.current.value!!.copy(name = "other-workspace")
                 assertTrue("Workspace invalidation must close the blocked source", closed.await(2, TimeUnit.SECONDS))
+                assertTrue("Workspace invalidation must close the session", sessionClosed.await(2, TimeUnit.SECONDS))
                 val response = runCatching { socket.getInputStream().readBytes() }
                 assertTrue(response.isFailure || !response.getOrThrow().toString(Charsets.UTF_8).startsWith("HTTP/1.1 200"))
                 assertTrue(channelClosed.get())

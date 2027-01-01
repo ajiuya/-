@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.aicode.feature.agent.presentation.component.taskOperationAction
 import com.aicode.feature.agent.presentation.component.taskOperationActionResource
+import com.aicode.feature.apkanalysis.domain.ApkTool
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -14,7 +15,7 @@ import kotlinx.serialization.json.contentOrNull
 
 private const val MASK = "•••"
 private const val PREVIEW_FIELD_LIMIT = 8_192
-private val sensitivePath = Regex("""(?i)(^|[/\\])(?:\.env(?:\.[^/\\]*)?|[^/\\]*(?:credential|keystore|secret)[^/\\]*|id_rsa|id_ed25519|[^/\\]*\.(?:pem|p12|pfx|jks|key))($|[/\\])""")
+private val sensitivePath = Regex("""(?i)(^|[/\\])(?:local\.properties|\.env(?:\.[^/\\]*)?|[^/\\]*(?:credential|keystore|secret)[^/\\]*|id_rsa|id_ed25519|[^/\\]*\.(?:pem|p12|pfx|jks|key))($|[/\\])""")
 private val privateSections = Regex("""(?is)<(?:think|thinking|reasoning|analysis)>.*?(?:</(?:think|thinking|reasoning|analysis)>|$)""")
 private val privateFields = Regex("""(?im)(["']?(?:reasoning(?:_content)?|thinking|analysis|thoughts|chain_of_thought)["']?\s*[:=])[^\n]*""")
 private val privateJsonField = Regex("""(?i)["'](?:reasoning(?:_content)?|thinking|analysis|thoughts|chain_of_thought)["']\s*:""")
@@ -27,13 +28,17 @@ private val urlUserInfo = Regex("""(https?://)[^/\s@]+@""")
 private val secretQuery = Regex("""(?i)([?&](?:key|token|api_key|access_token|password|secret|signature|sig)=)[^&#\s]+""")
 private val privateKey = Regex("""(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)""")
 private val privateMapField = Regex("""(?im)["']?(?:headers|environment|env|auth)["']?\s*[:=]\s*""")
-private val hiddenKeys = setOf("reasoning", "reasoningcontent", "thinking", "analysis", "thoughts", "chainofthought", "thoughtsignature", "reasoningsignature")
-private val bodyKeys = setOf("content", "body", "text", "output", "stdout", "stderr", "result", "data", "edits", "oldstring", "newstring", "value", "snippet", "description", "script", "input")
-private val pathKeys = setOf("path", "file", "filepath", "filename", "outputpath", "output", "input")
-private val pathListKeys = setOf("images", "paths")
+private val hiddenKeys = setOf("reasoning", "reasoningcontent", "thinking", "analysis", "thoughts", "chainofthought", "thoughtsignature", "reasoningsignature", "stacktrace")
+private val bodyKeys = setOf("removedexcerpt", "addedexcerpt", "content", "body", "text", "output", "stdout", "stderr", "result", "data", "edits", "oldstring", "newstring", "value", "snippet", "description", "script", "input")
+private val apkInputPaths = setOf("basepath", "mappingpath", "logpath", "symbolspath", "apipath")
+private val apkInputPathLists = setOf("sourcepaths", "splitpaths")
+private val apkInputKeys = apkInputPaths + apkInputPathLists
+private val pathKeys = setOf("path", "buildlog", "testreport", "target", "entry", "file", "filepath", "filename", "outputpath", "output", "input")
+private val pathListKeys = setOf("images", "paths") + apkInputPathLists
 
 private fun JsonObject.hasSensitivePreviewPaths(): Boolean = any { (key, value) ->
     when (normalizedKey(key)) {
+        in apkInputPaths -> (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.let(::isSensitivePreviewPath) != false
         in pathKeys -> (value as? JsonPrimitive)?.contentOrNull?.let(::isSensitivePreviewPath) == true
         in pathListKeys -> {
             val paths = value as? JsonArray
@@ -91,6 +96,7 @@ private class PreviewSanitizer {
                     val body = normalized in bodyKeys || normalized in setOf("command", "cmd")
                     safePlainText(key).take(80) to when {
                         isSecretKey(key) || hideFields && body -> JsonPrimitive(MASK)
+                        normalized in apkInputKeys && (allowed == null || hideFields) -> JsonPrimitive(MASK)
                         normalized in pathKeys && v is JsonPrimitive && v.isString && isSensitivePreviewPath(v.content) -> JsonPrimitive(MASK)
                         normalized in pathListKeys -> cleanPaths(v, depth + 1, allowed, hideFields)
                         else -> clean(v, depth + 1, allowed, hideFields)
@@ -163,7 +169,8 @@ internal class ToolPreviewSafety(val name: String, val arguments: String) {
     val argumentsComplete: Boolean get() = complete != null
     val parsed: JsonObject = complete ?: JsonObject(previewPartialStrings(arguments).mapValues { JsonPrimitive(it.value) })
     private val kind = ToolPreviewTarget("safety", name, arguments, "", ToolPreviewStage.PREPARING).kind
-    val bodyHidden: Boolean = hidesPreviewBody(name, arguments, parsed, kind)
+    val isApk = name.trim().lowercase() in ApkTool.lowercaseIds
+    val bodyHidden: Boolean = (isApk && !argumentsComplete) || hidesPreviewBody(name, arguments, parsed, kind)
     val safeArgs: JsonObject by lazy { safePreviewArgs(this, 0) }
     val fileDraft: FileToolDraft? by lazy { fileToolDraftOf(name, arguments) }
     val taskActionResource: Int? by lazy {
@@ -190,11 +197,13 @@ private fun actionTitleContainsSensitiveValue(title: String, args: JsonObject): 
             is JsonArray -> value.any { child -> contains(child, key, secretScope, depth + 1) }
             is JsonPrimitive -> if (!value.isString) false else {
                 val raw = value.content
+                val field = key?.let(::normalizedKey)
                 when {
                     raw.isBlank() -> false
                     secretScope && title.contains(raw, ignoreCase = true) -> true
-                    key?.let { normalizedKey(it) in pathKeys } == true && isSensitivePreviewPath(raw) &&
-                        (title.contains(raw, ignoreCase = true) || title.contains(raw.substringAfterLast('/'), ignoreCase = true)) -> true
+                    field == "stacktrace" && raw.lineSequence().any { it.isNotBlank() && title.contains(it.trim(), ignoreCase = true) } -> true
+                    (field in apkInputKeys || (field in pathKeys || field in pathListKeys) && isSensitivePreviewPath(raw)) &&
+                        title.contains(raw.substringAfterLast('/').substringAfterLast('\\'), ignoreCase = true) -> true
                     else -> secretSwitch.findAll(raw).any { match ->
                         val secret = match.value.removePrefix(match.groupValues[1]).trim().trim('\'', '"')
                         secret.isNotBlank() && title.contains(secret, ignoreCase = true)
@@ -242,7 +251,8 @@ internal fun safePreviewArgs(target: ToolPreviewTarget): JsonObject = ToolPrevie
 private fun safePreviewArgs(safety: ToolPreviewSafety, depth: Int): JsonObject {
     if (depth > 6) return JsonObject(emptyMap())
     val parsed = safety.parsed
-    val allowed = toolPreviewProfileOf(safety.name).fields + setOf("tool_title", "description")
+    val profile = toolPreviewProfileOf(safety.name)
+    val allowed = if (safety.isApk) profile.fields else profile.fields + setOf("tool_title", "description")
     val hidden = safety.bodyHidden
     val allowedFields = parsed.filterKeys { key -> key in allowed &&
         !(hidden && (normalizedKey(key) in bodyKeys || key in setOf("command", "cmd", "title", "tool_title"))) }

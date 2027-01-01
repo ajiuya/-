@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.Density
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
@@ -46,6 +47,8 @@ import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import io.mockk.mockk
 import com.aicode.feature.settings.presentation.component.ChrootAuthorizationSummary
+import com.aicode.feature.settings.presentation.component.ChrootHostDirectoryDraft
+import com.aicode.feature.settings.presentation.component.ChrootHostDirectoryEditor
 import com.aicode.feature.settings.presentation.component.ChrootProfileSettings
 import com.aicode.feature.settings.presentation.component.ChrootSettingsDialogs
 import com.aicode.feature.settings.presentation.component.ContainerRuntimePicker
@@ -325,6 +328,47 @@ class ChrootSettingsUiTest {
             clickText(text(R.string.container_chroot_recover_remove))
             pump()
             assertEquals(listOf(ChrootInstanceAction.REPAIR_JOURNAL, ChrootInstanceAction.RECOVER_REMOVE), actions)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun folderModeRowsToggleIndependentlyAndDisableDuringBusyOrPendingSelection() {
+        val folder = ChrootHostDirectory("content://com.android.externalstorage.documents/tree/primary%3AReports",
+            "/storage/emulated/0/Reports", 5, 1235, readOnly = false)
+        val draft = ChrootHostDirectoryDraft(listOf(folder))
+        var enabled by mutableStateOf(true)
+        render(content = { Column { ChrootHostDirectoryEditor(draft, enabled, listValid = true) } }) {
+            val next = R.string.container_chroot_host_next_writable
+            val existing = R.string.container_chroot_host_writable
+            fun checked(label: Int) = nodes().single { node ->
+                node.config.contains(SemanticsProperties.ToggleableState) &&
+                    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text(label) } == true
+            }.config[SemanticsProperties.ToggleableState]
+            assertEquals(ToggleableState.Off, checked(next))
+            assertEquals(ToggleableState.On, checked(existing))
+            clickText(text(next))
+            pump()
+            assertEquals(ToggleableState.On, checked(next))
+            assertEquals(listOf(folder), draft.directories)
+            clickText(text(existing))
+            pump()
+            assertEquals(ToggleableState.Off, checked(existing))
+            assertEquals(ToggleableState.On, checked(next))
+            val readOnly = folder.copy(readOnly = true)
+            assertEquals(listOf(readOnly), draft.directories)
+            clickText(text(existing))
+            val request = requireNotNull(draft.pending)
+            assertEquals(readOnly, request.original)
+            enabled = false
+            pump()
+            assertTrue(draft.pending == null)
+            assertTrue(!textEnabled(next) && !textEnabled(existing) && !textEnabled(R.string.container_chroot_host_add))
+            draft.accept(request, folder, 10_123)
+            enabled = true
+            pump()
+            assertEquals(ToggleableState.Off, checked(next))
+            assertEquals(ToggleableState.Off, checked(existing))
+            assertEquals(listOf(readOnly), draft.directories)
         }
     }
 

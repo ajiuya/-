@@ -27,19 +27,29 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aicode.R
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.core.ui.FloatingSelectionBar
 import com.aicode.core.ui.ListSelectionState
 import com.aicode.core.ui.SelectionActionButton
 import com.aicode.core.ui.SelectionActionDangerButton
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress
+import com.aicode.feature.apkanalysis.domain.ApkAnalysisProgress.Stage
 import com.aicode.feature.settings.data.remote.ModelTestResult
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.domain.model.ProviderDashboardState
 import com.aicode.feature.settings.domain.model.ProviderType
+import com.aicode.feature.settings.domain.model.StorageCategory
+import com.aicode.feature.settings.domain.model.StorageEntry
 import com.aicode.feature.settings.presentation.FetchState
 import com.aicode.feature.settings.presentation.SettingsViewModel
+import com.aicode.feature.settings.presentation.StorageUiState
+import com.aicode.feature.settings.presentation.StorageViewModel
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -185,6 +195,100 @@ class BatchSelectionUiTest {
             assertTrue(hasText(label(R.string.provider_no_models)))
             assertFalse(hasText(label(R.string.provider_models_batch_test)))
             assertTrue(hasText(label(R.string.provider_config)))
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun storageRefreshesIndexOnceOnRestartAfterBackgroundAnalysisAndOnceOnForegroundCompletion() {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.STARTED }
+        }
+        val storage = MutableStateFlow(StorageUiState())
+        val model = mockk<StorageViewModel>()
+        var bytes = 1024L
+        var reads = 0
+        every { model.state } returns storage
+        coEvery { model.refreshApkIndex() } coAnswers {
+            reads++
+            val entry = StorageEntry(StorageCategory.ApkIndex, bytes)
+            storage.value = storage.value.copy(entries = mapOf(entry.category to entry))
+        }
+        render(content = {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) { StorageSectionHost(model) }
+        }) {
+            fun analyze() {
+                ApkAnalysisProgress.whileIdle {
+                    try {
+                        ApkAnalysisProgress.begin()
+                        pump()
+                        ApkAnalysisProgress.processingDex(1, 2)
+                        pump()
+                        ApkAnalysisProgress.processingDex(2, 2)
+                        bytes += 1024L
+                        pump()
+                    } finally {
+                        ApkAnalysisProgress.reset()
+                    }
+                }
+                pump()
+            }
+            assertEquals(1, reads)
+            assertTrue(hasText("1.0 KB"))
+            owner.lifecycle.currentState = Lifecycle.State.CREATED
+            pump()
+            analyze()
+            assertEquals(1, reads)
+            owner.lifecycle.currentState = Lifecycle.State.STARTED
+            pump()
+            assertEquals(2, reads)
+            assertTrue(hasText("2.0 KB"))
+            owner.lifecycle.currentState = Lifecycle.State.RESUMED
+            storage.value = storage.value.copy(scanning = true)
+            pump()
+            assertEquals(2, reads)
+            analyze()
+            assertEquals(3, reads)
+            assertTrue(hasText("3.0 KB"))
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun apkIndexCleanupRequiresSeparateConfirmationAndShowsLiveProgress() {
+        val state = StorageUiState(entries = mapOf(
+            StorageCategory.ApkIndex to StorageEntry(StorageCategory.ApkIndex, 2048),
+            StorageCategory.Caches to StorageEntry(StorageCategory.Caches, 300)
+        ))
+        var stage by mutableStateOf<Stage?>(null)
+        var cleanups = 0
+        render(content = {
+            StorageSection(
+                state, apkStage = stage, onCleanApkIndex = { cleanups++ },
+                onToggleExpand = {}, onToggleCleanup = {}, onClean = { error("Unexpected batch cleanup") }
+            )
+        }) {
+            assertTrue(hasText(label(R.string.apk_cache_title)))
+            assertTrue(hasText("2.0 KB"))
+            assertTrue(hasText(label(R.string.storage_clean_selected, "300 B")))
+            clickText(R.string.storage_clean)
+            assertTrue(hasText(label(R.string.apk_cache_confirm, "2.0 KB")))
+            assertEquals(0, cleanups)
+            clickDialogText(R.string.common_cancel)
+            assertEquals(0, cleanups)
+            clickText(R.string.storage_clean)
+            stage = Stage.Dex(2, 4)
+            pump()
+            assertFalse(hasText(label(R.string.apk_cache_confirm, "2.0 KB")))
+            assertTrue(hasText(label(R.string.apk_cache_dex, 2, 4)))
+            assertTrue(hasText(label(R.string.apk_cache_cancel_hint)))
+            assertTrue(generateSequence(text(label(R.string.storage_clean))) { it.parent }.any {
+                it.config.contains(SemanticsProperties.Disabled)
+            })
+            assertEquals(0, cleanups)
+            stage = null
+            pump()
+            clickText(R.string.storage_clean)
+            clickDialogText(R.string.storage_clean)
+            assertEquals(1, cleanups)
         }
     }
 

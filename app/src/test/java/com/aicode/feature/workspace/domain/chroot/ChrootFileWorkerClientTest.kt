@@ -5,7 +5,10 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.ProtocolException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +49,72 @@ class ChrootFileWorkerClientTest {
             val path = ByteArray(it.readInt()).also(it::readFully)
             assertEquals("/root/workspace/a", path.toString(Charsets.UTF_8))
             assertEquals(1, it.readInt()); assertEquals(-1, it.read())
+        }
+    }
+
+    @Test
+    fun sendsOneWritePerRequestAndReadsFragmentedHeadersInBulk() {
+        val writes = mutableListOf<Int>()
+        val output = object : ByteArrayOutputStream() {
+            override fun write(b: Int) = throw AssertionError("Unexpected single-byte frame write")
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writes += len
+                super.write(b, off, len)
+            }
+        }
+        val input = object : ByteArrayInputStream(response(1, 1) { statBody(this) } + response(11, 2)) {
+            override fun read(): Int = throw AssertionError("Unexpected single-byte header read")
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(3, len))
+        }
+        ChrootFileWorkerClient(input, output, {}, {}).use { client ->
+            assertEquals(3L, client.stat("/file").size)
+            client.mkdirs("/folder")
+        }
+        val frames = requestFrames(output.toByteArray())
+        assertEquals(listOf(1, 11), frames.map { it.first })
+        assertEquals(frames.map { 16 + it.second.size }, writes)
+    }
+
+    @Test
+    fun transportEofAndAnExpiredRequestRemainDistinctAfterCleanup() {
+        for (stall in listOf(false, true)) {
+            val released = CountDownLatch(1)
+            var closes = 0
+            val input = object : InputStream() {
+                override fun read(): Int {
+                    if (stall) check(released.await(5, TimeUnit.SECONDS))
+                    return -1
+                }
+            }
+            val client = ChrootFileWorkerClient(input, ByteArrayOutputStream(), {}, {
+                closes++
+                released.countDown()
+                if (!stall) throw IOException("cleanup not verified")
+            }, requestTimeoutMs = if (stall) 50 else 30_000)
+            val failure = assertThrows(ChrootFileTransportException::class.java) { client.stat("/file") }
+            assertEquals(stall, failure.timedOut)
+            if (!stall) assertEquals(1, failure.suppressed.size)
+            assertEquals(stall, assertThrows(ChrootFileTransportException::class.java) { client.stat("/file") }.timedOut)
+            assertEquals(1, closes)
+        }
+    }
+
+    @Test
+    fun latePayloadCannotOverrideTimeoutOrExplicitClose() {
+        for (expire in listOf(false, true)) for (errno in listOf(0, 2)) {
+            val closed = CountDownLatch(1)
+            lateinit var client: ChrootFileWorkerClient
+            val input = object : ByteArrayInputStream(response(1, 1, errno) { if (errno == 0) statBody(this) }) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!expire) client.close()
+                    check(closed.await(5, TimeUnit.SECONDS))
+                    return super.read(b, off, len)
+                }
+            }
+            client = ChrootFileWorkerClient(input, ByteArrayOutputStream(), {}, { closed.countDown() },
+                requestTimeoutMs = if (expire) 50 else 30_000)
+            val failure = assertThrows(ChrootFileTransportException::class.java) { client.stat("/file") }
+            assertEquals(expire, failure.timedOut)
         }
     }
 

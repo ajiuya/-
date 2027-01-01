@@ -84,6 +84,8 @@ import com.aicode.feature.agent.presentation.preview.PreparingToolPreviewSnapsho
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.agent.domain.tool.engineeringReads
+import com.aicode.feature.agent.domain.tool.engineeringWrites
 import com.aicode.feature.terminal.domain.TabFinishedEvent
 import com.aicode.feature.terminal.domain.TaskKeepaliveController
 import java.util.Calendar
@@ -4147,7 +4149,16 @@ class AgentRunManager internal constructor(
         startContextCompaction(sid, false, workspacePath, currentFile, selectedCode)
 
     private fun effectiveSessionTools(definition: AgentDefinition?, isSub: Boolean, goalActive: Boolean): List<com.aicode.feature.agent.domain.tool.AgentTool> {
-        val all = toolRegistry.getAvailableTools()
+        val workspace = workspaceRepository?.selection?.value?.workspace
+        val native = workspace?.available == true && workspaceRepository?.currentWorkspaceRef()?.backendKind in
+            setOf(WorkspaceRef.BackendKind.NATIVE_LOCAL, WorkspaceRef.BackendKind.NATIVE_SSH)
+        val all = toolRegistry.getAvailableTools().filter { tool ->
+            when (tool.name) {
+                "gitStatus", "gitDiff" -> native && workspace?.canGit == true
+                in engineeringReads, in engineeringWrites, "runTests" -> native
+                else -> true
+            }
+        }
         return when {
             definition != null -> {
                 val allowed = definition.filterToolNames(all.map { it.name }).toSet()

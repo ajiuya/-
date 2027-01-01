@@ -372,6 +372,27 @@ interface AgentMessageDao {
         interruptedContent: String
     ): Int
 
+    @Query(HISTORY_PAGE + """
+        CASE WHEN :query = '' THEN 0 ELSE max(0, instr(lower(m.content), lower(:query)) - 49) END AS cpStart,
+        192 AS cpLimit
+        """ + HISTORY_ROWS + """
+        AND (:role IS NULL OR m.role = :role)
+        AND (:query = '' OR instr(lower(m.content), lower(:query)) > 0)
+        AND (:beforeTime IS NULL OR m.timestamp < :beforeTime
+             OR (m.timestamp = :beforeTime AND m.rowid < :beforeRow))
+        ORDER BY m.timestamp DESC, m.rowid DESC LIMIT :limit
+    """ + HISTORY_SLICES)
+    suspend fun searchChatHistory(
+        sessionId: String, query: String, role: String?, beforeTime: Long?, beforeRow: Long?, limit: Int
+    ): List<ChatHistorySlice>
+
+    @Query(HISTORY_PAGE + """
+        :bodyOffset AS cpStart, :bodyLimit AS cpLimit
+        """ + HISTORY_ROWS + " AND m.id = :messageId" + HISTORY_SLICES)
+    suspend fun readChatHistory(
+        sessionId: String, messageId: String, bodyOffset: Int, bodyLimit: Int
+    ): ChatHistorySlice?
+
     @Query("SELECT * FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC")
     suspend fun searchMessages(query: String): List<AgentMessageEntity>
 
@@ -493,6 +514,64 @@ interface AgentMessageDao {
         """
     )
     suspend fun sessionStorageUsage(limit: Int): List<SessionStorageUsage>
+}
+
+internal const val AUTO_TRUNCATION_ID_PREFIX = "auto-truncation-"
+
+private const val HISTORY_PAGE = """
+    WITH page AS (
+        SELECT m.rowid AS messageRow, instr(m.content, char(0)) AS nulAt,
+"""
+
+// 压缩仅改变上下文回放范围。按 ID 读取和搜索必须共用同一套正文可见条件。
+private const val HISTORY_ROWS = """
+    FROM agent_messages m
+    WHERE m.sessionId = :sessionId AND m.role IN ('USER', 'ASSISTANT')
+      AND m.isContextSummary = 0 AND m.isCompactionMarker = 0 AND m.isContextExcluded = 0
+      AND m.continuationOfMessageId IS NULL AND m.content != ''
+      AND (m.role != 'USER' OR (instr(m.id, '$AUTO_TRUNCATION_ID_PREFIX') != 1
+          AND instr(m.content, '$BACKGROUND_NOTIFICATION_PREFIX') != 1))
+"""
+
+// SQLite 的 length/substr 在 NUL 处停止。仅此时用 instr 定位无冲突的尾哨兵计码点，
+// 二分找到前 cpStart 个码点的 UTF-8 字节长度，再取至多 cpLimit * 4 字节。
+private const val HISTORY_SLICES = """
+    )
+    SELECT m.rowid AS rowNumber, m.id, m.role, m.timestamp, m.isCompacted, p.cpLimit AS textLimit,
+           CASE WHEN p.nulAt = 0 THEN length(m.content)
+                ELSE instr(replace(m.content, char(1), char(2)) || char(1), char(1)) - 1 END AS bodyLength,
+           CASE WHEN p.nulAt = 0 THEN CAST(substr(m.content, p.cpStart + 1, p.cpLimit) AS BLOB)
+                ELSE substr(CAST(m.content AS BLOB), (
+                    WITH RECURSIVE seek(pos, span) AS (
+                        SELECT 0, min(p.cpStart * 4, length(CAST(m.content AS BLOB)))
+                        UNION ALL
+                        SELECT pos + CASE WHEN instr(replace(
+                            CAST(substr(CAST(m.content AS BLOB), 1, pos + (span + 1) / 2) AS TEXT),
+                            char(1), char(2)) || char(1), char(1)) - 1 <= p.cpStart
+                            THEN (span + 1) / 2 ELSE 0 END, span / 2
+                        FROM seek WHERE span > 0
+                    )
+                    SELECT pos + 1 FROM seek WHERE span = 0
+                ), p.cpLimit * 4) END AS utf8
+    FROM page p JOIN agent_messages m ON m.rowid = p.messageRow
+    ORDER BY m.timestamp DESC, m.rowid DESC
+"""
+
+class ChatHistorySlice(
+    val rowNumber: Long,
+    val id: String,
+    val role: String,
+    val timestamp: Long,
+    val isCompacted: Boolean,
+    val bodyLength: Int,
+    val textLimit: Int,
+    val utf8: ByteArray
+) {
+    val text: String get() {
+        val value = utf8.toString(Charsets.UTF_8)
+        return if (value.codePointCount(0, value.length) <= textLimit) value
+            else value.substring(0, value.offsetByCodePoints(0, textLimit))
+    }
 }
 
 // 旧交互恢复需要 messageParent 的公开调用参数；两类历史均不物化私有思考块。
